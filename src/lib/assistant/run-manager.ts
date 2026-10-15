@@ -11,6 +11,7 @@
 // The instance lives on globalThis (same hot-reload-safe pattern as
 // run-command.ts) so Next.js dev recompiles don't orphan active runs.
 
+import type { ChatMessage } from "./messages";
 import type { RunEvent, RunEventInput, RunStatus, RunFinishReason } from "./run-events";
 import type { AssistantTool, ToolDeclaration } from "./tools";
 
@@ -57,6 +58,17 @@ export interface Run {
    *  run, keyed by derived id — parallels `tools` (snapshotted at run start,
    *  live-pushed mid-run, additive-only). */
   agents: Map<string, SurfaceAgentEntry>;
+  /** 049-chat-steering FR-004: user messages injected into this run while it
+   *  is in flight, in ARRIVAL order. Mirrors `pendingFrontend`: server-side,
+   *  keyed to the RUN rather than to a viewer, which is the whole of what makes
+   *  cross-window steering work (FR-014). The agent loop drains it between
+   *  steps; nothing else reads it. */
+  inbox: ChatMessage[];
+  /** Set by `closeInbox` when the loop has drained for the last time. After
+   *  this no further injection can be accepted — there is no drain left to
+   *  deliver it — so `enqueueInjection` refuses rather than silently swallowing
+   *  the message (SC-002: none are dropped). */
+  inboxClosed: boolean;
 }
 
 /** A window-scoped surface agent as seen by a run (025-agent-delegation-v2).
@@ -94,6 +106,8 @@ export class RunManager {
       tools: {},
       toolTimeoutMs: 0,
       agents: new Map(),
+      inbox: [],
+      inboxClosed: false,
     };
     this.runs.set(run.id, run);
     this.byConversation.set(conversationId, run.id);
@@ -109,6 +123,19 @@ export class RunManager {
     const id = this.byConversation.get(conversationId);
     const run = id ? this.runs.get(id) : undefined;
     return run?.status === "running" ? run : undefined;
+  }
+
+  /** Every run still executing, across all conversations — the data behind the
+   *  conversation list's live "running" indicator (049 FR-012). Runs are keyed
+   *  by conversation here and nowhere else, so this is the one place that can
+   *  answer "which conversations are busy right now?". */
+  listActive(): Run[] {
+    const out: Run[] = [];
+    for (const id of this.byConversation.values()) {
+      const run = this.runs.get(id);
+      if (run?.status === "running") out.push(run);
+    }
+    return out;
   }
 
   emit(run: Run, input: RunEventInput): RunEvent {
@@ -183,6 +210,40 @@ export class RunManager {
       if (run.abort.signal.aborted) return onAbort();
       run.pendingFrontend.set(callId, { settle });
     });
+  }
+
+  /** 049-chat-steering FR-003/FR-008 — queue a steering message for a run that
+   *  is already in flight and announce it to every attached viewer AT ONCE.
+   *
+   *  The event goes out here, at enqueue, rather than at the drain: the message
+   *  is already a fact the moment the server accepts it, and a viewer should
+   *  see its own steer land immediately instead of after the current model turn
+   *  (SC-001, and it is what makes a second window see it too — FR-014). The
+   *  loop persists this SAME object later, so the ids match and the client's
+   *  by-id de-dup keeps it from rendering twice (ADR-4).
+   *
+   *  Returns false when the run can no longer deliver it (already terminal, or
+   *  its inbox was closed by the loop's final drain) — the caller must then
+   *  fall back to a normal send rather than drop the message. */
+  enqueueInjection(run: Run, message: ChatMessage): boolean {
+    if (run.status !== "running" || run.inboxClosed) return false;
+    const injected: ChatMessage = { ...message, injected: true };
+    run.inbox.push(injected);
+    this.emit(run, { type: "injected_message", message: injected });
+    return true;
+  }
+
+  /** Loop-side: take everything queued, in arrival order. Called between steps. */
+  drainInbox(run: Run): ChatMessage[] {
+    return run.inbox.splice(0, run.inbox.length);
+  }
+
+  /** Loop-side, once: take the remainder AND refuse any further injection, in
+   *  one step. Closing and draining must be atomic — a message accepted after
+   *  the last drain has nothing left to carry it into the transcript. */
+  closeInbox(run: Run): ChatMessage[] {
+    run.inboxClosed = true;
+    return this.drainInbox(run);
   }
 
   /** Client-side claim: first result wins; duplicates/unknown calls → false. */

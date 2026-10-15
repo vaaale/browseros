@@ -12,3 +12,4 @@ export * from "./errors";
 // Add further service modules here as they come online.
 import "./services/gsuite";
 import "./services/telegram";
+import "./services/gitlab";

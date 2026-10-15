@@ -140,6 +140,8 @@ Keep config schemas backward-compatible. A future rollback may run older code ag
 
 BOS intentionally avoids a shared design-system package. If a pattern repeats 3+ times *within one file*, extract a small local component. If it repeats across apps, consider whether it belongs in `src/components/` as a shared OS chrome component.
 
+`src/components/ui/` is where that lands when the shared thing is a *control whose geometry must be identical everywhere*, not merely a repeated class string. It holds one component today — `Switch`/`SwitchTrack` (see the [style guide recipe](./style-guide.md#switch--toggle)) — extracted after four hand-rolled copies of the same knob-on-a-track drifted and three of them painted the knob outside its track. Use it for every toggle; don't write a fifth.
+
 ---
 
 ## 7. Testing

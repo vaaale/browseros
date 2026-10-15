@@ -56,7 +56,14 @@
 // clearing them makes dataDir() fall back to `<cwd>/data`, which inside a
 // deployment is the very directory we are trying to protect. Those are pinned
 // per test by tests/services/_test-env.ts instead.
-const LIVE_DEPLOYMENT_VARS = ["BOS_SUPERVISOR_URL", "BOS_REPO", "BOS_WORKTREES", "BOS_DATA_CLONES"];
+//
+// BOS_CLONE_SOURCE IS in the list, unlike its data-dir cousins: it is an
+// absolute second path to the live deployment's canonical data dir, and
+// clearing it is safe precisely because it is not a data dir of its own —
+// cloneSource() then falls back to whatever dataDir() the test pinned. Left
+// inherited, a test that sandboxes only BOS_DATA_DIR still sends the DataFS
+// probe's scratch writes into the running deployment's real data.
+const LIVE_DEPLOYMENT_VARS = ["BOS_SUPERVISOR_URL", "BOS_REPO", "BOS_WORKTREES", "BOS_DATA_CLONES", "BOS_CLONE_SOURCE"];
 
 // Captured BEFORE the delete, because it is the one origin we know belongs to
 // a running deployment rather than to a test's own fixture.

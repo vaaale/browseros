@@ -174,7 +174,9 @@ export function fileTools(): Record<string, AssistantTool> {
       schema({ path: p.str('Directory path, defaults to "/"') }),
       async (input, ctx) =>
         inScope(ctx, async () => {
-          const entries = await vfs.list(String(input.path ?? "") || "/");
+          const path = String(input.path ?? "") || "/";
+          rejectContainerPath(path);
+          const entries = await vfs.list(path);
           // `modified` is deliberately dropped: a per-call mtime turns every
           // listing into a cache-buster and pure diff noise in replay.
           return JSON.stringify(entries.map((e) => ({ name: e.name, path: e.path, type: e.type, size: e.size })));
@@ -185,7 +187,12 @@ export function fileTools(): Record<string, AssistantTool> {
       "file_read",
       `Read a text file from the user's virtual file system. ${SANDBOX}`,
       schema({ path: p.str("File path") }, ["path"]),
-      async (input, ctx) => inScope(ctx, () => vfs.readText(String(input.path ?? ""))),
+      async (input, ctx) =>
+        inScope(ctx, () => {
+          const path = String(input.path ?? "");
+          rejectContainerPath(path);
+          return vfs.readText(path);
+        }),
     )),
 
     file_write: serverTool(
@@ -195,6 +202,7 @@ export function fileTools(): Record<string, AssistantTool> {
       async (input, ctx) =>
         inScope(ctx, async () => {
           const path = String(input.path ?? "");
+          rejectContainerPath(path);
           await vfs.writeText(path, String(input.content ?? ""));
           return `Wrote ${path}.`;
         }),
@@ -207,6 +215,7 @@ export function fileTools(): Record<string, AssistantTool> {
       async (input, ctx) =>
         inScope(ctx, async () => {
           const path = String(input.path ?? "");
+          rejectContainerPath(path);
           await vfs.mkdir(path);
           return `Created folder ${path}.`;
         }),
@@ -219,6 +228,7 @@ export function fileTools(): Record<string, AssistantTool> {
       async (input, ctx) =>
         inScope(ctx, async () => {
           const path = String(input.path ?? "");
+          rejectContainerPath(path);
           await vfs.remove(path);
           return `Deleted ${path}.`;
         }),
@@ -232,6 +242,8 @@ export function fileTools(): Record<string, AssistantTool> {
         inScope(ctx, async () => {
           const path = String(input.path ?? "");
           const to = String(input.to ?? "");
+          rejectContainerPath(path);
+          rejectContainerPath(to);
           await vfs.rename(path, to);
           return `Renamed ${path} to ${to}.`;
         }),

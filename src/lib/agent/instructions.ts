@@ -142,8 +142,29 @@ export interface ToolGroupsContext {
   tools: Record<string, AssistantTool>;
 }
 
-export function currentDateTimeBlock(): string {
-  return `Current date/time: ${new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC")}`;
+/** The date/time line that opens every system prompt.
+ *
+ *  ROUNDED TO THE HOUR ON PURPOSE — do not restore second (or minute)
+ *  resolution here. This string sits at character 0 of the system prompt, which
+ *  is position 0 of the entire prompt, and every prompt-caching scheme matches
+ *  a prefix from token 0: llama.cpp's longest-common-prefix, OpenAI's automatic
+ *  caching, Anthropic's `cache_control` breakpoint. At second resolution every
+ *  run began a prefix nothing had seen before, so the cache hit rate was zero.
+ *  Measured against the production llama.cpp server, 2,470-token prompt:
+ *
+ *    identical prompt       prompt_n=   4   cached_tokens=2466    378 ms
+ *    timestamp +1 second    prompt_n=2470   cached_tokens=   0   2173 ms
+ *
+ *  Rounding keeps the prefix byte-identical for a whole session. Moving the
+ *  block to the END of the system prompt is NOT an alternative: the system
+ *  prompt is the first element of the array, so a divergence in its last line
+ *  still invalidates every conversation message that follows it.
+ *
+ *  `now` is a test seam; production callers pass nothing. */
+export function currentDateTimeBlock(now: Date = new Date()): string {
+  const hour = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours()));
+  const stamp = hour.toISOString().replace("T", " ").replace(/:\d{2}\.\d+Z$/, " UTC");
+  return `Current date/time: ${stamp} (rounded to the hour)`;
 }
 
 // Composes the assistant's system instructions: an optional shared default

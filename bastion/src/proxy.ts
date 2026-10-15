@@ -15,6 +15,9 @@ import {
 import { getOrProvision, touchInstance, getInstanceState } from "./lifecycle";
 import { containerName } from "./docker";
 import { resolveCredential } from "./credential-routing";
+// Webhook secret-header extraction lives in its own dependency-free module so
+// the provider header list is testable without this file's proxy/docker deps.
+import { parseWebhookSecret } from "./webhook-secret-header";
 
 /** The subset of a request both transports share: an Express `Request` and a
  *  bare `IncomingMessage` (what `server.on("upgrade")` hands us) alike. Header
@@ -80,24 +83,6 @@ function parseBasicAuthSecret(req: HeaderCarrier): string | null {
   const sep = decoded.indexOf(":");
   if (sep === -1) return null;
   return decoded.slice(sep + 1);
-}
-
-// ── Webhook secret-header routing ─────────────────────────────────────────────
-// Webhook providers deliver with NO cookie and NO Authorization header — their
-// shared secret rides in a provider-specific header instead (Telegram echoes
-// setWebhook's `secret_token` back as `X-Telegram-Bot-Api-Secret-Token` on
-// every delivery). Resolution reuses the same protocol-agnostic
-// credentials-index scan Basic-auth routing uses (034-secrets-authentication);
-// only the extraction point is provider-shaped. Adding a provider is one
-// header name here + the container-side handler indexing its secret.
-const WEBHOOK_SECRET_HEADERS = ["x-telegram-bot-api-secret-token"] as const;
-
-function parseWebhookSecret(req: HeaderCarrier): string | null {
-  for (const name of WEBHOOK_SECRET_HEADERS) {
-    const value = req.headers[name];
-    if (typeof value === "string" && value.length > 0) return value;
-  }
-  return null;
 }
 
 // ── Status page ───────────────────────────────────────────────────────────────

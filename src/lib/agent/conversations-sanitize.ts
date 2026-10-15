@@ -19,6 +19,14 @@
 //      note so CopilotKit sees a completed turn with nothing to continue.
 // The result displays the full history and never resumes a run.
 //
+// That applies to a STALE tail only. A conversation with an ACTIVE server-owned
+// run is unsettled for the opposite reason — the loop persists after every step,
+// so a healthy running conversation also ends mid-run — and treating it as
+// interrupted was visible as a spurious note when switching between two live
+// conversations (049-chat-steering US2/FR-011). Callers that can see run status
+// pass `{ runActive: true }`; the default stays the inert-tail behaviour, so a
+// caller that cannot tell is never less safe than before.
+//
 // `normalizeMessages` is applied on both load and save to repair messages that
 // were corrupted by providers that stream full accumulated content on each chunk
 // instead of incremental deltas — which causes duplicate <think> blocks and
@@ -154,9 +162,25 @@ export function isStaleSnapshot(incoming: unknown[], existing: unknown[]): boole
 const INTERRUPTED_NOTE =
   "_(The previous turn was interrupted before the assistant replied. Send a message to continue.)_";
 
-export function sanitizeLoadedMessages<T = unknown>(messages: T[]): T[] {
+export interface SanitizeOptions {
+  /** True when the conversation has an ACTIVE server-owned run (RunManager
+   *  keys runs by conversation). An unsettled tail then isn't stale — it is
+   *  the run's current position, and the run will settle it itself. */
+  runActive?: boolean;
+}
+
+export function sanitizeLoadedMessages<T = unknown>(messages: T[], opts?: SanitizeOptions): T[] {
   if (!Array.isArray(messages) || messages.length === 0) return Array.isArray(messages) ? messages : [];
   messages = normalizeMessages(messages);
+
+  // A LIVE run owns this tail. Both steps below would misrepresent it: the note
+  // claims an interruption that never happened, and dropping the in-flight
+  // assistant turn takes its running tool cards out of the transcript until the
+  // event replay re-appends them (after the note, out of order). Nothing can
+  // "resume" here either — the run is already running and the frontend attaches
+  // to its event stream rather than continuing the turn itself.
+  // Streaming repair above still applies; only the inert-tail policy is skipped.
+  if (opts?.runActive) return messages;
 
   // 1. Drop a trailing assistant turn whose tool calls were never answered — those
   //    are what CopilotKit would re-execute. (A tool result following the call is

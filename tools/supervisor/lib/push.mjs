@@ -4,8 +4,8 @@ import { CANONICAL_DATA } from "./config.mjs";
 import { git } from "./gitutil.mjs";
 import { state } from "./state.mjs";
 import { log, slog } from "./log.mjs";
-import { isGitAuthFailure } from "./git-auth.mjs";
-import { resolveRemoteToken, buildGitCredential } from "./secrets.mjs";
+import { isGitAuthFailure, resolveRemoteTokenFresh } from "./git-auth.mjs";
+import { buildGitCredential } from "./secrets.mjs";
 
 // Matches src/lib/gitops/filesystems.ts's SOURCE_FS_ID. The Supervisor is a
 // separate, unbundled process with no import access to src/lib, so this is a
@@ -106,37 +106,53 @@ export async function pushNow() {
   return { pushed: state.baseBranch };
 }
 
-// Auto-push: for each remote belonging to `filesystemId` with autoPush
-// enabled in the git-remotes config, push `branch`. Remote NAMES are not
-// scoping — every filesystem's remote is conventionally named "origin" (each
-// repo has exactly one push target), so filtering by name would (and
-// previously did) exclude every real remote in a typical deployment. A
-// config with no `filesystem` tag at all is a legacy entry that belongs to
-// the BOS source checkout (mirrors belongsToFilesystem in
-// src/app/api/git-remotes/route.ts). Resolves each remote's stored
-// credential itself — the Supervisor decrypts secrets.json directly (see
-// secrets.mjs's own doc comment) rather than delegating through base's API,
-// so this still works even when base isn't running. Errors are recorded
-// (never just logged) but do not stop other pushes.
-export async function runAutoPush(repoPath, branch, filesystemId) {
+/** Every configured remote belonging to `filesystemId`.
+ *
+ *  Remote NAMES are not scoping — every filesystem's remote is conventionally
+ *  named "origin" (each repo has exactly one push target), so filtering by name
+ *  would (and previously did) exclude every real remote in a typical
+ *  deployment. A config with no `filesystem` tag at all is a legacy entry that
+ *  belongs to the BOS source checkout (mirrors belongsToFilesystem in
+ *  src/app/api/git-remotes/route.ts). */
+async function remotesForFilesystem(filesystemId) {
   const configPath = path.join(CANONICAL_DATA, "config", "git-remotes.json");
   let configs;
   try {
     configs = JSON.parse(await fs.readFile(configPath, "utf8"));
   } catch (e) {
-    if (e?.code !== "ENOENT") slog("warn", "push", `reading git-remotes.json (${configPath}) failed — auto-push skipped: ${e?.message || e}`);
-    return [];
+    // ENOENT is an EXPECTED ABSENCE — a deployment that has configured no
+    // remote at all — and means "none", which is a complete and honest answer.
+    // Anything else (a permissions problem, malformed JSON) means "could not
+    // check", and reporting that as "none" would tell a user their merge was
+    // deliberately local when in fact BOS failed to read its own config.
+    if (e?.code === "ENOENT") return [];
+    slog("warn", "push", `reading git-remotes.json (${configPath}) failed: ${e?.message || e}`);
+    return null;
   }
-  const remotes = (Array.isArray(configs) ? configs : []).filter(
-    (r) => r.autoPush && (r.filesystem ?? CODE_FS_ID) === filesystemId,
-  );
-  if (!remotes.length) return [];
+  return (Array.isArray(configs) ? configs : []).filter((r) => (r.filesystem ?? CODE_FS_ID) === filesystemId);
+}
+
+/** Push `branch` to each of `remotes`, serially. ONE push loop, whatever
+ *  selected the remotes.
+ *
+ *  Resolves each remote's credential itself — the Supervisor decrypts
+ *  secrets.json directly (see secrets.mjs's own doc comment) rather than
+ *  delegating through base's API, so this still works even when base isn't
+ *  running — and does it through `resolveRemoteTokenFresh` (053 FR-008c), which REFRESHES an
+ *  expiring OAuth token. It used to call `resolveRemoteToken`, which does not:
+ *  a GitLab token lives about two hours, so an unattended push an hour and a
+ *  half after the last refresh failed with an auth error that no amount of
+ *  retrying could fix, while the authenticated FETCH beside it (which had the
+ *  refresh-aware wrapper) worked.
+ *
+ *  Errors are recorded (never just logged) but do not stop other pushes. */
+async function pushToRemotes(repoPath, branch, remotes, logComponent) {
   const results = [];
   for (const remote of remotes) {
     try {
       let credArgs = [];
       let env;
-      const resolved = resolveRemoteToken(CANONICAL_DATA, remote.name, remote.authType, remote.provider);
+      const resolved = await resolveRemoteTokenFresh(CANONICAL_DATA, remote.name, remote.authType, remote.provider);
       if (resolved?.token) {
         const cred = buildGitCredential(CANONICAL_DATA, resolved.token);
         credArgs = cred.args;
@@ -144,14 +160,58 @@ export async function runAutoPush(repoPath, branch, filesystemId) {
       }
       await pushWithRecovery(repoPath, remote.name, branch, { extraArgs: ["--follow-tags"], credArgs, env });
       results.push({ remoteName: remote.name, status: "success" });
-      log(`auto-push to ${remote.name}: success`);
+      log(`push to ${remote.name} (${branch}): success`);
     } catch (e) {
       const msg = e.message || String(e);
       results.push({ remoteName: remote.name, status: "failed", error: msg });
-      slog("warn", "promote", `auto-push to ${remote.name} failed: ${msg}`);
+      slog("warn", logComponent, `push to ${remote.name} failed: ${msg}`);
     }
   }
   return results;
+}
+
+// Auto-push: for each remote belonging to `filesystemId` with autoPush ENABLED,
+// push `branch`. This is the UNATTENDED path — it runs as a side effect of a
+// promote, which is why the preference gates it.
+export async function runAutoPush(repoPath, branch, filesystemId) {
+  const all = await remotesForFilesystem(filesystemId);
+  const remotes = (all ?? []).filter((r) => r.autoPush);
+  if (!remotes.length) return [];
+  return pushToRemotes(repoPath, branch, remotes, "promote");
+}
+
+/**
+ * Push a PROJECT's branch, regardless of the auto-push preference (053 FR-005d).
+ *
+ * `autoPush` governs unattended pushes. Merging a project branch is not one: the
+ * user asked for the work to be delivered, and 050 FR-001a recorded a credential
+ * at registration precisely so BOS could deliver it. Every repository 050
+ * registers is written with `autoPush: false`, so gating this on the preference
+ * meant a merge pushed NOTHING, for every project, always.
+ *
+ * Returns ONE of three states, never collapsing two of them into an empty array:
+ *
+ *   { status: "pushed", remote }           it is on the remote
+ *   { status: "none",   reason }            there is no remote to push to
+ *   { status: "failed", remote, error }     there is one and it did not take
+ *
+ * That distinction is the whole requirement. `runAutoPush` answers `[]` both
+ * when nothing is configured and when nothing is enabled, and a caller that
+ * reads "no warnings" as "delivered" reports a half-finished operation as a
+ * success — the specific failure the promote path already has history with.
+ */
+export async function pushProjectBranch(repoPath, branch, filesystemId) {
+  const remotes = await remotesForFilesystem(filesystemId);
+  if (remotes === null) {
+    return { status: "failed", error: "could not read the git-remotes configuration, so the push was not attempted" };
+  }
+  if (!remotes.length) {
+    return { status: "none", reason: `no remote is configured for "${filesystemId}", so the merge is local only` };
+  }
+  const [result] = await pushToRemotes(repoPath, branch, remotes.slice(0, 1), "workspace");
+  return result.status === "success"
+    ? { status: "pushed", remote: result.remoteName }
+    : { status: "failed", remote: result.remoteName, error: result.error };
 }
 
 // Push the just-promoted base branch to every autoPush-enabled remote

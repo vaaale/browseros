@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
-import { dataDir, dataClonesDir } from "@/os/data-dir";
+import { dataDir, dataClonesDir, cloneSource } from "@/os/data-dir";
 
 // Filesystem capability probe for the data-isolation layer
 // (specs/006-data-isolation/spec.md §4). It detects what the data dir's
@@ -12,15 +12,24 @@ import { dataDir, dataClonesDir } from "@/os/data-dir";
 // floor (copy, overlay) is always compatible.
 //
 // The probe runs the operation the clone layer will actually run: FROM a file
-// in dataDir() TO a path under dataClonesDir(). Probing inside dataDir() alone
-// answers an easier question and gets it wrong wherever the two paths are on
-// different mounts — `link(2)` refuses to cross a mount even when the
-// superblock is the same, which is exactly the bastion's layout
-// (`…/data -> /app/data` and `…/data-clones -> /data-clones` are two binds).
-// That mismatch reported the hardlink farm as available, `cp -al` then failed
-// with EXDEV on every file, and the Supervisor's fallback silently turned each
-// clone into a full copy of the data dir until a production disk filled up.
-// See tests/datafs/probe-clone-root.test.ts.
+// in the CLONE SOURCE (cloneSource() — dataDir() unless BOS_CLONE_SOURCE names
+// a second path to that same directory) TO a path under dataClonesDir().
+// Probing inside the data dir alone answers an easier question and gets it
+// wrong wherever the two paths are on different mounts — `link(2)` refuses to
+// cross a mount even when the superblock is the same, which is exactly the
+// bastion's layout (`…/data -> /app/data` and `…/data-clones -> /data-clones`
+// are two binds). That mismatch reported the hardlink farm as available,
+// `cp -al` then failed with EXDEV on every file, and the Supervisor's fallback
+// silently turned each clone into a full copy of the data dir until a
+// production disk filled up. See tests/datafs/probe-clone-root.test.ts.
+//
+// The source path must be the SAME one the Supervisor clones from — it reads
+// BOS_CLONE_SOURCE too (cloneSource() in tools/supervisor/lib/worktree.mjs) —
+// or the two components answer the same question differently. They did: on the
+// bastion's single-mount layout (BOS_CLONE_SOURCE=/bos/data beside
+// /bos/data-clones) the Supervisor produced hardlink clones while this probe,
+// measuring from /app/data, reported "hardlink: no" and Settings hid the
+// method that was already in use. See tests/datafs/probe-clone-source.test.ts.
 
 const exec = promisify(execFile);
 
@@ -30,6 +39,14 @@ export interface DataFsCapabilities {
   dir: string;
   /** Clone root the capabilities were measured AGAINST (dataClonesDir()). */
   cloneRoot: string;
+  /**
+   * Whether the capabilities were measured THROUGH an alternate path to the
+   * data dir (BOS_CLONE_SOURCE), i.e. cloneSource() !== dataDir(). That
+   * override only exists on layouts where the data dir and the clone root are
+   * on different mounts, so it also tells the UI which of the two reasons a
+   * method is unavailable for: a mount boundary, or the filesystem itself.
+   */
+  cloneSourceDiffers: boolean;
   /** Filesystem type name (Linux `stat -f`), e.g. "zfs", "btrfs", "ext2/ext3", "xfs", "cifs". */
   fsType: string | null;
   hardlink: boolean;
@@ -91,10 +108,10 @@ async function discard(...paths: string[]): Promise<void> {
   }
 }
 
-/** Can a file in `dir` be hardlinked INTO `cloneRoot`? The clone layer's `cp -al`
- *  does exactly this, once per file. */
-async function testHardlink(dir: string, cloneRoot: string): Promise<boolean> {
-  const a = tmpName(dir, ".a");
+/** Can a file in `source` be hardlinked INTO `cloneRoot`? The clone layer's
+ *  `cp -al` does exactly this, once per file, from the same `source`. */
+async function testHardlink(source: string, cloneRoot: string): Promise<boolean> {
+  const a = tmpName(source, ".a");
   const b = tmpName(cloneRoot, ".a.lnk");
   try {
     await fs.writeFile(a, "x");
@@ -107,9 +124,9 @@ async function testHardlink(dir: string, cloneRoot: string): Promise<boolean> {
   }
 }
 
-/** Can a file in `dir` be block-cloned INTO `cloneRoot`? */
-async function testReflink(dir: string, cloneRoot: string): Promise<boolean> {
-  const a = tmpName(dir, ".r");
+/** Can a file in `source` be block-cloned INTO `cloneRoot`? */
+async function testReflink(source: string, cloneRoot: string): Promise<boolean> {
+  const a = tmpName(source, ".r");
   const b = tmpName(cloneRoot, ".r.clone");
   try {
     await fs.writeFile(a, "x");
@@ -158,18 +175,26 @@ async function hasBinary(name: string): Promise<boolean> {
 export async function detectDataFsCapabilities(force = false): Promise<DataFsCapabilities> {
   if (cached && !force) return cached;
   const dir = dataDir();
+  // Measured FROM here: the same path the Supervisor's clone layer links from.
+  // `dir` still reports the data dir's identity — BOS_CLONE_SOURCE is another
+  // way in to that one directory, not another directory.
+  const source = cloneSource();
   const cloneRoot = dataClonesDir();
-  // Both ends must exist before the pair can be probed. Neither mkdir is
-  // optional: if the data dir or the clone root cannot be created, every
-  // isolation method is going to fail at use time for the same reason, and a
-  // capability report produced by ignoring that is worse than an error.
+  // Every end must exist before the pair can be probed. No mkdir here is
+  // optional: if the data dir, the source view of it or the clone root cannot
+  // be created, every isolation method is going to fail at use time for the
+  // same reason, and a capability report produced by ignoring that is worse
+  // than an error. `dir` and `source` are normally the same path and
+  // deliberately both created — when they differ, the alternate view is where
+  // the probe writes its scratch file and may not have been traversed yet.
   await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(source, { recursive: true });
   await fs.mkdir(cloneRoot, { recursive: true });
 
   const [fsType, hardlink, reflink] = await Promise.all([
-    detectFsType(dir),
-    testHardlink(dir, cloneRoot),
-    testReflink(dir, cloneRoot),
+    detectFsType(source),
+    testHardlink(source, cloneRoot),
+    testReflink(source, cloneRoot),
   ]);
   const renameAtomic = !(fsType && NETWORK_FS.has(fsType));
   const zfs = fsType === "zfs" && (await hasBinary("zfs"));
@@ -185,7 +210,7 @@ export async function detectDataFsCapabilities(force = false): Promise<DataFsCap
   if (hardlink) methods.push("hardlink");
   methods.push("copy"); // universal floor — always works
 
-  cached = { dir, cloneRoot, fsType, hardlink, reflink, renameAtomic, zfs, btrfs, methods };
+  cached = { dir, cloneRoot, cloneSourceDiffers: source !== dir, fsType, hardlink, reflink, renameAtomic, zfs, btrfs, methods };
   return cached;
 }
 

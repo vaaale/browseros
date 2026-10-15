@@ -31,9 +31,10 @@ export function findEligibleBlocks(
   tailCutIndex: number,
   unrecoverableTools: string[],
   blockSize: number,
+  pinBudgetTokens?: number,
 ): EligibleBlock[] {
   const starts = turnStarts(messages);
-  const protectedIds = protectedTurnMessageIds(messages, unrecoverableTools);
+  const protectedIds = protectedTurnMessageIds(messages, unrecoverableTools, pinBudgetTokens);
 
   const turnRanges: { from: number; to: number }[] = [];
   for (let t = 0; t < starts.length; t++) {

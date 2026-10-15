@@ -114,6 +114,37 @@ proves the routing behaves identically under both `AUTH_PROVIDER=simple` and
 and that revoking a secret's companion index entry makes the very next
 request using it fail.
 
+### The one exception: webhook deliveries ARE per-provider
+
+"Zero Bastion changes per new service" holds for anything that can present
+`Authorization: Basic`. A **webhook delivery cannot** — it arrives with no
+cookie, no `Authorization` header and no ability to answer a Basic challenge;
+the provider's shared secret rides in a header of that provider's own choosing
+(`X-Telegram-Bot-Api-Secret-Token`, `X-Gitlab-Token`). Only the EXTRACTION
+point is provider-shaped; resolution is the same `resolveCredential()` scan.
+
+So a new echoed-secret provider is **two edits, and either one alone still
+yields a 401**:
+
+1. its (lowercase) header name in `WEBHOOK_SECRET_HEADERS`,
+   `bastion/src/webhook-secret-header.ts`;
+2. the container-side webhook handler recording `sha256(secret) → service` via
+   `syncRoutingSecrets` in `src/lib/integrations/webhooks/routing-index.ts`,
+   on enable, on rotate, and revoking on disable/delete.
+
+Both have been missed in production, separately, for the same integration —
+see [`gitlab-triage.md`](../integrations/gitlab-triage.md) §4 for the full
+post-mortem and for how to tell a gateway 401 (empty body, Basic challenge)
+from a receiver 401 (`{"error":{"code":"unauthorized"}}`).
+
+A provider that **signs** rather than echoes (Gmail's Pub/Sub JWT) belongs in
+neither list: there is no raw secret on the wire to hash, so an index entry
+would route nothing and only widen the index.
+
+Pinned by `tests/bastion/webhook-secret-header.test.ts` (the header list, runs
+without bastion's own deps), `tests/bastion/proxy-webhook-secret-routing.test.ts`
+(the gateway path, needs them) and each handler's own routing-index test.
+
 ## Checklist for a new headless-client-auth consumer
 
 **This checklist assumes your consuming code can `import` this module directly** —

@@ -86,6 +86,54 @@ the Supervisor, `BOS_CANONICAL_DATA` is unset and the path is simply
   staleness window) learns about it on its next heartbeat and stands down
   instead of ticking alongside the new owner.
 
+## A second elected daemon: integrations polling (003-poll-daemon-boot)
+
+The integrations **poll** daemon (`src/lib/integrations/scheduler/daemon.ts`) —
+the thing that drives Gmail/GSuite email events — is a separate daemon from the
+job engine above, and it now uses the same Layer 1 election.
+
+It used to start *lazily*, on the first `GET /api/integrations`, and
+`src/instrumentation.ts` never started it. So after a restart no process polled
+anything until a human opened Settings → Integrations (GitLab #56). It is now
+boot-started from `register()` like every other background component.
+
+Boot-starting it **required** the election, because this daemon is not safe to
+run in two processes:
+
+- `runtimeStatus` in `scheduler/jobs.ts` is a module-level `Map`, i.e. per
+  process. Its "did we already poll this recently?" guard is empty in a freshly
+  booted process, so every process finds the same job immediately eligible.
+- `runJobOnce()` reads `lastSync`, polls with `since = lastSync`, then writes it
+  back — a read-then-write with no cross-process atomicity.
+
+BASE and PREVIEW booting together would therefore poll the same window and emit
+the same `com.bos.gsuite.email.received` event twice. Without the gate, the fix
+for "no events after a restart" would have produced "duplicate events after a
+restart" instead.
+
+Mechanically it mirrors Layer 1 exactly, minus the per-job locks (it has a single
+interval and nothing to dispatch):
+
+| | Job engine | Integrations poll daemon |
+|---|---|---|
+| Lock name | `daemon` (`DAEMON_LOCK_NAME`) | `integrations-poll` (`INTEGRATIONS_POLL_LOCK_NAME`) |
+| Lock file | `<canonical>/scheduler/daemon.lock` | `<canonical>/scheduler/integrations-poll.lock` |
+| Entry point | `startDaemon()` | `ensureSchedulerStarted()` |
+| Tick / heartbeat / election | 60s / 15s / 30s | 15s / 15s / 30s |
+| Staleness window | 90s | 60s |
+
+**The lock names are deliberately distinct.** Sharing one would couple the two
+daemons to a single owner process, so whichever lost the election would stop
+doing its entirely unrelated work.
+
+The `/api/integrations*` routes still call `ensureSchedulerStarted()` and need no
+change: after the fix that call is an election, so on a non-owner it starts no
+second ticker, and when nobody holds the lock it starts the daemon there exactly
+as the old lazy path did. `getSchedulerStatus()` stays synchronous (the route's
+response shape is unchanged) and answers the container-wide question by reusing
+the lock record the last lost election read, re-checked against the same
+staleness rule — the same problem `readDaemonStatus()` solves for the job engine.
+
 ## Reading daemon status
 
 `getDaemonStatus()` is this process's local view (`owner: true` only in the
@@ -103,3 +151,11 @@ depending on which process answered.
 | `multi-process-dispatch.test.ts` | Spawns real Node processes (bundled with esbuild via `_bundle.ts`) against one data dir: 5 processes ticking one due job dispatch it **once**; same for `runJobNow`; one owner is elected and a `SIGKILL`ed owner is taken over. All three fail on the pre-fix engine (5 dispatches, no lock). |
 | `daemon-lock.test.ts` | The lock primitive: atomic acquisition, refusal while held, reclaim on dead PID / aged heartbeat / garbage record, `EPERM` handling, never releasing someone else's lock. |
 | `single-process.test.ts` | No regression for a lone process: it elects itself, fires the due job once, `nextRunAt` math is unchanged, locks are released. |
+
+`tests/integrations/daemon-election.test.ts` covers the integrations poll daemon:
+the boot entry point takes the `integrations-poll` lock (and *not* `daemon`), a
+second process with empty in-memory state starts no second ticker, a reclaimed
+owner stands down on its next heartbeat, a dead owner's lock is reclaimed, and
+the settings-page fallback is a no-op on a non-owner but still starts the daemon
+when nobody owns it. It also pins the boot wiring in `src/instrumentation.ts` —
+the line whose absence was the original bug.

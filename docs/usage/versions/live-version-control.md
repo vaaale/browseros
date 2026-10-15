@@ -59,7 +59,10 @@ When served through the Supervisor, the top bar shows:
   - **Discard** — delete the preview worktree and branch.
 - Selecting an already-running preview switches to it immediately.
 - Choosing the base branch again takes you **back to the base version**.
-- **Log** opens recent Supervisor activity (builds, switches, failures).
+- **Log** opens recent activity across all streams (builds, switches, failures).
+  Click any row — or Tab to it and press Enter — to expand it **in place** into the
+  full record card, stack trace and all; several rows can be open at once. See
+  [Logs](../settings/logs.md).
 
 > When you ask the assistant to fix BOS itself, its Developer builds the fix as a
 > preview — it is **not** the base version yet. If you test before previewing, you're

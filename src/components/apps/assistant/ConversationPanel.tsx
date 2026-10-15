@@ -13,6 +13,7 @@ import {
   type Conversation,
 } from "@/lib/agent/conversations";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
+import { useActiveRunConversations } from "@/lib/assistant/client/active-runs";
 
 interface AgentMeta {
   id: string;
@@ -89,7 +90,22 @@ function humanize(id: string): string {
     .join(" ");
 }
 
-function ConvRow({ c, active, onPick }: { c: Conversation; active: boolean; onPick?: () => void }) {
+/** 049-chat-steering FR-012 — a conversation with a run executing right now.
+ *  Pulsing green per the mockup; present on background conversations too, which
+ *  is the entire point: the engine has always run them concurrently, the list
+ *  just never said so. */
+function RunningDot() {
+  return (
+    <span
+      data-testid="conv-running-dot"
+      title="A run is in progress in this conversation"
+      aria-label="running"
+      className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+    />
+  );
+}
+
+function ConvRow({ c, active, running, onPick }: { c: Conversation; active: boolean; running?: boolean; onPick?: () => void }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(c.title);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -131,7 +147,7 @@ function ConvRow({ c, active, onPick }: { c: Conversation; active: boolean; onPi
         active ? "bg-white/15 text-white" : "text-white/70 hover:bg-white/10"
       }`}
     >
-      <MessageSquare size={12} className="shrink-0 text-white/40" />
+      {running ? <RunningDot /> : <MessageSquare size={12} className="shrink-0 text-white/40" />}
       {editing ? (
         <input
           ref={inputRef}
@@ -213,10 +229,12 @@ function ConvRow({ c, active, onPick }: { c: Conversation; active: boolean; onPi
 function ArchivedSection({
   conversations,
   isActive,
+  isRunning,
   onPick,
 }: {
   conversations: Conversation[];
   isActive: (c: Conversation) => boolean;
+  isRunning?: (c: Conversation) => boolean;
   onPick?: (c: Conversation) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -240,7 +258,13 @@ function ArchivedSection({
         ) : (
           <div className="space-y-0.5">
             {conversations.map((c) => (
-              <ConvRow key={c.id} c={c} active={isActive(c)} onPick={onPick ? () => onPick(c) : undefined} />
+              <ConvRow
+                key={c.id}
+                c={c}
+                active={isActive(c)}
+                running={isRunning?.(c)}
+                onPick={onPick ? () => onPick(c) : undefined}
+              />
             ))}
           </div>
         ))}
@@ -264,6 +288,9 @@ export function ConversationPanel({
 }) {
   const single = useConversations(agentId ?? DEFAULT_AGENT_ID);
   const all = useAllConversations();
+  // Live, and live for conversations this page never attached to — see
+  // active-runs.ts for why the event stream cannot answer this.
+  const runningConvs = useActiveRunConversations();
   const [agents, setAgents] = useState<AgentMeta[]>([]);
 
   useEffect(() => {
@@ -299,12 +326,13 @@ export function ConversationPanel({
             {single.conversations
               .filter((c) => !c.archived)
               .map((c) => (
-                <ConvRow key={c.id} c={c} active={single.activeId === c.id} />
+                <ConvRow key={c.id} c={c} active={single.activeId === c.id} running={runningConvs.has(c.id)} />
               ))}
           </div>
           <ArchivedSection
             conversations={single.conversations.filter((c) => c.archived)}
             isActive={(c) => single.activeId === c.id}
+            isRunning={(c) => runningConvs.has(c.id)}
           />
         </div>
       </ResizablePanel>
@@ -352,6 +380,7 @@ export function ConversationPanel({
                     key={c.id}
                     c={c}
                     active={c.agentId === (currentAgentId ?? DEFAULT_AGENT_ID) && all.activeByAgent[c.agentId] === c.id}
+                    running={runningConvs.has(c.id)}
                     onPick={() => onPickAgent?.(c.agentId)}
                   />
                 ))}
@@ -359,6 +388,7 @@ export function ConversationPanel({
             <ArchivedSection
               conversations={(buckets.get(aid) ?? []).filter((c) => c.archived)}
               isActive={(c) => c.agentId === (currentAgentId ?? DEFAULT_AGENT_ID) && all.activeByAgent[c.agentId] === c.id}
+              isRunning={(c) => runningConvs.has(c.id)}
               onPick={(c) => onPickAgent?.(c.agentId)}
             />
           </div>

@@ -1,7 +1,7 @@
 import "server-only";
 import * as vfs from "@/os/vfs";
 import { logger } from "@/lib/logging";
-import { isValidFeatureBranch } from "@/lib/agent/feature-branch";
+import { isValidFeatureBranch, BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
 import {
   claimInFlightSlot,
   clearInFlightSlot,
@@ -11,6 +11,7 @@ import {
   getInFlightSlowPathCaseId,
   createCase,
   releaseInFlightSlot,
+  transitionCase,
   updateCase,
   listCases,
   readIndex,
@@ -484,7 +485,11 @@ export async function escalateCase(caseId: string): Promise<ResolveOutcome> {
   const reportBody = record.reportPath ? await vfs.readText(record.reportPath).catch(() => "") : "";
   const isCore = record.scopeClass === "e";
   const featureBranch = isCore ? selfHealBranchFor(record.id) : undefined;
-  if (featureBranch && !isValidFeatureBranch(featureBranch)) {
+  // BOS-specific on purpose (053 FR-002): a self-heal case edits BrowserOS's
+  // own source, so only a `bos/` branch can be right here. The prefix is named
+  // rather than defaulted — `isValidFeatureBranch` with no prefix now accepts a
+  // project branch too, which would be a silent widening at this call site.
+  if (featureBranch && !isValidFeatureBranch(featureBranch, BRANCH_PREFIXES.bos)) {
     const error = `derived branch "${featureBranch}" is not a valid feature branch`;
     await clearInFlightSlot(caseId);
     await updateCase(caseId, { status: "failed", error, note: error });
@@ -677,6 +682,22 @@ export async function resumeCase(caseId: string, answer: string): Promise<Healin
   }
   const conversationId = record.conversationId ?? pipelineConversationId(caseId);
 
+  // Claim the transition BEFORE announcing or launching anything. One answer
+  // reaches here more than once — the answer route calls this directly AND
+  // emits `decision_resolved`, which the spine handles by calling this, and the
+  // emit below is delivered back to the spine too. Only the caller that wins
+  // `suspended → bs-pipeline` resumes; every other delivery is a no-op.
+  const updated = await transitionCase(caseId, "suspended", {
+    status: "bs-pipeline",
+    decisionAnswer: answer,
+    pendingQuestion: undefined,
+    note: "decision answered — pipeline resumed",
+  });
+  if (!updated) {
+    logger().info(SELF_HEAL_LOG, "resume ignored — the decision was already taken up", { caseId });
+    return (await getCase(caseId)) ?? record;
+  }
+
   await emitSelfHeal(SELF_HEAL_EVENTS.decisionResolved, {
     ...casePayload(record),
     question: record.pendingQuestion,
@@ -684,12 +705,6 @@ export async function resumeCase(caseId: string, answer: string): Promise<Healin
     summary: summaryFor(record, "decision answered — resuming"),
   });
 
-  const updated = await updateCase(caseId, {
-    status: "bs-pipeline",
-    decisionAnswer: answer,
-    pendingQuestion: undefined,
-    note: "decision answered — pipeline resumed",
-  });
   await claimInFlightSlot(caseId);
 
   const agentId = await buildStudioAgentId();

@@ -39,6 +39,8 @@ function makeRun(overrides?: Partial<Run>): Run {
     tools: {},
     toolTimeoutMs: 10_000,
     agents: new Map(),
+    inbox: [],
+    inboxClosed: false,
     ...overrides,
   };
 }

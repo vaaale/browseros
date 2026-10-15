@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { installItem, pickIcon } from "@/lib/apps/store";
+import { installItem } from "@/lib/apps/store";
 import { readProjectDir } from "@/lib/apps/build";
 import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-server";
 
@@ -38,7 +38,10 @@ export async function POST(req: NextRequest) {
     // served index.html, so drop any hand-written one to avoid confusion.
     if (entry) delete files["app/index.html"];
 
-    const icon = body.icon ? String(body.icon) : pickIcon(name);
+    // Declared icons only — see the note in ../route.ts. A rebuild that says
+    // nothing about the icon must leave the item's own icon alone, not
+    // overwrite it with a keyword guess.
+    const icon = body.icon ? String(body.icon) : undefined;
     // Explicit id (from app_list) for rebuilding an already-installed item —
     // its id is fixed at creation and does not track a later rename of its
     // display name, so falling back to slugify(name) here would silently

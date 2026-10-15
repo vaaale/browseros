@@ -95,6 +95,8 @@ export class ServiceManager {
   /** Services currently being torn down deliberately (Stop/timeout-terminate)
    *  — their `exit` event must NOT be treated as a crash. */
   private expectingExit = new Set<string>();
+  /** start() calls in flight, by service — see start(). */
+  private starting = new Map<string, Promise<void>>();
 
   /** Per-service start-attempt counter, tracked ONLY during startAll() (boot).
    *  Cleared at the start and end of every startAll() run — manual start()/
@@ -155,16 +157,30 @@ export class ServiceManager {
     return serviceRegistry().getService(serviceId)?.worker ?? null;
   }
 
-  /** Start lifecycle operation (spec "Lifecycle operations" §1). */
-  async start(serviceId: string, options: StartOptions = {}): Promise<void> {
+  /** Start lifecycle operation (spec "Lifecycle operations" §1).
+   *
+   *  A start already in flight for the same service is JOINED, not repeated —
+   *  two concurrent starts would each create a worker. That used to be stood in
+   *  for by refusing the `restarting` state, which also refused crash
+   *  recovery's own start(): handleCrash sets `restarting`, waits out the
+   *  backoff, then calls this — so no crashed service ever came back. */
+  start(serviceId: string, options: StartOptions = {}): Promise<void> {
+    const inFlight = this.starting.get(serviceId);
+    if (inFlight) return inFlight;
+    const run = this.startOnce(serviceId, options).finally(() => this.starting.delete(serviceId));
+    this.starting.set(serviceId, run);
+    return run;
+  }
+
+  private async startOnce(serviceId: string, options: StartOptions): Promise<void> {
     const registry = serviceRegistry();
     const def = registry.getService(serviceId);
     if (!def) {
       logger().warn(COMPONENT, `start: unknown service "${serviceId}"`, { serviceId });
       return;
     }
-    if (def.state === "running" || def.state === "restarting") {
-      logger().warn(COMPONENT, `start: service "${serviceId}" is already ${def.state}`, { serviceId });
+    if (def.state === "running") {
+      logger().warn(COMPONENT, `start: service "${serviceId}" is already running`, { serviceId });
       return;
     }
     if (def.state === "corrupted") {
@@ -283,6 +299,18 @@ export class ServiceManager {
   private wireWorkerEvents(serviceId: string, worker: Worker, logsPath: string): void {
     const registry = serviceRegistry();
 
+    // ONE crash per worker, whichever signal reports it first. An uncaught
+    // throw — a heap-limit kill included — fires `error` AND then `exit`, and a
+    // worker that posts `crash` usually exits afterwards too; each used to call
+    // handleCrash, so one death spent two or three of the restart attempts and
+    // the later call cancelled the restart the first had scheduled.
+    let crashReported = false;
+    const reportCrash = (message: string, stack?: string) => {
+      if (crashReported) return;
+      crashReported = true;
+      void handleCrash(serviceId, message, stack);
+    };
+
     worker.on("exit", (code) => {
       registry.setWorker(serviceId, null);
       if (this.expectingExit.has(serviceId)) {
@@ -296,23 +324,28 @@ export class ServiceManager {
       // headless handlers just stopped being "active" — re-evaluate every
       // pending event so any that were only waiting on them can complete.
       reevaluateAllPending();
-      void handleCrash(serviceId, `Worker exited unexpectedly with code ${code}`);
+      reportCrash(`Worker exited unexpectedly with code ${code}`);
     });
 
     worker.on("error", (err) => {
       if (this.expectingExit.has(serviceId)) return;
-      void handleCrash(serviceId, err.message, err.stack);
+      reportCrash(err.message, err.stack);
     });
 
     worker.on("message", (msg: WorkerToMainMessage) => {
-      void this.handleWorkerMessage(serviceId, msg, logsPath);
+      void this.handleWorkerMessage(serviceId, msg, logsPath, reportCrash);
     });
 
     worker.stdout?.on("data", (chunk: Buffer) => void appendServiceLog(logsPath, chunk.toString("utf8")));
     worker.stderr?.on("data", (chunk: Buffer) => void appendServiceLog(logsPath, chunk.toString("utf8")));
   }
 
-  private async handleWorkerMessage(serviceId: string, msg: WorkerToMainMessage, logsPath: string): Promise<void> {
+  private async handleWorkerMessage(
+    serviceId: string,
+    msg: WorkerToMainMessage,
+    logsPath: string,
+    reportCrash: (message: string, stack?: string) => void,
+  ): Promise<void> {
     const registry = serviceRegistry();
     switch (msg.type) {
       case "bound": {
@@ -326,7 +359,7 @@ export class ServiceManager {
         break;
       }
       case "crash": {
-        void handleCrash(serviceId, msg.error, msg.stack);
+        reportCrash(msg.error, msg.stack);
         break;
       }
       case "error": {

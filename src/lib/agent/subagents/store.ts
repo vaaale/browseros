@@ -17,6 +17,7 @@ import {
   CONFLICT_TOOLS_BACKFILL_MARKER,
   SELF_HEAL_TOOLS_BACKFILL_MARKER,
   BROWSER_TOOLS_BACKFILL_MARKER,
+  REVIEWER_MODE1_TOOLS_BACKFILL_MARKER,
 } from "@/os/asset-bookkeeping";
 import { archiveSeededDir, decideSeedAction, readSeedStamp, seedRev, writeSeedStamp } from "@/lib/agent/seed-sync";
 import { agentRoots, collisionsAmong, shadowedPackAgents, type AgentCollision, type AgentRoot, type ProviderAgentRoot, type ProviderOutput, type ShadowedPackAgent } from "./roots";
@@ -220,6 +221,8 @@ async function ensureSeed(): Promise<void> {
   // every browser tool, so Settings → Browser Automation would toggle a feature
   // the main agent cannot reach.
   await backfillBrowserTools();
+  // The reviewer's query pair (this change) — same reason as every grant above.
+  await backfillReviewerMode1Tools();
   // LAST: the backfills above rewrite the files applySeedAgent just wrote,
   // so the stamp has to describe the bytes that ended up on disk. Stamping any
   // earlier makes every seeded agent look locally edited on the next boot.
@@ -268,15 +271,27 @@ const SELF_HEAL_TOOL_IDS: Record<string, readonly string[]> = {
   assistant: ["self_heal_request", "self_heal_status"],
 };
 
-/** Additive, idempotent and marker-guarded, exactly like the conflict backfill
- *  above: a user who later removes one of these ids keeps it removed. */
-async function backfillSelfHealTools(): Promise<void> {
-  for (const [id, toolIds] of Object.entries(SELF_HEAL_TOOL_IDS)) {
+/**
+ * The one additive tool backfill. A deployment seeded before a tool existed
+ * keeps its old AGENT.md forever (`applySeedAgent` never overwrites), so each
+ * new capability that an agent MUST have ships with a marker-guarded grant.
+ *
+ * Marker-guarded rather than "add if missing" on every read, because the two
+ * are not the same promise: once the marker is down, a user who removes one of
+ * these ids keeps it removed. Re-granting it on the next boot would make the
+ * Settings → Agents tool list unwritable for exactly the tools BOS cares about.
+ *
+ * Extracted from the three byte-identical copies that preceded it (conflict_*,
+ * self_heal_*, browser_*); each still has its OWN marker — that is what makes
+ * them independent migrations rather than one that can only run once.
+ */
+async function backfillAgentTools(marker: string, grants: Record<string, readonly string[]>): Promise<void> {
+  for (const [id, toolIds] of Object.entries(grants)) {
     const agentDir = path.join(agentsDir(), id);
-    const marker = path.join(agentDir, SELF_HEAL_TOOLS_BACKFILL_MARKER);
+    const markerPath = path.join(agentDir, marker);
     try {
-      await fs.access(marker);
-      continue;
+      await fs.access(markerPath);
+      continue; // already backfilled for this agent
     } catch { /* not backfilled yet */ }
 
     const file = path.join(agentDir, "AGENT.md");
@@ -289,10 +304,34 @@ async function backfillSelfHealTools(): Promise<void> {
     const agent = fromMarkdown(id, src);
     const missing = toolIds.filter((toolId) => !agent.tools?.includes(toolId));
     if (missing.length > 0) {
-      await writeFileAtomic(file, toMarkdown({ ...agent, tools: [...missing, ...(agent.tools ?? [])] }));
+      await writeFileAtomic(file, toMarkdown({ ...agent, tools: [...(agent.tools ?? []), ...missing] }));
     }
-    await writeFileAtomic(marker, "1").catch(() => undefined);
+    await writeFileAtomic(markerPath, "1").catch(() => undefined);
   }
+}
+
+/** Additive, idempotent and marker-guarded (031). */
+async function backfillSelfHealTools(): Promise<void> {
+  await backfillAgentTools(SELF_HEAL_TOOLS_BACKFILL_MARKER, SELF_HEAL_TOOL_IDS);
+}
+
+/** What a Mode-1 behavioural review needs to be worth running at all.
+ *
+ *  The query pair, because without it the reviewer can only read a conversation
+ *  as prose through `conversation_page`, which returns a whole turn however
+ *  large it is — the 277k-token page that made a production review fetch the
+ *  same page fourteen times and never see it.
+ *
+ *  `self_heal_request`, because without it a correct finding's only destination
+ *  is a markdown file nothing reads. Escalation, deliberately, rather than an
+ *  edit tool: self-heal is already the one pipeline that classifies scope,
+ *  requires a test and puts the exact edit in front of the user. */
+const REVIEWER_MODE1_TOOL_IDS: Record<string, readonly string[]> = {
+  "conversation-reviewer": ["conversation_query", "conversation_event", "self_heal_request"],
+};
+
+async function backfillReviewerMode1Tools(): Promise<void> {
+  await backfillAgentTools(REVIEWER_MODE1_TOOLS_BACKFILL_MARKER, REVIEWER_MODE1_TOOL_IDS);
 }
 
 /** Tool ids the browser-automation redesign adds (004 v2) — the stateful
@@ -310,6 +349,7 @@ const BROWSER_TOOL_IDS = [
   "browser_handle_dialog",
   "browser_wait_for",
   "browser_evaluate",
+  "browser_save_page",
   "browser_take_screenshot",
   "browser_console_messages",
   "browser_resize",
@@ -317,29 +357,9 @@ const BROWSER_TOOL_IDS = [
   "browser_close",
 ] as const;
 
-/** Additive, idempotent, and marker-guarded, exactly like the self-heal
- *  backfill above: a user who later removes one of these ids keeps it removed. */
+/** Additive, idempotent, and marker-guarded (004 v2). */
 async function backfillBrowserTools(): Promise<void> {
-  const agentDir = path.join(agentsDir(), "assistant");
-  const marker = path.join(agentDir, BROWSER_TOOLS_BACKFILL_MARKER);
-  try {
-    await fs.access(marker);
-    return;
-  } catch { /* not backfilled yet */ }
-
-  const file = path.join(agentDir, "AGENT.md");
-  let src: string;
-  try {
-    src = await fs.readFile(file, "utf8");
-  } catch {
-    return; // no assistant agent on this install — the seed will bring the new one
-  }
-  const agent = fromMarkdown("assistant", src);
-  const missing = BROWSER_TOOL_IDS.filter((id) => !agent.tools?.includes(id));
-  if (missing.length > 0) {
-    await writeFileAtomic(file, toMarkdown({ ...agent, tools: [...(agent.tools ?? []), ...missing] }));
-  }
-  await writeFileAtomic(marker, "1").catch(() => undefined);
+  await backfillAgentTools(BROWSER_TOOLS_BACKFILL_MARKER, { assistant: BROWSER_TOOL_IDS });
 }
 
 // One-time backfill executed at first read after upgrade. Uses a per-agent
@@ -508,6 +528,7 @@ export async function shadowedPackAgentReport(): Promise<ShadowedPackAgent[]> {
  *  only here — see listDelegatableAgents. */
 export async function listSubAgents(): Promise<Agent[]> {
   await ensureSeed();
+  await ensurePackAgentRoots();
   return listAgentsAcrossRoots(agentRoots().filter((r) => r.visibility === "picker"));
 }
 
@@ -519,7 +540,37 @@ export async function listSubAgents(): Promise<Agent[]> {
  *  agent that cannot be delegated to is not hidden, it is broken. */
 export async function listDelegatableAgents(): Promise<Agent[]> {
   await ensureSeed();
+  await ensurePackAgentRoots();
   return listAgentsAcrossRoots(agentRoots());
+}
+
+/** Make sure this module instance knows that the BUILT-IN pack contributes
+ *  agents, before asking `agentRoots()` what they are.
+ *
+ *  HERE rather than in the routes, because the routes are not the only callers:
+ *  `agent_list`, delegation and the picker all arrive through the two functions
+ *  above, and a registration only some entry points perform is the bug this
+ *  fixes — /api/subagents called neither ensure and the picker was therefore
+ *  missing spec-kit's architect, architect-reviewer, ui-designer and
+ *  devil-s-advocate, while a delegation from the boot instance resolved them
+ *  fine.
+ *
+ *  THE BUILT-IN PACK ONLY. Re-running INSTALLED-pack discovery from a read path
+ *  was the first attempt and is wrong: `uninstallMethodPack` unregisters a
+ *  pack's roots in memory but leaves the item on disk, so a rediscovery pass
+ *  triggered by merely LISTING agents brings the uninstalled pack's agents back
+ *  (tests/specs/method-modules.test.ts catches exactly this). spec-kit cannot
+ *  be uninstalled — `BuiltinMethodUninstallError` — so re-registering it can
+ *  never contradict a user's decision.
+ *
+ *  Consequence, stated rather than hidden: an INSTALLED pack's agents are still
+ *  only visible in an instance that registered them (boot, install, or any
+ *  method resolution, which calls `ensureInstalledMethodPacks`). Closing that
+ *  needs uninstall to invalidate the discovery memo so rediscovery is
+ *  authoritative — a separate change, not one to make from a listing function. */
+async function ensurePackAgentRoots(): Promise<void> {
+  const { ensureBuiltinMethod } = await import("@/lib/specs/method/resolve");
+  ensureBuiltinMethod();
 }
 
 async function listAgentsAcrossRoots(roots: AgentRoot[]): Promise<Agent[]> {

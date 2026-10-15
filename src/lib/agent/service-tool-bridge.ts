@@ -2,7 +2,7 @@ import "server-only";
 import Ajv, { type ValidateFunction } from "ajv";
 import { logger } from "@/lib/logging";
 import { LOG, type ToolDeclaration } from "@/core/service/serviceToolTypes";
-import type { ServiceTool, ToolInvocation, ToolInvocationResult } from "@/core/service/serviceToolTypes";
+import type { ServiceTool, ToolCaller, ToolInvocation, ToolInvocationResult } from "@/core/service/serviceToolTypes";
 import type { ToolCallFailureCode } from "@/core/service/workerIpc";
 import { registerAdditionalCapabilities, unregisterCapabilities } from "@/lib/agent/capabilities-registry";
 import { registerToolGroups, unregisterToolGroups } from "@/lib/agent/tool-groups";
@@ -223,7 +223,7 @@ export class ServiceToolBridge {
    *  `signal` (039-service-tool-exposure T033) is `runServerTool`'s per-call
    *  abort signal — forwarded to the dispatcher so a run-abort or the loop's
    *  own idle-timeout cancels the pending IPC waiter instead of leaking it. */
-  async invoke(serviceId: string, name: string, args: unknown, signal?: AbortSignal): Promise<string> {
+  async invoke(serviceId: string, name: string, args: unknown, signal?: AbortSignal, caller?: ToolCaller): Promise<string> {
     const key = toolKey(serviceId, name);
     const tool = this.tools.get(key);
     const validate = this.validators.get(key);
@@ -247,7 +247,7 @@ export class ServiceToolBridge {
 
     let outcome: ToolInvocationResult;
     try {
-      outcome = await this.dispatcher(serviceId, { callId, name, args }, signal);
+      outcome = await this.dispatcher(serviceId, { callId, name, args, ...(caller ? { caller } : {}) }, signal);
     } catch (err) {
       const durationMs = Date.now() - start;
       const code = (err as { code?: ToolCallFailureCode }).code;

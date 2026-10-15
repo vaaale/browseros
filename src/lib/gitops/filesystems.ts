@@ -35,20 +35,31 @@ export interface GitFsInstance {
 export async function getAvailableGitFsInstances(): Promise<GitFsInstance[]> {
   const instances: GitFsInstance[] = [];
 
-  // Spec stores — each directory-scanned store is an independent git repo
-  // under BOS_SPECS_ROOT, but an item-owned store (owner: "item") is rooted at
-  // a bare subdirectory of the shared user-apps repo instead (item-stores.ts)
-  // — it owns no `.git` of its own. Without this guard, a remote add/push/pull
-  // against its `root` would silently walk up and act on the WHOLE user-apps
-  // repo while the UI presents it as scoped to one item's spec.
+  // Spec stores. The git repo backing a store is `repoRoot`, NOT `root`: a
+  // registered project repository keeps its specs in a SUBDIRECTORY of its repo
+  // (`<repo>/openspec`, where that framework's own CLI expects them), so its
+  // `.git` sits one level above the store root (050, nearestRepoRoot). Guarding
+  // on `root` found no `.git` there and skipped every such store silently — it
+  // never reached this list, so Settings -> Repositories matched no instance to
+  // the row and rendered no Push/Pull at all. For a store that IS its own repo
+  // `repoRoot === root`, so nothing else changes.
+  //
+  // An item-owned store (owner: "item") must still be excluded, and now only
+  // this explicit check does it: it is rooted at a bare subdirectory of the
+  // shared user-apps repo (item-stores.ts), whose `repoRoot` genuinely does
+  // have a `.git` — ensureRepo below guarantees it. Admitted here, each
+  // installed item would offer a remote add/push/pull that acts on the WHOLE
+  // user-apps repo (already listed once, under its own id) while the UI
+  // presents it as scoped to that one item's spec.
   try {
     for (const store of await listStores()) {
-      if (!(await hasGitDir(store.root))) continue;
+      if (store.owner === "item") continue;
+      if (!(await hasGitDir(store.repoRoot))) continue;
       instances.push({
         id: store.id,
         label: store.label,
         vfsPath: `/${store.id}`,
-        root: store.root,
+        root: store.repoRoot,
       });
     }
   } catch {

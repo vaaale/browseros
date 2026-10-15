@@ -4,7 +4,7 @@ import type { ReconcileOptions } from "@/lib/gitops/reconcile";
 import { gitLogger } from "@/lib/gitops/logging";
 import type { MergeStrategy } from "@/lib/gitops/git-ops";
 import type { RepoKind, WorkMode } from "@/lib/gitops/sessions/types";
-import { resolveAuth, type AuthType } from "@/lib/gitops/auth";
+import { resolveAuth, authTypeFor } from "@/lib/gitops/auth";
 import { readRemoteConfigs } from "@/lib/gitops/remote-config";
 import { SOURCE_FS_ID } from "@/lib/gitops/filesystems";
 
@@ -31,15 +31,6 @@ function err(code: string, message: string, status = 400) {
   return NextResponse.json({ error: { code, message } }, { status });
 }
 
-// The credential a remote uses. Mirrors /api/git-remotes/route.ts's
-// authTypeFor: persisted on the config since 018; legacy remotes without it
-// fall back to the provider default (github/gitlab connect via provider-wide
-// OAuth, everything else via a per-remote token).
-function authTypeFor(config: { authType?: string; provider?: string } | undefined): AuthType {
-  if (config?.authType) return config.authType as AuthType;
-  return config?.provider === "github" || config?.provider === "gitlab" ? "oauth" : "token";
-}
-
 /** Resolve credentials for `remote` the same way the git_merge/git_sync tools
  *  and /api/git-remotes do — via any registered remote config for it (the
  *  BOS source filesystem by default, since the sole current caller is the
@@ -51,7 +42,7 @@ async function resolveRemoteAuth(remote: string | undefined, filesystem: string)
   if (!remote) return undefined;
   const configs = readRemoteConfigs();
   const config = configs.find((c) => (c.filesystem ?? SOURCE_FS_ID) === filesystem && c.name === remote);
-  const auth = await resolveAuth(remote, authTypeFor(config), config?.provider).catch(() => null);
+  const auth = await resolveAuth(remote, authTypeFor(config ?? {}), config?.provider).catch(() => null);
   return auth ?? undefined;
 }
 

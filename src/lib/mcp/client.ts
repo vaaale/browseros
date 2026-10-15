@@ -4,7 +4,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { ClientCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig, McpProbeResult } from "./types";
+import type { Attachment } from "@/lib/assistant/messages";
 import { encodeMcpUi } from "./ui";
 
 // CopilotKit's expected MCP client shape (see @copilotkit/runtime mcp-tools-utils).
@@ -62,8 +64,19 @@ function httpHeaders(cfg: McpServerConfig): Record<string, string> | undefined {
   return Object.keys(headers).length > 0 ? headers : undefined;
 }
 
+// MCP Apps (SEP-1865) capability negotiation. A server is expected to consult
+// this before deciding whether to expose an app-enhanced tool or a text-only
+// one (`getUiCapability` in @modelcontextprotocol/ext-apps reads exactly this
+// key), so a host that renders apps but never advertises it silently gets the
+// text-only branch — with nothing in either side's log to explain the missing UI.
+const MCP_APPS_CAPABILITY: ClientCapabilities = {
+  extensions: {
+    "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+  },
+};
+
 export async function connectMcpClient(cfg: McpServerConfig): Promise<Client> {
-  const client = new Client({ name: "browseros", version: "0.1.0" }, { capabilities: {} });
+  const client = new Client({ name: "browseros", version: "0.1.0" }, { capabilities: MCP_APPS_CAPABILITY });
   let transport: Transport;
   let timeout = CONNECT_TIMEOUT_MS;
   if (cfg.transport === "stdio") {
@@ -85,10 +98,46 @@ export async function connectMcpClient(cfg: McpServerConfig): Promise<Client> {
 interface ContentItem {
   type: string;
   text?: string;
+  /** `image`/`audio` content: raw base64, no `data:` URI prefix (MCP spec). */
+  data?: string;
+  mimeType?: string;
   resource?: { uri?: string; mimeType?: string; text?: string };
 }
 
-export function extractText(result: unknown): string {
+/** A tool result split into what the model READS and what it SEES. */
+export interface McpResultContent {
+  /** The string handed to the model as the tool result. Never carries image bytes. */
+  text: string;
+  /** Images lifted out of the result, in the order the server returned them. */
+  attachments: Attachment[];
+}
+
+// MCP and the Messages API spell an image differently — MCP content is flat
+// (`{type:"image", data, mimeType}`), an Anthropic image block nests its source
+// (`{type:"image", source:{type:"base64", media_type, data}}`). Rewrapping is
+// the HOST's job, and skipping it is not a no-op: the image falls through to the
+// `JSON.stringify` tail below and the base64 enters the model's context as text
+// — unreadable to the model and 15-25k tokens per screenshot. BOS's own
+// `Attachment` is the intermediate shape; model-turn.ts renders it per provider.
+function imageAttachments(content: ContentItem[]): Attachment[] {
+  const out: Attachment[] = [];
+  for (const item of content) {
+    if (item?.type !== "image" || typeof item.data !== "string" || !item.data) continue;
+    out.push({ type: "image", mimeType: item.mimeType || "image/png", data: item.data });
+  }
+  return out;
+}
+
+// What the model is told when a tool returned ONLY images. An empty string would
+// read as "the call did nothing"; the raw result would be the base64 again.
+function describeImages(attachments: Attachment[]): string {
+  const kinds = [...new Set(attachments.map((a) => a.mimeType))].join(", ");
+  return attachments.length === 1
+    ? `[1 image (${kinds}) returned — it is attached to this result, visible to you and shown in the chat.]`
+    : `[${attachments.length} images (${kinds}) returned — they are attached to this result, visible to you and shown in the chat.]`;
+}
+
+export function extractContent(result: unknown): McpResultContent {
   const r = result as { content?: ContentItem[]; structuredContent?: unknown };
   if (Array.isArray(r?.content)) {
     // MCP-UI: surface an interactive HTML resource for iframe rendering.
@@ -96,16 +145,28 @@ export function extractText(result: unknown): string {
       if (item?.type === "resource" && item.resource) {
         const { uri = "", mimeType = "", text } = item.resource;
         if (mimeType.includes("html") || uri.startsWith("ui://")) {
-          if (text) return encodeMcpUi({ html: text });
-          if (uri.startsWith("http")) return encodeMcpUi({ url: uri });
+          if (text) return { text: encodeMcpUi({ html: text }), attachments: [] };
+          if (uri.startsWith("http")) return { text: encodeMcpUi({ url: uri }), attachments: [] };
         }
       }
     }
+    const attachments = imageAttachments(r.content);
     const text = r.content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");
-    if (text) return text;
+    if (text) return { text, attachments };
+    if (r?.structuredContent !== undefined) return { text: JSON.stringify(r.structuredContent), attachments };
+    // Only now may we fall back to the whole result — and only when no image was
+    // lifted out of it, or we would be re-serializing the bytes we just removed.
+    if (attachments.length) return { text: describeImages(attachments), attachments };
   }
-  if (r?.structuredContent !== undefined) return JSON.stringify(r.structuredContent);
-  return JSON.stringify(result);
+  if (r?.structuredContent !== undefined) return { text: JSON.stringify(r.structuredContent), attachments: [] };
+  return { text: JSON.stringify(result), attachments: [] };
+}
+
+/** Text-only view of a tool result, for callers that cannot carry an attachment
+ *  (the CopilotKit client below, the Claude Code harness probe). An image-only
+ *  result reads as its description rather than as a wall of base64. */
+export function extractText(result: unknown): string {
+  return extractContent(result).text;
 }
 
 /**

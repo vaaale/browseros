@@ -59,6 +59,13 @@ export interface PostResult {
    *  base. A dedicated structured field (not folded into `warnings: string[]`)
    *  so the item + files survive for the UI to render. */
   dataLossWarnings?: { item: string; files: string[]; message: string }[];
+  /** Per-coupled-repo merge outcome from a promote (every spec store + user-apps).
+   *  Structured for the same reason `dataLossWarnings` is: "the code promoted
+   *  but user-apps did not" has to be distinguishable from a cleanup warning,
+   *  and a line in `warnings: string[]` cannot say which it is. `merged: false`
+   *  with `nothingToMerge` is the ordinary case of a repo this branch never
+   *  wrote to — not a failure. */
+  coupled?: { id: string; merged: boolean; target?: string; reason?: string; nothingToMerge?: boolean }[];
   /** 035 (FR-018): set when a conflict during this operation was escalated. */
   sessionId?: string;
   /** Present on promote's initial (immediate) response — see promoteAndWait. */
@@ -143,13 +150,53 @@ export async function promoteAndWait(branch: string): Promise<PostResult> {
  *  only checking `pushResults` (the original, narrower precedent). */
 export function promoteIssues(r: PostResult): string[] | null {
   const issues = [
-    ...(r.pushResults ?? []).filter((p) => p.status === "failed").map((p) => `push to ${p.remoteName}: ${p.error || "unknown error"}`),
+    // A coupled repo that did not merge outranks everything else here: the
+    // promote is half-done and a branch full of work is still sitting
+    // unmerged. It used to arrive as one more line in `warnings[]`,
+    // indistinguishable from a failed worktree cleanup, under a headline that
+    // said "Promoted".
+    ...promoteIncomplete(r).map((id) => {
+      const c = (r.coupled ?? []).find((x) => x.id === id);
+      return `NOT MERGED: ${id} — ${c?.reason || "the merge did not complete"}`;
+    }),
     // Fix C: data-loss warnings are the most consequential (a silently dropped
     // API key) — list them first, with a marker, so they aren't buried.
     ...(r.dataLossWarnings ?? []).map((w) => `DATA NOT PROMOTED: ${w.message}`),
-    ...(r.warnings ?? []),
+    ...(r.pushResults ?? []).filter((p) => p.status === "failed").map((p) => `push to ${p.remoteName}: ${p.error || "unknown error"}`),
+    // The same failures are also in `warnings` (every partial failure in a
+    // promote speaks through it) — drop the duplicate rather than print it
+    // twice under two different headings.
+    ...(r.warnings ?? []).filter((w) => !promoteIncomplete(r).some((id) => w.startsWith(`${id}: merge of `))),
   ];
   return issues.length ? issues : null;
+}
+
+/** The sentence the user is shown after a promote, or `null` when there is
+ *  nothing worth interrupting them for.
+ *
+ *  ONE implementation because it is a policy, and both promote call sites
+ *  (VersionControls and VersionsTab) need it to be the same policy. The
+ *  headline it replaces was `Promoted ${branch}, but with issues` — printed
+ *  unchanged over a promote whose user-apps half had merged nothing at all,
+ *  and followed by a `window.location.reload()` that took the only copy of
+ *  that text with it. */
+export function promoteAlert(branch: string, r: PostResult): string | null {
+  const issues = promoteIssues(r);
+  if (!issues) return null;
+  const incomplete = promoteIncomplete(r);
+  const head = incomplete.length
+    ? `PARTLY PROMOTED: ${branch}'s code is live, but ${incomplete.join(", ")} did NOT merge.\n` +
+      `${incomplete.length > 1 ? "Those branches are" : "That branch is"} intact — nothing was deleted.`
+    : `Promoted ${branch}, but with issues:`;
+  return `${head}\n\n${issues.join("\n")}`;
+}
+
+/** The coupled repos whose work did NOT land — i.e. the ones the headline may
+ *  not claim were promoted. `nothingToMerge` is excluded on purpose: most
+ *  promotes couple repos the branch never wrote to, and a warning that fires
+ *  on every promote is one nobody reads. */
+export function promoteIncomplete(r: PostResult): string[] {
+  return (r.coupled ?? []).filter((c) => !c.merged && !c.nothingToMerge).map((c) => c.id);
 }
 
 /** Does this Supervisor action replace the build THIS WINDOW is served by?

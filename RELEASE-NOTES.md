@@ -1,3 +1,178 @@
+# BrowserOS v2.8 Release Notes
+
+## Overview
+
+This release takes BrowserOS outside its own walls. **Registered projects** let the assistant write, commit, and merge code in *your* repositories, not only in BrowserOS's own source. A **GitLab integration** turns an opened issue into a classified, spec'd, and implemented change, with two approval gates you drive by commenting on the issue. The assistant got easier to work alongside. You can **steer a reply while it is being written**, run **several conversations at once**, and see images and **MCP Apps** inline in the chat. The **Files app** gained multi-select, a real right-click menu, and drag-and-drop. **Appearance** adds wallpaper upload, transparency, and frosted glass. **Logs** open into full record cards. Behind that is a hardening pass: agents are now offered only the tools they were actually granted, crashed services restart on their own, and promote no longer leaves the previous version running.
+
+---
+
+## New Features
+
+### Work on Your Own Projects
+
+A repository you register under **Settings → Repositories** is now a **project** BrowserOS can develop, not just read specs from. BrowserOS *drives* a project but does not *host* it. It writes code, commits, and merges, and it never builds, runs, serves, or installs it.
+
+- **Start from Build Studio**: right-click the project and choose **New feature branch…**. BrowserOS creates `prj/<name>` in *your* repository, kept apart from BrowserOS's own `bos/` branches by its prefix.
+- **The developer sub-agent works inside your repository**, with your own toolchain, in a separate worktree. Uncommitted changes in your own checkout stay yours.
+- **Merge goes to your project's default branch** and pushes if you have a remote. You are told plainly whether the result was *pushed*, *merged locally only*, or *push failed*. A conflicting branch is left intact.
+- **No green light by design**: there is no build or preview for a project, so the assistant runs your project's own test commands and reports what they actually said.
+- A project's source is reachable at `/Projects/<id>`.
+
+**Documentation:** [docs/usage/building-and-modifying/working-on-your-projects.md](docs/usage/building-and-modifying/working-on-your-projects.md)
+
+### GitLab Issues → Specs → Implementation
+
+BrowserOS can now react to your GitLab projects. When an issue is opened, an agent classifies it as Bug, Feature, or Improvement and posts a proposed fix or draft spec. It then stops for your approval.
+
+- **Two approval gates, driven by comments**: approve the draft and the agent creates a feature branch and writes the real spec, mockup, and design. Approve the design and it plans, tasks, and implements, stopping at **`Needs Review`**. Ask for changes at either gate and it revises in place.
+- **Status labels tell you whose turn it is**: work stages (`Analyzing`, `Design`, `Implementing`, …) versus waiting-on-you states (`Spec Drafted`, `Fix Proposed`, `Design Complete`, `Needs Review`).
+- **It never promotes and never merges**. That step is always yours.
+- **BOS stores no GitLab credential**: the integration only *receives* webhooks, and everything written back to GitLab goes through a GitLab MCP server you configure and own.
+- On a shared, multi-user deployment, a webhook is routed to the right account by its secret token, which is registered automatically when you rotate it.
+
+**Documentation:** [docs/usage/integrations/gitlab.md](docs/usage/integrations/gitlab.md)
+
+### Steer the Assistant Mid-Reply, and Run Conversations in Parallel
+
+- **Steering**: the message box stays usable while a reply is streaming or a tool is running. A correction you send is marked **Steering** and folded in at the next step, without restarting or interrupting a running tool. If the run finishes first, your message is kept as the next turn and is never lost.
+- **Several conversations at once**: start a long task, switch away, and start another. Both keep running. A **green dot** marks every conversation with a run in progress, and a **Background run finished** notice appears when one you aren't looking at completes.
+
+**Documentation:** [docs/usage/assistant/using-the-assistant.md](docs/usage/assistant/using-the-assistant.md)
+
+### Images and MCP Apps in the Chat
+
+- **Images render inline**: a tool that returns an image (a render, a screenshot, a chart) shows it in the reply, and the assistant sees it too. The file is saved under `/Attachments` and served by BOS itself, so it displays wherever you are.
+- **MCP Apps render in the message**: an MCP server's interactive UI is fetched and rendered inline at the size the app asks for, and the app can call its own server's tools.
+
+**Documentation:** [docs/usage/mcp/mcp-servers.md](docs/usage/mcp/mcp-servers.md)
+
+### Files: Multi-Select, Right-Click Menu, Drag-and-Drop
+
+- **Select several items** with Shift-click, Ctrl/⌘-click, a marquee drag, or Ctrl/⌘+A.
+- **A right-click menu** that acts on the whole selection: Open, Rename, Copy, Move… (with a folder chooser), Download, **Download as zip** for folders, and Delete.
+- **Drag-and-drop**: drop on another folder to move, drop back into the same folder to copy with non-colliding names, and drag between two open Files windows, which both refresh automatically.
+
+**Documentation:** [docs/usage/apps/files.md](docs/usage/apps/files.md)
+
+### Appearance: Your Own Wallpaper, Transparency, Frosted Glass
+
+- **Upload a wallpaper** (PNG, JPEG, or WebP, up to 10 MB) by clicking or dragging. It is saved to `/Pictures/wallpapers/` and applied immediately.
+- **UI transparency** lets the wallpaper show through window chrome, with a built-in readability floor. The default of 100% is unchanged from before.
+- **Frosted glass** blurs what shows through, with an adjustable radius.
+
+**Documentation:** [docs/usage/settings/appearance.md](docs/usage/settings/appearance.md)
+
+### Logs You Can Actually Read
+
+- **Every row opens in place** into a full record card: the whole message, the error with its complete stack trace, the component, branch and version, the session and conversation, and the structured payload.
+- **Several rows can be open at once**, and they stay open while the list refreshes.
+- **Copy JSON** from the card, or right-click a row → **Copy**.
+- **The toolbar Log button** shows recent activity with an "errors only" filter and a red badge counting errors from the last 15 minutes.
+
+**Documentation:** [docs/usage/settings/logs.md](docs/usage/settings/logs.md)
+
+### Browser Automation: Signed In, and Able to Save Pages
+
+- **Storage state file**: give the automation browser a session you captured yourself (cookies and localStorage), so it starts signed in to sites you have an account on. BOS refuses to start the browser, with a message naming the fix, if the file can't take effect.
+- **User agent**: override the browser's User-Agent for sites that refuse headless browsers outright.
+- **`browser_save_page`**: the assistant saves the page it has open straight to a markdown file, including pages a plain web fetch is refused.
+
+**Documentation:** [docs/usage/settings/browser-automation.md](docs/usage/settings/browser-automation.md)
+
+### Build Studio
+
+- **Delete from the tree**: right-click any Project, folder, or feature → **Delete…**. The confirmation says exactly how many units and files it removes, and the deletion lands as a commit on your feature branch.
+- **Adopting a Marketplace spec makes a new app of your own**: it is forked into your user apps as a new item, on your active feature branch, and opens under **User Apps**. Previously it landed somewhere Build Studio never showed.
+- **Tests run on their branch, against its preview**: an item's or a feature's tests run from that branch's worktree against its preview, never against the running base.
+
+**Documentation:** [docs/usage/apps/build-studio.md](docs/usage/apps/build-studio.md)
+
+---
+
+## Improvements
+
+- **Settings is alphabetical**: the tab list sorts A→Z, so new tabs slot in by name. The **Assistant** tab is now **Agents**.
+- **Repositories**: cloning a private repository uses the credential you already gave BrowserOS, and fails with a message naming where to fix it rather than git's cryptic one. A repository with no remote shows **local only** instead of counting every commit as unpushed.
+- **Prompt caching works**: the system prompt is now stable across turns, so providers that cache prompts actually do, making turns cheaper and faster.
+- **Conversation compaction fixes** for long conversations.
+- **PDF conversion keeps section headings** as Markdown headings, and a table page no longer runs the prose of the whole document together.
+- **The Docs app renders screenshots and diagrams inline**, served from the same version as the page.
+- **Integration polling starts at boot**: Gmail/GSuite events arrive after a restart without anyone opening Settings first, and only one process polls.
+- **Data Isolation** reports the capabilities the Supervisor will actually use, and explains a failed hardlink clone as a file-ownership problem rather than a filesystem one.
+- **Marketplace apps' sockets to their own services carry your session**, so service-backed apps such as Terminal connect through the bastion.
+- **Marketplace app icons survive a restart**. Previously they reverted to the default icon after the next boot.
+- **The scheduled conversation review** can now see the conversations it reviews, act on them, and rotate through them.
+- **Agents are told where they are**: `run_command` describes the sandbox it really runs in and reports any files a command added to BOS's own checkout. Promote and startup now share one cleanliness check.
+- **An end-to-end test rig** provisions its own BOS instance, writes fixtures where that instance reads them, and proves it cleaned up afterwards.
+- **Seeded agents** now match what runs in production.
+
+---
+
+## Bug Fixes
+
+- **Agents were offered server tools nobody granted them**: 18 server tools without a registry entry, including `git_push`, `git_merge`, and `skill_patch`, reached every agent regardless of its allowlist. Server tools are now deny-by-default.
+- Build Studio's `create_project`, `rename_project`, and `delete_project` tools were never actually available to it.
+- **A crashed service never restarted on its own**. The restart was refused by its own state check.
+- **Promote left the previous version's server running**. The orphaned server kept the scheduler lock, so scheduled jobs ran pre-promote code.
+- A merge that never ran, or an escalation, deleted the feature branch as though the merge had succeeded.
+- A marketplace-item branch could be reclaimed mid-session.
+- One answered self-heal decision could resume the case up to three times.
+- A directory listing failed when a file was renamed away mid-listing.
+- GitLab webhooks were rejected with 401 on multi-user deployments.
+- `mcp_server_list` advertised servers outside the agent's allowlist.
+- Settings → Repositories showed no Push/Pull for a registered repository that keeps its specs in a subfolder, and Build Studio failed to load OpenSpec artifacts from such a repository.
+
+---
+
+## Removed
+
+- **The System Tools settings page** and the legacy unsandboxed `POST /api/system/bash` endpoint behind it, which now returns 404. Nothing in the product read that toggle. Command execution is governed only by **Settings → Command Execution**.
+- **The Knowledge bases tab** in the per-agent editor. The Knowledge Base item and its tools are unaffected.
+
+---
+
+## Breaking Changes
+
+- **Server tools are deny-by-default.** A server tool reaches an agent only if the agent's allowlist grants it, which requires a registry entry. The `git_*` repository tools, `skill_patch`, and the event tools (`emit_event`, `ack_event`, …) are now unavailable to agents until registered and granted. Custom agents that relied on them through the old loophole will no longer see them.
+- `POST /api/system/bash` has been removed.
+
+---
+
+## Migration Guide
+
+### For Users
+
+- **Nothing required.** Existing agents, specs, and data keep working.
+- **GitLab users**: in your GitLab webhook settings, tick **Comments** as well as **Issues events**, or replying on an issue will never reach the agent.
+- **Optional**: register a repository under Settings → Repositories to develop it as a project, and set up a storage state file if you want the automation browser signed in.
+
+### For Bastion Admins
+
+- **Pull the latest image**: it includes the GitLab webhook routing, the service-socket session fix, and the promote process-group fix.
+- **GitLab on a shared deployment**: users who set up a webhook before this release must **Rotate secret** once and paste the new token into GitLab. Rotating is what registers the token for routing.
+
+---
+
+## Marketplace (bos-marketplace)
+
+- **OKF Knowledge Base** has grown into a full knowledge base: a durable, human-readable store of Markdown bundles with full-text and concept search (`okf_search`), people as searchable terms, a paged two-level table of contents, a legible concept graph, and re-ingest of a document or whole bundle through a run queue. Pages a web fetch is refused are acquired through the browser, and a re-ingest replaces its document only when the run completes. A worker out-of-memory crash on large job histories is fixed.
+- **Terminal** opens its shell socket through the BOS broker, so it connects through the bastion.
+- **Agentic Text Editor** improvements and e2e coverage.
+
+## Specs (bos-system-specs)
+
+New and updated specifications for this release, including 008 Files multi-select and drag-and-drop, 039 log viewer card, 040 appearance personalization, 041 settings cleanup, 046–050 (browser form-fill schema, file CRUD path guard, MCP server-list allowlist, chat steering, MCP args fragility), 052 spec-tree delete, 053 project development, 002 GitLab integration, 004 browser automation (storage state and User-Agent), 028 marketplace sandbox (service sockets through the broker, adopt into user apps), and 032 self-heal pin.
+
+---
+
+## Support
+
+- **Documentation**: [docs/](docs/)
+- **Issue Reports**: GitHub Issues
+- **Architecture Guide**: [docs/dev/architecture-overview.md](docs/dev/architecture-overview.md)
+
+---
+
 # BrowserOS v2.7 Release Notes
 
 ## Overview

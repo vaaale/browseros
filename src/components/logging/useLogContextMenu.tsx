@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 // navigator.clipboard requires a secure context — undefined when BOS is
 // served over plain HTTP on a LAN IP. Fall back to a hidden-textarea +
 // document.execCommand("copy") so the "Copy" action still works there.
-function copyToClipboard(text: string): void {
+export function copyToClipboard(text: string): void {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     void navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
     return;

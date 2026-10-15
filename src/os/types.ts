@@ -92,26 +92,37 @@ export interface AppFileHandlerDeclaration {
   paramShape?: { url?: "raw"; title?: "basename" };
 }
 
-/** A BOS SDK capability that can be granted to a user-installed iframe app. */
-export type AppCapability =
-  | "fs:read"        // Read files from the user's VFS
-  | "fs:write"       // Write files to the user's VFS
-  | "settings:read"  // Read OS settings
-  | "notify"         // Show desktop notifications via postMessage response
-  | "window:title"   // Set the window title
-  | "storage"        // Per-app persistent key/value store (backs the localStorage shim, 028)
-  | "services:read"  // Read a service's config/runtime state (e.g. its bound port) — an
-                     // opaque-origin app can't reach /api/services/* directly (no CORS,
-                     // by design — see docs/dev/apps/services.md); this is the broker path
-                     // a service's own bundled app (e.g. Terminal) needs to find its port.
-  | "assistant";     // Drive the BOS assistant (040-assistant-broker-capability): start
-                     // runs, stream their events, and answer frontend tool calls through
-                     // the broker — the only path an opaque-origin app has to
-                     // /api/assistant/* (same no-CORS reason as services:read). The app
-                     // sees the events of runs IT starts (per-app run ownership), so this
-                     // is a strictly stronger trust grant than the caps above: it is
-                     // DECLARATION-GATED (grantable only if the app's app.json asks for
-                     // it) — see docs/dev/assistant/assistant-broker.md.
+/**
+ * Every BOS SDK capability that can be granted to a user-installed iframe app.
+ *
+ * A VALUE, not just a union, because the grant API has to validate against it.
+ * It used to keep its own copy of the list and the copy went stale: the route's
+ * set was missing `storage`, and since PUT filters the requested set through it,
+ * granting any capability in Settings silently revoked an app's storage grant.
+ * One list, imported by everyone who needs to enumerate it.
+ */
+export const APP_CAPABILITIES = [
+  "fs:read",        // Read files from the user's VFS
+  "fs:write",       // Write files to the user's VFS
+  "settings:read",  // Read OS settings
+  "notify",         // Show desktop notifications via postMessage response
+  "window:title",   // Set the window title
+  "storage",        // Per-app persistent key/value store (backs the localStorage shim, 028)
+  "services:read",  // Read a service's config/runtime state (e.g. its bound port) — an
+                    // opaque-origin app can't reach /api/services/* directly (no CORS,
+                    // by design — see docs/dev/apps/services.md); this is the broker path
+                    // a service's own bundled app (e.g. Terminal) needs to find its port.
+  "assistant",      // Drive the BOS assistant (040-assistant-broker-capability): start
+                    // runs, stream their events, and answer frontend tool calls through
+                    // the broker — the only path an opaque-origin app has to
+                    // /api/assistant/* (same no-CORS reason as services:read). The app
+                    // sees the events of runs IT starts (per-app run ownership), so this
+                    // is a strictly stronger trust grant than the caps above: it is
+                    // DECLARATION-GATED (grantable only if the app's app.json asks for
+                    // it) — see docs/dev/assistant/assistant-broker.md.
+] as const;
+
+export type AppCapability = (typeof APP_CAPABILITIES)[number];
 
 export type WallpaperFit = "cover" | "contain";
 
@@ -125,6 +136,22 @@ export interface OSSettings {
   chatFont: string;
   /** Chat "normal" text font size in px. Code blocks track this minus 1px. */
   chatFontSize: number;
+  /** How opaque the window chrome is over the wallpaper, 0-100. 100 (the
+   *  default) is fully opaque — i.e. exactly the pre-040 appearance; lower
+   *  values let the wallpaper show through, down to a readability floor that
+   *  keeps chrome text legible. See `chromeBackground()` in src/os/chrome.ts. */
+  uiOpacity: number;
+  /** Whether the wallpaper behind the window chrome is blurred ("frosted
+   *  glass"). Default **true** at the 12px default radius, which is exactly the
+   *  chrome's long-standing `backdrop-blur-md` — so the default appearance is
+   *  unchanged. Switching it **off removes the backdrop blur entirely**; it is a
+   *  true on/off gate, not a fall back to the baseline radius. Composes with
+   *  `uiOpacity`: transparency decides how much wallpaper shows through, this
+   *  decides whether it looks sharp or frosted. */
+  frostedGlass: boolean;
+  /** Frosted-glass blur radius in px, 0-24, default 12 (the baseline radius the
+   *  chrome has always used). Only meaningful while `frostedGlass` is on. */
+  frostedGlassBlur: number;
 }
 
 export interface WindowBounds {

@@ -3,7 +3,7 @@
 // own tests, which cover the split-brain worktree-handoff logic but not this
 // module's own success/failure branches directly) — this covers git(),
 // defaultBranch(), ensureWorktree()'s reuse/existing-branch paths,
-// pruneWorktree()'s failure-tolerance, commit(), and workingDiff() directly.
+// pruneWorktree()'s failure-tolerance and workingDiff() directly.
 //   npm run test:unit -- tests/specs/git-fs.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
@@ -16,7 +16,6 @@ import {
   defaultBranch,
   ensureWorktree,
   pruneWorktree,
-  commit,
   workingDiff,
 } from "../../src/os/fs/git-fs";
 
@@ -112,25 +111,6 @@ test("pruneWorktree() tolerates a worktree that's already gone — logs and stil
     // Never provisioned via `git worktree add` — the remove step must fail
     // internally without pruneWorktree() itself throwing.
     await expect(pruneWorktree(repo, join(dir, "never-existed"))).resolves.toBeUndefined();
-  } finally {
-    cleanup();
-  }
-});
-
-test("commit() is a no-op on a clean tree and commits when dirty", async () => {
-  const { dir, cleanup } = scratchDir("git-fs-commit");
-  try {
-    const repo = join(dir, "repo");
-    initRepo(repo);
-    const before = sysGit(repo, ["rev-parse", "HEAD"]);
-
-    await commit(repo, "no-op commit");
-    expect(sysGit(repo, ["rev-parse", "HEAD"])).toBe(before);
-
-    writeFileSync(join(repo, "new-file.txt"), "content");
-    await commit(repo, "add new-file.txt");
-    expect(sysGit(repo, ["rev-parse", "HEAD"])).not.toBe(before);
-    expect(sysGit(repo, ["log", "-1", "--format=%s"])).toBe("add new-file.txt");
   } finally {
     cleanup();
   }

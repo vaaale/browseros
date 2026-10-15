@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const { setEncrypted, getStoredOAuthToken } = await import("../../tools/supervisor/lib/secrets.mjs");
-const { refreshOAuthToken, resolveRemoteTokenFresh, fetchOriginWithAuth } = await import("../../tools/supervisor/lib/git-auth.mjs");
+const { refreshOAuthToken, resolveRemoteTokenFresh, runGitWithAuth } = await import("../../tools/supervisor/lib/git-auth.mjs");
 
 function makeDataDir() {
   const dataDir = mkdtempSync(join(tmpdir(), "git-auth-test-"));
@@ -137,7 +137,7 @@ test("resolveRemoteTokenFresh: does NOT refresh when the stored token is comfort
   }
 });
 
-test("fetchOriginWithAuth: auth failure -> refresh succeeds -> retry succeeds", async () => {
+test("runGitWithAuth: auth failure -> refresh succeeds -> retry succeeds", async () => {
   const dataDir = makeDataDir();
   try {
     seedOAuth(dataDir, { expiresAt: Date.now() + 3_600_000 }); // valid at start — the FETCH itself is what fails
@@ -150,7 +150,7 @@ test("fetchOriginWithAuth: auth failure -> refresh succeeds -> retry succeeds", 
         return "ok";
       };
       const remote = { name: "origin", authType: "oauth", provider: "gitlab" };
-      const result = await fetchOriginWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo");
+      const result = await runGitWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo");
       assert.equal(result, "ok");
       assert.equal(gitCalls.length, 2);
       assert.equal(gitCalls[0].env.BOS_GIT_CRED_PASSWORD, "old-token");
@@ -163,7 +163,7 @@ test("fetchOriginWithAuth: auth failure -> refresh succeeds -> retry succeeds", 
   }
 });
 
-test("fetchOriginWithAuth: auth failure -> refresh itself fails -> one composed error, no retry", async () => {
+test("runGitWithAuth: auth failure -> refresh itself fails -> one composed error, no retry", async () => {
   const dataDir = makeDataDir();
   try {
     seedOAuth(dataDir, { expiresAt: Date.now() + 3_600_000 });
@@ -176,7 +176,7 @@ test("fetchOriginWithAuth: auth failure -> refresh itself fails -> one composed 
       };
       const remote = { name: "origin", authType: "oauth", provider: "gitlab" };
       await assert.rejects(
-        fetchOriginWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"),
+        runGitWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"),
         (err) => {
           assert.match(err.message, /Authentication failed/);
           assert.match(err.message, /after refresh attempt/);
@@ -193,7 +193,7 @@ test("fetchOriginWithAuth: auth failure -> refresh itself fails -> one composed 
   }
 });
 
-test("fetchOriginWithAuth: invalid_grant race — a concurrent refresher already rotated the token, re-read succeeds", async () => {
+test("runGitWithAuth: invalid_grant race — a concurrent refresher already rotated the token, re-read succeeds", async () => {
   const dataDir = makeDataDir();
   try {
     seedOAuth(dataDir, { accessToken: "old-token", expiresAt: Date.now() + 3_600_000 });
@@ -215,7 +215,7 @@ test("fetchOriginWithAuth: invalid_grant race — a concurrent refresher already
         return "ok";
       };
       const remote = { name: "origin", authType: "oauth", provider: "gitlab" };
-      const result = await fetchOriginWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo");
+      const result = await runGitWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo");
       assert.equal(result, "ok");
       assert.equal(fetchCalls, 1);
       assert.equal(gitCalls.length, 2);
@@ -228,7 +228,7 @@ test("fetchOriginWithAuth: invalid_grant race — a concurrent refresher already
   }
 });
 
-test("fetchOriginWithAuth: invalid_grant with NO external rotation — throws a reconnect-required error, no retry", async () => {
+test("runGitWithAuth: invalid_grant with NO external rotation — throws a reconnect-required error, no retry", async () => {
   const dataDir = makeDataDir();
   try {
     seedOAuth(dataDir, { accessToken: "old-token", expiresAt: Date.now() + 3_600_000 });
@@ -241,7 +241,7 @@ test("fetchOriginWithAuth: invalid_grant with NO external rotation — throws a 
       };
       const remote = { name: "origin", authType: "oauth", provider: "gitlab" };
       await assert.rejects(
-        fetchOriginWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"),
+        runGitWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"),
         (err) => {
           assert.match(err.message, /reconnect required/i);
           return true;
@@ -256,7 +256,7 @@ test("fetchOriginWithAuth: invalid_grant with NO external rotation — throws a 
   }
 });
 
-test("fetchOriginWithAuth: no credential configured at all — fails immediately, never attempts a refresh", async () => {
+test("runGitWithAuth: no credential configured at all — fails immediately, never attempts a refresh", async () => {
   const dataDir = makeDataDir();
   try {
     const { calls, restore } = stubTokenEndpoint(() => jsonResponse(200, {}));
@@ -267,7 +267,7 @@ test("fetchOriginWithAuth: no credential configured at all — fails immediately
         throw new Error("fatal: could not read Username for 'https://gitlab.example': No such device or address");
       };
       const remote = { name: "origin", authType: "ssh" };
-      await assert.rejects(fetchOriginWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"), /could not read Username/);
+      await assert.rejects(runGitWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"), /could not read Username/);
       assert.equal(gitCalls.length, 1);
       assert.equal(calls.length, 0, "no OAuth remote — refreshing would be meaningless");
     } finally {

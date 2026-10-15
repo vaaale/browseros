@@ -29,13 +29,14 @@ The external repository integration lets users:
 
 ### Module Layout (`src/lib/gitops/`)
 
-There are 8 modules with no barrel file — each is imported directly.
+The core modules, with no barrel file — each is imported directly.
 
 | Module | Lines | Responsibility |
 |---|---|---|
-| `git-ops.ts` | 597 | Thin wrappers around the `git` CLI via `child_process.spawn`. Auth and locking are the caller's responsibility. |
+| `git-ops.ts` | 597 | Thin wrappers around the `git` CLI via `child_process.spawn`. **Every git call in BOS that touches a remote goes through here** — it is what registers the credential helper. Locking is the caller's responsibility. |
 | `lock.ts` | 195 | Per-repo serialization of git operations (dual-layer: in-memory queue + `.git-lock` file). |
-| `auth.ts` | 203 | Credential resolution from `SecretsStore`, SSH key management, URL token embedding, OAuth refresh. |
+| `auth.ts` | 203 | Credential resolution from `SecretsStore` — by remote name (`resolveAuth`) or, for a URL with no remote yet, by host (`resolveAuthForUrl`) — plus SSH key management and OAuth refresh. |
+| `remote-url.ts` | 45 | Pure remote-URL parsing (`remoteHost`, `isRemoteUrl`) — framework-free and importable from the client, like `git-credential-helper-script.ts`. |
 | `remote-config.ts` | 80 | CRUD for `data/config/git-remotes.json` — remote metadata (provider, autoPush, timestamps). |
 | `mount-manager.ts` | 135 | CRUD for `data/config/git-mounts.json` — mount registry, path validation, bare-cache directory creation. |
 | `sync-status.ts` | 194 | Fetch + ahead/behind computation, conflict detection (dry-run merge), conflict resolution (merge/rebase). |
@@ -64,12 +65,37 @@ All git operations on the same repository are serialized through a singleton `Gi
 Credentials are resolved from the encrypted `SecretsStore`:
 
 - **Storage keys:** `git_remote:<remoteName>:<authType>` — one key per auth type per remote.
-- **OAuth:** Stored as `{ access_token: string, expires_at: number }`. Tokens are embedded in URLs as `https://oauth2:TOKEN@host/...`.
-- **Token (PAT):** Stored as `{ token: string }`. Embedded in URLs the same way.
+- **OAuth:** Stored as `{ access_token, expires_at?, refresh_token? }`, keyed by **provider**, not by remote — "connect once in Settings → Integrations → Git Providers".
+- **Token (PAT):** Stored as `{ token: string }`, keyed by remote name.
+- **How the token reaches git:** never through the URL. `runGit` (`git-ops.ts`) registers the credential helper (`git-credential-helper.ts`) with `-c credential.helper=…` and passes the token in the environment, so it appears in neither argv nor the URL — embedding it breaks git's URL parser, because the token's `:` is read as a port separator. `GIT_TERMINAL_PROMPT=0` is always set, so a missing credential fails immediately instead of blocking on a prompt there is no terminal for.
 - **SSH:** Stored as `{ keyData: string, passphrase?: string }`. Written to a temporary file (`data/.ssh-keys/tmp-<ts>-<rand>.key`) with mode `0o600`. A cleanup function deletes the file after use. SSH commands use `StrictHostKeyChecking=no` and `BatchMode=yes`.
 - **Protocol rejection:** `git://` URLs are explicitly rejected.
 - **Token expiry:** `isTokenExpiringSoon()` returns true if the token expires within 24 hours.
 - **OAuth refresh:** `maybeRefreshOAuth()` checks expiry, then calls `OAuthManager.refreshToken()`.
+
+#### Authenticating a URL that has no remote yet
+
+`resolveAuth` keys credentials by remote **name**, which does not exist for the
+very first operation against a URL — the clone in Settings → Repositories, a
+fresh `git_mount` cache, a setup-wizard adoption. `resolveAuthForUrl(url,
+provider)` answers the same question from the URL, and answers it by calling
+`resolveAuth`, so there is still exactly one reader of stored credentials:
+
+1. the **provider-wide OAuth token**, for a `github`/`gitlab` URL;
+2. otherwise a remote the user already configured **on the same host**
+   (`remoteHost()` in `remote-url.ts` normalises every spelling git accepts —
+   `https://`, `ssh://`, `git@host:path`, ports, userinfo — and returns `null`
+   for a local path, which is never authenticated).
+
+`null` means *nothing is configured for this host*, which is a different answer
+from *the host rejected what we had*, and callers are expected to say which:
+`registerRepository` turns the first into "no credential is configured for
+`<host>`; connect it in Settings → Integrations → Git Providers" rather than
+letting git's `could not read Username for '<host>'` reach the user.
+
+**A clone goes through `cloneRepo`, never a bare `git clone`.** Shelling out
+directly bypasses the credential helper, and that is exactly how the
+Settings → Repositories clone came to fail on every private repository.
 
 ### VFS Mount Paths
 

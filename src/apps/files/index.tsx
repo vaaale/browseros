@@ -1,39 +1,39 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import {
-  ArrowUp,
-  RefreshCw,
-  FolderPlus,
-  FilePlus,
-  Trash2,
-  Pencil,
-  Folder,
-  FileText,
-  Image as ImageIcon,
-  Save,
-  X,
-  ImagePlus,
-  Download,
-  UploadCloud,
-  Check,
-} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, RefreshCw, FolderPlus, FilePlus, UploadCloud, X, Save, ImagePlus } from "lucide-react";
 import type { VfsEntry } from "@/os/types";
 import { fsClient, fileHandlersClient } from "@/lib/os-client";
 import { buildLaunchParams, fileBaseMime, type FileHandlerView } from "@/os/file-handlers";
-import { AppIcon } from "@/components/desktop/icons";
 import { useOSStore } from "@/store/os-provider";
 import type { AppProps } from "@/components/apps/types";
+import {
+  emptySelection,
+  plainClick,
+  shiftRange,
+  toggle,
+  selectAll,
+  marqueeSelect,
+  prune,
+  parentOf,
+  baseName,
+  type Selection,
+  type Rect,
+} from "./selection";
+import {
+  VFS_DND_MIME,
+  encodeDragPayload,
+  decodeDragPayload,
+  isVfsDrag,
+  resolveDest,
+  buildDragImage,
+} from "./dnd";
+import { emitVfsChanged, useVfsChanged } from "./vfs-sync";
+import { FileList, type FreshReason } from "./FileList";
+import { ContextMenu } from "./ContextMenu";
+import { FolderPicker } from "./FolderPicker";
 
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
-
-function parentOf(p: string): string {
-  if (p === "/" || p === "") return "/";
-  const parts = p.split("/").filter(Boolean);
-  parts.pop();
-  return "/" + parts.join("/");
-}
 
 export default function FileBrowser({ windowId, params }: AppProps) {
   const startPath = typeof params?.path === "string" ? (params.path as string) : "/";
@@ -44,17 +44,36 @@ export default function FileBrowser({ windowId, params }: AppProps) {
   const [open, setOpen] = useState<VfsEntry | null>(null);
   const [text, setText] = useState("");
   const [dirty, setDirty] = useState(false);
-  const [dragActive, setDragActive] = useState(false);
   const [upload, setUpload] = useState<{ loaded: number; total: number } | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; entry: VfsEntry } | null>(null);
-  // Handlers for the file the context menu is open on. Fetched when the menu
-  // opens rather than per entry: the list only matters once a menu is showing,
-  // and an empty list must render the menu exactly as it did before 036.
+
+  // Multi-selection state (008). `selection` is the anchor + Set model; `fresh`
+  // marks rows just created by a copy/move with a reason (NEW vs MOVED, N-3).
+  const [selection, setSelection] = useState<Selection>(emptySelection);
+  const [fresh, setFresh] = useState<Record<string, FreshReason>>({});
+
+  // Context menu now anchors to the selection, not a single entry.
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // Handlers for the single file the menu is open on (open-with). Fetched when
+  // the menu opens; an empty list renders the menu exactly as before 036.
   const [handlers, setHandlers] = useState<FileHandlerView[]>([]);
-  const dragDepth = useRef(0);
-  // Bumped on every menu open so a slow lookup for one file can never paint its
-  // handlers over a menu the user has since opened on a different file.
+  // The "Move…" destination chooser. Holds the paths captured when it opened,
+  // so a background refresh (another instance moving something) cannot change
+  // what "Move here" acts on between opening and confirming.
+  const [movePicker, setMovePicker] = useState<{ x: number; y: number; paths: string[] } | null>(null);
+
+  // Drag-over state split by origin (D4): external OS-file drags (upload) vs
+  // in-app VFS drags (move/copy) are mutually exclusive by MIME.
+  const [uploadOver, setUploadOver] = useState(false);
+  const [vfsOver, setVfsOver] = useState(false);
+  const [dropRow, setDropRow] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; kind: "ok" | "noop" } | null>(null);
+
+  const uploadDepth = useRef(0);
+  const vfsDepth = useRef(0);
+  const cwdAtDragEnterRef = useRef<string | null>(null);
   const handlerReq = useRef(0);
+  const freshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const setTitle = useOSStore((s) => s.setTitle);
   const applySettings = useOSStore((s) => s.applySettings);
@@ -64,7 +83,11 @@ export default function FileBrowser({ windowId, params }: AppProps) {
     setLoading(true);
     setError(null);
     try {
-      setEntries(await fsClient.list(path));
+      const list = await fsClient.list(path);
+      setEntries(list);
+      // Prune on every refresh so a vanished path (moved/removed by any
+      // instance) can never linger as a dead selection (FR-011).
+      setSelection((sel) => prune(sel, new Set(list.map((e) => e.path))));
     } catch (e) {
       setError((e as Error).message);
       setEntries([]);
@@ -80,6 +103,25 @@ export default function FileBrowser({ windowId, params }: AppProps) {
     }, 0);
     return () => clearTimeout(id);
   }, [cwd, refresh, setTitle, windowId]);
+
+  // Selection is scoped to the current folder: navigating clears it (FR-011).
+  // Reset during render — React's "adjust state when a value changes" pattern —
+  // rather than in an effect, which would set state synchronously in an effect
+  // and trip the cascading-render lint rule.
+  const [prevCwd, setPrevCwd] = useState(cwd);
+  if (prevCwd !== cwd) {
+    setPrevCwd(cwd);
+    setSelection(emptySelection());
+    setFresh({});
+  }
+
+  // The single same-document refresh trigger for every Files instance (PD-4 /
+  // N-4): a VFS change made by ANY instance re-fetches THIS instance's folder.
+  // The operating instance relies on this too (it does not self-refresh
+  // separately, avoiding a double fetch).
+  useVfsChanged(() => {
+    void refresh(cwd);
+  });
 
   // Close the right-click menu on any outside click, a fresh right-click, scroll, or Escape.
   useEffect(() => {
@@ -100,22 +142,307 @@ export default function FileBrowser({ windowId, params }: AppProps) {
     };
   }, [menu]);
 
-  const openMenu = (e: React.MouseEvent, entry: VfsEntry) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setMenu({ x: e.clientX, y: e.clientY, entry });
+  useEffect(() => {
+    return () => {
+      if (freshTimer.current) clearTimeout(freshTimer.current);
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, []);
+
+  const singleEntry =
+    selection.paths.size === 1 ? (entries.find((e) => selection.paths.has(e.path)) ?? null) : null;
+
+  const markFresh = (tos: string[], reason: FreshReason) => {
+    setFresh((f) => {
+      const m = { ...f };
+      for (const t of tos) m[t] = reason;
+      return m;
+    });
+    if (freshTimer.current) clearTimeout(freshTimer.current);
+    freshTimer.current = setTimeout(() => setFresh({}), 4000);
+  };
+
+  const showToast = (text: string, kind: "ok" | "noop") => {
+    setToast({ text, kind });
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2600);
+  };
+
+  const openMenuAt = (x: number, y: number, targetFile: VfsEntry | null) => {
+    setMenu({ x, y });
     // Cleared first so a slow lookup can never show the previous file's
     // handlers. Directories have none by definition (FR-012).
     setHandlers([]);
-    if (entry.type !== "file") return;
-    const req = ++handlerReq.current;
-    void fileHandlersClient
-      .list(fileBaseMime(entry.path))
-      .then((view) => {
-        if (handlerReq.current === req) setHandlers(view.handlers);
-      })
-      .catch(() => {});
+    if (targetFile && targetFile.type === "file") {
+      const req = ++handlerReq.current;
+      void fileHandlersClient
+        .list(fileBaseMime(targetFile.path))
+        .then((view) => {
+          if (handlerReq.current === req) setHandlers(view.handlers);
+        })
+        .catch(() => {});
+    }
   };
+
+  const onRowClick = (e: React.MouseEvent, entry: VfsEntry) => {
+    const order = entries.map((x) => x.path);
+    setSelection((sel) => {
+      if (e.shiftKey) return shiftRange(sel, order, entry.path);
+      if (e.ctrlKey || e.metaKey) return toggle(sel, entry.path);
+      return plainClick(sel, entry.path);
+    });
+  };
+
+  const onRowContextMenu = (e: React.MouseEvent, entry: VfsEntry) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const wasSelected = selection.paths.has(entry.path);
+    if (!wasSelected) setSelection(plainClick(emptySelection(), entry.path)); // promote
+    const targetFile = wasSelected ? (selection.paths.size === 1 ? entry : null) : entry;
+    openMenuAt(e.clientX, e.clientY, targetFile);
+  };
+
+  const onListContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (selection.paths.size === 0) {
+      setMenu(null);
+      return;
+    }
+    const targetFile =
+      selection.paths.size === 1 ? (entries.find((en) => selection.paths.has(en.path)) ?? null) : null;
+    openMenuAt(e.clientX, e.clientY, targetFile);
+  };
+
+  // ---- batch actions (US2): every op applies to the whole selection ---------
+
+  const doOpen = (entry: VfsEntry) => {
+    setMenu(null);
+    void openEntry(entry);
+  };
+
+  const doRename = (entry: VfsEntry) => {
+    setMenu(null);
+    void renameEntry(entry);
+  };
+
+  const doCopy = async () => {
+    const paths = Array.from(selection.paths);
+    if (paths.length === 0) return;
+    setMenu(null);
+    try {
+      const results = await Promise.all(paths.map((p) => fsClient.copy(p, cwd)));
+      markFresh(results.map((r) => r.to), "created");
+      emitVfsChanged({ affected: new Set(results.map((r) => r.to)), destCwd: cwd });
+      showToast(`Copied ${paths.length} ${paths.length === 1 ? "item" : "items"}`, "ok");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  /** Would a move of `paths` into `dest` be accepted? The SAME predicate the
+   *  drop path uses, so the chooser greys exactly the destinations a drag would
+   *  refuse (the item itself, or a descendant of a dragged folder). */
+  const canMoveTo = (paths: string[], dest: string): boolean =>
+    resolveDest(
+      {
+        row: { name: baseName(dest), path: dest, type: "dir", size: 0, modified: 0 } as VfsEntry,
+        cwd,
+        cwdAtDragEnter: null,
+      },
+      { paths, sourceCwd: cwd },
+    ) !== null;
+
+  // "Move…" opens the breadcrumb folder chooser (design §2.5 — a destination
+  // picker "reusing the existing breadcrumb/folder model", explicitly
+  // window.prompt-free). It starts at this instance's own folder, which is
+  // where the items being moved actually live.
+  const doMove = () => {
+    const paths = Array.from(selection.paths);
+    if (paths.length === 0) return;
+    const at = menu ?? { x: 80, y: 80 };
+    setMenu(null);
+    setMovePicker({ x: at.x, y: at.y, paths });
+  };
+
+  const closeMovePicker = useCallback(() => setMovePicker(null), []);
+
+  const runMove = async (paths: string[], dest: string) => {
+    setMovePicker(null);
+    const resolved = resolveDest(
+      {
+        row: { name: baseName(dest), path: dest, type: "dir", size: 0, modified: 0 } as VfsEntry,
+        cwd,
+        cwdAtDragEnter: null,
+      },
+      { paths, sourceCwd: cwd },
+    );
+    if (!resolved) {
+      showToast("No valid move target", "noop");
+      return;
+    }
+    try {
+      const results = await Promise.all(resolved.paths.map((p) => fsClient.move(p, resolved.dest)));
+      markFresh(results.map((r) => r.to), "moved");
+      emitVfsChanged({ affected: new Set(results.map((r) => r.to)), destCwd: resolved.dest });
+      showToast(`Moved ${resolved.paths.length} ${resolved.paths.length === 1 ? "item" : "items"}`, "ok");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const doDownload = () => {
+    const paths = Array.from(selection.paths);
+    if (paths.length === 0) return;
+    setMenu(null);
+    for (const p of paths) fsClient.downloadEntry(p);
+    showToast(`Downloading ${paths.length} ${paths.length === 1 ? "item" : "items"}`, "ok");
+  };
+
+  const doDelete = async () => {
+    const paths = Array.from(selection.paths);
+    if (paths.length === 0) return;
+    const label = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
+    if (!window.confirm(`Delete ${label}?`)) return;
+    setMenu(null);
+    try {
+      await Promise.all(paths.map((p) => fsClient.remove(p)));
+      setSelection(emptySelection());
+      emitVfsChanged({ affected: new Set(paths), destCwd: cwd });
+      showToast(`Deleted ${paths.length} ${paths.length === 1 ? "item" : "items"}`, "ok");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  // ---- drag-and-drop (US3) --------------------------------------------------
+
+  const onRowDragStart = (e: React.DragEvent, entry: VfsEntry) => {
+    const inSelection = selection.paths.size > 0 && selection.paths.has(entry.path);
+    const paths = inSelection ? Array.from(selection.paths) : [entry.path];
+    e.dataTransfer.setData(VFS_DND_MIME, encodeDragPayload({ paths, sourceCwd: cwd }));
+    e.dataTransfer.setData("text/plain", paths.join("\n"));
+    e.dataTransfer.effectAllowed = "copyMove";
+    // The whole selection (a count badge, FR-009) is the drag ghost, not just
+    // the first row. The element stays in the real DOM until the next tick
+    // (N-2) so the browser paints it.
+    const ghost = buildDragImage({ count: paths.length, op: "move", name: entry.name });
+    e.dataTransfer.setDragImage(ghost, 24, 24);
+    window.setTimeout(() => ghost.remove(), 0);
+  };
+
+  const onDragEnd = () => {
+    vfsDepth.current = 0;
+    setVfsOver(false);
+    setDropRow(null);
+    cwdAtDragEnterRef.current = null;
+  };
+
+  const vfsDropRowUnder = (e: React.DragEvent): string | null => {
+    const rowEl = (e.target as HTMLElement).closest?.("[data-rowsel]");
+    if (!rowEl) return null;
+    const p = rowEl.getAttribute("data-rowsel");
+    const entry = p ? entries.find((en) => en.path === p) : null;
+    return entry && entry.type === "dir" ? entry.path : null;
+  };
+
+  const handleVfsDrop = async (e: React.DragEvent, cwdAtDragEnter: string | null) => {
+    const payload = decodeDragPayload(e.dataTransfer.getData(VFS_DND_MIME));
+    if (!payload) return;
+    const rowEl = (e.target as HTMLElement).closest?.("[data-rowsel]");
+    const rowPath = rowEl?.getAttribute("data-rowsel") ?? null;
+    const row = rowPath ? (entries.find((en) => en.path === rowPath) ?? null) : null;
+    const resolved = resolveDest({ row, cwd, cwdAtDragEnter }, payload);
+    if (!resolved) {
+      // FR-012: an invalid target is a clean no-op — items stay put, still
+      // selected, no error state. The selection is left intact to retry.
+      showToast("No valid drop target", "noop");
+      return;
+    }
+    try {
+      const results = await Promise.all(
+        resolved.paths.map((p) =>
+          resolved.op === "copy" ? fsClient.copy(p, resolved.dest) : fsClient.move(p, resolved.dest),
+        ),
+      );
+      markFresh(results.map((r) => r.to), resolved.op === "copy" ? "created" : "moved");
+      emitVfsChanged({ affected: new Set(results.map((r) => r.to)), destCwd: resolved.dest });
+      showToast(
+        `${resolved.op === "copy" ? "Copied" : "Moved"} ${resolved.paths.length} ${
+          resolved.paths.length === 1 ? "item" : "items"
+        }`,
+        "ok",
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const onDragOver = (e: React.DragEvent) => {
+    if (isVfsDrag(e.dataTransfer)) {
+      // PD-1 (SF-1): MUST preventDefault for the VFS drag, or the browser
+      // rejects the target and `drop` never fires.
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (cwdAtDragEnterRef.current === null) cwdAtDragEnterRef.current = cwd;
+      if (!vfsOver) setVfsOver(true);
+      setDropRow(vfsDropRowUnder(e));
+      return;
+    }
+    // EXISTING upload path — preserved byte-for-byte (FR-013 / R3).
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const onDragEnter = (e: React.DragEvent) => {
+    if (isVfsDrag(e.dataTransfer)) {
+      e.preventDefault();
+      if (cwdAtDragEnterRef.current === null) cwdAtDragEnterRef.current = cwd;
+      vfsDepth.current += 1;
+      setVfsOver(true);
+      return;
+    }
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    uploadDepth.current += 1;
+    setUploadOver(true);
+  };
+
+  const onDragLeave = (e: React.DragEvent) => {
+    if (isVfsDrag(e.dataTransfer)) {
+      e.preventDefault();
+      vfsDepth.current = Math.max(0, vfsDepth.current - 1);
+      if (vfsDepth.current === 0) {
+        setVfsOver(false);
+        setDropRow(null);
+        cwdAtDragEnterRef.current = null;
+      }
+      return;
+    }
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    uploadDepth.current = Math.max(0, uploadDepth.current - 1);
+    if (uploadDepth.current === 0) setUploadOver(false);
+  };
+
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (isVfsDrag(e.dataTransfer)) {
+      const atEnter = cwdAtDragEnterRef.current;
+      vfsDepth.current = 0;
+      setVfsOver(false);
+      setDropRow(null);
+      cwdAtDragEnterRef.current = null;
+      void handleVfsDrop(e, atEnter);
+      return;
+    }
+    uploadDepth.current = 0;
+    setUploadOver(false);
+    void uploadFiles(e.dataTransfer.files);
+  };
+
+  // ---- pre-existing single-item surface (FR-013) ----------------------------
 
   const uploadFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
@@ -133,32 +460,6 @@ export default function FileBrowser({ windowId, params }: AppProps) {
     }
   };
 
-  const onDragOver = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-  };
-  const onDragEnter = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    dragDepth.current += 1;
-    setDragActive(true);
-  };
-  const onDragLeave = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    dragDepth.current = Math.max(0, dragDepth.current - 1);
-    if (dragDepth.current === 0) setDragActive(false);
-  };
-  const onDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    dragDepth.current = 0;
-    setDragActive(false);
-    void uploadFiles(e.dataTransfer.files);
-  };
-
-  // The Files app's own viewer/editor — the behavior that predates 036 and
-  // still handles every type no installed app has claimed (FR-007, SC-003).
   const openInApp = async (entry: VfsEntry) => {
     setOpen(entry);
     if (IMAGE_RE.test(entry.name)) return;
@@ -178,8 +479,7 @@ export default function FileBrowser({ windowId, params }: AppProps) {
 
   /** An "Open with <App>" pick. A render-capable choice is also an "always open
    *  with" — it becomes the type's selected handler, so double-click follows it
-   *  from now on. An edit-only one is a one-shot: a selection must be
-   *  render-capable (FR-010 / ADR-6), so the checkmark stays put. */
+   *  from now on. An edit-only one is a one-shot. */
   const pickHandler = (handler: FileHandlerView, entry: VfsEntry) => {
     const renders = handler.capabilities.includes("render");
     setMenu(null);
@@ -187,8 +487,6 @@ export default function FileBrowser({ windowId, params }: AppProps) {
       void openInApp(entry);
       return;
     }
-    // Fire-and-forget: the file is already open; persisting the preference is
-    // not something the user should wait on.
     if (renders) void fileHandlersClient.setSelected(fileBaseMime(entry.path), handler.appId).catch(() => {});
   };
 
@@ -197,9 +495,6 @@ export default function FileBrowser({ windowId, params }: AppProps) {
       setCwd(entry.path);
       return;
     }
-    // Ask the registry who owns this type. A render-capable selection wins;
-    // anything else — no handler, an expired selection, an app that failed to
-    // launch — falls through to the in-app path unchanged.
     try {
       const view = await fileHandlersClient.list(fileBaseMime(entry.path));
       const selected = view.handlers.find((h) => h.appId === view.selected);
@@ -226,16 +521,6 @@ export default function FileBrowser({ windowId, params }: AppProps) {
     if (!name) return;
     try {
       await fsClient.write(`${cwd === "/" ? "" : cwd}/${name}`, "");
-      refresh(cwd);
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
-
-  const removeEntry = async (entry: VfsEntry) => {
-    if (!window.confirm(`Delete ${entry.name}?`)) return;
-    try {
-      await fsClient.remove(entry.path);
       refresh(cwd);
     } catch (e) {
       setError((e as Error).message);
@@ -270,11 +555,17 @@ export default function FileBrowser({ windowId, params }: AppProps) {
   };
 
   const crumbs = ["/", ...cwd.split("/").filter(Boolean)];
+  const selCount = selection.paths.size;
 
   return (
     <div className="flex h-full flex-col text-sm">
       <div className="flex items-center gap-1 border-b border-white/10 bg-white/5 px-2 py-1.5">
-        <button onClick={() => setCwd(parentOf(cwd))} disabled={cwd === "/"} title="Up" className="rounded p-1.5 hover:bg-white/10 disabled:opacity-30">
+        <button
+          onClick={() => setCwd(parentOf(cwd))}
+          disabled={cwd === "/"}
+          title="Up"
+          className="rounded p-1.5 hover:bg-white/10 disabled:opacity-30"
+        >
           <ArrowUp size={16} />
         </button>
         <button onClick={() => refresh(cwd)} title="Refresh" className="rounded p-1.5 hover:bg-white/10">
@@ -293,8 +584,20 @@ export default function FileBrowser({ windowId, params }: AppProps) {
             );
           })}
         </div>
-        <button onClick={newFolder} title="New folder" className="rounded p-1.5 hover:bg-white/10"><FolderPlus size={16} /></button>
-        <button onClick={newFile} title="New file" className="rounded p-1.5 hover:bg-white/10"><FilePlus size={16} /></button>
+        {selCount > 0 && (
+          <span
+            className="flex shrink-0 items-center gap-1 rounded-full border border-sky-300/30 bg-sky-400/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300"
+            data-testid="files-selection-chip"
+          >
+            {selCount === 1 ? "1 selected" : `${selCount} selected`}
+          </span>
+        )}
+        <button onClick={newFolder} title="New folder" className="rounded p-1.5 hover:bg-white/10">
+          <FolderPlus size={16} />
+        </button>
+        <button onClick={newFile} title="New file" className="rounded p-1.5 hover:bg-white/10">
+          <FilePlus size={16} />
+        </button>
       </div>
 
       {error && <div className="bg-red-500/20 px-3 py-1 text-xs text-red-200">{error}</div>}
@@ -306,6 +609,19 @@ export default function FileBrowser({ windowId, params }: AppProps) {
         </div>
       )}
 
+      {toast && (
+        <div
+          className={`flex items-center gap-2 border-b px-3 py-1 text-xs ${
+            toast.kind === "ok"
+              ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-100"
+              : "border-sky-400/20 bg-sky-400/10 text-sky-100"
+          }`}
+          data-testid="files-toast"
+        >
+          <span className="font-semibold">{toast.text}</span>
+        </div>
+      )}
+
       <div
         className="relative min-h-0 flex-1"
         data-testid="files-drop-zone"
@@ -314,37 +630,27 @@ export default function FileBrowser({ windowId, params }: AppProps) {
         onDragLeave={onDragLeave}
         onDrop={onDrop}
       >
-        <div className="grid h-full auto-rows-min grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-1 overflow-auto p-3">
-          {entries.map((entry) => (
-            <div
-              key={entry.path}
-              onDoubleClick={() => openEntry(entry)}
-              onContextMenu={(e) => openMenu(e, entry)}
-              className="group relative flex cursor-default flex-col items-center gap-1 rounded-lg p-2 hover:bg-white/10"
-              title={entry.name}
-              data-testid="files-entry"
-              data-name={entry.name}
-            >
-              {entry.type === "dir" ? (
-                <Folder size={36} className="text-sky-300" />
-              ) : IMAGE_RE.test(entry.name) ? (
-                <ImageIcon size={36} className="text-emerald-300" />
-              ) : (
-                <FileText size={36} className="text-white/70" />
-              )}
-              <span className="line-clamp-2 max-w-full break-words text-center text-[11px] text-white/80">{entry.name}</span>
-              <div className="absolute right-0 top-0 hidden gap-0.5 rounded bg-black/60 p-0.5 group-hover:flex">
-                <button onClick={() => renameEntry(entry)} title="Rename" className="rounded p-1 hover:bg-white/20"><Pencil size={12} /></button>
-                <button onClick={() => removeEntry(entry)} title="Delete" className="rounded p-1 hover:bg-white/20"><Trash2 size={12} /></button>
-              </div>
-            </div>
-          ))}
-          {!loading && entries.length === 0 && (
-            <div className="col-span-full py-10 text-center text-xs text-white/40">This folder is empty</div>
-          )}
-        </div>
+        <FileList
+          entries={entries}
+          loading={loading}
+          selection={selection}
+          fresh={fresh}
+          dropRow={dropRow}
+          onRowClick={onRowClick}
+          onRowDoubleClick={(entry) => void openEntry(entry)}
+          onRowContextMenu={onRowContextMenu}
+          onListContextMenu={onListContextMenu}
+          onEmptyClick={() => setSelection(emptySelection())}
+          onMarqueeSelect={(order: string[], rowRects: (Rect | null)[], rect: Rect, additive: boolean) =>
+            setSelection((sel) => marqueeSelect({ order, rowRects, rect, prev: sel, additive }))
+          }
+          onSelectAll={() => setSelection(selectAll(entries.map((x) => x.path)))}
+          onClearSelection={() => setSelection(emptySelection())}
+          onRowDragStart={onRowDragStart}
+          onDragEnd={onDragEnd}
+        />
 
-        {dragActive && (
+        {uploadOver && (
           <div
             className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 border-2 border-dashed border-sky-400 bg-sky-500/10 text-sky-100"
             data-testid="files-drop-overlay"
@@ -353,57 +659,52 @@ export default function FileBrowser({ windowId, params }: AppProps) {
             <span className="text-xs">Drop files to upload to {cwd}</span>
           </div>
         )}
+
+        {vfsOver && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-2 z-10 flex justify-center" data-testid="files-vfs-drop-overlay">
+            <span className="rounded-full border border-sky-300/40 bg-[#15171e]/90 px-3 py-1 text-xs text-sky-200">
+              Drop to move or copy into {cwd}
+            </span>
+          </div>
+        )}
       </div>
 
       {menu && (
-        <CursorMenu x={menu.x} y={menu.y} contentKey={handlers.length}>
-          {handlers.length > 0 && (
-            <>
-              <div className="px-3 pb-0.5 pt-1 text-[10px] font-semibold uppercase tracking-wide text-white/40">
-                Open with
-              </div>
-              {handlers.map((handler) => (
-                <button
-                  key={handler.appId}
-                  type="button"
-                  onClick={() => pickHandler(handler, menu.entry)}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-white/80 hover:bg-white/10"
-                  data-testid="files-open-with"
-                  data-app={handler.appId}
-                >
-                  {/* The TARGET app's own manifest icon — a hidden handler like
-                      html-viewer has no dock icon but still shows its glyph. */}
-                  <AppIcon name={handler.icon} size={14} className="shrink-0" />
-                  <span className="flex-1">Open with {handler.label}</span>
-                  {handler.selected ? (
-                    <Check size={14} className="shrink-0 text-white/70" data-testid="files-open-with-check" />
-                  ) : (
-                    <span className="w-[14px] shrink-0" />
-                  )}
-                </button>
-              ))}
-              <div className="mx-2 my-1 h-px bg-white/10" />
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              fsClient.downloadEntry(menu.entry.path);
-              setMenu(null);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-white/80 hover:bg-white/10"
-            data-testid="files-context-menu-download"
-          >
-            <Download size={14} />
-            {menu.entry.type === "dir" ? "Download as zip" : "Download"}
-          </button>
-        </CursorMenu>
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          selection={selection}
+          singleEntry={singleEntry}
+          handlers={handlers}
+          contentKey={handlers.length}
+          onOpen={doOpen}
+          onRename={doRename}
+          onCopy={() => void doCopy()}
+          onMove={doMove}
+          onDownload={doDownload}
+          onDelete={() => void doDelete()}
+          onPickHandler={pickHandler}
+        />
+      )}
+
+      {movePicker && (
+        <FolderPicker
+          x={movePicker.x}
+          y={movePicker.y}
+          initialPath={cwd}
+          count={movePicker.paths.length}
+          isValidDest={(dest) => canMoveTo(movePicker.paths, dest)}
+          onConfirm={(dest) => void runMove(movePicker.paths, dest)}
+          onCancel={closeMovePicker}
+        />
       )}
 
       {open && (
         <div className="absolute inset-0 z-10 flex flex-col bg-[#0f1117]">
           <div className="flex items-center gap-2 border-b border-white/10 bg-white/5 px-3 py-1.5">
-            <button onClick={() => setOpen(null)} className="rounded p-1.5 hover:bg-white/10"><X size={16} /></button>
+            <button onClick={() => setOpen(null)} className="rounded p-1.5 hover:bg-white/10">
+              <X size={16} />
+            </button>
             <span className="flex-1 truncate text-xs text-white/70">{open.path}</span>
             {IMAGE_RE.test(open.name) ? (
               <button onClick={() => setAsWallpaper(open)} className="flex items-center gap-1 rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20">
@@ -422,7 +723,10 @@ export default function FileBrowser({ windowId, params }: AppProps) {
             ) : (
               <textarea
                 value={text}
-                onChange={(e) => { setText(e.target.value); setDirty(true); }}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  setDirty(true);
+                }}
                 spellCheck={false}
                 className="h-full w-full resize-none bg-transparent p-3 font-mono text-xs text-white/90 outline-none"
               />
@@ -431,57 +735,5 @@ export default function FileBrowser({ windowId, params }: AppProps) {
         </div>
       )}
     </div>
-  );
-}
-
-// Distance kept between the menu and the viewport edge when it has to be
-// nudged back on-screen.
-const MENU_MARGIN = 4;
-
-// The right-click menu, portalled to document.body. Window chrome is
-// CSS-transform-positioned (Window.tsx), which makes the window the containing
-// block for every `position: fixed` descendant — rendered inline, the menu's
-// left/top resolved against the window box while `clientX`/`clientY` are
-// viewport coordinates, so the menu appeared offset by wherever the window sat
-// (style-guide.md § Modal / dialog). Portalling puts both back in the same
-// coordinate space, i.e. under the cursor.
-function CursorMenu({
-  x,
-  y,
-  contentKey,
-  children,
-}: {
-  x: number;
-  y: number;
-  // Bumped whenever the menu's contents change size — the async handler lookup
-  // lands after the first paint, so the clamp below has to re-measure.
-  contentKey: number;
-  children: React.ReactNode;
-}) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState({ x, y });
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const { width, height } = el.getBoundingClientRect();
-    setPos({
-      x: Math.max(MENU_MARGIN, Math.min(x, window.innerWidth - width - MENU_MARGIN)),
-      y: Math.max(MENU_MARGIN, Math.min(y, window.innerHeight - height - MENU_MARGIN)),
-    });
-  }, [x, y, contentKey]);
-
-  return createPortal(
-    <div
-      ref={ref}
-      style={{ position: "fixed", left: pos.x, top: pos.y, zIndex: 100002 }}
-      className="min-w-[140px] rounded border border-white/15 bg-neutral-900 py-1 text-xs shadow-2xl"
-      onClick={(e) => e.stopPropagation()}
-      onContextMenu={(e) => e.preventDefault()}
-      data-testid="files-context-menu"
-    >
-      {children}
-    </div>,
-    document.body,
   );
 }

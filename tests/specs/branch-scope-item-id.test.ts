@@ -99,7 +99,7 @@ test("a NEW app's id is accepted — the branch exists before the item does", as
   const { dir: dataDir, cleanup } = useTestDataDir("branch-scope-item-id");
   try {
     layOutItems(dataDir, ITEMS);
-    const branch = "bos/testfixture-follow-the-money";
+    const branch = "bos/testfixture-scope-item-id";
 
     // The reported failure. Creating a marketplace app called "Follow the
     // Money" needs a branch FIRST — app_spec_* and app_build are all refused
@@ -138,7 +138,7 @@ test("once the app exists under that id, the branch attributes to it", async () 
     // scope is therefore self-correcting: it points at nothing for as long as
     // the app does not exist, and at the app the moment it does.
     layOutItems(dataDir, [...ITEMS, "follow-the-money"]);
-    const branch = "bos/testfixture-follow-the-money";
+    const branch = "bos/testfixture-scope-item-id";
     await createBranch({ name: branch, scope: "marketplace-item", scopeId: "follow-the-money" });
 
     const badged = (await specTree(branch)).filter((g) => g.liveBranch).map((g) => g.path);

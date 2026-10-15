@@ -76,6 +76,7 @@ async function fetchInstalledServiceIds(): Promise<Set<string>> {
 
 export default function MarketplaceApp() {
   const registerApp = useOSStore((s) => s.registerApp);
+  const launch = useOSStore((s) => s.launch);
   const unregisterApp = useOSStore((s) => s.unregisterApp);
   const installedApps = useOSStore((s) => s.apps);
 
@@ -444,6 +445,7 @@ export default function MarketplaceApp() {
                 return (
                   <div
                     key={item.id}
+                    data-testid={`marketplace-item-${item.id}`}
                     className={`rounded-md border p-3 ${installed ? "border-emerald-500/30 bg-emerald-950/20" : "border-white/10 bg-white/5"}`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -468,10 +470,13 @@ export default function MarketplaceApp() {
                       {item.spec && (
                         <button
                           disabled={busy}
+                          // Adopting forks the spec into a new item of the user's
+                          // own (user-apps), written on a feature branch — so it
+                          // hands off to Build Studio (028), which owns the branch
+                          // prompt. The nonce makes a repeat click a new request.
                           onClick={() =>
-                            void op({ op: "adopt-spec", id: mk.id, itemId: item.id }, (d) => {
-                              const adopted = d.adopted as { storePath?: string } | undefined;
-                              setNotice(`Adopted into ${adopted?.storePath ?? "your specs"} — open Build Studio to edit.`);
+                            launch("build-studio", {
+                              adopt: { marketplaceId: mk.id, itemId: item.id, name: item.name, nonce: Date.now() },
                             })
                           }
                           className="rounded bg-purple-600 px-2 py-1 text-xs font-medium hover:bg-purple-500 disabled:opacity-40"

@@ -1,10 +1,10 @@
 import "server-only";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import type { NextRequest } from "next/server";
 import type { WebhookHandler } from "../../../webhooks/handler";
 import type { WebhookConfig, WebhookReceiveResult, WebhookSecrets } from "../../../webhooks/types";
 import { IntegrationError } from "../../../errors";
-import { writeIndexEntry, removeIndexEntry } from "@/lib/secrets/credentials-index";
+import { syncRoutingSecrets } from "../../../webhooks/routing-index";
 import { readBotToken } from "../auth";
 import { telegramFetch } from "../client";
 import { updateToEvent, type TelegramUpdate } from "./bot";
@@ -26,7 +26,10 @@ import { updateToEvent, type TelegramUpdate } from "./bot";
 // credentials-index companion file (034-secrets-authentication) under the
 // service name "telegram-webhook"; Bastion resolves the header against that
 // index and forwards the request to this container, where verify() stays the
-// authoritative check.
+// authoritative check. The write/revoke policy itself lives in
+// webhooks/routing-index.ts and is shared with every other echoed-secret
+// provider — it was hand-written here first, and the GitLab handler then
+// shipped without it and 401'd every delivery at the gateway.
 //
 // Payload: Telegram POSTs the raw Update JSON — same shape as one element of
 // the `getUpdates` response. We translate it into a BOS IntegrationEvent via
@@ -49,10 +52,6 @@ interface TelegramWebhookExtras {
    *  the entry this handler created. Not secret material: it is the same
    *  value the index itself stores in plaintext. */
   routingSecretHash?: string;
-}
-
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function timingSafeStringEqual(a: string, b: string): boolean {
@@ -149,16 +148,14 @@ export class TelegramBotWebhookHandler implements WebhookHandler {
       );
     }
     // Record the secret in the Bastion routing companion index so a fronted
-    // deployment can resolve the delivery's header to this container. If the
-    // effective secret changed since the last enable, drop the stale entry —
-    // a revoked secret must stop routing immediately.
-    const routingSecretHash = secretToken ? sha256Hex(secretToken) : undefined;
-    if (extras.routingSecretHash && extras.routingSecretHash !== routingSecretHash) {
-      await removeIndexEntry(extras.routingSecretHash);
-    }
-    if (routingSecretHash) {
-      await writeIndexEntry(routingSecretHash, ROUTING_SERVICE);
-    }
+    // deployment can resolve the delivery's header to this container. A secret
+    // that changed since the last enable has its stale entry dropped in the
+    // same step — a revoked secret must stop routing immediately.
+    const [routingSecretHash] = await syncRoutingSecrets({
+      service: ROUTING_SERVICE,
+      secrets: [secretToken],
+      recordedHashes: extras.routingSecretHash ? [extras.routingSecretHash] : [],
+    });
     // Persist the registered URL (for display) + the index hash (for teardown).
     const { writeWebhookConfig } = await import("../../../webhooks/store");
     await writeWebhookConfig(input.integrationId, input.serviceId, {
@@ -182,9 +179,11 @@ export class TelegramBotWebhookHandler implements WebhookHandler {
     const current = await readWebhookConfig(input.integrationId, input.serviceId);
     if (!current) return;
     const extras: TelegramWebhookExtras = { ...((current.extras ?? {}) as TelegramWebhookExtras) };
-    if (extras.routingSecretHash) {
-      await removeIndexEntry(extras.routingSecretHash);
-    }
+    await syncRoutingSecrets({
+      service: ROUTING_SERVICE,
+      secrets: [],
+      recordedHashes: extras.routingSecretHash ? [extras.routingSecretHash] : [],
+    });
     delete extras.registeredUrl;
     delete extras.routingSecretHash;
     await writeWebhookConfig(input.integrationId, input.serviceId, {

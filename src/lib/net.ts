@@ -60,6 +60,20 @@ function absolutize(href: string, base: string | undefined): string {
   }
 }
 
+/** A `<pre>` block as a fenced one, contents verbatim. Highlighters wrap every
+ *  token in a span and some (Medium) break lines with `<br>`; the language sits
+ *  on a `language-x` class or a `data-*-lang` attribute. */
+function preToFence(attrs: string, inner: string): string {
+  const lang =
+    /\b(?:language|lang)-([\w+#-]+)/.exec(attrs + inner)?.[1] ??
+    /\bdata-(?:code-block-)?lang(?:uage)?\s*=\s*["']([\w+#-]+)["']/.exec(attrs + inner)?.[1] ??
+    "";
+  const code = decodeEntities(inner.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
+    .replace(/^\r?\n/, "")
+    .trimEnd();
+  return `\`\`\`${lang}\n${code}\n\`\`\``;
+}
+
 /**
  * Convert an HTML document to markdown-ish text, preserving the structure an
  * agent actually needs: link targets, headings, and list/paragraph boundaries.
@@ -76,6 +90,15 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<(script|style|noscript|svg|canvas|template|iframe)\b[\s\S]*?<\/\1\s*>/gi, "")
     .replace(/<head\b[\s\S]*?<\/head>/gi, "");
+
+  // Code blocks leave the pipeline here and come back at the end: everything
+  // below — inline `code`, entity decoding, trimming every line — is right for
+  // prose and destroys code (an indented Python body, a `<` in an expression).
+  const fences: string[] = [];
+  s = s.replace(/<pre\b([^>]*)>([\s\S]*?)<\/pre\s*>/gi, (_m, attrs: string, inner: string) => {
+    fences.push(preToFence(attrs, inner));
+    return `\n\n\uE000${fences.length - 1}\uE000\n\n`;
+  });
 
   // Inline structure, innermost-meaningful-first.
   s = s
@@ -111,7 +134,8 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
     .map((line) => line.replace(/[ \t ]+/g, " ").trim())
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .trim()
+    .replace(/\uE000(\d+)\uE000/g, (_m, i: string) => fences[Number(i)] ?? "");
 
   return title && !s.startsWith(`# ${title}`) ? `# ${title}\n\n${s}` : s;
 }
@@ -123,14 +147,51 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
 const DEFAULT_MAX_CHARS = 1_500_000;
 
 /**
- * Fetch a URL and return readable content — HTML converted to markdown with
- * links preserved, anything else returned verbatim.
+ * Text, bytes, or "the server didn't say"?
+ *
+ * `res.text()` UTF-8-decodes the body and replaces every byte that isn't valid
+ * UTF-8 with U+FFFD. On an image/video/PDF that is not a lossy conversion but a
+ * destroyed file: a PNG's `0x89` signature byte comes back as `EF BF BD`, and
+ * the result is unreadable by anything, including the vision model it was
+ * downloaded for. So text-vs-bytes has to be decided BEFORE the body is read as
+ * a string — there is no recovering afterwards.
+ */
+export function classifyContentType(contentType: string): "text" | "binary" | "unknown" {
+  const ct = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  // Nothing declared, or declared opaque: the server has told us nothing, so
+  // the bytes get to decide (see looksTextual).
+  if (!ct || ct === "application/octet-stream") return "unknown";
+  if (ct.startsWith("text/")) return "text";
+  // application/json, application/xml, and the `+json` / `+xml` structured
+  // suffixes (application/ld+json, image/svg+xml, application/rss+xml, …).
+  if (/^[a-z0-9.+-]+\/([a-z0-9.-]+\+)?(json|xml)$/.test(ct)) return "text";
+  if (ct === "application/javascript" || ct === "application/x-javascript" || ct === "application/ecmascript") {
+    return "text";
+  }
+  return "binary";
+}
+
+/** Do these bytes decode as text? A NUL byte or a decode failure says no.
+ *  (Text that genuinely contains U+FFFD is read as binary and therefore stored
+ *  verbatim, which is the harmless direction to be wrong in.) */
+function looksTextual(bytes: Buffer): boolean {
+  if (bytes.includes(0)) return false;
+  return !bytes.toString("utf8").includes("�");
+}
+
+export type FetchedResource =
+  | { kind: "text"; contentType: string; text: string }
+  | { kind: "binary"; contentType: string; bytes: Buffer };
+
+/**
+ * Fetch a URL and return its content — HTML converted to markdown with links
+ * preserved, other text verbatim, and a binary body as raw bytes.
  *
  * This is the FALLBACK path. When the provider offers a native web-fetch server
  * tool, prefer it (see `webFetch` in lib/agent/web-search.ts): the provider does
  * the extraction itself and returns cleaner output than any local converter.
  */
-export async function fetchText(url: string, maxChars = DEFAULT_MAX_CHARS): Promise<string> {
+export async function fetchResource(url: string, maxChars = DEFAULT_MAX_CHARS): Promise<FetchedResource> {
   const target = new URL(url);
   if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error("Only http/https is supported");
   if (isBlockedHost(target.hostname)) throw new Error(`Host ${target.hostname} is blocked`);
@@ -141,12 +202,43 @@ export async function fetchText(url: string, maxChars = DEFAULT_MAX_CHARS): Prom
   if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`.trim());
 
   const contentType = res.headers.get("content-type") ?? "";
-  const raw = await res.text();
+  const kind = classifyContentType(contentType);
+
+  let raw: string;
+  if (kind === "binary") {
+    return { kind: "binary", contentType, bytes: Buffer.from(await res.arrayBuffer()) };
+  } else if (kind === "unknown") {
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (!looksTextual(bytes)) return { kind: "binary", contentType, bytes };
+    raw = bytes.toString("utf8");
+  } else {
+    raw = await res.text();
+  }
+
   const out = contentType.includes("html") ? htmlToMarkdown(raw, res.url || target.toString()) : raw;
 
-  if (out.length <= maxChars) return out;
+  if (out.length <= maxChars) return { kind: "text", contentType, text: out };
   // Never silently truncate: a caller that isn't told will summarize half a
   // document as if it were the whole thing.
   const omitted = out.length - maxChars;
-  return `${out.slice(0, maxChars)}\n\n[... truncated: ${omitted} more characters were not included. Fetch a more specific URL, or ask for the remainder.]`;
+  return {
+    kind: "text",
+    contentType,
+    text: `${out.slice(0, maxChars)}\n\n[... truncated: ${omitted} more characters were not included. Fetch a more specific URL, or ask for the remainder.]`,
+  };
+}
+
+/**
+ * `fetchResource` for callers that can only handle text. A binary body is an
+ * error here rather than a string, because the only string it could return is
+ * the mojibake described on `classifyContentType`.
+ */
+export async function fetchText(url: string, maxChars = DEFAULT_MAX_CHARS): Promise<string> {
+  const resource = await fetchResource(url, maxChars);
+  if (resource.kind === "binary") {
+    throw new Error(
+      `${url} is a binary ${resource.contentType || "resource"} (${resource.bytes.length} bytes), not text — save it to a file instead of reading it as text.`,
+    );
+  }
+  return resource.text;
 }

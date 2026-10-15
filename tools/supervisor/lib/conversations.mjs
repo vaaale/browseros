@@ -93,3 +93,40 @@ export async function clearActiveFeatureBranch(branch, warnings) {
     }
   }
 }
+
+/**
+ * The agent runs currently in flight on `branch`, asked of base.
+ *
+ * WHY A MERGE HAS TO ASK (053 FR-005e). Merging deletes the branch and its
+ * worktree. Doing that while a delegation is still writing into that worktree
+ * produces exactly the half-delivered state FR-005b exists to prevent, and
+ * leaves the conversation pointing at a branch that no longer exists. A refusal
+ * the user can retry is strictly better than either.
+ *
+ * Only base can answer: runs live in its memory, keyed by conversation, and the
+ * branch is a field on the conversation. The Supervisor can read those files
+ * (see `clearActiveFeatureBranch`) but has no idea which runs are live.
+ *
+ * BASE NOT RUNNING ⇒ NO RUNS, and that is a real answer rather than a guess: a
+ * run exists only inside base's process, so if base is not up, nothing is
+ * running. A failed REQUEST to a base that IS up is different and is reported —
+ * it means the question could not be asked, and a merge that proceeds on an
+ * unasked question is the kind of silent assumption this feature exists to end.
+ */
+export async function activeRunsOnBranch(branch) {
+  if (probeOverride) return probeOverride(branch);
+  if (!state.base || state.base.state !== "ready" || !state.base.port) return [];
+  const res = await fetch(
+    `http://127.0.0.1:${state.base.port}/api/assistant/runs?branch=${encodeURIComponent(branch)}`,
+  );
+  if (!res.ok) throw new Error(`base answered HTTP ${res.status} when asked which runs are on "${branch}"`);
+  const body = await res.json();
+  return Array.isArray(body?.activeRuns) ? body.activeRuns : [];
+}
+
+/** Test seam — the question crosses a process boundary, and a merge's refusal
+ *  must be assertable without standing up a base server. */
+let probeOverride = null;
+export function _setActiveRunProbeForTests(fn) {
+  probeOverride = fn;
+}

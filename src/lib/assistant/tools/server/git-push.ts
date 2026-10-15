@@ -3,31 +3,12 @@ import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { gitLock } from "@/lib/gitops/lock";
 import { gitLogger } from "@/lib/gitops/logging";
-import { resolveAuth, type AuthType, type GitAuth } from "@/lib/gitops/auth";
+import { buildRepoAuth } from "@/lib/gitops/auth";
 import { pushRepo, listRemotes, getCurrentBranch, type GitError } from "@/lib/gitops/git-ops";
 import { updateRemoteConfig } from "@/lib/gitops/remote-config";
 
 function err(code: string, message: string, suggestion?: string): string {
   return JSON.stringify({ error: { code, message, suggestion } });
-}
-
-async function buildAuth(
-  remoteName: string,
-  authType?: string,
-  token?: string,
-): Promise<GitAuth | null> {
-  if (authType && token) {
-    const at = authType as AuthType;
-    if (at === "ssh") return { type: at, sshKeyData: token };
-    if (at === "oauth") return { type: at, accessToken: token };
-    return { type: at, pat: token };
-  }
-  // Try stored credentials for each common auth type.
-  for (const at of ["token", "oauth", "ssh"] as AuthType[]) {
-    const auth = await resolveAuth(remoteName, at);
-    if (auth) return auth;
-  }
-  return null;
 }
 
 export function gitPushTools(): Record<string, AssistantTool> {
@@ -61,7 +42,7 @@ export function gitPushTools(): Record<string, AssistantTool> {
         return await lock.withLock(repoPath, "git_push", async (release) => {
           try {
             const targetBranch = branch ?? await getCurrentBranch(repoPath);
-            const auth = await buildAuth(remote, authType, token) ?? undefined;
+            const auth = await buildRepoAuth(repoPath, remote, authType, token) ?? undefined;
 
             await pushRepo(repoPath, remote, targetBranch, auth);
 
@@ -123,7 +104,7 @@ export function gitPushTools(): Record<string, AssistantTool> {
 
             for (const remote of remotesToPush) {
               try {
-                const auth = await buildAuth(remote.name, authType, token) ?? undefined;
+                const auth = await buildRepoAuth(repoPath, remote.name, authType, token) ?? undefined;
                 await pushRepo(repoPath, remote.name, targetBranch, auth);
                 updateRemoteConfig(remote.name, { lastPushed: new Date().toISOString() });
                 results.push({ remoteName: remote.name, status: "success", pushed: true });

@@ -31,6 +31,7 @@ import { initLogStore, getLogStore, startPruneInterval, log, slog } from "./lib/
 import { probeOnce, reapOrphanedPreviewServers, stopProc } from "./lib/proc.mjs";
 import { reconcileWorktrees, reconcileWorktreeDirs, reconcileFeatureBranches, reconcileDataClones, assertRepoIntegrity } from "./lib/worktree.mjs";
 import { pruneAllCoupledWorktrees } from "./lib/coupled-repos.mjs";
+import { reconcileWorkspaces } from "./lib/workspace.mjs";
 import { buildAndStartBase, buildAndStartBaseDev } from "./lib/base.mjs";
 import { restorePreviews } from "./lib/preview.mjs";
 import { state, previews } from "./lib/state.mjs";
@@ -48,6 +49,10 @@ async function main() {
   //   worktree dirs  what git has disowned; a branch reclaimed above makes its
   //                  leftover directory reclaimable in this same boot
   //   clones         same, for the data clone
+  //   workspaces     the same two jobs for PROJECT worktrees, which live in
+  //                  their own repositories and so are invisible to every pass
+  //                  above: `git worktree list` in BOS's repo never reports
+  //                  them, and the two directory sweeps scan `<root>/bos` only
   //
   // Running the two directory-driven sweeps AFTER the branch pass is what lets
   // one boot finish the job instead of leaving debris for the next one.
@@ -56,6 +61,10 @@ async function main() {
   await reconcileWorktreeDirs();
   await reconcileDataClones();
   await pruneAllCoupledWorktrees();
+  // Safety-commits a dirty project workspace before reclaiming anything, for
+  // the same reason reconcileWorktrees does it for BrowserOS's: a delegation
+  // interrupted by a restart must not lose what it had not yet committed.
+  await reconcileWorkspaces();
   await reapOrphanedPreviewServers();
   // Post-start safety gate: assert (and restore) the live checkout before accepting traffic.
   await assertRepoIntegrity("startup");

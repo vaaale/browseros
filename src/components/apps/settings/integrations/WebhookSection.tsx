@@ -39,6 +39,16 @@ interface WebhookSectionProps {
    * relies on a registered handler that placeholder services don't have.
    */
   supported: boolean;
+  /**
+   * Mint a secret as part of Enable. Default `true`, which is what a webhook
+   * BOS registers with the provider itself needs (the `onEnable` call carries
+   * the secret). Pass `false` for a MANUALLY registered webhook: the token is
+   * revealed exactly once, so one minted silently at enable time is a secret
+   * nobody ever sees, and every delivery then 401s against it. Those
+   * integrations start in a real "enabled, no token" state and mint on the
+   * first explicit Rotate.
+   */
+  mintSecretOnEnable?: boolean;
 }
 
 type GmailExtras = {
@@ -53,7 +63,7 @@ function isGmail(integrationId: string, serviceId: string): boolean {
   return integrationId === "gsuite" && serviceId === "gmail";
 }
 
-export function WebhookSection({ item, serviceId, supported }: WebhookSectionProps) {
+export function WebhookSection({ item, serviceId, supported, mintSecretOnEnable }: WebhookSectionProps) {
   const [snapshot, setSnapshot] = useState<WebhookSnapshot | undefined>();
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -151,7 +161,12 @@ export function WebhookSection({ item, serviceId, supported }: WebhookSectionPro
         const res = await fetch(base, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action, patch, browserOrigin: window.location.origin }),
+          body: JSON.stringify({
+            action,
+            patch,
+            browserOrigin: window.location.origin,
+            ...(action === "enable" && mintSecretOnEnable !== undefined ? { mintSecret: mintSecretOnEnable } : {}),
+          }),
         });
         const body = (await res.json()) as (WebhookSnapshot & { primary?: string }) | { error?: string };
         if (!res.ok) throw new Error((body as { error?: string }).error ?? `Action failed: ${res.status}`);
@@ -169,7 +184,7 @@ export function WebhookSection({ item, serviceId, supported }: WebhookSectionPro
         setBusy(false);
       }
     },
-    [base, parsedExtras, parsedEventTypes],
+    [base, parsedExtras, parsedEventTypes, mintSecretOnEnable],
   );
 
   const saveConfig = useCallback(async () => {
@@ -248,7 +263,7 @@ export function WebhookSection({ item, serviceId, supported }: WebhookSectionPro
   }
 
   return (
-    <section className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
+    <section data-testid="webhook-section" className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
       <div className="mb-3 flex items-center justify-between">
         <h4 className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wide text-white/40">
           <Globe size={12} /> Webhooks

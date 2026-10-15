@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { listInstalledApps, installItem, uninstallApp, purgeApp, pickIcon } from "@/lib/apps/store";
+import { listInstalledApps, installItem, uninstallApp, purgeApp } from "@/lib/apps/store";
 import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-server";
 
 export const dynamic = "force-dynamic";
@@ -23,7 +23,11 @@ export async function POST(req: NextRequest) {
           : {};
     const entry = typeof body.entry === "string" && body.entry.trim() ? body.entry.trim() : undefined;
 
-    const icon = body.icon ? String(body.icon) : pickIcon(String(body.name));
+    // Pass the icon through only if the caller DECLARED one. Substituting
+    // pickIcon() here made every install look like it declared an icon, so the
+    // guess was persisted into app.json and shadowed the item's catalog entry
+    // from then on. The guess is applied at read time instead (readApp).
+    const icon = body.icon ? String(body.icon) : undefined;
     // Authoring an app through this endpoint is always branch work, so the
     // branch is always required and the install always drafts. `draft` used to
     // be read from the request body, which made the branch requirement

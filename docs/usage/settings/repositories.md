@@ -54,6 +54,18 @@ with each other, so each binds its own.
 
 Then choose its **kind** and a **workflow**.
 
+### A private repository clones with the credential you already gave BrowserOS
+
+You do not paste a token into this dialog. Cloning uses the same credential
+every other git operation uses — the provider you connected under
+**Settings → Integrations → Git Providers** for a GitHub or GitLab URL, and for
+any other host, the token you stored for a remote **on that same host**.
+
+If nothing is configured for the host, the add fails saying exactly that, and
+names where to fix it. It used to fail with git's own words for the same
+situation — `could not read Username for 'https://…': No such device or
+address` — which reads like a broken URL rather than a missing credential.
+
 ### BOS detects a framework you are already using
 
 If the repository already contains an `openspec/` folder, BrowserOS recognises
@@ -137,6 +149,7 @@ a spec is a local operation and never depends on the network.
 | `clean` | nothing uncommitted, nothing unpushed |
 | `N uncommitted` | changed files not yet committed |
 | `N unpushed` | commits **no remote has** |
+| `local only` | the repository has **no remote at all** — you created it here and never added one. Its commits exist only on this BrowserOS; nothing is pending, there is just nowhere to push. Add a remote to back it up |
 | `read-only` | `bos-system-specs`; BOS's own specs |
 | `workflow not installed` | the pack it is bound to is missing (see below) |
 
@@ -156,6 +169,8 @@ the buttons on the one you want.
 **"Unpushed" is counted against every remote, not against a tracking branch.** A
 feature branch that has never been pushed has no upstream — reporting it as
 "nothing to push" would be exactly wrong, because that is the work you would lose.
+A repository with no remote at all shows `local only` instead of counting every
+commit since it was created as "unpushed".
 
 ### A repository bound to a workflow you do not have
 
@@ -206,7 +221,25 @@ both on one page is what made the old one hard to read.
 **Only one marketplace can be written to** (`user-apps`, yours). You can register
 any number of marketplaces to install *from*, but authoring happens in your own.
 
+## Working in a registered repository
+
+Registering a repository makes BrowserOS able to **work in it**, not merely to
+read specs from it. Right-click the project in Build Studio → **New feature
+branch…**, describe the change in the chat, and the developer sub-agent writes
+code in that repository on a `prj/*` branch — then you merge it into that
+repository's own default branch.
+
+BrowserOS does not build, run or serve a registered repository, and it never
+installs one. That means there is also no green light: nothing in the system can
+tell you the work functions, so ask for the project's own test command and read
+its output.
+
+See [working on your own projects](../building-and-modifying/working-on-your-projects.md).
+
+---
+
 ## Related
 
+- [Working on your own projects](../building-and-modifying/working-on-your-projects.md) — register → branch → delegate → merge
 - [Live version control](../versions/live-version-control.md) — the Versions tab
 - [Build Studio](../building-and-modifying/) — authoring specs in these repositories

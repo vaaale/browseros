@@ -34,11 +34,29 @@ served from `/api/iframe-sdk` and auto-injected into every app's HTML by the
 `/apps/[...slug]` route. It is a promise-based wrapper over a `postMessage`
 broker (`IframeApp.tsx`); a call succeeds only if the app's manifest **granted**
 that `AppCapability` (`fs:read`/`fs:write`/`settings:read`/`notify`/`window:title`/
-`storage`/`services:read`/`assistant`). `window.__bos.storage.{get,set,remove,keys}` is a per-app KV
+`storage`/`services:read`/`assistant` — the one list is `APP_CAPABILITIES` in
+`src/os/types.ts`; never re-type it in a validator, which is how `storage` once
+got silently revoked from every app that was granted anything else).
+`window.__bos.storage.{get,set,remove,keys}` is a per-app KV
 (`/api/app-storage`, namespaced by the app id the *parent* supplies — never the
 iframe). The SDK also shims `localStorage`/`sessionStorage` over `storage`, but
 ONLY when native storage is unavailable (opaque origin); same-origin apps keep
 native storage.
+
+`window.__bos` exists only inside a BOS window. The route inlines the SDK into
+every serve of an app, but in a page opened in its own tab (the ServiceCard's
+**Open App**) there is no parent frame to broker for, so the SDK installs
+nothing — before, every call there was posted to the page itself and hung
+forever. Such a page is same-origin: branch on `window.__bos` and reach BOS
+directly when it is absent.
+
+Per-app storage is **one JSON file per app**, so every write is a
+read-modify-write of the whole namespace. `src/lib/apps/app-storage.ts`
+therefore serializes all of an app's operations on one promise chain: two
+concurrent `set`s for different keys would otherwise start from the same
+snapshot and the second would erase the first — a key that was written,
+acknowledged, visible in the UI, and gone on the next reload. If you add a path
+that touches an app's namespace file, go through that module.
 
 > **Never `fetch()` a BOS API route directly from app code that might run
 > `marketplace`-origin.** It works fine for `local`-origin (same-origin) apps
@@ -47,6 +65,11 @@ native storage.
 > through `window.__bos` + a granted capability instead. See
 > [Design heuristics](../design-heuristics.md#opaque-origin-sandboxed-apps-cant-fetch-bos-apis-directly)
 > for the full story and the four files a new capability touches.
+>
+> The same goes for **WebSockets**, with a nastier failure: an opaque-origin
+> frame's own `new WebSocket(...)` *connects*, but without the user's session
+> cookie — so it works on a dev box and is refused (401) behind Bastion. Use
+> `window.__bos.services.connect(id)`, which the parent opens for you.
 
 `assistant` is the one capability whose payload is a *stream*, so it works
 differently from the rest: the parent frame owns the run's NDJSON connection and
@@ -84,7 +107,9 @@ No central registry to edit — `tools/gen-apps.mjs` discovers folders on `prede
 
 ```
 apps/<id>/
-  app.json      # id, name, icon, status, entry?
+  app.json      # id, name, icon?, entry?  (icon only when DECLARED — the desktop
+                #  resolves it from the item's marketplace.json entry first;
+                #  see ../apps/installed-apps.md)
   index.html    # static app
   # or
   src/main.tsx  # project app entry
@@ -230,4 +255,5 @@ See [Features & components guide](./features-and-components.md) for the registra
 - **Adding a UI dependency** — BOS has no component library; inline Tailwind only.
 - **Confusing installed vs built-in persistence models** — installed apps cannot write to BOS source stores directly.
 - **Direct `fetch()` to a BOS API from app code** — works for `local`-origin apps, silently fails with a `NetworkError` for `marketplace`-origin (opaque-origin sandbox) apps. Use the `window.__bos` broker + a granted capability instead (see [Trust tiers](#trust-tiers-the-sdk--sandbox-028) above).
+- **`new WebSocket(...)` to a service from app code** — connects without the user's session cookie from a `marketplace`-origin app, so it is refused behind Bastion while working on a dev box. Use `window.__bos.services.connect(id)`.
 - **A multi-facet marketplace item (app + service, app + skill, etc.) getting a separate "Install" button per facet** — an item is installed as a whole; one click should install everything it offers (see `src/apps/marketplace/index.tsx`'s `installItem()`).

@@ -4,7 +4,7 @@ import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { gitLock } from "@/lib/gitops/lock";
 import { gitLogger } from "@/lib/gitops/logging";
-import { resolveAuth, type AuthType } from "@/lib/gitops/auth";
+import { resolveAuthForUrl } from "@/lib/gitops/auth";
 import { cloneRepo, type GitError } from "@/lib/gitops/git-ops";
 import {
   mountRepo,
@@ -18,24 +18,6 @@ import { dataDir } from "@/os/data-dir";
 
 function err(code: string, message: string, suggestion?: string): string {
   return JSON.stringify({ error: { code, message, suggestion } });
-}
-
-async function buildAuth(
-  remoteName: string,
-  authType?: string,
-  token?: string,
-): Promise<import("@/lib/gitops/auth").GitAuth | null> {
-  if (authType && token) {
-    const at = authType as AuthType;
-    if (at === "ssh") return { type: at, sshKeyData: token };
-    if (at === "oauth") return { type: at, accessToken: token };
-    return { type: at, pat: token };
-  }
-  for (const at of ["token", "oauth", "ssh"] as AuthType[]) {
-    const auth = await resolveAuth(remoteName, at);
-    if (auth) return auth;
-  }
-  return null;
 }
 
 export function gitMountTools(): Record<string, AssistantTool> {
@@ -86,7 +68,11 @@ export function gitMountTools(): Record<string, AssistantTool> {
 
           await lock.withLock(cachePath, "git_mount", async (release) => {
             try {
-              const auth = await buildAuth(remoteName) ?? undefined;
+              // No local repository exists yet — this call is what CREATES it — so the
+              // credential question is the URL's, which `resolveAuthForUrl` already
+              // answers correctly (by host, including provider-wide OAuth). Asking by
+              // remote NAME with no provider, as this did, made that branch unreachable.
+              const auth = (await resolveAuthForUrl(remoteConfig.url, remoteConfig.provider)) ?? undefined;
               await cloneRepo(
                 remoteConfig.url,
                 cachePath,

@@ -3,22 +3,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FileText } from "lucide-react";
 import { useLogContextMenu } from "@/components/logging/useLogContextMenu";
+import { LogRecordCard, LogRowChevron } from "@/components/logging/LogRecordCard";
+import { logRowId } from "@/components/logging/logRowId";
+import type { LogRecord } from "@/lib/logging/models/log-models";
 import { useOSStore } from "@/store/os-provider";
-import { supervisorPost, promoteAndWait, promoteIssues, type SupState, type Branches } from "@/lib/supervisor/client";
+import { supervisorPost, promoteAndWait, promoteAlert, type SupState, type Branches } from "@/lib/supervisor/client";
 import { notifySelfHealBranchSettled } from "@/lib/self-heal/branch-settled-client";
 import { archiveConversationsForBranch } from "@/lib/agent/conversations";
 import { ConflictSessionBadge } from "@/components/gitops/ConflictSessionBadge";
-
-interface LogRecord {
-  ts?: number;
-  level?: string;
-  stream?: string;
-  component?: string;
-  source?: string;
-  msg?: string;
-  message?: string;
-  err?: { message?: string };
-}
 
 const LEVEL_COLOR: Record<string, string> = {
   debug: "text-white/35",
@@ -60,10 +52,13 @@ function RecentLogPopover({ onClose }: { onClose: () => void }) {
   }, [errorsOnly]);
 
   // Newest first — most recent activity (and failures) at the top.
-  const rows = [...records].sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  const rows = [...records].sort((a, b) => b.ts - a.ts);
 
   return (
-    <div className="absolute right-0 top-7 z-[100001] w-[900px] max-w-[92vw] rounded border border-white/15 bg-neutral-950 p-2 text-[11px] text-white/80 shadow-2xl">
+    <div
+      data-testid="recent-log-popover"
+      className="absolute right-0 top-7 z-[100001] w-[900px] max-w-[92vw] rounded border border-white/15 bg-neutral-950 p-2 text-[11px] text-white/80 shadow-2xl"
+    >
       <div className="mb-2 flex items-center justify-between">
         <span className="font-medium text-white">Recent log</span>
         <div className="flex items-center gap-2">
@@ -73,22 +68,36 @@ function RecentLogPopover({ onClose }: { onClose: () => void }) {
           <button onClick={onClose} className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">Close</button>
         </div>
       </div>
-      <div className="max-h-[340px] overflow-auto rounded bg-black/35 p-2 font-mono">
+      <div data-testid="recent-log-list" className="max-h-[440px] overflow-auto rounded bg-black/35 p-2 font-mono">
         {rows.length === 0 ? (
           <div className="text-white/45">No log records.</div>
         ) : (
-          rows.map((r, i) => (
-            <div
-              key={i}
+          rows.map((r) => (
+            // Keyed by the record's content, never by its index: this list
+            // re-sorts every 4 s poll, and an index key would hand a row's DOM
+            // (and its <details> open state) to a different record.
+            <details
+              key={logRowId(r)}
+              data-testid="log-row"
               onContextMenu={(e) => openMenu(e, r)}
-              className="cursor-default select-text whitespace-pre-wrap border-b border-white/5 py-1 last:border-b-0"
+              className="group select-text border-b border-white/5 last:border-b-0 open:bg-white/[0.03]"
             >
-              <span className="text-white/35">{r.ts ? new Date(r.ts).toLocaleTimeString() : "--:--:--"}</span>{" "}
-              <span className={`uppercase ${LEVEL_COLOR[r.level ?? "info"] ?? "text-white/60"}`}>{r.level ?? "info"}</span>{" "}
-              {r.component && <span className="text-white/45">{r.component}</span>}{" "}
-              <span className="text-white/85">{r.msg ?? r.message ?? ""}</span>
-              {r.err?.message && <span className="text-red-300/80"> — {r.err.message}</span>}
-            </div>
+              {/* Summary line unchanged — the original inline, no-ellipsis line
+                  moved verbatim into its own span so the chevron can sit at the
+                  right without turning the text itself into flex items (which
+                  would drop the spaces between the fields). */}
+              <summary className="flex cursor-pointer list-none items-start gap-1 py-1 [&::-webkit-details-marker]:hidden">
+                <span className="min-w-0 flex-1 whitespace-pre-wrap">
+                  <span className="text-white/35">{new Date(r.ts).toLocaleTimeString()}</span>{" "}
+                  <span className={`uppercase ${LEVEL_COLOR[r.level] ?? "text-white/60"}`}>{r.level}</span>{" "}
+                  {r.component && <span className="text-white/45">{r.component}</span>}{" "}
+                  <span className="text-white/85">{r.msg}</span>
+                  {r.err?.message && <span className="text-red-300/80"> — {r.err.message}</span>}
+                </span>
+                <LogRowChevron />
+              </summary>
+              <LogRecordCard record={r} />
+            </details>
           ))
         )}
       </div>
@@ -123,7 +132,7 @@ export function VersionControls() {
           if (!alive) return;
           const recs: LogRecord[] = Array.isArray(d.records) ? d.records : [];
           const cutoff = Math.max(Date.now() - RECENT_ERROR_WINDOW_MS, clearedAt);
-          setRecentErrors(recs.filter((r) => (r.ts ?? 0) > cutoff).length);
+          setRecentErrors(recs.filter((r) => r.ts > cutoff).length);
         })
         .catch(() => {});
     };
@@ -290,9 +299,9 @@ export function VersionControls() {
       // async, so fire-and-forget would let the reload preempt it before any
       // PATCH is even dispatched; it never throws, so it can't fail the promote.
       await archiveConversationsForBranch(selectedBranch);
-      const issues = promoteIssues(r);
-      if (issues) {
-        window.alert(`Promoted ${selectedBranch}, but with issues:\n\n${issues.join("\n")}`);
+      const alert = promoteAlert(selectedBranch, r);
+      if (alert) {
+        window.alert(alert);
       } else if (r.needsRestart) {
         window.alert(r.message || "Promoted. Restart your dev server so base picks up the changes.");
       }

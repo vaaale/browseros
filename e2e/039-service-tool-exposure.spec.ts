@@ -1,6 +1,7 @@
 import path from "path";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { rmSync } from "fs";
 import { test, expect, type Page } from "./fixtures";
+import { suiteDataDir } from "./rig/env.mjs";
 import { installToolFixtureService, ECHO_TOOL_NAME } from "../tests/services/_tool-service-fixtures";
 
 // 039-service-tool-exposure — end-to-end self-test: a marketplace item's
@@ -17,22 +18,18 @@ import { installToolFixtureService, ECHO_TOOL_NAME } from "../tests/services/_to
 // needs no live model call.
 //
 // PARALLELISM (plan.md's Test Strategy 6 note): the service registry, the
-// ServiceToolBridge, and worker threads are process-wide singletons, and (per
-// e2e/global-setup.ts) this harness runs against the app's real data dir, not
-// an isolated one. A service id unique to this spec (never reused by any
-// other e2e spec or fixture) avoids colliding with concurrently-running
-// specs, and test.describe.serial keeps this file's own tests from
+// ServiceToolBridge, and worker threads are process-wide singletons, and every
+// spec shares the one rig instance and its data dir. A service id unique to
+// this spec (never reused by any other e2e spec or fixture) avoids colliding
+// with concurrently-running specs, and test.describe.serial keeps this file's own tests from
 // overlapping if more are added later. Cleanup (afterAll) removes the
 // installed item and its symlink regardless of pass/fail, so re-runs and
 // other specs never see leftover state.
 
 const script = (turns: unknown[]) => `@@e2e ${JSON.stringify({ turns })}`;
 
-// Mirrors src/os/data-dir.ts's dataDir() resolution — this spec can't import
-// that module directly (it's `import "server-only"`-guarded and this file
-// runs as a plain Node/Playwright script, not through the Next.js server
-// build), so the same two-line fallback is inlined here.
-const DATA_DIR = process.env.BOS_DATA_DIR?.trim() || path.join(process.cwd(), "data");
+// The rig instance's data dir — where it discovers installed services.
+const DATA_DIR = suiteDataDir(process.env);
 
 const SERVICE_ID = "e2e-039-tool-svc";
 
@@ -50,30 +47,7 @@ function removeFixture(): void {
   rmSync(path.join(DATA_DIR, "user-apps", "items", SERVICE_ID), { recursive: true, force: true });
 }
 
-// Mirrors e2e/global-setup.ts's own bypass of the first-run wizard, but
-// scoped to DATA_DIR rather than the hardcoded `process.cwd()/data` — the
-// shared global-setup.ts only covers the case where the server under test
-// happens to resolve dataDir() to the SAME directory Playwright was invoked
-// from. Writing it here too keeps this spec self-sufficient regardless of
-// where the server-under-test's data dir actually lives, and is otherwise a
-// harmless no-op re-write of the same flag in the common case.
-function markSetupComplete(): void {
-  const dir = path.join(DATA_DIR, "config");
-  mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "system.json");
-  let current: Record<string, unknown> = {};
-  try {
-    current = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-  } catch {
-    /* no existing file */
-  }
-  if (current.setupComplete !== true) {
-    writeFileSync(file, JSON.stringify({ ...current, setupComplete: true }, null, 2), "utf8");
-  }
-}
-
 test.describe.serial("Service tool exposure — assistant calls a real service tool (039)", () => {
-  test.beforeAll(() => markSetupComplete());
 
   test.afterAll(async ({ request }) => {
     // Best-effort teardown regardless of pass/fail: stop + uninstall via the

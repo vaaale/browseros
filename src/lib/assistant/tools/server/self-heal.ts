@@ -5,6 +5,7 @@ import { selfHealIntake, suspendCase, completeFix } from "@/lib/self-heal/intake
 import { getCase, listCases } from "@/lib/self-heal/store";
 import { readSelfHealConfig } from "@/lib/self-heal/config";
 import { humanCaseId, type TriggerContext } from "@/lib/self-heal/types";
+import { isSelfHealConversation } from "@/lib/self-heal/reentrancy";
 
 // The self-heal agent tools (031-self-healing FR-001/FR-016/FR-017).
 //
@@ -40,6 +41,18 @@ export function selfHealTools(): Record<string, AssistantTool> {
       async (input, ctx) => {
         const description = String(input.description ?? "").trim();
         if (!description) return "No description provided — say what went wrong.";
+        // FR-025 guard (a), applied to the RUN rather than to the argument.
+        // intake's own check reads `TriggerContext.conversationId`, which is
+        // `input.conversationId ?? ctx.conversationId` — so a run inside a
+        // self-heal conversation could open a case about itself just by naming
+        // a different conversation. A re-entrancy guard the model can switch
+        // off by filling in a field is not a guard. Checked here because this
+        // is the only place that still knows which conversation the run is
+        // ACTUALLY in. Now reachable in anger: the conversation-reviewer holds
+        // this tool for Mode 1, and the same definition runs Mode 2.
+        if (ctx.conversationId && (await isSelfHealConversation(ctx.conversationId))) {
+          return `Skipped: this run is inside self-heal conversation ${ctx.conversationId}. A self-heal run cannot report problems about itself.`;
+        }
         const trigger: TriggerContext = {
           trigger: "explicit",
           description,

@@ -33,6 +33,8 @@ interface Repo {
   /** Feature branches in a repository that should never carry one. */
   strayBranches?: string[];
   uncommitted?: number;
+  /** No remote configured: its commits exist only here. */
+  localOnly?: boolean;
   unpushed?: number;
   workflow?: string;
   itemCount?: number;
@@ -129,7 +131,7 @@ function StateBadges({ repo }: { repo: Repo }) {
   // A stray branch counts against "clean": it is a repository holding work it
   // should never have been given, which is exactly what this row is for saying.
   const clean =
-    !repo.broken && !repo.workflowMissing && !repo.uncommitted && !repo.unpushed && !repo.strayBranches?.length;
+    !repo.broken && !repo.workflowMissing && !repo.uncommitted && (repo.localOnly || !repo.unpushed) && !repo.strayBranches?.length;
   return (
     <>
       {repo.kind === "system" && (
@@ -156,7 +158,17 @@ function StateBadges({ repo }: { repo: Repo }) {
           <AlertTriangle className="h-2.5 w-2.5" /> {repo.strayBranches.length} stray
         </span>
       )}
-      {!!repo.unpushed && (
+      {/* No remote, by choice: its commits have nowhere to be pushed, so
+          counting them as "unpushed" reads as work left undone. */}
+      {repo.localOnly && (
+        <span
+          className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white/50"
+          title="No remote is configured — this repository exists only on this BrowserOS. Add a remote to back it up."
+        >
+          local only
+        </span>
+      )}
+      {!repo.localOnly && !!repo.unpushed && (
         <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-200">
           <ArrowUp className="h-2.5 w-2.5" /> {repo.unpushed} unpushed
         </span>
@@ -375,7 +387,9 @@ export function RepositoriesTab() {
       {error && (
         <div className="flex shrink-0 items-start gap-2 border-b border-amber-400/20 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span className="flex-1">{error}</span>
+          {/* Line breaks are meaningful here: a failed clone reports what to do
+              first and quotes git's own (multi-line) output after it. */}
+          <span className="flex-1 whitespace-pre-line">{error}</span>
         </div>
       )}
 
@@ -581,7 +595,16 @@ function RemoveDialog({ repo, busy, onClose, onRemove }: {
           <div className="mt-3 flex items-start gap-2 rounded border border-amber-400/20 bg-amber-400/10 px-2.5 py-2 text-[11px] text-amber-100">
             <AlertTriangle size={12} className="mt-0.5 shrink-0" />
             <span>
-              This repository has <b>{repo.unpushed} commit(s) that no remote has</b>. Push first if you want to keep that work.
+              {repo.localOnly ? (
+                <>
+                  This repository has <b>no remote</b> — its {repo.unpushed} commit(s) exist only here. Add a remote and push
+                  first if you want to keep that work.
+                </>
+              ) : (
+                <>
+                  This repository has <b>{repo.unpushed} commit(s) that no remote has</b>. Push first if you want to keep that work.
+                </>
+              )}
             </span>
           </div>
         )}

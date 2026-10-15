@@ -30,3 +30,25 @@ export function dataClonesDir(): string {
   const override = process.env.BOS_DATA_CLONES;
   return override && override.trim() ? override.trim() : path.join(process.cwd(), "bos-data-clones");
 }
+
+// The path the data-isolation capability probe reads the canonical data dir
+// THROUGH. Normally dataDir() itself. BOS_CLONE_SOURCE overrides it with a
+// second path to the SAME directory so the probe measures the exact
+// source→clone-root pair the Supervisor's provisionClone() uses
+// (cloneSource() in tools/supervisor/lib/worktree.mjs) — `link(2)` refuses to
+// cross a MOUNT, so the answer depends on which path names the source, not
+// just on the filesystem.
+//
+// Without this the probe and the clone layer disagree on exactly the
+// deployments the override exists for: on the bastion's single-mount layout
+// the Supervisor already produces hardlink clones from /bos/data while a probe
+// measuring from /app/data reports "hardlink: no", and the Settings UI then
+// offers and recommends the wrong method set. Both sides must read the same
+// env var.
+//
+// It is NOT a second data dir — anything it points at must be the very same
+// directory dataDir() names.
+export function cloneSource(): string {
+  const override = process.env.BOS_CLONE_SOURCE;
+  return override && override.trim() ? override.trim() : dataDir();
+}

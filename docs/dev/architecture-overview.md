@@ -134,7 +134,7 @@ from `dataDir()/user-apps/` (the user's own GitFS repo — same concept as
 
 **Responsibilities:** Pluggable settings tabs (15+ namespaces), load/save abstractions, map UI controls to config values, expose settings as assistant tools.
 
-**Config Namespaces:** `appearance`, `ai-provider`, `assistant`, `skills`, `mcp`, `apps`, `integrations`, `dev-harness`, `browser-automation`, `datafs`, `self-modification`, `system-tools`, `run-command`, `memoryLoops`, `compaction`, `logging`, `build-studio`, `tools`.
+**Config Namespaces:** `appearance`, `ai-provider`, `assistant`, `skills`, `mcp`, `apps`, `integrations`, `dev-harness`, `browser-automation`, `datafs`, `self-modification`, `run-command`, `memoryLoops`, `compaction`, `logging`, `build-studio`, `tools`.
 
 **Dependencies:** `src/os/settings.ts`, `src/lib/agent/provider.ts`.
 

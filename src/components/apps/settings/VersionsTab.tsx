@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { supervisorPost, promoteAndWait, promoteIssues, replacesServedBuild, type Ver, type SupState, type Branches } from "@/lib/supervisor/client";
+import { supervisorPost, promoteAndWait, promoteAlert, replacesServedBuild, type Ver, type SupState, type Branches } from "@/lib/supervisor/client";
 import { notifySelfHealBranchSettled } from "@/lib/self-heal/branch-settled-client";
 import { archiveConversationsForBranch } from "@/lib/agent/conversations";
 import { ConflictSessionBadge } from "@/components/gitops/ConflictSessionBadge";
@@ -132,8 +132,8 @@ export function VersionsTab() {
         // is async, so fire-and-forget would let the reload preempt it before
         // any PATCH is dispatched; it never throws, so it can't fail the promote.
         if (path === "promote") await archiveConversationsForBranch(String(body?.branch ?? ""));
-        const issues = path === "promote" ? promoteIssues(j) : null;
-        if (issues) window.alert(`Promoted, but with issues:\n\n${issues.join("\n")}`);
+        const alert = path === "promote" ? promoteAlert(String(body?.branch ?? ""), j) : null;
+        if (alert) window.alert(alert);
 
         // Reload ONLY when THIS WINDOW's own build is being replaced — see
         // replacesServedBuild for why deleting a branch no longer does.

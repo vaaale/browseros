@@ -39,8 +39,18 @@ function scope(dataDir: string, branch: string, s: unknown): void {
   writeFileSync(join(dataDir, "system", "branch-scopes.json"), JSON.stringify({ [branch]: s }, null, 2));
 }
 
+/** EVERY badged row, items and directory-scanned stores alike. */
 function rowsWithLiveBranch(tree: SpecTreeNode[]): string[] {
   return tree.filter((g) => g.liveBranch).map((g) => g.path).sort();
+}
+
+/** Only the ITEM rows. The claims below are about items — "no item is badged"
+ *  is a different statement from "nothing is badged", and conflating them is
+ *  what made two of these tests depend on whether the spec stores happened to
+ *  be seeded in this worker yet: with `user-specs` absent they passed, with it
+ *  present they failed, and which one you got depended on test ORDER. */
+function itemsWithLiveBranch(tree: SpecTreeNode[]): string[] {
+  return tree.filter((g) => g.liveBranch && g.owner === "item").map((g) => g.path).sort();
 }
 
 test("a marketplace branch badges the item it is FOR — not every item sharing the repo", async () => {
@@ -60,6 +70,9 @@ test("a marketplace branch badges the item it is FOR — not every item sharing 
     const tree = await specTree(branch);
     const badged = rowsWithLiveBranch(tree);
 
+    // Over EVERY row, not just the items: a marketplace-item branch claims that
+    // one item and nothing else — not user-specs, and not its ten neighbours in
+    // the same user-apps repo.
     expect(badged, "only the item the branch is scoped to carries the branch").toEqual([
       "item-agentic-text-editor",
     ]);
@@ -91,7 +104,13 @@ test("a bos-core branch badges no item at all", async () => {
     // BOS's own source + user-specs. user-apps is not coupled, so no item is on
     // this branch and claiming otherwise is simply false.
     scope(dataDir, "bos/testfixture-core-change", { kind: "bos-core" });
-    expect(rowsWithLiveBranch(await specTree("bos/testfixture-core-change"))).toEqual([]);
+    const tree = await specTree("bos/testfixture-core-change");
+    expect(itemsWithLiveBranch(tree), "no ITEM is on a bos-core branch").toEqual([]);
+    // …and the store that IS on it says so. Asserting "nothing is badged" here
+    // was wrong — it happened to hold only while `user-specs` had not been
+    // seeded — and it hid the actual rule: a bos-core branch couples user-specs,
+    // which is the one row that can report it.
+    expect(rowsWithLiveBranch(tree)).toEqual(["user-specs"]);
   } finally {
     cleanup();
   }
@@ -113,7 +132,12 @@ test("an UNSCOPED branch does not pretend to know which item it is for", async (
     // all of them is the noise this test exists to prevent, and badging one would
     // be a guess. Say nothing.
     scope(dataDir, "bos/testfixture-other", { kind: "bos-core" });
-    expect(rowsWithLiveBranch(await specTree("bos/testfixture-legacy-no-scope"))).toEqual([]);
+    const tree = await specTree("bos/testfixture-legacy-no-scope");
+    expect(itemsWithLiveBranch(tree), "no item can be singled out without an itemId").toEqual([]);
+    // The unscoped fallback claims user-specs and nothing else — same as
+    // bos-core. It is a weaker claim than the coupling (user-apps IS coupled),
+    // and deliberately so: naming every item would be noise, naming one a guess.
+    expect(rowsWithLiveBranch(tree)).toEqual(["user-specs"]);
   } finally {
     cleanup();
   }

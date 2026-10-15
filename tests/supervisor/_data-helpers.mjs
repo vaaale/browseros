@@ -35,7 +35,9 @@ async function agit(cwd, args) {
  * code and data apart. Sets `BOS_REPO`/`BOS_CANONICAL_DATA`/`BOS_WORKTREES`/
  * `BOS_DATA_CLONES` — all four explicitly, so nothing can fall back to a
  * path relative to the REAL process.cwd() if a test file is ever run from
- * somewhere unexpected.
+ * somewhere unexpected — and CLEARS the inherited `BOS_CLONE_SOURCE`, an
+ * absolute path into the live deployment that pinning the others cannot
+ * defend against.
  */
 /**
  * A preview-port pool private to THIS test process.
@@ -80,6 +82,15 @@ export function makeSupervisorEnv(prefix = "supervisor-test-") {
   process.env.BOS_CANONICAL_DATA = dataDir;
   process.env.BOS_WORKTREES = worktrees;
   process.env.BOS_DATA_CLONES = clones;
+  // A clone has TWO ends and both must be sandboxed. `BOS_CLONE_SOURCE` is the
+  // path provisionClone() actually sources from (worktree.mjs's cloneSource()),
+  // and a Supervisor-spawned process inherits the live deployment's value of it
+  // — `/bos/data` on the bastion. Pinning CANONICAL_DATA alone left every
+  // fixture clone copying the user's REAL data dir; clearing it makes
+  // cloneSource() fall back to the CANONICAL_DATA pinned just above. A test
+  // that wants the override sets it for itself afterwards
+  // (clone-source-view.test.mjs). See clone-source-not-inherited.test.mjs.
+  delete process.env.BOS_CLONE_SOURCE;
   // Set BEFORE any tools/supervisor import — config.mjs freezes BASE_PORT at
   // its first import and a later assignment has no effect.
   //

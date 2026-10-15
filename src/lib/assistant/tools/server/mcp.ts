@@ -1,9 +1,10 @@
 import "server-only";
 import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
-import { listMcpServers, addMcpServer, removeMcpServer } from "@/lib/mcp/store";
-import { findTools, listServerTools, getToolSchema, callServerTool } from "@/lib/mcp/gateway";
+import { addMcpServer, removeMcpServer } from "@/lib/mcp/store";
+import { allowedServers, findTools, listServerTools, getToolSchema, callServerTool } from "@/lib/mcp/gateway";
 import { parseToolArgs } from "@/lib/mcp/args";
+import { persistAttachments } from "../../attachments";
 import type { McpServerConfig } from "@/lib/mcp/types";
 
 // Agent-facing MCP tool gateway (014-mcp-tool-gateway), ported from
@@ -57,7 +58,7 @@ export function mcpTools(): Record<string, AssistantTool> {
       "mcp_server_list",
       "List the MCP servers available to you, with their descriptions (what each is for).",
       schema(),
-      async () => JSON.stringify(await listMcpServers()),
+      async (_input, ctx) => JSON.stringify(await allowedServers(ctx.agentId)),
     ),
 
     mcp_tool_search: serverTool(
@@ -109,7 +110,8 @@ export function mcpTools(): Record<string, AssistantTool> {
 
     mcp_tool_call: serverTool(
       "mcp_tool_call",
-      "Call a tool on an MCP server. Discover the server, tool name, and argument schema first via mcp_tool_search + mcp_tool_schema, then pass `args` as a JSON object string matching that schema. The proxy validates arguments against the tool's inputSchema before forwarding.",
+      "Call a tool on an MCP server. Discover the server, tool name, and argument schema first via mcp_tool_search + mcp_tool_schema, then pass `args` as a JSON object string matching that schema. The proxy validates arguments against the tool's inputSchema before forwarding. " +
+        "To SHOW the user an image a tool produced, ask that tool to return it INLINE (e.g. an `inline_images` option) — an inline image is attached to the result, rendered in the chat and visible to you. A URL is not: an image URL written into your reply does not render, and the user sees nothing.",
       schema(
         {
           server: p.str("MCP server name"),
@@ -118,7 +120,8 @@ export function mcpTools(): Record<string, AssistantTool> {
           // no declared sub-properties gets closed down by some providers, so
           // the model's keys are stripped to {}. A string passes untouched.
           args: p.str(
-            'Arguments as a JSON object string matching the tool\'s input schema, e.g. \'{"project_id":41,"title":"Fix login bug"}\'. Use \'{}\' if the tool takes none.',
+            'Arguments as a JSON object string matching the tool\'s input schema, e.g. \'{"project_id":41,"title":"Fix login bug"}\'. Use \'{}\' if the tool takes none. ' +
+              "Because this is one hand-escaped string, a large or complex argument object (long strings, many nested or escaped values) is fragile: keep each args payload modest by splitting the argument set across several mcp_tool_call invocations.",
           ),
         },
         ["server", "tool"],
@@ -132,7 +135,15 @@ export function mcpTools(): Record<string, AssistantTool> {
           parsed.args ?? {},
           ctx.agentId,
         );
-        return out.error ? `Error: ${out.error}` : String(out.result ?? "");
+        if (out.error) return `Error: ${out.error}`;
+        const text = String(out.result ?? "");
+        // An MCP tool that returned images: park the bytes in the VFS and hand
+        // the loop a ToolExecuteResult, which is how an image reaches BOTH the
+        // model (as a provider image block) and the chat (as an attachment on
+        // this tool result). Returning the bare string here is what used to
+        // make a generated image unreachable from either.
+        if (!out.attachments?.length) return text;
+        return { text, attachments: await persistAttachments(out.attachments) };
       },
     ),
 

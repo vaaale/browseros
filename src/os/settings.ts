@@ -16,6 +16,17 @@ export const DEFAULT_SETTINGS: OSSettings = {
   theme: "dark",
   chatFont: "system",
   chatFontSize: 15,
+  // 040: the entire persistence migration for the appearance fields.
+  // getSettings() is `{ ...DEFAULT_SETTINGS, ...parsed }`, so settings.json
+  // written before this feature gains them on the next read, at values that
+  // reproduce the pre-040 chrome exactly.
+  uiOpacity: 100,
+  // Frosted glass is ON by default at the baseline 12px radius: that is exactly
+  // the `backdrop-blur-md` the window chrome has always had, so the default
+  // render is unchanged (SC-005) while the toggle genuinely gates the effect
+  // (design.md rev 3 — "off" used to fall back to 12px, making it inert).
+  frostedGlass: true,
+  frostedGlassBlur: 12,
 };
 
 export async function getSettings(): Promise<OSSettings> {

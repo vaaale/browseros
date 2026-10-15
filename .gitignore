@@ -90,3 +90,11 @@ next-env.d.ts
 graphify-out
 
 foo.*
+
+# Python build/test artefacts — docker/run-command/markitdown-pdf-plugin is the
+# only Python package in the repo, and it is installed into a venv for testing.
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv-python/

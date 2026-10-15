@@ -158,33 +158,78 @@ export function startProc(v) {
   wireExitHandler(v);
 }
 
-// Stop a version's server and RESOLVE ONLY AFTER it has actually exited, so
-// the port is free to rebind (critical when reusing the base port on
-// promote). SIGKILL escalation guards against a process that ignores
-// SIGTERM.
-export function stopProc(v) {
-  return new Promise((resolve) => {
-    const p = v?.proc;
-    if (!p || p.killed || p.exitCode !== null || p.signalCode) { if (v) v.proc = null; return resolve(); }
-    // Tell the exit handler this death is deliberate, so base supervision
-    // does not treat a Stop / promote swap / shutdown as a crash and
-    // respawn it.
-    v.expectingExit = true;
-    const pid = p.pid;
-    p.once("exit", () => { v.proc = null; resolve(); });
-    // Kill the entire process group (negative PID) so child processes
-    // spawned by npx (i.e. next-server) are also terminated. Without this,
-    // npx exits but next-server is orphaned and keeps holding the port →
-    // EADDRINUSE on rebuild.
-    const killGroup = (sig) => {
-      try { process.kill(-pid, sig); }
-      catch { try { p.kill(sig); } catch { /* already gone — nothing left to signal */ } }
-    };
-    killGroup("SIGTERM");
-    setTimeout(() => {
-      if (p.exitCode === null && !p.signalCode) killGroup("SIGKILL");
-    }, 5000);
-  });
+// How long a version gets to exit on SIGTERM before its whole process group is
+// SIGKILLed, and how long to wait for the group to be gone after that.
+const STOP_GRACE_MS = 5000;
+const STOP_KILL_WAIT_MS = 10000;
+
+/** Is any member of process group `pgid` still alive? EPERM means it exists
+ *  but is not ours to signal — alive all the same. */
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
+async function waitUntil(predicate, ms) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return predicate();
+}
+
+// Stop a version's server and RESOLVE ONLY AFTER EVERY PROCESS OF IT HAS
+// EXITED, so the port is free to rebind (critical when reusing the base port on
+// promote) and nothing of the old version survives it.
+//
+// "Every process", not the one we spawned. `npx next start` is npm -> sh ->
+// next-server in one process group (spawned `detached`), and the handle is the
+// LEADER, npm. npm dies ~6 ms after SIGTERM; next-server shuts down GRACEFULLY
+// — it waits for open requests to finish, and a browser's event stream through
+// the proxy never finishes. Resolving on the leader's exit, with a SIGKILL
+// backstop that checked the same dead leader, orphaned the server on every
+// promote: the old base lived on holding the scheduler's daemon lock, so
+// scheduled jobs ran pre-promote code, and kept its service workers running on
+// the shared data. So: done means the leader has exited AND the group is
+// empty; after the grace period the whole GROUP is SIGKILLed.
+export async function stopProc(v) {
+  const p = v?.proc;
+  if (!p || p.killed || p.exitCode !== null || p.signalCode) { if (v) v.proc = null; return; }
+  // Tell the exit handler this death is deliberate, so base supervision
+  // does not treat a Stop / promote swap / shutdown as a crash and
+  // respawn it.
+  v.expectingExit = true;
+  const pgid = p.pid;
+  let leaderExited = false;
+  p.once("exit", () => { leaderExited = true; });
+  const signalGroup = (sig) => {
+    try { process.kill(-pgid, sig); }
+    catch { try { p.kill(sig); } catch { /* already gone — nothing left to signal */ } }
+  };
+  const gone = () => leaderExited && !groupAlive(pgid);
+
+  signalGroup("SIGTERM");
+  if (!(await waitUntil(gone, STOP_GRACE_MS))) {
+    slog("warn", "process", `${v.role ?? "version"} did not exit within ${STOP_GRACE_MS}ms of SIGTERM — SIGKILL to its whole process group`, {
+      data: { pgid, branch: v.branch ?? null, leaderExited },
+    });
+    signalGroup("SIGKILL");
+    if (!(await waitUntil(gone, STOP_KILL_WAIT_MS))) {
+      // Nothing outlives SIGKILL but a process stuck in uninterruptible I/O.
+      // Stopping is never blocked on it (promote must be able to proceed), but
+      // it is said loudly: a survivor here is the orphan this function exists
+      // to prevent.
+      slog("error", "process", `${v.role ?? "version"} process group ${pgid} is still alive ${STOP_KILL_WAIT_MS}ms after SIGKILL`, {
+        data: { pgid, branch: v.branch ?? null, leaderExited },
+      });
+    }
+  }
+  v.proc = null;
 }
 
 export async function waitHealthy(port, v) {

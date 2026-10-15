@@ -20,7 +20,13 @@ export function devDelegateTools(): Record<string, AssistantTool> {
   return {
     dev_delegate: serverTool(
       "dev_delegate",
-      "Delegate an implementation/coding task to the Developer (Claude) sub-agent, which edits BOS source on a feature branch. Use this for `implement` — never write source yourself. Provide a complete task including the relevant spec/plan/tasks context and acceptance criteria.",
+      // WHERE the work lands follows from the active branch's SCOPE, which was
+      // settled when the branch was created — there is no argument here with
+      // which to say it, and that is deliberate (053 D1). The description must
+      // say so: it is the model's actual decision surface, and one that asserts
+      // "edits BOS source" is what an orchestrator acts on when classifying work
+      // on a registered project, long before it reads any reference page.
+      "Delegate an implementation/coding task to the Developer (Claude) sub-agent. Use this for `implement` — never write source yourself. WHERE it works is decided by the active feature branch: a `bos/*` branch edits BrowserOS's own source in an isolated worktree, and a `prj/*` branch edits that registered PROJECT's own repository (BrowserOS's source is not reachable from there, and BOS does not build, run or serve a project). Provide a complete task including the relevant spec/plan/tasks context and acceptance criteria.",
       schema({ task: p.str("Full implementation task with context and acceptance criteria.") }, ["task"]),
       async (input, ctx) => {
         const task = String(input.task ?? "");

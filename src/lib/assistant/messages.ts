@@ -20,8 +20,18 @@ export interface ToolCallRef {
 export interface Attachment {
   type: "image" | "file";
   mimeType: string;
-  /** Raw base64 (no `data:<mime>;base64,` prefix). */
-  data: string;
+  /** Raw base64 (no `data:<mime>;base64,` prefix).
+   *
+   *  ABSENT on an attachment read from a transcript: once the bytes are in the
+   *  VFS the persisted message keeps only `vfsPath`, and the loader puts `data`
+   *  back for the model (see ./attachments). It is also absent for good when
+   *  the user deletes the file. So: present in the agent loop, absent on disk,
+   *  and absent in the browser — which renders from `vfsPath`.
+   *
+   *  This field was typed as required while already being stripped at runtime,
+   *  behind a cast. It cost a production crash in compaction's estimator, which
+   *  read `a.data.length`. Anything that needs the bytes must check first. */
+  data?: string;
   name?: string;
   /** VFS path where the file was persisted (best-effort), for reference. */
   vfsPath?: string;
@@ -49,6 +59,39 @@ export interface ChatMessage {
    *  provider error. The UI renders it as an error card (retry / dismiss) rather
    *  than as a normal reply. */
   error?: boolean;
+  /** role:"user" only — 049-chat-steering FR-009: this message was INJECTED
+   *  into a run that was already in flight (steering), rather than starting a
+   *  turn of its own. It is an ordinary user message in every other respect
+   *  (no wrapper, no synthetic text — ADR-2); the flag exists so the transcript
+   *  renders the "Steering" tag on a RELOAD too, not only for the viewer that
+   *  happened to be attached when the `injected_message` event went out. */
+  injected?: boolean;
+}
+
+/**
+ * An image attachment the model can actually be shown — one that still has its
+ * bytes. A pathed attachment whose file the user deleted reaches the provider
+ * converters like any other and must be skipped there, not rendered as an image
+ * block with `data: undefined` (which the provider rejects for the whole
+ * request, losing the turn rather than one picture).
+ */
+export function isModelImage(a: Attachment): a is Attachment & { data: string } {
+  return a.type === "image" && a.mimeType.startsWith("image/") && !!a.data;
+}
+
+/**
+ * The `src` an `<img>`/`<a>` should use for an attachment.
+ *
+ * Prefers the VFS path: same-origin (so it works regardless of how BOS is
+ * reached — LAN, HTTPS, tunnel), cacheable by the browser, and it keeps a
+ * multi-megabyte base64 string out of the DOM on every re-render. Falls back to
+ * an inline data URI for attachments with no path — transcripts written before
+ * attachments were persisted, and the live `message` stream event, which the
+ * client sees before the transcript is saved.
+ */
+export function attachmentSrc(a: Attachment): string {
+  if (a.vfsPath) return `/api/fs/raw?path=${encodeURIComponent(a.vfsPath)}`;
+  return `data:${a.mimeType};base64,${a.data}`;
 }
 
 export function newMessageId(): string {

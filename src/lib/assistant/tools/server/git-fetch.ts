@@ -4,30 +4,12 @@ import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { gitLock } from "@/lib/gitops/lock";
 import { gitLogger } from "@/lib/gitops/logging";
-import { resolveAuth, type AuthType, type GitAuth } from "@/lib/gitops/auth";
+import { buildRepoAuth } from "@/lib/gitops/auth";
 import { fetchRepo, type GitError } from "@/lib/gitops/git-ops";
 import { updateRemoteConfig } from "@/lib/gitops/remote-config";
 
 function err(code: string, message: string, suggestion?: string): string {
   return JSON.stringify({ error: { code, message, suggestion } });
-}
-
-async function buildAuth(
-  remoteName: string,
-  authType?: string,
-  token?: string,
-): Promise<GitAuth | null> {
-  if (authType && token) {
-    const at = authType as AuthType;
-    if (at === "ssh") return { type: at, sshKeyData: token };
-    if (at === "oauth") return { type: at, accessToken: token };
-    return { type: at, pat: token };
-  }
-  for (const at of ["token", "oauth", "ssh"] as AuthType[]) {
-    const auth = await resolveAuth(remoteName, at);
-    if (auth) return auth;
-  }
-  return null;
 }
 
 interface RefSnapshot {
@@ -112,7 +94,7 @@ export function gitFetchTools(): Record<string, AssistantTool> {
 
         return await lock.withLock(repoPath, "git_fetch", async (release) => {
           try {
-            const auth = await buildAuth(remote, authType, token) ?? undefined;
+            const auth = await buildRepoAuth(repoPath, remote, authType, token) ?? undefined;
 
             // Snapshot refs before fetch for change detection.
             const before = await getRemoteRefs(repoPath, remote);

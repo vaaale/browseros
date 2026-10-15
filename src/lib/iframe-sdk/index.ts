@@ -44,6 +44,39 @@ interface StartRunOptions {
 
 type RunEventCallback = (event: { seq: number; type: string; [key: string]: unknown }) => void;
 
+/** One service-socket event pushed by the parent (service-socket-broker.ts) —
+ *  unsolicited, like a run event, and correlated by the child-chosen socketId. */
+interface BosSocketMessage {
+  __bos_socket?: true;
+  socketId: string;
+  type: "open" | "message" | "error" | "close";
+  data?: unknown;
+  code?: number;
+  reason?: string;
+  wasClean?: boolean;
+}
+
+type BosSocketEventType = "open" | "message" | "error" | "close";
+type BosSocketListener = (event: { type: string; data?: unknown; code?: number; reason?: string; wasClean?: boolean; message?: string }) => void;
+
+/** The WebSocket-shaped handle `services.connect` returns. The socket itself
+ *  lives in the parent frame; this relays to it. */
+interface BosSocket {
+  readonly CONNECTING: 0;
+  readonly OPEN: 1;
+  readonly CLOSING: 2;
+  readonly CLOSED: 3;
+  readonly readyState: number;
+  onopen: BosSocketListener | null;
+  onmessage: BosSocketListener | null;
+  onerror: BosSocketListener | null;
+  onclose: BosSocketListener | null;
+  send: (data: string | ArrayBuffer | ArrayBufferView | Blob) => void;
+  close: (code?: number, reason?: string) => void;
+  addEventListener: (type: BosSocketEventType, listener: BosSocketListener) => void;
+  removeEventListener: (type: BosSocketEventType, listener: BosSocketListener) => void;
+}
+
 interface BosApi {
   fs: {
     list: (path: string) => Promise<unknown>;
@@ -70,6 +103,14 @@ interface BosApi {
      *  does. Resolves with the parsed JSON body; throws (with the service's own
      *  error message when available) on a non-2xx response. */
     call: (id: string, path: string, init?: { method?: string; body?: unknown }) => Promise<unknown>;
+    /** Open a WebSocket to the service's own socket (`wsPath`), behaving like
+     *  `new WebSocket(url)`. Use this, never a direct `new WebSocket(...)`: an
+     *  opaque-origin app's own socket is cross-site, so the browser sends it
+     *  without the user's session cookie and an authenticating front door
+     *  (Bastion) refuses it. The parent frame opens this one, with the cookie.
+     *  A refused open (capability not granted, service not running) fires
+     *  `error` — whose `message` says why — then `close` with code 1006. */
+    connect: (id: string) => BosSocket;
   };
   /** Per-app persistent key/value store (requires the "storage" capability).
    *  Also backs the localStorage/sessionStorage shim. */
@@ -108,6 +149,13 @@ type BosWindow = Window & { __bos?: BosApi };
 (function install(): void {
   const w = window as BosWindow;
   if (w.__bos) return;
+  // No parent frame, no broker. The /apps/<id>/ route inlines this SDK into
+  // every serve of an app — including a page opened in its own tab (the
+  // ServiceCard's "Open App") — and there `window.parent === window`, so every
+  // call would be posted to this page itself and hang forever unanswered.
+  // Absent is the honest answer, and the one apps already branch on: such a
+  // page is same-origin, so it reaches BOS directly.
+  if (window.parent === window) return;
 
   let seq = 0;
   const pending = new Map<number, Pending>();
@@ -181,6 +229,114 @@ type BosWindow = Window & { __bos?: BosApi };
     };
   }
 
+  // --- Service sockets (service-socket-broker.ts) ---------------------------
+  //
+  // The socket lives in the parent; each handle here is a relay keyed by an id
+  // WE choose, registered before the open call goes out, so no event can
+  // arrive for an id this frame doesn't know.
+  const sockets = new Map<string, (m: BosSocketMessage) => void>();
+
+  window.addEventListener("message", (e: MessageEvent) => {
+    const d = e.data as BosSocketMessage | null;
+    if (!d || d.__bos_socket !== true || typeof d.socketId !== "string") return;
+    sockets.get(d.socketId)?.(d);
+  });
+
+  // A reload of this frame keeps the window, so the parent would keep this
+  // document's sockets open until the window closed. Close them on the way out.
+  // Fire-and-forget by necessity: this document is gone before any reply.
+  window.addEventListener("pagehide", () => {
+    for (const id of sockets.keys()) void call("services:socket-close", { socketId: id, code: 1001, reason: "page unloaded" });
+  });
+
+  let socketSeq = 0;
+
+  function connect(id: string): BosSocket {
+    const socketId = `s${++socketSeq}-${Math.random().toString(36).slice(2, 10)}`;
+    const listeners = new Map<BosSocketEventType, Set<BosSocketListener>>();
+    let readyState = 0;
+
+    const emit = (type: BosSocketEventType, event: Parameters<BosSocketListener>[0]) => {
+      const handler = sock[`on${type}` as "onopen"];
+      for (const fn of [handler, ...(listeners.get(type) ?? [])]) {
+        if (!fn) continue;
+        try {
+          fn(event);
+        } catch (err) {
+          // Same as a browser: a throwing handler is reported, not fatal to the others.
+          console.error(err);
+        }
+      }
+    };
+    const finish = (code: number, reason: string, wasClean: boolean) => {
+      if (readyState === 3) return;
+      readyState = 3;
+      sockets.delete(socketId);
+      emit("close", { type: "close", code, reason, wasClean });
+    };
+
+    const sock: BosSocket = {
+      CONNECTING: 0,
+      OPEN: 1,
+      CLOSING: 2,
+      CLOSED: 3,
+      get readyState() {
+        return readyState;
+      },
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      send(data) {
+        if (readyState !== 1) throw new Error("InvalidStateError: the socket is not open");
+        void call("services:socket-send", { socketId, data }).catch((err: Error) => {
+          emit("error", { type: "error", message: err.message });
+        });
+      },
+      close(code, reason) {
+        if (readyState >= 2) return;
+        readyState = 2;
+        // After the open settles, never alongside it: a close that overtook an
+        // in-flight open would find nothing to close, and the parent would then
+        // open a socket nobody holds. (A refused open has already finished.)
+        void opened.then(() => {
+          if (readyState === 3) return;
+          return call("services:socket-close", { socketId, code, reason }).then(undefined, (err: Error) => {
+            // The parent no longer has it — it closed under us. Closed either way.
+            finish(1006, err.message, false);
+          });
+        });
+      },
+      addEventListener(type, listener) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(listener);
+      },
+      removeEventListener(type, listener) {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+
+    sockets.set(socketId, (m) => {
+      if (m.type === "open") {
+        if (readyState === 0) readyState = 1;
+        emit("open", { type: "open" });
+      } else if (m.type === "message") {
+        emit("message", { type: "message", data: m.data });
+      } else if (m.type === "error") {
+        emit("error", { type: "error" });
+      } else if (m.type === "close") {
+        finish(m.code ?? 1006, m.reason ?? "", m.wasClean === true);
+      }
+    });
+
+    const opened = call("services:socket-open", { id, socketId }).then(undefined, (err: Error) => {
+      emit("error", { type: "error", message: err.message });
+      finish(1006, err.message, false);
+    });
+    return sock;
+  }
+
   w.__bos = {
     fs: {
       list: (path) => call("fs:list", { path }),
@@ -195,6 +351,7 @@ type BosWindow = Window & { __bos?: BosApi };
       getConfig: (id) => call("services:config", { id }),
       status: (id) => call("services:status", { id }),
       call: (id, path, init) => call("services:call", { id, path, method: init?.method, body: init?.body }),
+      connect,
     },
     storage: {
       get: (key) => call("storage:get", { key }) as Promise<string | null>,

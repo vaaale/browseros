@@ -24,6 +24,7 @@
 //   npm run test:unit -- tests/specs/branch-only-item-visible.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
+import { __resetBeginMemoForTest } from "../../src/lib/devharness/supervisor";
 import { join } from "path";
 import { mkdirSync, writeFileSync, symlinkSync } from "fs";
 import { execFileSync } from "child_process";
@@ -89,6 +90,7 @@ function layOutBranchClone(root: string, baseUserApps: string, branch: string): 
 function stubSupervisor(worktree: string, dataDir: string): () => void {
   const prevUrl = process.env.BOS_SUPERVISOR_URL;
   process.env.BOS_SUPERVISOR_URL = "http://fake-supervisor.invalid";
+  __resetBeginMemoForTest();
   const realFetch = global.fetch;
   global.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
@@ -101,6 +103,7 @@ function stubSupervisor(worktree: string, dataDir: string): () => void {
     if (prevUrl === undefined) delete process.env.BOS_SUPERVISOR_URL;
     else process.env.BOS_SUPERVISOR_URL = prevUrl;
     global.fetch = realFetch;
+    __resetBeginMemoForTest();
   };
 }
 

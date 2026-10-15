@@ -51,6 +51,8 @@ function makeRun(overrides?: Partial<Run>): Run {
     // timeout) is what stops the delegation.
     toolTimeoutMs: 10_000,
     agents: new Map(),
+    inbox: [],
+    inboxClosed: false,
     ...overrides,
   };
 }

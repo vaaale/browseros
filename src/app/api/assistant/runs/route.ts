@@ -35,9 +35,15 @@ async function initDefaultPlugins(): Promise<void> {
 const pluginsReady: Promise<void> = initDefaultPlugins();
 
 // POST — start a run (the loop runs detached from this request).
-//   { conversationId, agentId, message, editOfMessageId?, surfaceTools?, surfaceAgents? }
+//   { conversationId, agentId, message, editOfMessageId?, surfaceTools?,
+//     surfaceAgents?, attachments?, mode? }
 // 409 when the conversation already has an active run (edit-resubmit instead
 // auto-cancels it) or when editOfMessageId is not the last user message.
+// `mode: "steer"` (049-chat-steering FR-002) is the one exception: it enqueues
+// the message into the live run instead of 409-ing, and answers 200 with that
+// run's id. There is deliberately no second endpoint — this stays the single
+// send funnel, so the archived-conversation gate and validation below cover
+// steering for free (ADR-1).
 export async function POST(req: NextRequest) {
   await pluginsReady;
   try {
@@ -49,6 +55,7 @@ export async function POST(req: NextRequest) {
       surfaceTools?: ToolDeclaration[];
       surfaceAgents?: SurfaceAgentEntry[];
       attachments?: Attachment[];
+      mode?: string;
     };
     const conversationId = body.conversationId?.trim();
     const agentId = body.agentId?.trim();
@@ -69,7 +76,7 @@ export async function POST(req: NextRequest) {
         { status: 409 },
       );
     }
-    const run = await startAssistantRun({
+    const { run, steered } = await startAssistantRun({
       conversationId,
       agentId,
       message,
@@ -77,8 +84,13 @@ export async function POST(req: NextRequest) {
       surfaceTools: Array.isArray(body.surfaceTools) ? body.surfaceTools : undefined,
       surfaceAgents: Array.isArray(body.surfaceAgents) ? body.surfaceAgents : undefined,
       attachments,
+      // Anything other than the one known mode is ignored, not rejected: an
+      // older client sending nothing must keep the default behaviour exactly.
+      mode: body.mode === "steer" ? "steer" : undefined,
     });
-    return NextResponse.json({ runId: run.id }, { status: 201 });
+    // 201 Created for a new run; 200 for a message folded into an existing one
+    // (nothing was created). Both carry the runId the client attaches to.
+    return NextResponse.json({ runId: run.id, steered }, { status: steered ? 200 : 201 });
   } catch (e) {
     if (e instanceof ActiveRunError) {
       return NextResponse.json({ error: e.message, activeRunId: e.activeRunId }, { status: 409 });
@@ -92,7 +104,36 @@ export async function POST(req: NextRequest) {
 // GET ?conversationId= — the conversation's active run, if any (reconnect path).
 export async function GET(req: NextRequest) {
   await pluginsReady;
-  const conversationId = new URL(req.url).searchParams.get("conversationId")?.trim();
+  const params = new URL(req.url).searchParams;
+
+  // "Is anything running on this BRANCH?" — asked by the Supervisor before it
+  // merges or discards one (053 FR-005e). Runs are keyed by conversation, and
+  // the branch is a field ON the conversation, so this is the one place that can
+  // answer it: the Supervisor can read conversation files but has no idea which
+  // runs are live, and BOS has no idea a merge is being attempted.
+  // "Which conversations are busy right now?" — the data behind the
+  // conversation list's live running dot and the background-finish toast
+  // (049 FR-012/FR-013). Runs are keyed by conversation inside the manager, so
+  // this is a pure in-memory scan; the panel polls it and diffs.
+  if (params.get("all") === "1") {
+    const activeRuns = runManager()
+      .listActive()
+      .map((r) => ({ runId: r.id, conversationId: r.conversationId, agentId: r.agentId, startedAt: r.startedAt }));
+    return NextResponse.json({ activeRuns });
+  }
+
+  const branch = params.get("branch")?.trim();
+  if (branch) {
+    const { listConversationsOnBranch } = await import("@/lib/agent/conversations-server");
+    const ids = await listConversationsOnBranch(branch);
+    const activeRuns = ids
+      .map((id) => runManager().activeFor(id))
+      .filter((r): r is NonNullable<typeof r> => !!r)
+      .map((r) => ({ runId: r.id, conversationId: r.conversationId, agentId: r.agentId }));
+    return NextResponse.json({ activeRuns });
+  }
+
+  const conversationId = params.get("conversationId")?.trim();
   if (!conversationId) {
     return NextResponse.json({ error: "conversationId is required" }, { status: 400 });
   }

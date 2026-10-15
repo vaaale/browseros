@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Check } from "lucide-react";
 import { AppIcon } from "@/components/desktop/icons";
+import { Switch } from "@/components/ui/Switch";
 import type { HandlerGroup } from "./types";
 
 // Configuration tab (FR-018): view all handlers grouped by event type,
@@ -110,20 +111,14 @@ export function ConfigPanel({ refreshKey }: { refreshKey: number }) {
                         ) : (
                           <span className="text-[11px] text-white/25">0 failures</span>
                         )}
-                        <button
-                          type="button"
+                        <Switch
+                          size="sm"
+                          checked={h.enabled}
+                          label={`Enable ${h.handlerId}`}
                           data-testid={`toggle-${h.handlerId}`}
-                          onClick={() => void toggleHeadless(h.handlerId, h.ownerId, !h.enabled)}
-                          className={`relative inline-flex h-[17px] w-[30px] shrink-0 items-center rounded-full transition-colors ${
-                            h.enabled ? "bg-white/40" : "bg-white/15"
-                          }`}
-                        >
-                          <span
-                            className={`absolute h-[13px] w-[13px] rounded-full bg-white transition-transform ${
-                              h.enabled ? "translate-x-[15px]" : "translate-x-[2px]"
-                            }`}
-                          />
-                        </button>
+                          onChange={(next) => void toggleHeadless(h.handlerId, h.ownerId, next)}
+                          onClassName="bg-white/40"
+                        />
                       </div>
                     </div>
                   ))

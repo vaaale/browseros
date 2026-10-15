@@ -7,7 +7,7 @@ import { createCase, getCase, listCases, readIndex, updateCase } from "../../src
 import { computeFailureSignature } from "../../src/lib/self-heal/signature";
 import { _resetRunRegistryForTests, hasRun, registerRun } from "../../src/lib/agent/subagents/run-registry";
 import { isTerminalStatus, type TriggerContext } from "../../src/lib/self-heal/types";
-import { useSelfHealTestRoot } from "./_test-env";
+import { useSelfHealTestRoot, settleSelfHeal } from "./_test-env";
 
 // 031-self-healing scope-add — the `stopped` state and its two controls
 // (FR-018/FR-033(b)/FR-034/FR-035, design ADR-13).
@@ -118,7 +118,8 @@ test.describe("Stop (FR-034)", () => {
       const { caseId } = await escalateWithLiveRun("headless-build-studio-stop-2");
       await intake.stopRun(caseId);
       // The aborted run's promise rejects, which lands in the run-end handler.
-      await new Promise((r) => setTimeout(r, 50));
+      // Wait for that write, do not bet 50ms on the machine being idle.
+      await settleSelfHeal();
       expect((await getCase(caseId))?.status).toBe("stopped");
     } finally {
       await root.cleanup();
@@ -237,7 +238,10 @@ test.describe("Stop / Start on cases the store only half-remembers", () => {
       });
       const caseId = await diagnosedClassE();
       await intake.resolveDiagnosedCase(caseId);
-      await new Promise((r) => setTimeout(r, 100));
+      // The assertion here is an ABSENCE — the abort must not flip the case to
+      // `failed` — so it needs the in-flight writes to have landed first; there
+      // is no positive marker to poll for.
+      await settleSelfHeal();
       // Not failed: an abort is not a failure, and whoever aborted owns the
       // case's state.
       expect((await getCase(caseId))?.status).toBe("bs-pipeline");
@@ -292,6 +296,9 @@ test.describe("Start (FR-034)", () => {
 
       const outcome = await intake.startRun(caseId);
       expect(outcome).toMatchObject({ ok: true, changed: true });
+      // Same reason as above: startRun's status write is in flight when it
+      // returns.
+      await settleSelfHeal();
       const after = await getCase(caseId);
       expect(after?.status).toBe("bs-pipeline");
       expect(after?.stoppedFrom).toBeUndefined();
@@ -461,7 +468,19 @@ test.describe("the stuck detector, through the spine (FR-033/FR-035)", () => {
       const casesBefore = (await listCases()).length;
       await intake.resolveDiagnosedCase(caseId);
 
-      await expect.poll(async () => (await getCase(caseId))?.stuckSignature?.tool, { timeout: 20_000 }).toBe("file_search");
+      // BOTH fields, in one poll. Polling only the signature and then reading
+      // `status` is a race between two independent writes: under load the
+      // signature landed first and `status` was still "diagnosing", which is
+      // the failure this file produced roughly once in four loaded runs.
+      await expect
+        .poll(
+          async () => {
+            const c = await getCase(caseId);
+            return { tool: c?.stuckSignature?.tool, status: c?.status };
+          },
+          { timeout: 20_000 },
+        )
+        .toEqual({ tool: "file_search", status: "bs-pipeline" });
       const after = await getCase(caseId);
       expect(after?.stuckSignature).toMatchObject({ reason: "repeat-calls", runId: "headless-build-studio-loop" });
       expect(after?.stuckSignature!.count).toBeGreaterThanOrEqual(3);
@@ -728,6 +747,10 @@ test.describe("Discard (FR-036)", () => {
 
       const outcome = await intake.discardCase(caseId);
       expect(outcome).toMatchObject({ ok: true, discarded: true });
+      // Discard aborts the run and rewrites the index without awaiting either,
+      // so its effects are in flight when it returns — same reason as the
+      // Stop/Start tests above.
+      await settleSelfHeal();
 
       // The run was aborted, the record is gone (file AND index), the slot is free.
       expect(state.aborts).toBe(1);

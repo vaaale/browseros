@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useElicitations, type PendingElicitation } from "@/lib/assistant/client/elicitations";
 import { setConversationActiveFeatureBranch, useActiveConversation } from "@/lib/agent/conversations";
-import { suggestFeatureBranchName, normalizeFeatureBranch } from "@/lib/agent/feature-branch";
+import { suggestFeatureBranchName, normalizeFeatureBranch, parseFeatureBranch, BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
 
 // v2 elicitation cards — replaces CopilotKit's renderAndWaitForResponse. Cards
 // render at the transcript tail for pending elicitations; a click resolves the
@@ -56,12 +56,19 @@ function FeatureBranchCard({ e, existingBranch }: { e: PendingElicitation; exist
       : scope === "marketplace-item" ? `BrowserOS's source and user-apps (for "${scopeId}")`
         : scope === "repository" ? `the "${scopeId}" repository only`
           : "BrowserOS's own repositories — the assistant declared no scope";
+  // The PREFIX follows from the scope, here as on the server (053 D1). Showing
+  // `bos/` in front of a name that is about to become `prj/<name>` would be a
+  // lie at the one moment the user is deciding — and this card is the last
+  // point before BOS creates a branch in a repository of their own.
+  const isProject = scope === "repository";
+  const prefix = isProject ? BRANCH_PREFIXES.project : BRANCH_PREFIXES.bos;
   const [name, setName] = useState(() => {
+    const strip = (b: string) => parseFeatureBranch(b)?.slug ?? b;
     if (suggested) {
-      const normalized = normalizeFeatureBranch(suggested);
-      if (normalized) return normalized.replace(/^bos\//, "");
+      const normalized = normalizeFeatureBranch(suggested, prefix);
+      if (normalized) return strip(normalized);
     }
-    return suggestFeatureBranchName(task).replace(/^bos\//, "");
+    return strip(suggestFeatureBranchName(task, prefix));
   });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -105,16 +112,35 @@ function FeatureBranchCard({ e, existingBranch }: { e: PendingElicitation; exist
       return;
     }
     if (e.conversationId) await setConversationActiveFeatureBranch(e.conversationId, res.branch);
-    e.resolve(`Active feature branch set to "${res.branch}". Now delegate the source change to the developer sub-agent.`);
+    // The branch may have been recorded without being created — for a project
+    // that is a real, reportable state (the Supervisor could not provision its
+    // worktree), and work on it will fail until it is fixed.
+    if (typeof res.warning === "string" && res.warning) {
+      setErr(res.warning);
+      setBusy(false);
+      return;
+    }
+    e.resolve(
+      isProject
+        ? `Active feature branch set to "${res.branch}" in the "${scopeId}" repository. Delegate the change now — the developer works inside that repository, not BrowserOS's source.`
+        : `Active feature branch set to "${res.branch}". Now delegate the source change to the developer sub-agent.`,
+    );
   };
 
   return (
     <div className="my-1 rounded-lg border border-sky-400/30 bg-sky-400/10 p-3 text-xs" data-testid="branch-card">
       <div className="mb-2 text-sky-100">
-        This change edits BrowserOS itself, which needs a <b>feature branch</b>. Name it (or accept the suggestion):
+        {isProject ? (
+          <>
+            This change is work on the <b>{scopeId}</b> repository, which needs a <b>feature branch</b> in that
+            repository. Name it (or accept the suggestion):
+          </>
+        ) : (
+          <>This change edits BrowserOS itself, which needs a <b>feature branch</b>. Name it (or accept the suggestion):</>
+        )}
       </div>
       <div className="mb-2 flex items-center gap-1.5">
-        <span className="text-white/50">bos/</span>
+        <span className="text-white/50">{prefix}</span>
         <input
           value={name}
           onChange={(ev) => setName(ev.target.value)}

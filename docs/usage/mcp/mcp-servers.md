@@ -72,6 +72,21 @@ small interactive panel as its result.
 
 ---
 
+## Images from a tool
+
+A tool that returns an **image** — a generated render, a screenshot, a chart —
+shows it inline in the assistant's reply, and the assistant can see it too, so you
+can ask follow‑up questions about what's in the picture.
+
+The file is saved to **`/Attachments`** in your Files app, so it stays available
+after the conversation and you can open, move or delete it like any other file.
+Deleting it only removes the picture from the chat; the rest of the reply stays.
+
+Images are served by BOS itself, not by whatever machine produced them — so they
+display the same whether you're on the same network as that machine or not.
+
+---
+
 ## Related: browser automation
 
 Browser automation is delivered **through MCP** — when you enable it, BOS runs a

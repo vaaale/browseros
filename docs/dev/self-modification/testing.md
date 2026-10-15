@@ -19,6 +19,39 @@ trusted.
 
 Run: `npm run test:e2e`.
 
+### An installed item's e2e runs inside the item
+
+An item's content lives in the item, so its tests must run from the item under
+the item's **own** `playwright.config.ts` — running them from BOS's cwd would
+execute BOS's suite and report that as the item's result (046 FR-014).
+
+`buildstudio_run_tests` (`POST /api/specs/run-tests`) used to simply refuse for
+an item store, which left an agent that genuinely needed to run an item's e2e
+with no supported path. What it did instead is why this section exists: it wrote
+a Playwright config into **BOS's live checkout**, pointed `testDir` at the item,
+and ran it by hand — and that untracked file blocked the next promote.
+`playwright.wfitem.config.ts`, tracked at the repo root, is the same
+improvisation from an earlier occasion.
+
+It now runs them in place. `src/lib/specs/test-target.ts` resolves where a
+unit's tests live:
+
+| Store kind | Spec file | Config | cwd |
+|---|---|---|---|
+| repo-rooted (`testRoot: "repo"`) | `e2e/<feature-id>.spec.ts` in BOS's checkout | BOS's `playwright.config.ts` | BOS |
+| **item** (`owner: "item"`) | `e2e/<item-id>.spec.ts` **inside the item** | the item's own `playwright.config.ts` | the item dir |
+
+An item's unit id is the **item's own id**, not a trailing feature folder — an
+item's spec is flat (`item-<id>/spec.md`), so there is no feature segment to
+take one from.
+
+If the item has e2e specs but no config beside them, the tool says so and points
+at this layout. It does **not** generate one into BOS's checkout: that is the
+exact move being retired, and a generated config would run from the wrong
+directory anyway. Set the item config's `baseURL` from `BOS_PREVIEW_URL`
+pointing at the **Supervisor's** origin — `httpPath`
+(`/__supervisor/services/<id>/`) is only routed there, never on a Next port.
+
 ### Current specs
 
 | Spec | Guards |

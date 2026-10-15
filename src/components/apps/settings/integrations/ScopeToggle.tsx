@@ -2,6 +2,8 @@
 
 import { Lock } from "lucide-react";
 
+import { Switch } from "@/components/ui/Switch";
+
 /**
  * Tri-state scope toggle per spec.md §Scope Override UI Logic:
  *
@@ -35,26 +37,12 @@ export function ScopeToggle({ scope, label, granted, enabled, onChange }: ScopeT
           {scope}
         </div>
       </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={state === "on"}
-        aria-disabled={disabled}
-        onClick={() => !disabled && onChange(!enabled)}
-        className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-          state === "on"
-            ? "bg-violet-500"
-            : state === "off"
-            ? "bg-white/15"
-            : "bg-white/10 opacity-50 cursor-not-allowed"
-        }`}
-      >
-        <span
-          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-transform ${
-            state === "on" ? "translate-x-4" : "translate-x-0.5"
-          }`}
-        />
-      </button>
+      <Switch
+        checked={state === "on"}
+        disabled={disabled}
+        label={label}
+        onChange={() => onChange(!enabled)}
+      />
     </div>
   );
 }

@@ -11,6 +11,7 @@ import { buildAppDir } from "@/lib/apps/build";
 import { branchDataRoot } from "@/lib/devharness/branch-data-root";
 import { logger } from "@/lib/logging/server-logger";
 import { createAppSymlink, removeAppSymlink } from "@/system/marketplace/install/symlinkManager";
+import { getItemAppIcon, setLocalItemAppIcon } from "@/lib/marketplace/item-manifest";
 import type { AppManifest, AppCapability, AppEventHandlerDeclaration, AppFileHandlerDeclaration } from "@/os/types";
 import type { ServiceManifest } from "@/core/service/types";
 
@@ -157,6 +158,37 @@ async function fallbackName(id: string): Promise<string> {
   return toDisplayName(id);
 }
 
+/**
+ * An installed app's icon, resolved from the SAME record the install path
+ * applies: the item's catalog entry (`marketplace.json` → `items[].app.icon`),
+ * which marketplace/client.ts reads to call `installItemApp({ icon })`.
+ *
+ * This is the fix for "the icon reverts to the default after every restart".
+ * An install persists NOTHING (035 FR-001/FR-009) — `installItemApp` writes no
+ * file by design, because a marketplace item's content belongs to its (possibly
+ * read-only, git-tracked) clone. So the icon it applied only ever existed in
+ * the install response, and the next boot read `app/app.json` instead, where
+ * `installItem()` had baked in a GUESS (`pickIcon`) at build time. The two
+ * records disagreed, and the one the desktop read was the wrong one. Deriving
+ * it here, rather than persisting a copy at install time, keeps one record per
+ * concept — the same rule that makes provenance derived rather than stored.
+ *
+ * The item's own `app.json` remains the fallback (an item whose catalog declares
+ * no icon), and `pickIcon(name)` the last resort for an item that declares none
+ * anywhere.
+ */
+async function resolveIcon(
+  id: string,
+  marketplaceId: string | undefined,
+  manifest: Partial<InstalledApp>,
+  name: string,
+): Promise<string> {
+  const published = await getItemAppIcon({ id, marketplaceId });
+  if (published) return published;
+  if (typeof manifest.icon === "string" && manifest.icon.trim()) return manifest.icon;
+  return pickIcon(name);
+}
+
 export async function readApp(id: string, knownItem?: InstalledItem | null): Promise<InstalledApp | null> {
   const item = knownItem ?? (await getInstalledItem(id));
   const appDir = itemAppDir(id);
@@ -177,19 +209,22 @@ export async function readApp(id: string, knownItem?: InstalledItem | null): Pro
     }
   }
   const name = typeof m.name === "string" && m.name.trim() ? m.name : await fallbackName(id);
+  // Provenance is DERIVED from where the install symlink resolves (035 FR-009),
+  // never read back from a file the marketplace controls. Resolved once — the
+  // icon lookup has to consult the SAME marketplace the record reports, or the
+  // two disagree for an item whose link is gone.
+  const marketplaceId = item ? item.marketplaceId : (typeof m.marketplaceId === "string" ? m.marketplaceId : undefined);
   return {
     id,
     name,
-    icon: typeof m.icon === "string" ? m.icon : pickIcon(name),
+    icon: await resolveIcon(id, marketplaceId, m, name),
     createdAt: typeof m.createdAt === "number" ? m.createdAt : 0,
     dir: `/${id}/app`,
     status: (await isAppInstalled(id)) ? "installed" : "uninstalled",
     entry: typeof m.entry === "string" ? m.entry : undefined,
     capabilities: await resolveCapabilities(id, Array.isArray(m.capabilities) ? (m.capabilities as AppCapability[]) : undefined),
-    // Provenance is DERIVED from where the install symlink resolves (035 FR-009),
-    // never read back from a file the marketplace controls.
     origin: item ? item.origin : (m.origin === "marketplace" ? "marketplace" : undefined),
-    marketplaceId: item ? item.marketplaceId : (typeof m.marketplaceId === "string" ? m.marketplaceId : undefined),
+    marketplaceId,
     appUrl: typeof m.appUrl === "string" ? m.appUrl : undefined,
     eventHandlers: Array.isArray(m.eventHandlers) ? (m.eventHandlers as AppEventHandlerDeclaration[]) : undefined,
     eventNamespaces: Array.isArray(m.eventNamespaces) ? (m.eventNamespaces as string[]) : undefined,
@@ -228,11 +263,15 @@ async function readAll(): Promise<InstalledApp[]> {
   return apps.filter((a): a is InstalledApp => a !== null).sort((a, b) => a.createdAt - b.createdAt);
 }
 
-async function writeManifest(app: InstalledApp, root?: string): Promise<void> {
-  const { dir: _dir, status: _status, ...rest } = app;
-  void _dir; void _status;
+/** What `app.json` actually holds: the app record minus the fields that are
+ *  DERIVED at read time — `dir` and `status`, plus `icon`, which is optional
+ *  here precisely because a guessed one must never be persisted (see
+ *  installItem). */
+type AppManifestFile = Omit<InstalledApp, "dir" | "status" | "icon"> & { icon?: string };
+
+async function writeManifest(app: AppManifestFile, root?: string): Promise<void> {
   // Only ever called for apps the user authored (see setAppCapabilities/installItem).
-  await writeFileAtomic(path.join(authoredAppDir(app.id, root), MANIFEST), JSON.stringify(rest, null, 2));
+  await writeFileAtomic(path.join(authoredAppDir(app.id, root), MANIFEST), JSON.stringify(app, null, 2));
 }
 
 /** Convert an installed app into an OS app manifest (rendered as an iframe). */
@@ -448,19 +487,29 @@ export async function installItem(
 
   let app: InstalledApp | undefined;
   if (hasApp) {
-    app = {
+    const record: AppManifestFile = {
       id,
       name: input.name,
-      icon: input.icon || pickIcon(input.name),
+      // DECLARED icons only. `app.json` used to get `input.icon || pickIcon(name)`,
+      // which made a guess indistinguishable from a declaration and then let it
+      // permanently shadow the icon the item's catalog entry declares — the
+      // reported "icon resets to the default on every restart". A guess belongs
+      // at read time (resolveIcon), where it costs nothing and shadows nothing.
+      ...(input.icon ? { icon: input.icon } : {}),
       createdAt: Date.now(),
-      dir: `/${id}/app`,
-      status: "installed",
       entry: input.entry,
       capabilities: input.capabilities,
       origin: input.origin,
       marketplaceId: input.marketplaceId,
     };
-    await writeManifest(app, dataRoot);
+    await writeManifest(record, dataRoot);
+    // The catalog entry is what the desktop resolves an icon from, so an
+    // explicit icon has to reach it too — otherwise rebuilding an item could
+    // never change its icon. A one-field merge into an EXISTING entry only
+    // (034 FR-003); a brand-new item has no entry yet and reconcileLocalManifest
+    // seeds it from the app.json just written.
+    if (input.icon) await setLocalItemAppIcon(id, input.icon, dataRoot);
+    app = { ...record, icon: input.icon || pickIcon(input.name), dir: `/${id}/app`, status: "installed" };
   }
 
   await commitAll(root, `install item ${id}${opts?.draft ? " (draft)" : ""}`);

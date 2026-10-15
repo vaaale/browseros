@@ -3,6 +3,7 @@ import * as vfs from "@/os/vfs";
 import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { paginateConversation, segmentIntoTurns, renderMessages, type AnyMessage } from "@/lib/agent/conversation-chunking";
+import { walkConversationEvents, findConversationEvent } from "@/lib/agent/conversation-events";
 
 // Tools for the conversation-reviewer agent: read a PAST conversation
 // (any conversationId, not just the caller's own) in verifiable pages, then
@@ -25,6 +26,23 @@ import { paginateConversation, segmentIntoTurns, renderMessages, type AnyMessage
 
 const CHATS_DIR = "/Documents/Chats";
 const REPORTS_DIR = "/Documents/BOS Improvements";
+
+// Every span the query pair returns is capped. The whole point of these two
+// tools is a response whose size is a function of how many events MATCHED, not
+// of how many bytes sit underneath them — an uncapped field anywhere reopens
+// exactly the hole conversation_page has.
+const QUERY_PAGE_SIZE = 50;
+const QUERY_INPUT_CHARS = 300;
+const EVENT_INPUT_CHARS = 4_000;
+const EVENT_RESULT_CHARS = 20_000;
+
+/** Truncate with the omission stated. Never silent: a review cites what it
+ *  read, so "this is all of it" and "this is the first 20k of it" must be
+ *  distinguishable in the evidence itself. */
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n… [truncated — ${text.length - max} of ${text.length} characters omitted]`;
+}
 
 interface ConversationFile {
   id?: string;
@@ -275,21 +293,129 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
       },
     ),
 
+    conversation_query: serverTool(
+      "conversation_query",
+      "Index a conversation's TOOL CALLS — including every call made inside a delegated sub-agent's trace — without pulling the transcript into context. Returns one small row per matching event: its `path`, the agent that made the call, the tool, the input, and how many characters its result holds (never the result itself). Filter by `tool`, by `agent`, or by a `contains` substring. REACH FOR THIS FIRST for any question of the form \"which tools did X call / how often / with what arguments\" — the response is bounded by the number of matches, so it stays small no matter how large the conversation is. Then use conversation_event on a specific `path` to read one event in full. conversation_page is for reading NARRATIVE; this is for finding evidence.",
+      schema(
+        {
+          conversationId: p.str("The conversation id."),
+          tool: p.str("Only events for this tool name (exact match). Omit for all tools."),
+          agent: p.str("Only events made by this delegated agent, e.g. \"Architect Reviewer\". Use \"(root)\" for the main loop's own calls."),
+          contains: p.str("Only events whose input or result contains this substring (case-insensitive)."),
+          page: p.num("1-indexed page over the MATCHES, when there are more than fit one response."),
+        },
+        ["conversationId"],
+      ),
+      async (input) => {
+        const id = String(input.conversationId ?? "").trim();
+        if (!id) return "No conversationId provided.";
+        const file = await loadConversationFile(id);
+        if (!file) return `No conversation found at ${CHATS_DIR}/${id}.json.`;
+        const rows = walkConversationEvents(Array.isArray(file.messages) ? file.messages : []);
+
+        const wantTool = String(input.tool ?? "").trim();
+        const wantAgent = String(input.agent ?? "").trim().toLowerCase();
+        const needle = String(input.contains ?? "").trim().toLowerCase();
+        const matches = rows.filter((r) => {
+          if (wantTool && r.tool !== wantTool) return false;
+          if (wantAgent && r.agent.toLowerCase() !== wantAgent) return false;
+          if (needle) {
+            const hay = `${JSON.stringify(r.input ?? "")}\n${r.result ?? ""}`.toLowerCase();
+            if (!hay.includes(needle)) return false;
+          }
+          return true;
+        });
+
+        const totalPages = Math.max(1, Math.ceil(matches.length / QUERY_PAGE_SIZE));
+        const page = Number.isInteger(Number(input.page)) && Number(input.page) >= 1 ? Number(input.page) : 1;
+        if (page > totalPages) {
+          return `Invalid page ${page} — ${matches.length} match(es) span ${totalPages} page(s) (1-${totalPages}).`;
+        }
+        const slice = matches.slice((page - 1) * QUERY_PAGE_SIZE, page * QUERY_PAGE_SIZE);
+
+        return JSON.stringify(
+          {
+            conversationId: id,
+            totalEvents: rows.length,
+            totalMatches: matches.length,
+            page,
+            totalPages,
+            matches: slice.map((r) => ({
+              path: r.path,
+              agent: r.agent,
+              tool: r.tool,
+              // The INPUT is what identifies a call, so it is worth carrying —
+              // but a file_write's arguments can be tens of KB on their own, so
+              // it is capped here like any other untrusted span.
+              input: clip(typeof r.input === "string" ? r.input : JSON.stringify(r.input ?? null), QUERY_INPUT_CHARS),
+              resultChars: (r.result ?? "").length,
+              ...(r.status ? { status: r.status } : {}),
+            })),
+            instructions:
+              matches.length === 0
+                ? "No events matched. Widen the filter, or call with only `conversationId` to see every tool this conversation used."
+                : "Read any one of these in full with conversation_event(conversationId, path).",
+          },
+          null,
+          2,
+        );
+      },
+    ),
+
+    conversation_event: serverTool(
+      "conversation_event",
+      "Read ONE tool-call event in full — its input and its result — addressed by the `path` that conversation_query returned (e.g. `m106.e203`). This is how you cite evidence: fetch the specific call you are making a claim about rather than the page it happens to sit on. An oversized result is truncated with the omitted character count stated explicitly; a truncated result is still real evidence, a silently shortened one is not.",
+      schema(
+        {
+          conversationId: p.str("The conversation id."),
+          path: p.str("An event path from conversation_query, e.g. `m3.t0.e1`."),
+        },
+        ["conversationId", "path"],
+      ),
+      async (input) => {
+        const id = String(input.conversationId ?? "").trim();
+        const path = String(input.path ?? "").trim();
+        if (!id) return "No conversationId provided.";
+        if (!path) return "No path provided — get one from conversation_query.";
+        const file = await loadConversationFile(id);
+        if (!file) return `No conversation found at ${CHATS_DIR}/${id}.json.`;
+        const row = findConversationEvent(Array.isArray(file.messages) ? file.messages : [], path);
+        if (!row) {
+          return `No event at path \`${path}\` in ${id}. Paths come from conversation_query — they are not guessable, and they change meaning between conversations.`;
+        }
+        const result = row.result ?? "";
+        return JSON.stringify(
+          {
+            path: row.path,
+            agent: row.agent,
+            tool: row.tool,
+            ...(row.status ? { status: row.status } : {}),
+            input: clip(typeof row.input === "string" ? row.input : JSON.stringify(row.input ?? null, null, 2), EVENT_INPUT_CHARS),
+            resultChars: result.length,
+            result: clip(result, EVENT_RESULT_CHARS),
+          },
+          null,
+          2,
+        );
+      },
+    ),
+
     submit_review_report: serverTool(
       "submit_review_report",
-      'Finalize and save a conversation-behavior review report as markdown to /Documents/BOS Improvements/<reviewId>.md. REFUSES to save — and tells you exactly which pages are missing — unless `pagesReviewed` covers every page from conversation_overview\'s totalPages, independently recomputed here from the live conversation file (your own claim of the total is not trusted). This is a hard check, not a formality: it is the only thing preventing a review from stopping partway through a long conversation and reporting as if it were complete. See the agent-behavior-review skill for the `report` object\'s expected shape.',
+      'Finalize and save a conversation-behavior review report as markdown to /Documents/BOS Improvements/<reviewId>.md. REFUSES to save, with the specific reason, unless BOTH hold: (1) `eventsIndexed` matches this conversation\'s real tool-call count, recomputed here from the live file — that number comes from one unfiltered `conversation_query`, so proving you surveyed the whole conversation is cheap; and (2) every finding cites at least one event `path` that actually RESOLVES. Coverage is proven by evidence, not by bookkeeping: the old gate counted PAGES FETCHED, which a review holding no page content at all could satisfy, and which forced fetching pages too large to fit a context window. `pagesReviewed` is optional narrative context now, never a refusal. See the agent-behavior-review skill for the `report` object\'s expected shape.',
       schema(
         {
           conversationId: p.str("The conversation id this review is for."),
           reviewId: p.str('A short, descriptive slug for this review, e.g. "build-studio-webdav-2026-08-02" — used as the output filename.'),
+          eventsIndexed: p.num("`totalEvents` from an unfiltered conversation_query on this conversation — your proof that you surveyed all of it. Recomputed here."),
           pagesReviewed: {
             type: "array",
             items: { type: "number" },
-            description: "Every page number (from conversation_page) you actually fetched, in any order — must cover 1..totalPages with no gaps.",
+            description: "Optional: page numbers you also read for narrative context. Not a gate.",
           },
-          report: p.obj("The review report object — summary, findings[], newSkillProposals[]. See the agent-behavior-review skill for the exact schema."),
+          report: p.obj("The review report object — summary, findings[] (each with citations:[{path}] naming the events that evidence it), newSkillProposals[]. See the agent-behavior-review skill for the exact schema."),
         },
-        ["conversationId", "reviewId", "pagesReviewed", "report"],
+        ["conversationId", "reviewId", "eventsIndexed", "report"],
       ),
       async (input) => {
         const conversationId = String(input.conversationId ?? "").trim();
@@ -301,17 +427,46 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
         const messages = Array.isArray(file.messages) ? file.messages : [];
         const totalPages = paginateConversation(messages).length;
 
-        const reviewedInput = Array.isArray(input.pagesReviewed) ? input.pagesReviewed : [];
-        const reviewed = new Set(reviewedInput.map((n) => Number(n)).filter((n) => Number.isInteger(n)));
-        const missing: number[] = [];
-        for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-          if (!reviewed.has(pageNum)) missing.push(pageNum);
-        }
-        if (missing.length > 0) {
-          return `Cannot submit — ${missing.length} of ${totalPages} page(s) were never reviewed: ${missing.join(", ")}. Call conversation_page for each missing page, then resubmit with the complete pagesReviewed list.`;
+        // Gate 1 — the SURVEY, recomputed. Same "verify, don't trust" principle
+        // the page-count gate had, moved onto a number the reviewer can obtain
+        // in ONE bounded call instead of by fetching the whole transcript.
+        const rows = walkConversationEvents(messages);
+        const claimed = Number(input.eventsIndexed);
+        if (!Number.isInteger(claimed) || claimed !== rows.length) {
+          return (
+            `Cannot submit — eventsIndexed is ${input.eventsIndexed}, but this conversation has ${rows.length} tool-call event(s). ` +
+            `Call conversation_query(conversationId) with no filter and pass its totalEvents. That one call surveys the whole ` +
+            `conversation; you do not need to fetch pages to satisfy this.`
+          );
         }
 
-        const reportBody = typeof input.report === "object" && input.report ? (input.report as Record<string, unknown>) : {};
+        // Gate 2 — the EVIDENCE. A finding without a resolvable citation is the
+        // thing this tool exists to refuse: the old gate would have saved a
+        // report whose author held no transcript content at all.
+        const reportObj = typeof input.report === "object" && input.report ? (input.report as Record<string, unknown>) : {};
+        const findings = asArray(reportObj.findings);
+        const known = new Set(rows.map((r) => r.path));
+        for (const finding of findings) {
+          const label = str(finding, "title") || str(finding, "summary") || "(untitled finding)";
+          const citations = asArray(finding.citations)
+            .map((c) => str(c, "path"))
+            .filter(Boolean);
+          if (citations.length === 0) {
+            return (
+              `Cannot submit — the finding "${label}" cites no evidence. Every finding needs at least one ` +
+              `citations:[{path}] naming an event from conversation_query, so a reader can check it.`
+            );
+          }
+          const bogus = citations.filter((path) => !known.has(path));
+          if (bogus.length > 0) {
+            return (
+              `Cannot submit — the finding "${label}" cites ${bogus.length} path(s) that do not exist in this conversation: ` +
+              `${bogus.join(", ")}. Paths come from conversation_query; a path that resolves to nothing is not evidence.`
+            );
+          }
+        }
+
+        const reportBody = reportObj;
         await vfs.mkdir(REPORTS_DIR).catch(() => undefined);
         const outPath = `${REPORTS_DIR}/${reviewId}.md`;
         await vfs.writeText(
@@ -325,7 +480,7 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
             report: reportBody,
           }),
         );
-        return `Saved review report to ${outPath} (all ${totalPages} page(s) covered).`;
+        return `Saved review report to ${outPath} (${rows.length} event(s) surveyed, ${findings.length} finding(s), all citations resolved).`;
       },
     ),
   };

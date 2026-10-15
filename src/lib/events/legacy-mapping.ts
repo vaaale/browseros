@@ -13,11 +13,25 @@ function slug(s: string): string {
 const KNOWN_TYPES: Record<string, string> = {
   "gsuite/gmail:new_email": "com.bos.gsuite.email.received",
   "gsuite/calendar:new_event": "com.bos.gsuite.calendar.event",
+  // GitLab is webhook-only and its three event types are the feature's public
+  // contract — handlers (the built-in triage dispatcher, or a Workflow-app
+  // consumer the user points at the same type) subscribe to these exact
+  // strings, so they are pinned here rather than left to the systematic
+  // `com.bos.<integration>.<service>.<kind>` derivation.
+  //
+  // The two `gitlab.issue.*` names are load-bearing as a PAIR: the triage
+  // handler subscribes to that prefix so one handler covers both a new issue
+  // and a comment on one (R7). A systematic derivation would have produced
+  // `com.bos.gitlab.webhooks.issue-noted`, outside the prefix.
+  "gitlab/webhooks:issue-opened": "gitlab.issue.opened",
+  "gitlab/webhooks:mr-opened": "gitlab.mr.opened",
+  "gitlab/webhooks:issue-noted": "gitlab.issue.noted",
 };
 
 const KNOWN_NAMES: Record<string, string> = {
   gsuite: "GSuite",
   telegram: "Telegram",
+  gitlab: "GitLab",
 };
 
 export function deriveLegacyType(service: string, kind: string): string {
@@ -45,6 +59,18 @@ export function legacyFriendlySummary(service: string, kind: string, data: Recor
   if (service === "gsuite/calendar" && kind === "new_event") {
     const title = typeof data.summary === "string" ? data.summary : typeof data.title === "string" ? data.title : "New event";
     return title;
+  }
+  if (service === "gitlab/webhooks" && (kind === "issue-opened" || kind === "mr-opened")) {
+    const iid = typeof data.iid === "number" ? data.iid : "?";
+    const title = typeof data.title === "string" && data.title ? data.title : "(no title)";
+    // GitLab's own shorthand: `#` for an issue, `!` for a merge request.
+    return kind === "issue-opened" ? `issue #${iid} ${title}` : `MR !${iid} ${title}`;
+  }
+  if (service === "gitlab/webhooks" && kind === "issue-noted") {
+    const iid = typeof data.iid === "number" ? data.iid : "?";
+    // Deliberately not the note's text: a summary is capped at 140 chars and
+    // read in a list, where the useful fact is which issue woke the agent.
+    return `comment on issue #${iid}`;
   }
   const message = (data as { message?: { text?: unknown; chat?: { title?: unknown } } }).message;
   if (service.startsWith("telegram") && message) {

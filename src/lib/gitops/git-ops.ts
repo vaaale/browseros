@@ -193,8 +193,9 @@ export async function cloneRepo(
   // Auth is supplied to git via the credential helper (see runGit), never
   // embedded in the URL — embedding breaks git's URL parser (the token's `:`
   // is misread as a port separator) and leaks the token into argv.
-  const args = ["clone", url, targetPath];
-  if (branch) args.splice(2, 0, "--branch", branch, "--single-branch");
+  // `--` terminates the options, so a URL or path that begins with `-` is a
+  // positional argument and never an option git would act on.
+  const args = ["clone", ...(branch ? ["--branch", branch, "--single-branch"] : []), "--", url, targetPath];
 
   gitLogger().debug({ op, repoPath: targetPath, remote: url });
   const t0 = Date.now();

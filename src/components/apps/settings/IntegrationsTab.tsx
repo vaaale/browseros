@@ -7,6 +7,7 @@ import { IntegrationListView } from "./integrations/IntegrationListView";
 import { IntegrationDetailView } from "./integrations/IntegrationDetailView";
 import { ServiceConfigView } from "./integrations/ServiceConfigView";
 import { TelegramDetailView } from "./integrations/TelegramDetailView";
+import { GitLabDetailView } from "./integrations/GitLabDetailView";
 import { GitProvidersTab } from "./integrations/GitProvidersTab";
 
 // The Integrations settings tab. Drill-down navigation:
@@ -66,7 +67,14 @@ export function IntegrationsTab() {
           onRefresh={refresh}
         />
       )}
-      {view.name === "detail" && currentItem && currentItem.manifest.id !== "telegram" && (
+      {view.name === "detail" && currentItem && currentItem.manifest.id === "gitlab" && (
+        <GitLabDetailView item={currentItem} adapters={adapters} onRefresh={refresh} />
+      )}
+      {/* The generic view is the FALLBACK, so every integration with a dedicated
+          one has to be excluded here as well as routed above — otherwise both
+          render, and for gitlab that means the git-provider OAuth panel
+          appearing underneath a webhook-only integration that has no OAuth. */}
+      {view.name === "detail" && currentItem && currentItem.manifest.id !== "telegram" && currentItem.manifest.id !== "gitlab" && (
         <IntegrationDetailView
           item={currentItem}
           onOpenService={(sid) =>

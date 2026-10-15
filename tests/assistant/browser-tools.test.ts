@@ -13,7 +13,7 @@ import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join, relative } from "path";
 import { tmpdir } from "os";
-import type { ToolContext, ToolExecuteResult } from "../../src/lib/assistant/tools";
+import type { AssistantTool, ToolContext, ToolExecuteResult } from "../../src/lib/assistant/tools";
 import { browserTools } from "../../src/lib/assistant/tools/server/browser";
 import {
   shutdownBrowserSessions,
@@ -59,6 +59,21 @@ function installFake(respond: (tool: string, args: Record<string, unknown>) => F
     }),
   });
   return state;
+}
+
+// Element-targeting tools name the per-call element parameter `target` (via the
+// shared `el` object). browser_fill_form carries it per-field inside
+// `fields.items` instead (its human-readable key is the field `name`, not an
+// element description). This helper returns the property bag that holds the
+// element key for a given tool, so the family-consistency guard reads one
+// uniform shape.
+function elementKeyProps(tool: AssistantTool): Record<string, unknown> {
+  const props = (tool.parameters as { properties: Record<string, unknown> }).properties;
+  if (tool.name === "browser_fill_form") {
+    const fields = props.fields as { items: { properties: Record<string, unknown> } };
+    return fields.items.properties;
+  }
+  return props;
 }
 
 test.afterEach(async () => {
@@ -196,4 +211,53 @@ test("disabled automation surfaces as an in-band error naming the setting", asyn
   const out = await browserTools().browser_navigate.execute!({ url: "https://example.com" }, ctx("c-off"));
   expect(out).toMatch(/^Error: browser_navigate: /);
   expect(out).toContain("Settings → Browser Automation");
+});
+
+test("browser_fill_form's DECLARED schema names the per-field element key `target` (not `ref`)", async () => {
+  // Self-heal EHS-0044: browser_fill_form is a pure passthrough to the pinned
+  // @playwright/mcp server, whose real contract validates `fields[*].target`.
+  // The declared schema is what the model is told to pass — it must name the
+  // element key `target`, not `ref`, or a schema-conformant call is rejected
+  // before it reaches the page ("expected string, received undefined at
+  // fields[*].target"). This asserts the contract, not the executor.
+  const item = (browserTools().browser_fill_form.parameters as {
+    properties: {
+      fields: { items: { properties: Record<string, unknown>; required: string[] } };
+    };
+  }).properties.fields.items;
+
+  expect(item.properties.target, "per-field element key must be declared as `target`").toBeDefined();
+  expect((item.properties.target as { type: string }).type).toBe("string");
+  expect((item.properties.target as { description: string }).description).toBe(
+    'Exact element reference from the latest browser_snapshot (e.g. "e12"), or a unique selector',
+  );
+  expect(item.properties.ref, "per-field element key must NOT be declared as `ref`").toBeUndefined();
+  expect(item.required, "required per-field keys must be exactly { name, type, target, value }").toEqual([
+    "name",
+    "type",
+    "target",
+    "value",
+  ]);
+});
+
+test("every element-targeting browser_* tool names its element parameter `target` (none use `ref`)", async () => {
+  // SC-002 / US2: the EHS-0044 defect arose because browser_fill_form was
+  // hand-written and deviated from the shared el/target convention the rest of
+  // the family uses. Keep the family uniform so this class of mismatch can't
+  // be reintroduced silently.
+  const tools = browserTools();
+  for (const name of [
+    "browser_click",
+    "browser_type",
+    "browser_hover",
+    "browser_select_option",
+    "browser_evaluate",
+    "browser_take_screenshot",
+    "browser_fill_form",
+  ]) {
+    const keyProps = elementKeyProps(tools[name]);
+    expect(keyProps.target, `${name}: element key must be named 'target'`).toBeDefined();
+    expect((keyProps.target as { type: string }).type, `${name}: element key must be a string`).toBe("string");
+    expect(keyProps.ref, `${name}: element key must NOT be named 'ref'`).toBeUndefined();
+  }
 });

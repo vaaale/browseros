@@ -3,6 +3,7 @@
 import { createElement, useCallback, useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react";
 import { Pin, PinOff } from "lucide-react";
 import type { WindowBounds, WindowInstance } from "@/os/types";
+import { chromeBackground } from "@/os/chrome";
 import { useOSStore } from "@/store/os-provider";
 import { getAppComponent } from "@/components/apps/registry";
 import { IframeApp } from "@/components/apps/IframeApp";
@@ -29,6 +30,7 @@ export function Window({ win }: { win: WindowInstance }) {
   const move = useOSStore((s) => s.move);
   const resize = useOSStore((s) => s.resize);
   const focusedId = useOSStore((s) => s.focusedId);
+  const settings = useOSStore((s) => s.settings);
   const manifest = useOSStore((s) => s.apps.find((a) => a.id === win.appId));
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -212,23 +214,36 @@ export function Window({ win }: { win: WindowInstance }) {
   // there is no stacking state to keep consistent.
   const z = win.zIndex + (win.alwaysOnTop ? PIN_Z_BAND : 0);
 
-  const style: React.CSSProperties = win.maximized
-    ? { top: TOPBAR_H + 8, left: 8, right: 8, bottom: 84, zIndex: z, willChange: "transform" }
-    : {
-        top: 0,
-        left: 0,
-        width: win.width,
-        height: win.height,
-        transform: `translate3d(${win.x}px, ${win.y}px, 0)`,
-        zIndex: z,
-        willChange: "transform",
-      };
+  // 040: the one place the chrome's appearance is derived (src/os/chrome.ts) —
+  // the alpha the UI transparency slider produces, and the frosted-glass blur.
+  // The container carries only the blur: its backdrop (the wallpaper) is
+  // filtered and painted beneath the title bar and content area, which are the
+  // two surfaces that actually carry a background. Painting the container as
+  // well would stack a second translucent layer under the content area, and
+  // two 80%-opaque layers read as ~96% — i.e. barely see-through at all.
+  const chrome = chromeBackground(settings);
+
+  const style: React.CSSProperties = {
+    ...(win.maximized
+      ? { top: TOPBAR_H + 8, left: 8, right: 8, bottom: 84 }
+      : {
+          top: 0,
+          left: 0,
+          width: win.width,
+          height: win.height,
+          transform: `translate3d(${win.x}px, ${win.y}px, 0)`,
+        }),
+    zIndex: z,
+    willChange: "transform",
+    backdropFilter: chrome.backdropFilter,
+    WebkitBackdropFilter: chrome.backdropFilter,
+  };
 
   return (
     <div
       ref={containerRef}
       data-testid={`window-${win.appId}`}
-      className={`absolute flex flex-col overflow-hidden rounded-xl border bg-[#15171e]/95 shadow-2xl backdrop-blur-md transition-shadow ${
+      className={`absolute flex flex-col overflow-hidden rounded-xl border shadow-2xl transition-shadow ${
         isFocused ? "border-white/20 ring-1 ring-white/10" : "border-white/10"
       }`}
       style={style}
@@ -237,7 +252,8 @@ export function Window({ win }: { win: WindowInstance }) {
       aria-label={win.title}
     >
       <div
-        className="flex h-9 shrink-0 cursor-grab items-center gap-2 border-b border-white/10 bg-white/5 px-3 active:cursor-grabbing select-none"
+        className="flex h-9 shrink-0 cursor-grab items-center gap-2 border-b border-white/10 px-3 active:cursor-grabbing select-none"
+        style={{ background: chrome.background }}
         onPointerDown={startDrag}
         onDoubleClick={() => toggleMaximize(win.id)}
       >
@@ -282,7 +298,11 @@ export function Window({ win }: { win: WindowInstance }) {
         </div>
       </div>
 
-      <div className="relative min-h-0 flex-1 bg-[#0f1117] text-white/90">
+      <div
+        data-testid={`window-content-${win.appId}`}
+        className="relative min-h-0 flex-1 text-white/90"
+        style={{ background: chrome.contentBackground }}
+      >
         {manifest?.kind === "iframe" ? (
           <IframeApp windowId={win.id} appId={win.appId} params={{ ...win.params, url: manifest.url, capabilities: manifest.capabilities, origin: manifest.origin }} />
         ) : AppComponent ? (

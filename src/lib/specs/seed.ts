@@ -255,10 +255,29 @@ export async function ensureStores(): Promise<void> {
   }
 }
 
-// Run the seed at most once per server process — cheap to await everywhere the
+// Run the seed at most once per SPEC ROOT — cheap to await everywhere the
 // stores are needed (spec-fs, the API) without repeating git work each call.
-let ensured: Promise<void> | null = null;
+//
+// KEYED BY ROOT, not a bare once-per-process flag. A process serves one root in
+// production, so the key changes nothing there; in the unit suite, where
+// Playwright reuses a worker across files and every test points BOS_SPECS_ROOT
+// at a fresh directory, a single flag meant the FIRST test to touch it seeded
+// its own root and every later test silently got none. `specTree()` then
+// reported no directory-scanned stores at all — so an assertion about
+// `user-specs` passed or failed on test ORDER, and
+// tests/specs/item-store-branch-badge.test.ts duly passed in the full suite and
+// failed when run alone. Same shape, and same fix, as install.ts's
+// `installedPacksReady`, which is keyed by data dir for exactly this reason. */
+const ensured = new Map<string, Promise<void>>();
 export function ensureStoresOnce(): Promise<void> {
-  if (!ensured) ensured = ensureStores().catch((e) => { ensured = null; throw e; });
-  return ensured;
+  const root = specsRoot();
+  let pass = ensured.get(root);
+  if (!pass) {
+    pass = ensureStores().catch((e) => {
+      ensured.delete(root); // a failed pass must not poison every later call
+      throw e;
+    });
+    ensured.set(root, pass);
+  }
+  return pass;
 }

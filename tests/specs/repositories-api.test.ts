@@ -57,6 +57,28 @@ test("uncommitted and unpushed work is counted, including on a never-pushed bran
   }
 });
 
+test("a repository with no remote is reported LOCAL-ONLY, not as N unpushed commits", async () => {
+  // REPRODUCTION (2026-10-15, production): a fresh user who chose local-only
+  // repositories saw "4 unpushed" on User Specs — every commit since init,
+  // pending a push that has nowhere to go — and read it as work left undone.
+  const { cleanup } = useTestDataDir("repos-api-local-only");
+  try {
+    await ensureStores();
+    const root = join(specsRoot(), "user-specs");
+    const localOnly = (await rows()).find((r) => r.id === "user-specs")!;
+    expect(localOnly.localOnly, "no remote configured").toBe(true);
+
+    const bare = join(root, "..", "testfixture-remote.git");
+    execFileSync("git", ["init", "-q", "--bare", bare]);
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: root });
+    const withRemote = (await rows()).find((r) => r.id === "user-specs")!;
+    expect(withRemote.localOnly ?? false, "a remote exists, even if nothing was pushed yet").toBe(false);
+    expect(withRemote.unpushed, "and its never-pushed commits are counted").toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+});
+
 test("FR-010b — a registered repository whose link is dead shows as BROKEN, not hidden", async () => {
   // listStores() skips it, correctly: it cannot be read. A page that also hides
   // it leaves the disappearance with no explanation.

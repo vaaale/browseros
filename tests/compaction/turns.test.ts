@@ -2,7 +2,8 @@
 // every layer (Layer 1's recency window, Layer 2's block eligibility, Layer 3's
 // tail sizing), so their correctness matters broadly.
 //
-//   node --test --experimental-strip-types --conditions=react-server tests/compaction/turns.test.ts
+//   npm run test:compaction      (one file: node --import ./tests/_ts-esm-loader.mjs
+//                                --conditions=react-server --test tests/compaction/turns.test.ts)
 
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";

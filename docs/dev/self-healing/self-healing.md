@@ -140,6 +140,76 @@ not delegate (no `agent_delegate`/`dev_delegate` in its tools), so the
 extension is purely additive: `app_list`, `query_events`, `get_event`, and one
 new write, `submit_diagnostics_report`.
 
+### A review ESCALATES; it never edits
+
+A Mode-1 report is a human artifact — nothing in BOS reads it — so a review
+whose findings stop there is a review nobody acts on. The reviewer therefore
+holds **`self_heal_request`**: a finding that is a genuine BOS defect opens a
+case and enters this same pipeline.
+
+It does **not** get an edit tool, deliberately. Self-heal is already the one
+mechanism that classifies scope, requires a test, and puts an exact before/after
+edit in front of the user; a reviewer that patched prompts directly would be a
+second path to the same outcome, and would stop being an independent pass. The
+prompt says so explicitly so a future edit has to argue with the reason.
+
+Granting the tool makes it reachable in **both** modes, so the re-entrancy guard
+had to stop being bypassable: `self_heal_request` takes `conversationId` as an
+argument (`input.conversationId ?? ctx.conversationId`), which meant a Mode-2
+run — whose own conversation is marked self-heal-origin — could open a case
+about itself by naming a different conversation. The tool now checks the **run's**
+conversation (`ctx.conversationId`) against `isSelfHealConversation` before
+reaching intake. A guard the model can switch off by filling in a field is not a
+guard.
+
+### Finding the evidence: `conversation_query` / `conversation_event`
+
+`conversation_page` renders a conversation back as prose and is bounded only by
+a per-page char budget it **cannot honour**: `paginateConversation` never splits
+a single TURN, and in an agentic conversation one turn holds an entire
+delegation. Production page 11 of `c-mv0mjvnehmgx` came to 1,108,956 chars
+(~277k tokens, against a ~307k hard limit) because 86% of its bytes were two
+`agent_delegate` results. Compaction's rung-3 force-clear blanked it on arrival
+every time and the placeholder invited a retry, so the reviewer fetched that one
+page **fourteen times** and never saw a line of it.
+
+The pair added alongside it indexes the same tree instead of rendering it:
+
+| | |
+|---|---|
+| `conversation_query` | one small row per matching tool call — `path`, agent, tool, input, `resultChars` — **never** the result itself. Filter by `tool`, `agent`, or `contains`. Descends into `BOS-NESTED` delegation traces (`src/lib/agent/conversation-events.ts`), which a page can only give you as undifferentiated prose. |
+| `conversation_event` | one event in full by `path`, with an explicit truncation marker and the omitted character count. |
+
+The contract that matters: **a query response is bounded by the number of
+matches, never by the bytes underneath it.** The same question that cost 277k
+tokens as a page costs ~770 as a query.
+
+### The gate: evidence, not bookkeeping
+
+`submit_review_report` used to refuse unless `pagesReviewed` covered every page.
+That gate did two harmful things. It made the broken path **mandatory** — the
+277k-token page HAD to be fetched to satisfy it — and it counted *fetches*, not
+comprehension: at message [170] of the production run the agent noted "I have
+all 12 pages registered as fetched, so coverage is satisfied" while holding no
+page content at all. A hollow report would have passed.
+
+It now refuses unless **both**:
+
+| | |
+|---|---|
+| `eventsIndexed` | matches the server's own recount of the conversation's tool-call tree. The reviewer gets that number from ONE unfiltered `conversation_query`, so proving it surveyed everything costs ~770 tokens instead of 277k — and it is recomputed here, never trusted, exactly as the page count was. |
+| every finding's `citations: [{path}]` | must RESOLVE to real events. A path that resolves to nothing is a fabricated citation, which is what this gate exists to catch. |
+
+A review with no findings still needs the survey — "nothing wrong here" is a
+valid outcome, but only from someone who looked. `pagesReviewed` survives as
+optional narrative context; requiring it is what broke the review.
+
+Both are named in the agent's prompt and in the `agent-behavior-review` skill,
+not only in its allowlist — a tool that appears only in frontmatter does not get
+used. (The `architect-reviewer` held `app_spec_read` the whole time, was told by
+`find_tools` that it held it, and still called `file_read`, because its prompt
+named `file_read` and never named `app_spec_read`.)
+
 ### `submit_diagnostics_report` verifies, it doesn't trust
 
 Like `submit_review_report`'s page-count gate, this tool **refuses** — with the
@@ -156,6 +226,56 @@ frontend tool at all. So the spine computes the d-vs-d-bis facts from
 `data/user-apps/items/<id>` means the user owns it), hands them to the agent as
 fact, and **re-confirms them before routing** — correcting the agent's call in
 either direction (design §5).
+
+### The scheduled pass (FR-021)
+
+`ensureScheduledDiagnosticianJob()` registers one recurring system job,
+`self-heal-diagnostician`, at boot from `instrumentation.ts`. It ticks at the
+idle threshold (default 300s → every 5 min) and runs `runScheduledDiagnosticianPass()`,
+which is gated twice: `cfg.enabled` **and** `cfg.diagnostician.scheduled` (the
+latter defaults to **false**), then the daily cost cap.
+
+Past the gates it does two things, each capped at 3 per pass:
+
+1. **Mode 2 catch-up** — cases stuck in `new`/`diagnosing`/`queued-cost`
+   (a crashed diagnosis, or one parked behind the cost cap and now affordable).
+2. **Mode 1 review** — idle conversations, excluding self-heal's own
+   (`c-self-heal-*`, FR-025).
+
+**Mode 1 is watermarked** (`mode1-watermarks.ts` → `data/self-heal/mode1-reviews.json`).
+Without it the pass re-reviewed the same conversations forever: a Mode-1 review
+never touches the file it reviews (`conversationId` is only tool context in
+`runSubAgent`; unlike `runDiagnostician`, `runMode1Review` does not call
+`saveConversationMessages`), so the reviewed conversation never stops being
+idle, the candidate list is identical on every tick, and `ids.slice(0, maxMode1)`
+takes the same head of it. Measured on a production box: 100 idle conversations,
+cap 3, 5-minute interval — the same three reviewed ~288×/day and the other 97
+never, while the pass reported "97 deferred to the next pass" each time. The
+deferral message described a rotation nothing implemented.
+
+The watermark is keyed on the conversation's **mtime**, not a boolean, so a
+conversation that gains new turns becomes a candidate again. Coverage is
+recorded only on a **successful** review: watermarking a crashed one would
+retire the conversation from the rotation unread.
+
+Attempts are recorded separately (`attemptedAt`) and are what the queue is
+**ordered** by. Ordering by last success instead looks right and starves the
+queue: a failure is deliberately not coverage, so a conversation whose review
+always fails stays at `0` — first, forever — consuming a slot on every pass
+while everything behind it is never reviewed. Found by enabling the pass on a
+box with ~100 idle conversations and a per-pass cap of 3. Both properties have
+to hold at once: still eligible (it was never read), but at the back of the
+queue.
+
+**Mode 1 is watched.** `runDiagnostician` passes a case-bound run observer, so
+Mode 2 always fed the deterministic `StuckDetector`; `runMode1Review` passed no
+`onEvent` at all, making the one scheduled path over ordinary conversations the
+one path that could not notice itself looping — while `stuckDetector.repeatCalls`
+sat configured. Mode 1 has no case to annotate, so it uses
+`createDetachedStuckWatcher()`: the detector without the case bookkeeping,
+returning a sentence the pass reports. A stuck review is a **failure**, so the
+job's output says so and the watermark does not record a review that read
+nothing.
 
 ---
 
@@ -276,6 +396,16 @@ run **ends** (terminate-and-retrigger; there is no HITL node in v1). The user
 answers on the BS page → `decision_resolved` → the spine re-enters the **same**
 conversation with the answer, and the agent recovers its confirmed decisions
 from the artifacts on disk.
+
+**One answer, one resume.** An answer reaches `resumeCase` more than once: the
+answer route calls it directly *and* emits `decision_resolved`, which the spine
+handles by calling it, and `resumeCase` emits `decision_resolved` itself, which
+is delivered back to the spine. So the resume is claimed atomically —
+`transitionCase(id, "suspended", …)` checks and writes the status inside one
+store critical section — before anything is announced or launched. Exactly one
+caller wins; every other delivery is logged as "already taken up" and does
+nothing. Before this, each caller that read `suspended` before the first write
+landed launched its own Build Studio pipeline on the same case.
 
 ### Completion (FR-017, ADR-8)
 

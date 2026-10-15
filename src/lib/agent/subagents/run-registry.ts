@@ -145,9 +145,13 @@ function abortEach(map: Map<string, Entry>, ids: string[]): string[] {
  * `false` means "no such live run": already finished, or never started in this
  * process. Callers report that truthfully rather than claiming a kill (R14).
  *
- * Server-side platform export, deliberately NOT an agent-callable tool: it is
- * importable by the self-heal spine and the self-heal API route, and there is
- * no "kill any run" tool or endpoint in v1.
+ * Server-side platform export, deliberately NOT an agent-callable tool — there
+ * is still no "kill any run" TOOL. It is importable by the self-heal spine and
+ * the self-heal API route, and it has a generic HTTP face at
+ * `src/app/api/subagents/[id]/abort/route.ts`
+ * (`POST /api/subagents/<runId>/abort`) for any fire-and-forget headless
+ * consumer — e.g. a background service that launched a run and later needs to
+ * stop it without holding the handle itself.
  */
 export function abortHeadlessRun(runId: string): boolean {
   const map = runs();

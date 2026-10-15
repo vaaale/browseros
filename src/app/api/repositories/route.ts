@@ -15,6 +15,10 @@ import { specsRoot } from "@/os/specs-dir";
 import { listStores } from "@/lib/specs/stores";
 import { kindOf, bindingScopeOf } from "@/lib/specs/store-kind";
 import { logger } from "@/lib/logging";
+import { featureBranchRefsIn } from "@/lib/agent/feature-branch-groups";
+import { BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
+
+const PROJECT_PREFIX = BRANCH_PREFIXES.project;
 
 const exec = promisify(execFile);
 const COMPONENT = "api.repositories";
@@ -27,7 +31,8 @@ export interface RepositoryRow {
   root: string;
   repoRoot: string;
   branch?: string;
-  /** The `bos/*` branches that EXIST here, whether or not one is checked out.
+  /** The `bos/*` and `prj/*` branches that EXIST here, whether or not one is
+   *  checked out.
    *
    *  `branch` answers "what is checked out", which is the truth about state and
    *  is not the question someone asks of this page. They ask "which repositories
@@ -42,6 +47,10 @@ export interface RepositoryRow {
   uncommitted?: number;
   /** Commits on this branch that no remote has. */
   unpushed?: number;
+  /** No remote is configured at all — the repository exists only here, by
+   *  choice. Its commits are then not "unpushed" (there is nowhere to push), so
+   *  the page says this instead of counting them as pending work. */
+  localOnly?: boolean;
   workflow?: string;
   /** Items in a marketplace repo. One repo, many independent products — the
    *  count is what makes "each item binds its own workflow" concrete. */
@@ -79,20 +88,23 @@ async function gitState(repoRoot: string): Promise<Partial<RepositoryRow>> {
     // Commits this branch has that NO remote does. `--remotes` covers a branch
     // whose upstream is unset, which is the common case for a `bos/*` branch
     // that has never been pushed — reporting 0 there would be the dangerous
-    // answer, since it is exactly the work a delete would lose.
-    let unpushed = 0;
-    try {
-      const out = await git(repoRoot, ["rev-list", "--count", "HEAD", "--not", "--remotes"]);
-      unpushed = Number(out) || 0;
-    } catch {
-      unpushed = 0; // no remotes configured at all
-    }
-    // Every bos/* ref here, so the page can answer "which repos does my feature
-    // touch" rather than only "what is checked out".
-    const listed = await git(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads/bos/"]);
-    const featureBranches = listed ? listed.split("\n").filter(Boolean).sort() : [];
+    // answer, since it is exactly the work a delete would lose. With no remote
+    // at all this counts every commit, which is still true, but the page shows
+    // `localOnly` for it instead. A failure here is a real one: it propagates
+    // to the row's `problem` rather than reading as "0 unpushed".
+    const unpushed = Number(await git(repoRoot, ["rev-list", "--count", "HEAD", "--not", "--remotes"])) || 0;
+    const localOnly = (await git(repoRoot, ["remote"])) === "";
+    // Every feature ref here, so the page can answer "which repos does my
+    // feature touch" rather than only "what is checked out".
+    //
+    // BOTH PREFIXES, through the SAME enumeration the branch list uses (053 D9).
+    // Globbing `refs/heads/bos/` alone would hide a registered project's own
+    // `prj/*` branches from the one page whose job is to show them — and would
+    // let this page and the branch picker disagree about what exists, which is
+    // the shape of the defect both were just fixed for.
+    const featureBranches = await featureBranchRefsIn(repoRoot);
 
-    return { branch, uncommitted, unpushed, featureBranches };
+    return { branch, uncommitted, unpushed, featureBranches, ...(localOnly ? { localOnly } : {}) };
   } catch (err) {
     logger().warn(COMPONENT, "could not read git state", { repoRoot, error: (err as Error).message });
     return { problem: `Could not read git state: ${(err as Error).message}` };
@@ -258,8 +270,16 @@ export async function GET() {
 
     // An arbitrary repository may legitimately hold a branch scoped TO it; only
     // the ones scoped elsewhere — or scoped to nothing — are stray.
+    //
+    // A `prj/*` branch here is never stray: the prefix means "a project branch",
+    // it can only have been created in the repository it names, and no BOS path
+    // can produce one anywhere else (053). Judging it by the scope FILE as well
+    // would make a branch whose scope entry was cleared on merge — or which
+    // pre-dates scoping — look like debris in the user's own repository, which
+    // is the one place a wrong "stray" label is most alarming.
     const stray: string[] = [];
     for (const b of row.featureBranches) {
+      if (b.startsWith(PROJECT_PREFIX)) continue;
       const scope = await getBranchScope(b);
       if (!scope || scope.kind !== "repository" || scope.repoId !== row.id) stray.push(b);
     }

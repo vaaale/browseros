@@ -1,28 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
-import { listFeatureBranches, createFeatureBranch, deleteFeatureBranch, currentBranch } from "@/lib/system/git";
-import { normalizeFeatureBranch } from "@/lib/agent/feature-branch";
-import { listDeclaredFeatureBranches } from "@/lib/agent/conversations-server";
+import { createFeatureBranch, deleteFeatureBranch, currentBranch } from "@/lib/system/git";
+import { featureBranchGroups } from "@/lib/agent/feature-branch-groups";
+import { normalizeFeatureBranch, BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
+import { supervisorEnabled, supervisorWorkspaceBeginOrThrow } from "@/lib/devharness/supervisor";
 import { setConversationActiveFeatureBranch } from "@/lib/assistant/conversation-store";
 import { setBranchScope, resolveMarketplaceItemId, normalizeItemId, type BranchScope } from "@/lib/specs/branch-scope";
 import { logger } from "@/lib/logging/server-logger";
 
 export const dynamic = "force-dynamic";
 
-// Feature branches that Assistant conversations target for developer harness
-// work. Under the Supervisor, the git worktree is provisioned by the Supervisor
-// itself at delegate time — so a branch a conversation just "activated" via
-// dev_branch_request has NO real git ref yet, only a name recorded on that one
-// conversation's own file, until dev_delegate actually runs under it. Merge
-// those declared-but-not-yet-real names in too, so a DIFFERENT conversation
-// can select the same branch immediately instead of waiting for it to
-// materialize — see listDeclaredFeatureBranches's own doc comment.
-async function allKnownFeatureBranches(): Promise<string[]> {
-  const [real, declared] = await Promise.all([listFeatureBranches(), listDeclaredFeatureBranches()]);
-  return Array.from(new Set([...real, ...declared])).sort();
-}
-
+// The feature branches that EXIST, grouped by the repository holding them
+// (053 FR-007).
+//
+// This used to be `listFeatureBranches()` (refs in BOS's own repo) merged with
+// `listDeclaredFeatureBranches()` (every `activeFeatureBranch` ever recorded on
+// any conversation) and returned flat. Nothing cleared that pointer when a
+// branch was merged or discarded, so the merge resurrected every branch any
+// conversation had ever targeted, forever — a picker whose entries mostly do
+// not exist is one a user stops reading, and the branch decides where every
+// subsequent write lands.
+//
+// Flat was also wrong on its own terms: `prj/x` in one project and `prj/x` in
+// another are unrelated branches in unrelated repositories.
+//
+// The pending case survives inside the grouping — see featureBranchGroups.
 export async function GET() {
-  return NextResponse.json({ featureBranches: await allKnownFeatureBranches() });
+  return NextResponse.json({ groups: await featureBranchGroups() });
 }
 
 export async function POST(req: NextRequest) {
@@ -33,17 +36,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
   }
   const name = typeof body.name === "string" ? body.name : "";
-  const branch = normalizeFeatureBranch(name);
-  if (!branch) {
-    return NextResponse.json(
-      { ok: false, error: `Invalid branch name "${name}": use a lowercase kebab name like "my-change" (1-4 words).` },
-      { status: 400 },
-    );
-  }
-  // WHAT the branch is for, resolved BEFORE the branch exists. Validating after
-  // creating it meant a refused scope still left a branch behind — and the
-  // branch is the expensive half, since the Supervisor couples repositories to
-  // it. Nothing is written here; this only decides.
+  // WHAT the branch is for, resolved BEFORE the branch exists — and now, before
+  // the branch is even NAMED. Validating after creating it meant a refused scope
+  // still left a branch behind; naming before resolving meant the prefix could
+  // not follow from the scope (053 FR-002), so a project's branch came out
+  // `bos/*` and every downstream consumer treated it as BrowserOS's. Nothing is
+  // written here; this only decides.
   const scopeKind = typeof body.scope === "string" ? body.scope : "";
   const scopeId = typeof body.scopeId === "string" ? body.scopeId : "";
   let scope: BranchScope | undefined;
@@ -85,24 +83,67 @@ export async function POST(req: NextRequest) {
           `If that was a typo, this branch will not be attributed to any item until one exists under that id.`;
       }
     }
-  } else if (scopeKind === "repository" && scopeId) scope = { kind: "repository", repoId: scopeId };
-  else if (scopeKind) {
+  } else if (scopeKind === "repository" && scopeId) {
+    // REFUSED when it names nothing, which is the opposite of the
+    // marketplace-item rule above — and deliberately so. An app is created ON
+    // the branch, so its id names nothing yet and must be recorded anyway; a
+    // project is REGISTERED before any work on it can start (050), so an
+    // unresolvable id is a typo, and recording it would cut a `prj/*` branch in
+    // a repository that does not exist. Reported with what IS registered, so
+    // the typo is correctable from the message.
+    const { listStores } = await import("@/lib/specs/stores");
+    const stores = await listStores();
+    const target = stores.find((s) => s.id === scopeId);
+    if (!target || target.owner === "item") {
+      const known = stores.filter((s) => s.writable && s.owner !== "item" && s.owner !== "system").map((s) => s.id).sort();
+      return NextResponse.json(
+        { ok: false, error: `scopeId "${scopeId}" is not a registered repository. Registered: ${known.join(", ") || "(none)"}.` },
+        { status: 400 },
+      );
+    }
+    if (!target.writable) {
+      return NextResponse.json(
+        { ok: false, error: `Repository "${scopeId}" is read-only and cannot carry a feature branch.` },
+        { status: 400 },
+      );
+    }
+    scope = { kind: "repository", repoId: scopeId };
+  } else if (scopeKind) {
     return NextResponse.json(
       { ok: false, error: `scope "${scopeKind}"${scopeId ? ` / "${scopeId}"` : ""} is not one of: bos-core, marketplace-item (with optional scopeId), repository (with scopeId).` },
       { status: 400 },
     );
   }
 
-  try {
-    // Under the Supervisor this throws (worktree provisioned at delegate time);
-    // in standalone dev mode it creates or checks out the branch.
-    await createFeatureBranch(branch);
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    // Suppress the expected "Supervisor owns git" guard — the Supervisor handles
-    // branch creation itself, so from the UI's perspective this is still success.
-    if (!msg.includes("Supervisor")) {
-      return NextResponse.json({ ok: false, error: msg }, { status: 500 });
+  // THE PREFIX FOLLOWS FROM THE SCOPE, and there is no parameter with which to
+  // say otherwise (053 D1). A caller cannot produce a `prj/` branch scoped to
+  // `bos-core`, or the reverse, because the scope is the prefix's only input —
+  // and an explicit prefix beats whatever the caller typed, so a name is never
+  // a place to re-decide which product a branch belongs to.
+  const prefix = scope?.kind === "repository" ? BRANCH_PREFIXES.project : BRANCH_PREFIXES.bos;
+  const branch = normalizeFeatureBranch(name, prefix);
+  if (!branch) {
+    return NextResponse.json(
+      { ok: false, error: `Invalid branch name "${name}": use a lowercase kebab name like "my-change" (1-4 words).` },
+      { status: 400 },
+    );
+  }
+
+  // A BrowserOS branch is created LAZILY: the Supervisor owns BOS's git, so the
+  // ref appears when the worktree does, at first delegation. A PROJECT branch is
+  // not — see below.
+  if (scope?.kind !== "repository") {
+    try {
+      // Under the Supervisor this throws (worktree provisioned at delegate time);
+      // in standalone dev mode it creates or checks out the branch.
+      await createFeatureBranch(branch);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // Suppress the expected "Supervisor owns git" guard — the Supervisor handles
+      // branch creation itself, so from the UI's perspective this is still success.
+      if (!msg.includes("Supervisor")) {
+        return NextResponse.json({ ok: false, error: msg }, { status: 500 });
+      }
     }
   }
   // Recorded where the Supervisor — a separate process — can read it. Without a
@@ -118,8 +159,42 @@ export async function POST(req: NextRequest) {
   // `warning` — nothing went wrong here.
   if (scopeNote) logger().info("assistant.feature-branches", scopeNote, { branch });
 
-  const featureBranches = await allKnownFeatureBranches();
-  return NextResponse.json({ ok: true, branch, featureBranches, ...(scopeNote ? { note: scopeNote } : {}) });
+  // A PROJECT branch is created NOW, in that project's own repository (053
+  // FR-006d). The lazy story above exists because the Supervisor owns BOS's git
+  // and the ref appears with the worktree; a project ref costs one `worktree
+  // add` — no data clone, no port, no build — and the branch list is derived
+  // from refs that exist. A project branch that is only a NAME is in no
+  // repository and in no group: invisible to the picker, to the Repositories
+  // page, and to a second conversation.
+  //
+  // AFTER the scope is written, because the Supervisor reads the scope file to
+  // decide what a branch couples. Reported rather than suppressed: unlike the
+  // BrowserOS case there is no later step that makes this true, so a failure
+  // here means the branch does not exist and the user needs to know before they
+  // start writing into it.
+  let branchWarning: string | undefined;
+  if (scope?.kind === "repository" && supervisorEnabled()) {
+    try {
+      await supervisorWorkspaceBeginOrThrow(branch, scope.repoId);
+    } catch (e) {
+      branchWarning =
+        `The branch "${branch}" was recorded but could not be created in "${scope.repoId}": ${(e as Error).message}. ` +
+        `Work on it will fail until the Supervisor can provision its worktree.`;
+      logger().error("assistant.feature-branches", "project workspace provisioning failed", undefined, {
+        branch,
+        repoId: scope.repoId,
+        error: (e as Error).message,
+      });
+    }
+  }
+
+  return NextResponse.json({
+    ok: true,
+    branch,
+    groups: await featureBranchGroups(),
+    ...(scopeNote ? { note: scopeNote } : {}),
+    ...(branchWarning ? { warning: branchWarning } : {}),
+  });
 }
 
 // Set (or clear) a conversation's `activeFeatureBranch`. Routed through
@@ -183,39 +258,11 @@ export async function DELETE(req: NextRequest) {
   }
   try {
     const { branch, existed } = await deleteFeatureBranch(name);
-    return NextResponse.json({ ok: true, deleted: branch, existed, featureBranches: await allKnownFeatureBranches() });
+    return NextResponse.json({ ok: true, deleted: branch, existed, groups: await featureBranchGroups() });
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
     // An invalid name is the caller's fault; anything else (a branch checked
     // out in a worktree, a git failure) is a server-side condition.
     return NextResponse.json({ ok: false, error }, { status: error.startsWith("Invalid branch name") ? 400 : 500 });
   }
-}
-
-// Set (or clear) a conversation's `activeFeatureBranch`. Routed through
-// conversation-store.ts's own per-conversation queue — not a plain VFS write
-// — so this serializes against the v2 agent loop's own message saves instead
-// of racing them (see setConversationActiveFeatureBranch's doc comment).
-export async function PATCH(req: NextRequest) {
-  let body: { conversationId?: unknown; branch?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
-  }
-  const conversationId = typeof body.conversationId === "string" ? body.conversationId.trim() : "";
-  if (!conversationId) {
-    return NextResponse.json({ ok: false, error: "conversationId is required" }, { status: 400 });
-  }
-  const raw = typeof body.branch === "string" ? body.branch.trim() : "";
-  if (!raw) {
-    await setConversationActiveFeatureBranch(conversationId, undefined);
-    return NextResponse.json({ ok: true, branch: undefined });
-  }
-  const branch = normalizeFeatureBranch(raw);
-  if (!branch) {
-    return NextResponse.json({ ok: false, error: `Invalid branch name "${raw}".` }, { status: 400 });
-  }
-  await setConversationActiveFeatureBranch(conversationId, branch);
-  return NextResponse.json({ ok: true, branch });
 }

@@ -55,9 +55,15 @@ export async function defaultBranch(repoRoot: string): Promise<string> {
   }
 }
 
-/** Whether a working tree (repo root OR a worktree dir) has uncommitted changes. */
-export async function hasUncommitted(dir: string): Promise<boolean> {
-  const out = await git(dir, ["status", "--porcelain"]).catch(() => "");
+/** Whether a working tree (repo root OR a worktree dir) has uncommitted changes.
+ *
+ *  `scoped` restricts the question to `dir`'s own subtree — for a store whose
+ *  content root is a SUBDIRECTORY of its repo (a registered repository keeping
+ *  its specs in `<repo>/openspec`), the rest of that repo is the user's source
+ *  code and its dirtiness is none of SpecFS's business. `git status` ignores the
+ *  cwd unless given a pathspec, so this has to be asked for explicitly. */
+export async function hasUncommitted(dir: string, scoped = false): Promise<boolean> {
+  const out = await git(dir, ["status", "--porcelain", ...(scoped ? ["."] : [])]).catch(() => "");
   return out.length > 0;
 }
 
@@ -120,17 +126,23 @@ export async function listWorktrees(repoRoot: string): Promise<string[]> {
   return paths;
 }
 
-/** Stage everything in `dir` and commit; no-op when clean. */
-export async function commit(dir: string, message: string): Promise<void> {
-  await git(dir, ["add", "-A"]);
-  const dirty = await git(dir, ["status", "--porcelain"]).catch(() => "");
-  if (!dirty) return;
-  await git(dir, ["commit", "--quiet", "-m", message]);
-  logger().debug(COMPONENT, "committed", { dir, message });
-}
+// `commit()` used to live here — "stage everything in `dir` and commit". It was
+// REMOVED rather than left unused: `git add -A` from a subdirectory stages the
+// WHOLE repo, which is correct only for a store that IS its own repo, and a
+// store rooted in a repo subdirectory (050) would have swept the user's
+// unrelated source into a spec save. There is exactly one spec-save commit
+// policy — `commitOnSave` in lib/specs/store-git.ts, which routes owns-repo vs
+// pathspec-scoped — and both spec-fs implementations go through it. An
+// unscoped helper sitting here is an invitation to reintroduce that bug.
 
-/** Diff of uncommitted changes in a working tree (staged + unstaged). */
-export async function workingDiff(dir: string): Promise<string> {
-  await git(dir, ["add", "-A"]).catch(() => {});
-  return git(dir, ["diff", "--cached"]).catch(() => "");
+/** Diff of uncommitted changes in a working tree (staged + unstaged). `scoped`
+ *  narrows both the staging and the diff to `dir`'s subtree — see
+ *  `hasUncommitted`. Used only to build a commit MESSAGE, so a failure to read
+ *  it degrades to the deterministic fallback rather than blocking the commit. */
+export async function workingDiff(dir: string, scoped = false): Promise<string> {
+  const pathspec = scoped ? ["--", "."] : [];
+  await git(dir, ["add", "-A", ...(scoped ? ["."] : [])]).catch((err) =>
+    logger().debug(COMPONENT, "staging for commit message failed", { dir, err: String(err) }),
+  );
+  return git(dir, ["diff", "--cached", ...pathspec]).catch(() => "");
 }

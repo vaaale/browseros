@@ -145,8 +145,15 @@ export async function resolveRemoteTokenFresh(dataDir, remoteName, authType, pro
  * the real git stderr plus what the refresh attempt did, so a genuinely bad
  * credential (revoked refresh token, misconfigured OAuth app) surfaces a
  * specific, actionable error instead of a generic "may be busy, retry".
+ *
+ * Named for what it does rather than for its first caller. It was
+ * `fetchOriginWithAuth`, which read as fetch-specific and is why the PUSH path
+ * grew its own credential resolution without the refresh (push.mjs's
+ * `resolveRemoteToken`, no refresh at all) — a GitLab token lives about two
+ * hours, so a merge-time push failed intermittently while the fetch beside it
+ * worked. One authenticated-git mechanism, whatever the verb.
  */
-export async function fetchOriginWithAuth(dataDir, git, remote, args, cwd) {
+export async function runGitWithAuth(dataDir, git, remote, args, cwd) {
   const tokenResult = await resolveRemoteTokenFresh(dataDir, remote.name, remote.authType, remote.provider);
   const cred = tokenResult ? buildGitCredential(dataDir, tokenResult.token) : { args: [], env: undefined };
 

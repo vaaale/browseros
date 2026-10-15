@@ -2,8 +2,10 @@ import "server-only";
 import * as vfs from "@/os/vfs";
 import { enqueuePerKey } from "@/lib/agent/write-queue";
 import { sanitizeLoadedMessages, normalizeMessages } from "@/lib/agent/conversations-sanitize";
+import { withRehydratedBytes, withoutPersistedBytes } from "./attachments";
 import type { ChatMessage } from "./messages";
 import type { AgentLoopIO } from "./agent-loop";
+import { runManager } from "./run-manager";
 
 // Server-side single-writer conversation store. In v2 the agent loop is the
 // ONLY writer of message history; every read-modify-write runs as a queued
@@ -38,11 +40,44 @@ async function readFile(conversationId: string): Promise<ConversationFile | unde
   }
 }
 
-/** Load the sanitized transcript (empty for a missing/fresh conversation). */
+/** Load the sanitized transcript (empty for a missing/fresh conversation).
+ *
+ *  Attachment bytes are read back from the VFS here (see ./attachments): the
+ *  transcript stores only a path, and the agent loop's next model turn needs
+ *  the base64 to build an image block. The BROWSER reads this same file
+ *  directly (src/lib/agent/conversations.ts) and deliberately does not go
+ *  through here — it renders from the path instead, so a reloaded chat never
+ *  ships megabytes of base64 to the client. */
 export async function loadConversationMessages(conversationId: string): Promise<ChatMessage[]> {
+  return load(conversationId, { runActive: false });
+}
+
+/**
+ * Load the transcript for a VIEWER — a browser opening or switching to a chat
+ * (GET …/messages → run-client's `openConversation`).
+ *
+ * Same file, one difference: it is run-aware. A conversation with an active
+ * run is persisted mid-run by design, and the loop will settle its own tail,
+ * so the inert-tail rewrite must not fire — the viewer attaches to the run's
+ * event stream right after this and watches it finish live
+ * (049-chat-steering US2/FR-011: switching between live conversations is
+ * lossless). Once the run has ended, the exact same bytes sanitize as before,
+ * which is what keeps `e2e/no-uncommanded-run.spec.ts` honest.
+ *
+ * `loadConversationMessages` deliberately does NOT do this: its callers (the
+ * agent loop's `conversationIO`, edit-resubmit validation, plugins, the
+ * scratchpad) feed the transcript back to a MODEL, where an unanswered tool
+ * call is a malformed request — and the run active at that moment is their
+ * own, so any unsettled tail they see really is a dead run's leftovers.
+ */
+export async function loadConversationMessagesForViewer(conversationId: string): Promise<ChatMessage[]> {
+  return load(conversationId, { runActive: Boolean(runManager().activeFor(conversationId)) });
+}
+
+async function load(conversationId: string, opts: { runActive: boolean }): Promise<ChatMessage[]> {
   const file = await readFile(conversationId);
   const messages = Array.isArray(file?.messages) ? file.messages : [];
-  return sanitizeLoadedMessages(messages) as ChatMessage[];
+  return withRehydratedBytes(sanitizeLoadedMessages(messages, opts) as ChatMessage[]);
 }
 
 /** Replace the transcript, creating the file (with metadata) when missing. */
@@ -60,7 +95,7 @@ export async function saveConversationMessages(
       agentId,
       messages: [],
     };
-    file.messages = normalizeMessages(messages);
+    file.messages = normalizeMessages(withoutPersistedBytes(messages));
     await vfs.mkdir(CHATS_DIR).catch(() => undefined);
     await vfs.writeText(pathFor(conversationId), JSON.stringify(file, null, 2));
   });

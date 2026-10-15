@@ -14,6 +14,12 @@ chat; the widths are remembered next time you open the app.
   a Project to group related features together (e.g. everything for one app), with plain
   sub-folders allowed underneath for further organization. Each feature folder holds its
   artifacts (`spec.md`, `plan.md`, `tasks.md`, …). Use the refresh button to reload it.
+  **User Apps** lists your own apps — one entry per app, each with its own spec. The
+  heading is there even before you have any: right-click it and choose **New app…** to
+  create the first one. A spec you **adopt** from the Marketplace lands here too, as a new
+  app of your own. Each store heading carries a branch badge: the feature branch its
+  edits ride, **not on this branch** when the selected branch was made for other work,
+  or **no branch selected** when none is.
 - **Centre panel** — selecting a feature shows its **pipeline status**
   (constitution → specify → clarify → plan → tasks → analyze → implement → converge) and
   its task progress. Selecting an artifact shows it rendered, with an **Edit** button for
@@ -37,6 +43,23 @@ the tree, or "inactive" when it isn't. Right-click again for:
 - **Rename** / **Delete** on a file — only available while the owning Project is active.
 - **View history** — every past version of a file, with a one-click **Restore**; this
   works even when the Project is inactive.
+
+## Deleting things from the tree
+
+Right-click **any folder** — a Project, a plain folder, or a feature — in a writable
+store and choose **Delete…**. The confirmation first tells you what would go
+("This removes 2 unit(s) and 4 file(s)"), and nothing is removed until you confirm —
+including for an empty folder, which still asks and reports a count of 0. The folder and
+everything inside it lands as a commit on your active feature branch.
+
+Files are deleted the same way, from their own right-click menu.
+
+If a deletion is refused — a read-only store, a frozen/archived section, or an active
+branch that does not cover that store — the confirmation **closes** and the reason
+appears once in the banner above the centre panel. You are never asked to confirm the
+same failing delete twice. Where Build Studio can already tell the delete would be
+refused (the branch you have selected was created for different work), **Delete…** is
+greyed out with the reason instead.
 
 The special **"BOS"** Project (BrowserOS's own specs) works a little differently — it
 uses the same feature-branch controls as the rest of BrowserOS (Settings → Versions),

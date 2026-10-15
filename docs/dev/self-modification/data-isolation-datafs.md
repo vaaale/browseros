@@ -22,9 +22,27 @@ The chosen method is persisted to `data/config/datafs.json` (`{ method }`).
 
 ### The probe tests the PAIR, not the data dir
 
-Every capability is measured **from a file in `dataDir()` to a path under
-`dataClonesDir()`** (`src/os/data-dir.ts`, mirroring the Supervisor's `CLONES`),
-and the clone root that was measured is reported back as `caps.cloneRoot`.
+Every capability is measured **from a file in the clone source to a path under
+`dataClonesDir()`** (`src/os/data-dir.ts`), and the clone root that was measured
+is reported back as `caps.cloneRoot`. The clone source is `dataDir()` **unless
+`BOS_CLONE_SOURCE` names a same-mount view of that same directory** (`cloneSource()`
+in `src/os/data-dir.ts`) — the exact override the Supervisor's clone layer reads
+(`cloneSource()` in `tools/supervisor/lib/worktree.mjs`). Both sides read the same
+env var, so the capability set the probe reports to Settings always matches the
+method a clone will actually use: a deployment that can hardlink reports it as
+selectable, and one that can't doesn't.
+
+> Before this, the probe measured from `dataDir()` and the Supervisor cloned from
+> `cloneSource()`. On the bastion's single-mount layout (`/bos/data` → `/bos/data-clones`)
+> the Supervisor produced hardlink clones while the Settings tab showed Hardlink
+> disabled and recommended `copy` — the two components disagreed on the source path
+> and answered a different question than the one they were meant to answer together.
+> See `tests/datafs/probe-clone-source.test.ts`.
+
+The probe also reports `caps.cloneSourceDiffers` (true when `cloneSource()` is not
+`dataDir()`), so the Settings tab can name the right cause when a method is greyed
+out: a cross-mount clone root, not the filesystem. "Not available on zfs" about a
+filesystem that hardlinks perfectly well sends the reader to check the wrong thing.
 
 This is not a detail. `link(2)` refuses to cross a **mount**, even when both
 paths are on the same filesystem, and the bastion gives each container the two
@@ -43,6 +61,36 @@ copy of the data dir. See `tests/datafs/probe-clone-root.test.ts`.
 
 **A capability probe has to perform the capability**, against the exact pair of
 paths the operation will use.
+
+### What the probe still cannot tell you: file ownership
+
+The probe answers *"can this filesystem pair hardlink at all"*. It cannot answer
+*"can this process hardlink **this file**"* — and with `fs.protected_hardlinks=1`
+(the default on most distros) that is a real, separate question. The kernel
+permits `link(2)` only when the caller **owns** the source file, or can both
+**read and write** it. The probe links a file it created itself, so it owns it
+and passes by construction.
+
+The consequence is disproportionate: **one** file under `data/` owned by another
+uid at mode `0644` aborts `cp -al` and downgrades that clone to a full byte copy
+of the entire data dir. On production 2026‑09‑30 that was a single root‑owned
+`repositories/fpsoffice/.git/index`, left behind by a `git status` run as root
+through `docker exec` (git rewrites the index via lock‑and‑rename, so the new
+file belongs to whoever ran it), and it cost an 8.6 GB copy.
+
+`explainCloneFailure` in `tools/supervisor/lib/worktree.mjs` appends this
+mechanism — the sysctl, the ownership rule, and the offending path — to the raw
+`cp` stderr on the fallback, because the bare message names none of them. To
+find offenders:
+
+```
+find <data dir> ! -uid $(id -u) -print
+```
+
+**Never write into `data/` as a different user than the Supervisor runs as** —
+including one‑off `docker exec` shells, which land as root by default. Pass
+`-u 1000:1000` (or whatever `BOS_UID` is) when poking at a live deployment.
+See `tests/supervisor/clone-hardlink-eperm.test.mjs`.
 
 ---
 
@@ -109,9 +157,12 @@ BOS_DATA_DIR=/app/data              # unchanged
 break every installed item in every existing container.
 
 Unset — the standalone layout — it is exactly `CANONICAL_DATA` and nothing
-changes. It is read only by the Supervisor's clone layer
-(`cloneSource()` in `tools/supervisor/lib/worktree.mjs`); it is **not** a second
-data dir, and anything it points at must be the very same directory.
+changes. It is read by **both** the Supervisor's clone layer (`cloneSource()` in
+`tools/supervisor/lib/worktree.mjs`) and the base server's capability probe
+(`cloneSource()` in `src/os/data-dir.ts`); both must agree on the source path so
+the method set Settings offers is the set a clone will actually perform. It is
+**not** a second data dir, and anything it points at must be the very same
+directory.
 See `tests/supervisor/clone-source-view.test.mjs` and
 `tests/bastion/clone-single-mount.test.ts`.
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, Square, X, Paperclip, FileText, Archive, Lock } from "lucide-react";
+import { ArrowUp, Square, X, Paperclip, FileText, Archive, Lock, CornerDownRight } from "lucide-react";
 import { useChatSelector, setEditing } from "@/lib/assistant/client/chat-store";
 import { setConversationArchived, useAllConversations } from "@/lib/agent/conversations";
 import { sendMessage, stopRun } from "@/lib/assistant/client/run-client";
@@ -130,11 +130,14 @@ export function ChatInputV2({
   }, []);
 
   const busy = running;
-  const canSend = !busy && !uploading && (text.trim().length > 0 || attachments.length > 0);
+  // 049-chat-steering FR-001: the composer stays usable DURING a run — the
+  // whole point of steering is to add information to a task already in flight.
+  // Only an upload still in progress blocks the send.
+  const canSend = !uploading && (text.trim().length > 0 || attachments.length > 0);
 
   const send = useCallback(async () => {
     const value = text.trim();
-    if (busy || uploading || (!value && attachments.length === 0)) return;
+    if (uploading || (!value && attachments.length === 0)) return;
     const sentAttachments = attachments;
     setText("");
     setAttachments([]);
@@ -145,13 +148,21 @@ export function ChatInputV2({
     const res = await sendMessage(convId, agentId, value, {
       editOfMessageId: editingMessage?.id,
       attachments: sentAttachments.length ? sentAttachments : undefined,
+      // Always "steer" for a plain send from the composer, not just when this
+      // component currently believes a run is live (FR-002/FR-006): the server
+      // is the only thing that actually knows, and steering into an IDLE
+      // conversation is defined to start a normal run. Asking the client to
+      // guess would turn the gap between `running` flipping here and the run
+      // really ending into a spurious 409 for the user. An edit-resubmit keeps
+      // its own meaning — rewind and restart — so it sends no mode (FR-007).
+      mode: editingMessage?.id ? undefined : "steer",
     });
     if (!res.ok) {
       setError(res.error);
       setText(value); // give the user their message back
       setAttachments(sentAttachments);
     }
-  }, [text, busy, uploading, attachments, conversationId, agentId, editingMessage, ensureConversation, autoResize]);
+  }, [text, uploading, attachments, conversationId, agentId, editingMessage, ensureConversation, autoResize]);
 
   const cancelEdit = useCallback(() => setEditing(conversationId, undefined), [conversationId]);
 
@@ -234,7 +245,22 @@ export function ChatInputV2({
           e.target.value = "";
         }}
       />
-      <div className="flex items-end gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 focus-within:border-white/20">
+      {busy && !editingMessage && (
+        <div
+          data-testid="steering-hint"
+          className="mb-1.5 flex items-center gap-1.5 rounded-md border border-sky-400/20 bg-sky-400/[0.07] px-2 py-1 text-[11px] text-sky-200/80"
+        >
+          <CornerDownRight size={11} className="shrink-0" />
+          <span className="min-w-0 flex-1">
+            Run in progress — send to steer the active task (delivered at the next step, shown with the Steering tag).
+          </span>
+        </div>
+      )}
+      <div
+        className={`flex items-end gap-2 rounded-xl border bg-white/[0.04] px-3 py-2 focus-within:border-white/20 ${
+          busy ? "border-[#5b8cff]/45" : "border-white/10"
+        }`}
+      >
         <button
           type="button"
           aria-label="Attach file"
@@ -256,7 +282,7 @@ export function ChatInputV2({
         <textarea
           ref={textareaRef}
           rows={1}
-          placeholder={placeholder}
+          placeholder={busy && !editingMessage ? "Add information to the running task…" : placeholder}
           value={text}
           data-testid="chat-textarea"
           onChange={(e) => {
@@ -273,7 +299,10 @@ export function ChatInputV2({
           className="max-h-40 min-h-[24px] flex-1 resize-none bg-transparent text-sm text-white/90 outline-none placeholder:text-white/30"
           style={{ overflowY: "auto" }}
         />
-        {busy ? (
+        {/* Stop stays next to Send while a run is live rather than replacing it:
+            stopping and steering are different intentions, and FR-001 means the
+            user must be able to do the second without losing the first. */}
+        {busy && (
           <button
             type="button"
             aria-label="Stop"
@@ -283,18 +312,17 @@ export function ChatInputV2({
           >
             <Square size={15} fill="currentColor" />
           </button>
-        ) : (
-          <button
-            type="button"
-            aria-label="Send"
-            data-testid="chat-send-button"
-            disabled={!canSend}
-            onClick={() => void send()}
-            className="rounded-lg bg-[#5b8cff] p-1.5 text-white transition-opacity disabled:opacity-30"
-          >
-            <ArrowUp size={15} />
-          </button>
         )}
+        <button
+          type="button"
+          aria-label={busy ? "Steer the running task" : "Send"}
+          data-testid="chat-send-button"
+          disabled={!canSend}
+          onClick={() => void send()}
+          className="rounded-lg bg-[#5b8cff] p-1.5 text-white transition-opacity disabled:opacity-30"
+        >
+          <ArrowUp size={15} />
+        </button>
       </div>
     </div>
   );

@@ -10,7 +10,7 @@
 // it does not apply.
 
 import "server-only";
-import { promises as fs, readFileSync } from "fs";
+import { readFileSync, existsSync } from "fs";
 import path from "path";
 import { registerMethod } from "./registry";
 import { registerPackAgentRoot } from "@/lib/agent/subagents/roots";
@@ -59,27 +59,40 @@ export function builtinPackVersion(manifest: MethodManifest): string {
  *  Idempotent — re-registration is how a pack upgrade lands, and unit tests
  *  call it directly rather than booting instrumentation. */
 export async function registerBuiltinPack(): Promise<MethodManifest> {
-  const root = builtinPackRoot();
   const manifest = loadBuiltinDescriptor();
-
-  // Same call as a marketplace pack's install performs, with the pack root
+  // Same calls a marketplace pack's install performs, with the pack root
   // recorded so pack-relative `templates`/`agentsDir` resolve against the pack
   // rather than against BOS's source tree.
-  registerMethod(manifest, root);
-
-  const agentsDir = path.join(root, manifest.agentsDir ?? "agents");
-  if (await exists(agentsDir)) {
-    registerPackAgentRoot({
-      packId: manifest.id,
-      path: agentsDir,
-      label: manifest.label,
-      visibility: manifest.agentVisibility ?? "picker",
-    });
-  }
-
+  registerMethod(manifest, builtinPackRoot());
+  registerBuiltinPackAgents(manifest);
   return manifest;
 }
 
-async function exists(p: string): Promise<boolean> {
-  return fs.access(p).then(() => true).catch(() => false);
+/** Register the built-in pack's AGENT ROOT — `architect`, `architect-reviewer`,
+ *  `ui-designer`, `devil-s-advocate`.
+ *
+ *  SEPARATE, AND SYNCHRONOUS, so the repair path can do it too. Registering the
+ *  pack used to happen in exactly one place — `registerBuiltinPack`, from
+ *  instrumentation — while `ensureBuiltinMethod` (the repair every route calls,
+ *  because routes get their own module instances under Next) registered the
+ *  METHOD alone. An instance that had not run instrumentation therefore
+ *  resolved spec-kit perfectly and had no idea the pack ships agents: Settings
+ *  → Agents showed none of them, and neither did delegation from that instance.
+ *  Two functions for one registration, one of them doing half the job.
+ *
+ *  Idempotent (a Map.set keyed by pack id) and deliberately NOT memoised: a
+ *  cached "already done" flag is per-module-instance state of exactly the kind
+ *  this bug was made of, and the cost is one `statSync` of BOS's own tree.
+ *
+ *  A pack with no `agents/` directory registers no root — an absence, not a
+ *  failure; spec-kit has one, a future built-in pack need not. */
+export function registerBuiltinPackAgents(manifest: MethodManifest = loadBuiltinDescriptor()): void {
+  const agentsDir = path.join(builtinPackRoot(), manifest.agentsDir ?? "agents");
+  if (!existsSync(agentsDir)) return;
+  registerPackAgentRoot({
+    packId: manifest.id,
+    path: agentsDir,
+    label: manifest.label,
+    visibility: manifest.agentVisibility ?? "picker",
+  });
 }

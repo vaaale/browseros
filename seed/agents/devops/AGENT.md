@@ -4,7 +4,7 @@ description: Resolves git merge/rebase conflicts that the automated reconciliati
 type: local
 tools: [conflict_read, conflict_write, conflict_decision, conflict_status, conflict_complete, conflict_abandon, dev_delegate, dev_git_status, bos_source_read, bos_source_search]
 skills: [devops-merge-conflict-resolution]
-mcp: []
+mcp: [playwright, gitlab-mcp]
 useDefaultPrompt: false
 ---
 

@@ -4,6 +4,8 @@ import type { AssistantTool, ToolContext, ToolExecuteResult } from "../../tools"
 import type { Attachment } from "../../messages";
 import { serverTool, schema, p } from "./util";
 import { callBrowserTool, closeBrowserSession } from "@/lib/automation/browser-session";
+import { htmlToMarkdown } from "@/lib/net";
+import { isWritableVfsPath, writeFetched } from "./web-search";
 
 // First-class browser driving tools (redesign of 004-browser-automation).
 // Each tool proxies one @playwright/mcp tool through the STATEFUL session in
@@ -82,6 +84,56 @@ async function proxy(
   return attachments.length > 0 ? { text, attachments } : text;
 }
 
+/**
+ * Runs in the page for browser_save_page. The content root is the article
+ * where the page marks one (Medium does) — its navigation, recommendations and
+ * footer are not the document — else <main>, else the body.
+ */
+const EXTRACT_PAGE = `() => {
+  const root = document.querySelector('article') || document.querySelector('main') || document.body;
+  return { title: document.title, url: location.href, html: root ? root.outerHTML : '' };
+}`;
+
+/** @playwright/mcp (0.0.76) returns browser_evaluate's value JSON-encoded under
+ *  `### Result`, followed by other `### ` sections. JSON escapes newlines, so
+ *  the value can never contain a line that starts a section. */
+function parseEvaluateResult(text: string): unknown {
+  const m = /(?:^|\n)### Result\n([\s\S]*?)(?=\n### |$)/.exec(text);
+  if (!m?.[1]) throw new Error(`browser_evaluate returned no result: ${text.slice(0, 200)}`);
+  return JSON.parse(m[1]);
+}
+
+/**
+ * Save the page open in the agent's session to the VFS as markdown — the step
+ * between "the browser has the page" and "a tool can use it" that no proxy
+ * tool covers: they all return the page INTO the model's context, so storing
+ * it meant the model retyping it. Same session as every other browser_* tool,
+ * so whatever login state the agent's browser has applies.
+ */
+async function savePage(input: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+  const outputPath = String(input.output_path ?? "").trim();
+  if (!isWritableVfsPath(outputPath)) {
+    throw new Error("output_path must be an absolute VFS path with no '..' segments (e.g. /workspace/article.md).");
+  }
+  const res = await callBrowserTool(sessionKey(ctx), "browser_evaluate", { function: EXTRACT_PAGE });
+  const text = res.content.map((c) => c.text ?? "").join("\n");
+  if (res.isError) throw new Error(text.replace(/^### Error\n/, "").trim() || "browser_evaluate failed");
+  const page = parseEvaluateResult(text) as { title?: string; url?: string; html?: string };
+  const url = page.url ?? "";
+  const title = page.title ?? "";
+  if (!url || url === "about:blank") throw new Error("no page is open — open it with browser_navigate first.");
+  // Cloudflare's challenge page. Saving it would hand the caller a plausible
+  // file that is not the document.
+  if (/^\s*just a moment/i.test(title)) {
+    throw new Error(
+      `${url} is still showing the site's bot check. Give it a few seconds (browser_wait_for({time: 5})) and save again.`,
+    );
+  }
+  const escaped = title.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const markdown = htmlToMarkdown(`<html><head><title>${escaped}</title></head><body>${page.html ?? ""}</body></html>`, url);
+  return writeFetched(outputPath, url, markdown);
+}
+
 // Schemas mirror @playwright/mcp's documented inputs (pinned dependency); the
 // server validates for real — these exist so the model knows what to pass.
 const el = {
@@ -155,10 +207,13 @@ export function browserTools(): Record<string, AssistantTool> {
               properties: {
                 name: { type: "string", description: "Human-readable field name" },
                 type: { type: "string", description: "Field type: textbox | checkbox | radio | combobox | slider" },
-                ref: { type: "string", description: "Element ref from the page snapshot" },
+                target: {
+                  type: "string",
+                  description: "Exact element reference from the latest browser_snapshot (e.g. \"e12\"), or a unique selector",
+                },
                 value: { type: "string", description: "Value to fill (for checkbox/radio: \"true\"/\"false\")" },
               },
-              required: ["name", "type", "ref", "value"],
+              required: ["name", "type", "target", "value"],
             },
           },
         },
@@ -224,6 +279,15 @@ export function browserTools(): Record<string, AssistantTool> {
         ["function"],
       ),
       (input, ctx) => proxy("browser_evaluate", input, ctx),
+    ),
+    browser_save_page: serverTool(
+      "browser_save_page",
+      SESSION_NOTE +
+        "Save the page currently open in your browser to a VFS file as markdown (headings, links, code blocks kept) and get back only a short receipt — the page never passes through your context. " +
+        "Use it to store or hand on a page you reached with browser_navigate — e.g. one a plain web_fetch cannot get (a 403 or a bot check) or one that needs the browser's login. " +
+        "Saves the page's <article> (else <main>, else the whole body).",
+      schema({ output_path: p.str("VFS path to write the markdown to (e.g. /workspace/article.md)") }, ["output_path"]),
+      savePage,
     ),
     browser_take_screenshot: serverTool(
       "browser_take_screenshot",

@@ -54,7 +54,7 @@ function tree() {
 async function stubBackend(page: Page): Promise<void> {
   await page.route("**/api/assistant/feature-branches", (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ featureBranches: [OWN_BRANCH] }) });
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ groups: [{ repoId: "bos-src", label: "BrowserOS", branches: [OWN_BRANCH] }] }) });
   });
 
   await page.route("**/api/specs**", (route) => {

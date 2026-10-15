@@ -5,6 +5,7 @@ import { writeFileAtomic } from "../atomic-write";
 import { jailResolve } from "../path-jail";
 import type { FSBackend } from "../fs-types";
 import type { VfsEntry } from "../types";
+import { statDirEntries } from "./dir-entries";
 
 // A generic filesystem backend rooted at an absolute host directory, with a
 // path-escape jail. This is the default mount backend and the reusable base for
@@ -22,18 +23,7 @@ export class LocalFS implements FSBackend {
   async list(relPath: string): Promise<VfsEntry[]> {
     const real = this.resolve(relPath);
     const names = await fs.readdir(real);
-    const entries = await Promise.all(
-      names.map(async (name): Promise<VfsEntry> => {
-        const st = await fs.stat(path.join(real, name));
-        return {
-          name,
-          path: path.posix.join("/", relPath, name),
-          type: st.isDirectory() ? "dir" : "file",
-          size: st.size,
-          modified: st.mtimeMs,
-        };
-      }),
-    );
+    const entries = await statDirEntries(real, names, path.posix.join("/", relPath));
     return entries.sort((a, b) =>
       a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1,
     );

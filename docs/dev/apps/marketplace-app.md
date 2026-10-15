@@ -83,7 +83,18 @@ Almost nothing, deliberately:
 - **One item, one click.** An item is a single thing even when it bundles several
   facets (the Terminal item ships both an app and a service), so `installItem()`
   installs every facet the item offers in one operation. Adopting a spec stays
-  separate — it forks a copy for editing rather than installing anything. That's
+  separate — it forks a copy for editing rather than installing the original.
+  The fork is a **new item of the user's own**, in `user-apps/items/<id>/spec/`
+  (`adoptSpec()` → `createItemSpec({ specFiles })` → `installItem()` — the one
+  item-creation path), written on a feature branch like any spec write. Its id
+  comes from the item's name and is de-duplicated, so a fork of an installed
+  original gets `<id>-2`: one id, one install link. Only text files can be
+  adopted; a binary one is refused by name. The Marketplace has no feature
+  branch of its own, so **Adopt spec** hands off to Build Studio
+  (`launch("build-studio", { adopt })`), which asks for one exactly as "New app"
+  does and opens the adopted spec under USER APPS. (Adopting used to copy the
+  folder to the root of `user-specs` and commit onto its master — off-branch,
+  and invisible, since a store's top level holds only Projects.) That fork is
   distinct from an installed item's `spec/` facet showing up **in place** as its
   own store in Build Studio (`src/lib/specs/item-stores.ts`) — adopting makes a
   disconnected copy to build on top of; the in-place store is the live spec that

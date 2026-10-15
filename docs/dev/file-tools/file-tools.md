@@ -116,6 +116,8 @@ Behaviour that is **contract**, not incidental:
   errors; it does not return `[]`. A swallowed error that yields a plausible
   value is the worst failure mode this codebase has (AGENTS.md §1.2) — an agent
   told a file is empty will happily overwrite it.
+- **A real on-disk path is rejected before any of this applies** — it is a
+  namespace error, not a missing file, and says so. See §3.1.
 
 ### 2.2 Structural edits
 
@@ -161,6 +163,51 @@ finds nothing, and concludes the code is missing.
 | A marketplace item's spec | `app_spec_write` / the item spec tools (`tools/server/specs.ts`) |
 | A spec store | `/Specs/...` through these tools, under an active feature branch (§5) |
 
+### 3.1 The container-path guard
+
+**All eleven tools** reject a real container path up front, before the `vfs.*`
+call, via one shared guard in `files.ts`:
+
+```ts
+function rejectContainerPath(path: string): void {
+  if (isRealContainerPath(path)) throw new Error(containerPathDiagnostic(path));
+}
+```
+
+`isRealContainerPath` matches the **full first path segment**, lowercased,
+against `CONTAINER_ROOTS` — `home`, `users`, `root`, `app`, `tmp`, `var`,
+`worktrees`, `data-clones`, `private`. That set is disjoint from every VFS root
+child, so the match can never misfire on a genuine (even nonexistent) VFS path:
+`/workspace/...` and `/application/...` are *not* container paths. The set
+mirrors `USER_PATH_PREFIX_RE` in `src/lib/self-heal/signature.ts` — **update
+both** if the recognized roots change.
+
+`containerPathDiagnostic` names the namespace error and the tool that *can*
+reach the target: `app_spec_read` for a marketplace item's spec artifact
+(it reconstructs the exact corrected call), `run_command` otherwise.
+
+Why a loud named error rather than the natural per-tool failure:
+
+| Tool | Without the guard | Why an agent can't learn from it |
+|---|---|---|
+| `file_read`, `file_list`, `file_edit`, `file_patch` | raw `ENOENT` | reads as a typo |
+| `file_grep` | `no file at '<path>'` | reads as a typo |
+| `file_search`, `file_glob` | `[]` | reads as "nothing matched" |
+| `file_mkdir`, `file_write` | **succeeds** — `Created folder /tmp/x.` | reads as *done*, at a path that was never the target |
+| `file_delete`, `file_rename` | succeeds, or a raw `ENOENT` | same |
+
+Each of those is a plausible value for a call that was wrong about the
+*namespace*, so a capable agent retries the identical call. That is not
+theoretical — it is the repeated-failure loop behind two self-heal cases:
+**EHS-0026** (the search/edit half) and **EHS-0053** (`file_read`, which looped
+on a `/worktrees/bos/...` path while the CRUD half was still unguarded). The
+guard is the module's single answer for all eleven; a new file tool must call
+it too.
+
+Regression tests: [`tests/assistant/file-container-path.test.ts`](../../../tests/assistant/file-container-path.test.ts)
+(search/edit) and [`src/lib/assistant/tools/server/__tests__/files.test.ts`](../../../src/lib/assistant/tools/server/__tests__/files.test.ts)
+(CRUD).
+
 ---
 
 ## 4. The VFS model underneath
@@ -173,7 +220,7 @@ that is the whole point of the abstraction — but you do, when changing one.
 
 | VFS prefix | Backend | Writable |
 |---|---|---|
-| `/Specs/user-specs` | `SpecFS` | yes, **branch-coupled** |
+| `/Specs/<store-id>` | `SpecFS` | as the store's manifest says, **branch-coupled** |
 | `/Specs/bos-system-specs` | `SpecFS` | **no** — read-only outright |
 | `/Docs` | `DocsFS` | yes, branch-coupled |
 | `/Methods/<id>/templates` | `ReadonlyFS` | no |
@@ -181,6 +228,26 @@ that is the whole point of the abstraction — but you do, when changing one.
 
 Mount *ancestors* (`/Specs`, `/Methods`) are not themselves mounts; `vfs.list`
 synthesises their children from the mount table so browsing finds them.
+
+There is **one mount per discovered spec store**, built by `remountSpecStores()`
+in `src/lib/specs/spec-mount.ts` from `listStores()` — not a hardcoded list, so a
+repository registered at runtime is reachable immediately and a deregistered one
+stops being reachable. `ITEM`-owned stores are deliberately excluded: their
+content is reached by the `app_spec_*` tools, and a second path to the same
+content is the failure mode this subsystem has been burned by most.
+
+This matters more than it looks. An unmounted `/Specs/<id>/…` path does **not**
+fail — it falls through to the plain `data/vfs` case and writes a real file
+there. While only `user-specs` and `bos-system-specs` were mounted, an agent's
+`file_write "/Specs/<repo-id>/changes/x/proposal.md"` silently built a decoy tree
+under `data/vfs/Specs/<repo-id>/`, read its own decoy back, and Build Studio —
+which reads the real store — reported `Could not load "…"`.
+
+A store whose content root is a **subdirectory** of its repo (`<repo>/openspec`
+for a repository bound to OpenSpec) is mounted with `SpecStore.repoOffset`: git
+runs at the repo root, content resolves one offset below it, and every commit is
+pathspec-scoped to that subtree so a spec save never sweeps in the user's
+unrelated source changes.
 
 ### The path jail
 

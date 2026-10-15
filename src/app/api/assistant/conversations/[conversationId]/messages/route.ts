@@ -1,16 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import * as vfs from "@/os/vfs";
 import { enqueuePerKey } from "@/lib/agent/write-queue";
-import { loadConversationMessages, saveConversationMessages } from "@/lib/assistant/conversation-store";
+import {
+  loadConversationMessages,
+  loadConversationMessagesForViewer,
+  saveConversationMessages,
+} from "@/lib/assistant/conversation-store";
 import { lastUserIndex } from "@/lib/assistant/messages";
 import { runManager } from "@/lib/assistant/run-manager";
 
 export const dynamic = "force-dynamic";
 
-// GET — the sanitized transcript (what the loop itself would load).
+// GET — the transcript as a viewer should see it. Run-aware: a conversation
+// whose run is still going is returned as persisted (the caller attaches to the
+// run's event stream next), while an ended mid-run tail is still made inert.
 export async function GET(_req: NextRequest, ctx: { params: Promise<{ conversationId: string }> }) {
   const { conversationId } = await ctx.params;
-  const messages = await loadConversationMessages(conversationId);
+  const messages = await loadConversationMessagesForViewer(conversationId);
   return NextResponse.json({ messages });
 }
 

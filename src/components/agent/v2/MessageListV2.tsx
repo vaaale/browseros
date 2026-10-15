@@ -2,14 +2,16 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Brain, ChevronDown, ChevronRight, Pencil, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from "lucide-react";
-import type { ChatMessage } from "@/lib/assistant/messages";
-import { lastUserIndex, buildRetryPrompt } from "@/lib/assistant/messages";
+import { Brain, ChevronDown, ChevronRight, CornerDownRight, Pencil, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from "lucide-react";
+import type { ChatMessage, Attachment } from "@/lib/assistant/messages";
+import { lastUserIndex, buildRetryPrompt, attachmentSrc } from "@/lib/assistant/messages";
 import { useChatState, setEditing, type ToolCallView } from "@/lib/assistant/client/chat-store";
 import { sendFeedback, sendMessage, deleteLastTurn } from "@/lib/assistant/client/run-client";
 import { registerCard, toggleCard, useCardOpen, useCardScope } from "@/lib/agent/card-collapse";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ToolCallCard, type ToolCardData } from "./ToolCallCard";
+import { McpAppFrame } from "./McpAppFrame";
+import { mcpAppsFor, toolImagesFor } from "./ToolCardSummary";
 import { ElicitationCards } from "./ElicitationCards";
 import { shouldStickScroll } from "./stick-to-bottom";
 
@@ -61,16 +63,23 @@ function ReasoningBlock({ id, reasoning, live }: { id: string; reasoning: string
 
 /** Tool-card data for an assistant message's calls: persisted transcript merged
  *  with the live run projection (status/progress before the result lands). */
-function cardsFor(message: ChatMessage, resultsByCall: Map<string, string>, live: Record<string, ToolCallView>): ToolCardData[] {
+function cardsFor(
+  message: ChatMessage,
+  resultsByCall: Map<string, string>,
+  attachmentsByCall: Map<string, Attachment[]>,
+  live: Record<string, ToolCallView>,
+): ToolCardData[] {
   return (message.toolCalls ?? []).map((tc) => {
     const l = live[tc.id];
     const persisted = resultsByCall.get(tc.id);
+    const attachments = attachmentsByCall.get(tc.id);
     return {
       callId: tc.id,
       name: tc.function.name,
       args: l?.args ?? tc.function.arguments,
       status: l?.status ?? (persisted !== undefined ? "done" : "running"),
       result: l?.result ?? persisted,
+      ...(attachments?.length ? { attachments } : {}),
       progress: l?.progress,
     };
   });
@@ -94,6 +103,7 @@ const AssistantTurn = memo(function AssistantTurn({
   running,
   lastUserMessage,
   resultsByCall,
+  attachmentsByCall,
   conversationId,
   agentId,
   isLast,
@@ -103,6 +113,7 @@ const AssistantTurn = memo(function AssistantTurn({
   running: boolean;
   lastUserMessage: ChatMessage | undefined;
   resultsByCall: Map<string, string>;
+  attachmentsByCall: Map<string, Attachment[]>;
   conversationId: string;
   agentId: string;
   isLast: boolean;
@@ -114,7 +125,16 @@ const AssistantTurn = memo(function AssistantTurn({
   const reasoning = message.reasoning ?? fromContent.reasoning;
   const answer = message.reasoning ? (message.content ?? "") : fromContent.answer;
   const live = message.reasoning ? false : fromContent.live;
-  const cards = cardsFor(message, resultsByCall, toolCalls);
+  const cards = cardsFor(message, resultsByCall, attachmentsByCall, toolCalls);
+  // An MCP app is this turn's ANSWER, so it renders inline in the message body
+  // — the same treatment an image attachment gets — above the tool chain that
+  // fetched it. Not inside a tool card: in the card's Output section the frame
+  // was never even mounted (that region renders `{open && children}` and
+  // defaults closed), so the app's `ui://` document was never fetched.
+  const apps = mcpAppsFor(cards);
+  // An image a tool produced is this turn's answer too — same surface, same
+  // reasoning as the MCP app above (toolImagesFor).
+  const images = toolImagesFor(cards);
   const rating = message.feedback?.rating;
 
   const handleRegenerate = () => {
@@ -125,6 +145,22 @@ const AssistantTurn = memo(function AssistantTurn({
     <div className="group" data-testid="assistant-message">
       <ReasoningBlock id={message.id} reasoning={reasoning} live={live} />
       {answer.trim() && <ChatMarkdown content={answer} />}
+      {apps.map((a) => (
+        <McpAppFrame key={a.callId} ui={a.ui} agentId={agentId} />
+      ))}
+      {images.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5" data-testid="tool-result-images">
+          {images.map((img, idx) => (
+            // eslint-disable-next-line @next/next/no-img-element -- VFS/data source; next/image can optimize neither
+            <img
+              key={`${img.callId}-${idx}`}
+              src={attachmentSrc(img.attachment)}
+              alt={img.attachment.name ?? "Generated image"}
+              className="max-h-80 rounded-lg border border-white/10 object-contain"
+            />
+          ))}
+        </div>
+      )}
       {cards.map((c) => (
         <ToolCallCard key={c.callId} call={c} />
       ))}
@@ -167,6 +203,7 @@ const AssistantTurn = memo(function AssistantTurn({
     prev.running !== next.running ||
     prev.lastUserMessage !== next.lastUserMessage ||
     prev.resultsByCall !== next.resultsByCall ||
+    prev.attachmentsByCall !== next.attachmentsByCall ||
     prev.conversationId !== next.conversationId ||
     prev.agentId !== next.agentId ||
     prev.isLast !== next.isLast
@@ -263,6 +300,18 @@ export function MessageListV2({
     const map = new Map<string, string>();
     for (const m of state.messages) {
       if (m.role === "tool" && m.toolCallId) map.set(m.toolCallId, m.content ?? "");
+    }
+    return map;
+  }, [state.messages]);
+
+  // Images/files a tool returned, keyed the same way its text result is. Built
+  // once per message-list change rather than per turn: a tool message belongs
+  // to an assistant turn only by `toolCallId`, so finding them any other way
+  // means re-scanning the whole transcript inside every rendered turn.
+  const attachmentsByCall = useMemo(() => {
+    const map = new Map<string, Attachment[]>();
+    for (const m of state.messages) {
+      if (m.role === "tool" && m.toolCallId && m.attachments?.length) map.set(m.toolCallId, m.attachments);
     }
     return map;
   }, [state.messages]);
@@ -387,16 +436,38 @@ export function MessageListV2({
     if (m.role === "user") {
       const isEditable = i === lastUserIdx && !state.running;
       return (
-        <div className="group flex justify-end" data-testid="user-message">
-          <div className="relative max-w-[85%] rounded-2xl rounded-br-sm bg-[#2a3550] px-3.5 py-2 text-sm leading-relaxed text-white/90">
+        <div
+          className="group flex flex-col items-end"
+          data-testid="user-message"
+          data-injected={m.injected ? "true" : undefined}
+        >
+          {/* 049-chat-steering FR-009: a message that was folded into a run
+              already in flight reads as additional information, not a new task.
+              Driven by the message's own `injected` marker, so it shows the same
+              whether this arrived live on the run's event stream or was read
+              back off disk on reload. */}
+          {m.injected && (
+            <span
+              data-testid="steering-tag"
+              className="mb-1 inline-flex items-center gap-1 rounded-full border border-sky-400/30 bg-sky-400/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-200"
+            >
+              <CornerDownRight size={10} />
+              Steering
+            </span>
+          )}
+          <div
+            className={`relative max-w-[85%] rounded-2xl rounded-br-sm px-3.5 py-2 text-sm leading-relaxed text-white/90 ${
+              m.injected ? "border border-sky-400/25 bg-[#23324f]" : "bg-[#2a3550]"
+            }`}
+          >
             {(m.attachments?.length ?? 0) > 0 && (
               <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
                 {m.attachments!.map((a, ai) =>
                   a.type === "image" ? (
-                    // eslint-disable-next-line @next/next/no-img-element -- inline base64 data URI; next/image can't optimize it
+                    // eslint-disable-next-line @next/next/no-img-element -- VFS/data source; next/image can optimize neither
                     <img
                       key={ai}
-                      src={`data:${a.mimeType};base64,${a.data}`}
+                      src={attachmentSrc(a)}
                       alt={a.name ?? "image"}
                       className="max-h-40 rounded-lg border border-white/10 object-contain"
                     />
@@ -456,6 +527,7 @@ export function MessageListV2({
           running={state.running}
           lastUserMessage={lastUserMessage}
           resultsByCall={resultsByCall}
+          attachmentsByCall={attachmentsByCall}
           conversationId={conversationId}
           agentId={agentId}
           isLast={i === lastAssistantIdx}

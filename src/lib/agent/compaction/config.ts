@@ -27,6 +27,8 @@ export interface CompactionConfig {
   /** Minimum size (in turns, not messages) of the always-verbatim live tail. */
   keepTailTurns: number;
   tailBudgetFraction: number;
+  /** Ceiling on the pinned first turn, as a fraction of the effective budget. */
+  pinBudgetFraction: number;
   unrecoverableTools: string[];
   model?: string;
   lockStalenessMs: number;
@@ -45,6 +47,11 @@ export const COMPACTION_DEFAULTS: CompactionConfig = {
   keepToolResults: 2,
   keepTailTurns: 3,
   tailBudgetFraction: 0.2,
+  // The first turn is pinned as "original intent", but pinning it without a
+  // ceiling deadlocks compaction the moment one turn outgrows the window — see
+  // protectedTurnMessageIds. 0.25 leaves room for the live tail (0.2) and the
+  // summary blocks on top of it.
+  pinBudgetFraction: 0.25,
   // A skill's body cannot be recovered from a summary: summarize.ts asks the
   // summarizer to preserve app/agent/skill *ids*, not their content, so without
   // this an agent keeps "I loaded skill X" and loses X's actual instructions
@@ -111,6 +118,7 @@ export async function readCompactionConfig(): Promise<CompactionConfig> {
     keepToolResults: Math.max(0, Math.floor(coerceNumber(stored.keepToolResults, COMPACTION_DEFAULTS.keepToolResults))),
     keepTailTurns: Math.max(1, Math.floor(coerceNumber(stored.keepTailTurns, COMPACTION_DEFAULTS.keepTailTurns))),
     tailBudgetFraction: coerceFraction(stored.tailBudgetFraction, COMPACTION_DEFAULTS.tailBudgetFraction),
+    pinBudgetFraction: coerceFraction(stored.pinBudgetFraction, COMPACTION_DEFAULTS.pinBudgetFraction),
     unrecoverableTools: coerceStringArray(stored.unrecoverableTools, COMPACTION_DEFAULTS.unrecoverableTools),
     model: typeof stored.model === "string" && stored.model.trim() ? stored.model.trim() : undefined,
     lockStalenessMs: Math.max(1000, coerceNumber(stored.lockStalenessMs, COMPACTION_DEFAULTS.lockStalenessMs)),

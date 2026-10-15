@@ -114,6 +114,8 @@ On first launch a guided setup wizard walks you through:
 5. **Marketplace** — which app marketplaces to add out of the box
 6. A live progress screen while BOS provisions itself
 
+→ **[Full walkthrough: the setup wizard](docs/usage/getting-started/setup-guide.md)**
+
 Every step is optional — skip the wizard entirely and configure everything from **Settings** at any time.
 
 ---

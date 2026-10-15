@@ -17,6 +17,7 @@
 //   npm run test:unit -- tests/specs/branch-mount-split-brain.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
+import { __resetBeginMemoForTest } from "../../src/lib/devharness/supervisor";
 import { join } from "path";
 import { promises as fs } from "fs";
 import { execFileSync } from "child_process";
@@ -38,6 +39,7 @@ function git(cwd: string, args: string[]): string {
  *  hand back `worktree`, without a real Supervisor process. */
 function stubSupervisor(worktree: string): () => void {
   process.env.BOS_SUPERVISOR_URL = "http://fake-supervisor.invalid";
+  __resetBeginMemoForTest();
   const realFetch = global.fetch;
   global.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
@@ -49,6 +51,7 @@ function stubSupervisor(worktree: string): () => void {
   return () => {
     delete process.env.BOS_SUPERVISOR_URL;
     global.fetch = realFetch;
+    __resetBeginMemoForTest();
   };
 }
 

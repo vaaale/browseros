@@ -1,20 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { readApp, readDeclaredCapabilities, setAppCapabilities } from "@/lib/apps/store";
-import type { AppCapability } from "@/os/types";
+import { APP_CAPABILITIES, type AppCapability } from "@/os/types";
 
 export const dynamic = "force-dynamic";
 
-const VALID_CAPS = new Set<AppCapability>([
-  "fs:read",
-  "fs:write",
-  "settings:read",
-  "notify",
-  "window:title",
-  "services:read",
-  // 040-assistant-broker-capability: without this entry the Settings toggle is a
-  // silent no-op (PUT drops any capability not listed here).
-  "assistant",
-]);
+/** Derived from the one list in `@/os/types`, never re-typed here: PUT drops
+ *  every capability not in this set, so a copy that falls behind the union does
+ *  not reject the grant — it quietly takes the capability away. That is how
+ *  `storage` came to be revoked from an app the moment any other capability was
+ *  toggled (tests/apps/app-capabilities-route.test.ts). */
+const VALID_CAPS = new Set<AppCapability>(APP_CAPABILITIES);
 
 /**
  * DECLARATION-GATED capabilities (040-assistant-broker-capability, ADR-6):

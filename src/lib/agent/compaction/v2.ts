@@ -6,7 +6,7 @@ import { readCompactionConfig, type CompactionConfig } from "./config";
 import { estimateChatTokens, estimateBudget } from "./estimate";
 import { readSidecar, emptySidecar } from "./sidecar";
 import { renderView } from "./render";
-import { truncateChatTail, forceClearAll } from "./truncate";
+import { applyHardLimitFallback } from "./truncate";
 
 // v2 compaction entry point: the ONLY caller (src/lib/assistant/model-turn.ts)
 // feeds the provider directly, so this operates natively on ChatMessage[] —
@@ -76,7 +76,12 @@ export async function compactChatMessages(
 
   try {
     const sidecar = (await readSidecar(convId)) ?? emptySidecar();
-    const rendered = renderView(messages, sidecar, { keepToolResults: config.keepToolResults, unrecoverableTools: config.unrecoverableTools });
+    const pinBudgetTokens = Math.floor(budget * config.pinBudgetFraction);
+    const rendered = renderView(messages, sidecar, {
+      keepToolResults: config.keepToolResults,
+      unrecoverableTools: config.unrecoverableTools,
+      pinBudgetTokens,
+    });
     let finalMessages = rendered.messages;
 
     const layerOneEst = estimateChatTokens(system, finalMessages);
@@ -89,32 +94,33 @@ export async function compactChatMessages(
     }
 
     // Layer 3: hard-limit fallback. Synchronous — a prompt over budget must
-    // never reach the provider. Single pass then truncate, no recursion: if
-    // truncating still isn't enough, one emergency force-clear pass, then
-    // whatever that yields is sent — block formation (Layer 2/2b) never runs
-    // synchronously inline here, only ever scheduled for the next render.
+    // never reach the provider. The three-rung ladder lives in truncate.ts
+    // (drop whole turns → collapse the oldest tool groups → emergency
+    // force-clear); block formation (Layer 2/2b) never runs synchronously
+    // inline here, only ever scheduled for the next render.
     if (layerOneEst >= hardLimitTokens) {
       const target = Math.max(1, Math.floor(budget * config.summarizeThreshold));
-      let truncated = truncateChatTail(finalMessages, config.keepTailTurns, target);
-      let afterEst = estimateChatTokens(system, truncated);
-
-      let forceCleared = 0;
-      if (afterEst >= hardLimitTokens) {
-        const result = forceClearAll(truncated, config.unrecoverableTools);
-        forceCleared = result.cleared;
-        truncated = result.messages;
-        afterEst = estimateChatTokens(system, truncated);
-      }
-
-      log(afterEst >= hardLimitTokens ? "error" : "warn", convId, "fallback.applied", {
-        est: layerOneEst,
-        afterEst,
-        budget,
-        messagesBefore: finalMessages.length,
-        messagesAfter: truncated.length,
-        ...(forceCleared > 0 ? { forceCleared, overBudget: afterEst >= hardLimitTokens } : {}),
+      const fallback = applyHardLimitFallback(finalMessages, {
+        system,
+        keepTailTurns: config.keepTailTurns,
+        keepToolResults: config.keepToolResults,
+        unrecoverableTools: config.unrecoverableTools,
+        pinBudgetTokens,
+        targetTokens: target,
+        hardLimitTokens,
       });
-      finalMessages = truncated;
+
+      log(fallback.overBudget ? "error" : "warn", convId, "fallback.applied", {
+        est: layerOneEst,
+        afterEst: fallback.afterEst,
+        budget,
+        messagesBefore: fallback.messagesBefore,
+        messagesAfter: fallback.messagesAfter,
+        ...(fallback.collapsedGroups > 0 ? { collapsedGroups: fallback.collapsedGroups } : {}),
+        ...(fallback.forceCleared > 0 ? { forceCleared: fallback.forceCleared } : {}),
+        ...(fallback.overBudget ? { overBudget: true } : {}),
+      });
+      finalMessages = fallback.messages;
       if (canSummarize) void scheduleBlockFormation(convId);
     }
 

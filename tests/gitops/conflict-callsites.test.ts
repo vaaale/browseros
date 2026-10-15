@@ -55,9 +55,17 @@ test("FR-012a: the Supervisor's coupled-repo pre-check escalates instead of thro
   expect(promote).toContain("resolveCoupledConflicts(repo, cand.branch, onCoupledEscalate)");
   expect(promote).not.toMatch(/const conflict = await coupledConflicts\(/);
 
-  // The pre-check itself routes through the loopback pipeline...
-  expect(coupled).toContain("reconcileViaApi(");
-  expect(coupled).toContain('repoKind: repo.kind === "user-apps" ? "user-apps" : "user-specs"');
+  // The pre-check itself routes through the loopback pipeline — now behind a
+  // `_setReconcileForTests` seam, so the outcome (escalated vs merged) can be
+  // driven without a live BOS. The seam's DEFAULT is what this asserts.
+  expect(coupled).toContain("let reconcileImpl = reconcileViaApi;");
+  expect(coupled).toContain("await reconcileImpl(");
+  // ...with the repo KIND derived from the repo, never hard-coded. 053 added a
+  // third kind: a registered project is neither of BOS's own repos, and calling
+  // one "user-specs" hands the conflict agent a working context claiming it is
+  // resolving a spec store when it is resolving a user's own source tree.
+  expect(code(coupled)).toMatch(/repoKind: repo\.kind === "project"\s*\?\s*"project"/);
+  expect(code(coupled)).toContain('repo.kind === "user-apps" ? "user-apps" : "user-specs"');
   // ...and the Supervisor still never imports BOS source (D4).
   expect(coupled).not.toMatch(/from ["']@\//);
   expect(promote).not.toMatch(/from ["']@\//);

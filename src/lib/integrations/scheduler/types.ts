@@ -34,8 +34,18 @@ export interface PollConfig {
 
 /** Scheduler daemon status snapshot for the UI. */
 export interface SchedulerStatus {
+  /**
+   * Is the poll daemon running anywhere in this container? Since
+   * 003-poll-daemon-boot only ONE process ticks (it holds the
+   * `integrations-poll` lock), so a non-owner answers this from the lock record
+   * rather than from its own idle state.
+   */
   running: boolean;
-  /** Last tick timestamp (epoch-ms), if any. */
+  /** True when the process that answered is itself the ticking owner. */
+  owner?: boolean;
+  /** PID of the process that owns the poll daemon (this one, or another). */
+  ownerPid?: number;
+  /** Last tick timestamp (epoch-ms), if any. Only the owner observes ticks. */
   lastTickAt?: number;
   /** Number of ticks the daemon has performed since starting. */
   tickCount: number;

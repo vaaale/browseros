@@ -29,7 +29,7 @@
 //   node --test tests/supervisor/branch-reaping.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
 
@@ -137,3 +137,87 @@ test("a DORMANT preview record does not protect a merged branch — that is the 
 });
 
 test.after(() => env.cleanup());
+
+test("a legacy bos/* branch SCOPED to a project is never reclaimed", async () => {
+  // 053 FR-002e. Before `prj/` existed, work on a registered repository was
+  // done on a `bos/*` branch scoped to it. Such a branch has no BrowserOS
+  // commits BY CONSTRUCTION — all of its work is in the project's repo — so it
+  // is permanently "fully merged into base" and permanently eligible here. In
+  // the observed run the reconciler deleted one twice MID-SESSION, taking its
+  // preview record with it each time, while the conversation went on naming it.
+  //
+  // Nothing is renamed: renaming a branch under a user's work is not BOS's
+  // call. The guard consults the scope the branch already carries.
+  const branch = "bos/testfixture-legacy-prj";
+  git(env.repo, ["branch", branch]);
+
+  const scopesDir = join(env.dataDir, "system");
+  mkdirSync(scopesDir, { recursive: true });
+  writeFileSync(
+    join(scopesDir, "branch-scopes.json"),
+    JSON.stringify({ [branch]: { kind: "repository", repoId: "fpsoffice" } }, null, 2),
+  );
+
+  const { removed } = await reconcileFeatureBranches();
+
+  assert.ok(!removed.includes(branch), `a project-scoped branch was reclaimed: ${JSON.stringify(removed)}`);
+  assert.ok(
+    git(env.repo, ["branch", "--format=%(refname:short)"]).split("\n").map((b) => b.trim()).includes(branch),
+    "and it still exists",
+  );
+});
+
+test("a bos/* branch SCOPED to a marketplace item is never reclaimed", async () => {
+  // Observed on the production box, 2026-10-12 19:02:27:
+  //
+  //   reclaimed feature branch bos/okf-summary-path-fix
+  //   (fully merged into claude, no worktree, no live preview)
+  //   reclaimed data clone /bos/data-clones/bos/okf-summary-path-fix
+  //   (no such feature branch)
+  //
+  // …during the restart of a routine source update, while the user was still
+  // working on it. branch-scopes.json recorded it as
+  // `{"kind":"marketplace-item","itemId":"okf-knowledge-base"}`.
+  //
+  // A marketplace-item branch has EXACTLY the property the project-scope guard
+  // above exists for: its work lives in user-apps, not in BOS's source, so it
+  // carries no BOS commits and is permanently "fully merged into base". The
+  // guard was written for one of the two scopes with that property and missed
+  // the other, so `repository` survived and `marketplace-item` did not — both
+  // were sitting in the same branch-scopes.json.
+  //
+  // What makes it worse than a one-off: the branch is re-created on next use,
+  // still with no BOS commits, so it is eligible again at the very next boot.
+  const branch = "bos/testfixture-legacy-item";
+  git(env.repo, ["branch", branch]);
+
+  // MERGE, don't clobber: the repo is shared across tests in this file, and
+  // the project-scoped branch above is still in it. Overwriting the scopes
+  // file strips that branch's protection too, so it gets reclaimed here and
+  // this test's failure message names someone else's branch.
+  const scopesDir = join(env.dataDir, "system");
+  const scopesFile = join(scopesDir, "branch-scopes.json");
+  mkdirSync(scopesDir, { recursive: true });
+  const scopes = existsSync(scopesFile) ? JSON.parse(readFileSync(scopesFile, "utf8")) : {};
+  scopes[branch] = { kind: "marketplace-item", itemId: "okf-knowledge-base" };
+  writeFileSync(scopesFile, JSON.stringify(scopes, null, 2));
+
+  const { removed } = await reconcileFeatureBranches();
+
+  assert.ok(!removed.includes(branch), `an item-scoped branch was reclaimed: ${JSON.stringify(removed)}`);
+  assert.ok(
+    git(env.repo, ["branch", "--format=%(refname:short)"]).split("\n").map((b) => b.trim()).includes(branch),
+    "and it still exists",
+  );
+});
+
+test("an UNSCOPED merged branch is still reclaimed — the guard is narrow", async () => {
+  // The guard must not become "never reclaim anything": the 18 leaked fixture
+  // branches on the production box are what this pass exists for.
+  const branch = "bos/testfixture-ordinary";
+  git(env.repo, ["branch", branch]);
+
+  const { removed } = await reconcileFeatureBranches();
+
+  assert.ok(removed.includes(branch), `an ordinary merged branch was not reclaimed: ${JSON.stringify(removed)}`);
+});

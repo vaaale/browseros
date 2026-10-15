@@ -2,7 +2,7 @@ import "server-only";
 import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { gitLogger } from "@/lib/gitops/logging";
-import { resolveAuth, type AuthType, type GitAuth } from "@/lib/gitops/auth";
+import { buildRepoAuth } from "@/lib/gitops/auth";
 import { fetchRepo, getCurrentBranch, hasUncommittedChanges, type MergeStrategy } from "@/lib/gitops/git-ops";
 import { reconcile } from "@/lib/gitops/reconcile";
 import { updateRemoteConfig } from "@/lib/gitops/remote-config";
@@ -15,24 +15,6 @@ import { updateRemoteConfig } from "@/lib/gitops/remote-config";
 
 function err(code: string, message: string, suggestion?: string): string {
   return JSON.stringify({ error: { code, message, suggestion } });
-}
-
-async function buildAuth(
-  remoteName: string,
-  authType?: string,
-  token?: string,
-): Promise<GitAuth | null> {
-  if (authType && token) {
-    const at = authType as AuthType;
-    if (at === "ssh") return { type: at, sshKeyData: token };
-    if (at === "oauth") return { type: at, accessToken: token };
-    return { type: at, pat: token };
-  }
-  for (const at of ["token", "oauth", "ssh"] as AuthType[]) {
-    const auth = await resolveAuth(remoteName, at);
-    if (auth) return auth;
-  }
-  return null;
 }
 
 const MERGE_STRATEGIES: MergeStrategy[] = ["merge-squash", "merge", "commit"];
@@ -68,7 +50,7 @@ export function gitMergeTools(): Record<string, AssistantTool> {
           return err("INVALID_STRATEGY", `Invalid strategy "${strategy}". Must be "merge-squash", "merge", or "commit".`);
         }
 
-        const auth = (await buildAuth(remote, authType, token)) ?? undefined;
+        const auth = (await buildRepoAuth(repoPath, remote, authType, token)) ?? undefined;
         gitLogger().info({ op: "tool.git_merge", repoPath, remote, success: true, error: undefined });
 
         const outcome = await reconcile({
@@ -127,7 +109,7 @@ export function gitMergeTools(): Record<string, AssistantTool> {
           return err("INVALID_STRATEGY", `Invalid conflictStrategy "${conflictStrategy}". Must be "merge-squash", "merge", or "commit".`);
         }
 
-        const auth = (await buildAuth(remote, authType, token)) ?? undefined;
+        const auth = (await buildRepoAuth(repoPath, remote, authType, token)) ?? undefined;
 
         try {
           const aheadBehind = await fetchRepo(repoPath, remote, branch, auth);

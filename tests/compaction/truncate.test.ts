@@ -2,7 +2,8 @@
 // truncate — no recursion — so these tests exercise truncateChatTail directly
 // and forceClearAll as the emergency second pass.
 //
-//   node --test --experimental-strip-types --conditions=react-server tests/compaction/truncate.test.ts
+//   npm run test:compaction      (one file: node --import ./tests/_ts-esm-loader.mjs
+//                                --conditions=react-server --test tests/compaction/truncate.test.ts)
 
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";

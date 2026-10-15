@@ -4,7 +4,8 @@
 // and must never be written by the compaction module. This test greps every
 // compaction source file for direct paths that would violate SC-006.
 //
-//   node --test --experimental-strip-types tests/compaction/no-transcript-writes.test.ts
+//   npm run test:compaction      (one file: node --import ./tests/_ts-esm-loader.mjs
+//                                --conditions=react-server --test tests/compaction/no-transcript-writes.test.ts)
 
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";

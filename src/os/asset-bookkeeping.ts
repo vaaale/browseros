@@ -33,6 +33,7 @@ export const CAPABILITIES_MIGRATED_MARKER = ".capabilities-migrated";
 export const CONFLICT_TOOLS_BACKFILL_MARKER = ".conflict-tools-backfilled";
 export const SELF_HEAL_TOOLS_BACKFILL_MARKER = ".self-heal-tools-backfilled";
 export const BROWSER_TOOLS_BACKFILL_MARKER = ".browser-tools-backfilled";
+export const REVIEWER_MODE1_TOOLS_BACKFILL_MARKER = ".reviewer-mode1-tools-backfilled";
 
 export const ASSET_BOOKKEEPING_FILES: readonly string[] = [
   PROVENANCE_FILE,
@@ -41,6 +42,7 @@ export const ASSET_BOOKKEEPING_FILES: readonly string[] = [
   CONFLICT_TOOLS_BACKFILL_MARKER,
   SELF_HEAL_TOOLS_BACKFILL_MARKER,
   BROWSER_TOOLS_BACKFILL_MARKER,
+  REVIEWER_MODE1_TOOLS_BACKFILL_MARKER,
 ];
 
 /**

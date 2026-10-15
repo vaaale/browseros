@@ -8,6 +8,7 @@ interface Caps {
   hardlink: boolean;
   reflink: boolean;
   renameAtomic: boolean;
+  cloneSourceDiffers?: boolean;
   zfs: boolean;
   btrfs: boolean;
   methods: string[];
@@ -21,6 +22,20 @@ const ALL_METHODS: { id: string; label: string; desc: string }[] = [
   { id: "hardlink", label: "Hardlink farm", desc: "Cheap inode-sharing clone; relies on atomic writes to keep base intact." },
   { id: "copy", label: "Full copy", desc: "Universal floor — always works; uses more time and space." },
 ];
+
+/**
+ * Why a method is greyed out. Blaming the filesystem is wrong whenever the
+ * clone root is on a different mount than the data dir — `link(2)` refuses to
+ * cross a mount on a filesystem that hardlinks perfectly well, and "not
+ * available on zfs" sends the reader off to check the wrong thing. The probe
+ * reports which case it is (`cloneSourceDiffers`, set when BOS_CLONE_SOURCE
+ * had to name a same-mount view of the data dir).
+ */
+function unavailableReason(caps: Caps): string {
+  return caps.cloneSourceDiffers
+    ? "(not available: the clone root is on a different mount than the data dir)"
+    : `(not available on ${caps.fsType ?? "this filesystem"})`;
+}
 
 export function DataFsTab() {
   const [caps, setCaps] = useState<Caps | null>(null);
@@ -104,7 +119,7 @@ export function DataFsTab() {
                 </span>
                 <span className="block text-white/45">
                   {m.desc}
-                  {!ok ? ` (not available on ${caps.fsType ?? "this filesystem"})` : ""}
+                  {!ok ? ` ${unavailableReason(caps)}` : ""}
                 </span>
               </span>
             </label>

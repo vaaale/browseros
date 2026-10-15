@@ -15,8 +15,13 @@ files (e.g. building a PowerPoint with the `pptx` skill). It's **off by default*
     a container.
 - **Docker image** — the image used for the sandbox. Default
   `browseros/run-command:latest`, which bundles Python (+ `python-pptx`,
-  `markitdown`, `ipython`), Node (+ `pptxgenjs`), LibreOffice, and poppler. Build
-  it once with:
+  `markitdown`, `ipython`), Node (+ `pptxgenjs`), LibreOffice, and poppler. The
+  `markitdown` install carries a plugin that fixes PDF text extraction — without
+  it, converting a PDF that contains a table runs the words of its prose pages
+  together, and a PDF's section titles come out as plain lines rather than
+  Markdown headings. If you point this at a **custom image**, build it from the default
+  one (or install that plugin too), or document conversion will regress. Build
+  the default once with:
   ```
   docker build -t browseros/run-command:latest docker/run-command
   ```

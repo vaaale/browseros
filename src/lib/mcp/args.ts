@@ -17,7 +17,18 @@ export function parseToolArgs(raw: unknown): { args?: Record<string, unknown>; e
   try {
     value = JSON.parse(raw);
   } catch {
-    return { error: `args is not valid JSON: ${raw}` };
+    // Name the cause and the remedy. `args` is ONE hand-escaped JSON string,
+    // which is exactly the shape that breaks on a large, quote-heavy payload —
+    // and the error is returned before any MCP round-trip, so there is no other
+    // signal telling the caller what went wrong. Without this, a model guesses
+    // (EHS-0060 blamed unicode, retried in ASCII, failed identically, and only
+    // succeeded on the third try by splitting the payload).
+    return {
+      error:
+        `args is not valid JSON: ${raw}` +
+        " — `args` is a single hand-escaped JSON object string, which is fragile for large or quote-heavy payloads." +
+        " Split the argument set across several smaller mcp_tool_call invocations (or shorten one long value), then re-call.",
+    };
   }
   if (value && typeof value === "object" && !Array.isArray(value)) return { args: value as Record<string, unknown> };
   return { error: `args must be a JSON object, got: ${raw}` };

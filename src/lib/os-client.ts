@@ -41,6 +41,16 @@ function fsOps(extraHeaders: Record<string, string>) {
       fetch("/api/fs", { method: "POST", headers, body: JSON.stringify({ op: "rename", path, to }) }).then((r) =>
         jsonOrThrow<{ ok: true }>(r),
       ),
+    // `to` is the destination FOLDER; the server picks a collision-safe sibling
+    // name and returns the resolved destination path (008).
+    copy: (from: string, to: string) =>
+      fetch("/api/fs", { method: "POST", headers, body: JSON.stringify({ op: "copy", from, to }) }).then((r) =>
+        jsonOrThrow<{ ok: true; to: string }>(r),
+      ),
+    move: (from: string, to: string) =>
+      fetch("/api/fs", { method: "POST", headers, body: JSON.stringify({ op: "move", from, to }) }).then((r) =>
+        jsonOrThrow<{ ok: true; to: string }>(r),
+      ),
   };
 }
 

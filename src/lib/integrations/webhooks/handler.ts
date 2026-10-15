@@ -57,4 +57,26 @@ export interface WebhookHandler {
    * to tear down the provider subscription (e.g. gmail.users.stop).
    */
   onDisable?(input: { integrationId: string; serviceId: string }): Promise<void>;
+
+  /**
+   * Optional lifecycle hook called by `rotateSecret` AFTER a new primary
+   * secret has been minted (the "rotate" / "Generate token" action).
+   *
+   * Distinct from `onEnable`, and not a convenience: a MANUALLY registered
+   * webhook enables with `mintSecret:false`, so its first token is minted
+   * here, long after `onEnable` ran. Anything keyed on the secret itself —
+   * the Bastion routing index above all — is therefore never updated at all
+   * unless it is updated here. GitLab shipped without this hook and every
+   * delivery was 401'd at the gateway.
+   *
+   * `config` is the persisted webhook config, `undefined` if the service has
+   * none (rotating a webhook that was never configured). Handlers that key
+   * anything off the secret should treat "not enabled" as "revoke".
+   */
+  onSecretsRotated?(input: {
+    integrationId: string;
+    serviceId: string;
+    config: WebhookConfig | undefined;
+    secrets: WebhookSecrets;
+  }): Promise<void>;
 }

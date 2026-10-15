@@ -5,6 +5,7 @@ import { DEFAULT_MAX_TOKENS, getProviderConfig, type ProviderConfig } from "@/li
 import { familyOf, normalizeApiBase } from "@/lib/agent/provider-meta";
 import type { StreamTurn, TokenUsage, TurnResult, TurnToolCall } from "./agent-loop";
 import type { ChatMessage } from "./messages";
+import { isModelImage } from "./messages";
 import { compactChatMessages } from "@/lib/agent/compaction/v2";
 
 // streamModelTurn — ONE streamed model turn over full conversation history,
@@ -122,16 +123,30 @@ function toTokenUsage(raw: unknown): TokenUsage | undefined {
     }
     return undefined;
   };
+  // Anthropic reports the cache counters flat; every OpenAI-compatible server
+  // nests them under `prompt_tokens_details` (the Responses API uses
+  // `input_tokens_details`). Reading only the flat form meant BOS never saw a
+  // cache hit on the OpenAI path, so "prompt caching does nothing" could not be
+  // distinguished from "prompt caching is not being measured".
+  const details = (u.prompt_tokens_details ?? u.input_tokens_details) as Record<string, unknown> | undefined;
+  const nested = (key: string): number | undefined => {
+    if (!details || typeof details !== "object") return undefined;
+    const v = details[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  };
+
   const inputTokens = num("input_tokens", "prompt_tokens");
   const outputTokens = num("output_tokens", "completion_tokens");
   if (inputTokens === undefined && outputTokens === undefined) return undefined;
-  const cacheRead = num("cache_read_input_tokens", "cached_tokens");
-  const cacheWrite = num("cache_creation_input_tokens");
+  const cacheRead = num("cache_read_input_tokens", "cached_tokens") ?? nested("cached_tokens");
+  const cacheWrite = num("cache_creation_input_tokens") ?? nested("cache_creation_tokens");
+  // A reported ZERO is signal — it means the provider answered and it was a
+  // miss. Only an absent field is "unknown", so test for undefined, not truth.
   return {
     inputTokens: inputTokens ?? 0,
     outputTokens: outputTokens ?? 0,
-    ...(cacheRead ? { cacheReadTokens: cacheRead } : {}),
-    ...(cacheWrite ? { cacheWriteTokens: cacheWrite } : {}),
+    ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
   };
 }
 
@@ -142,13 +157,17 @@ function toTokenUsage(raw: unknown): TokenUsage | undefined {
 function mergeTurnUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage | undefined {
   if (!a) return b;
   if (!b) return a;
+  // Same undefined-vs-zero rule as toTokenUsage: a side that reported 0 knows
+  // something a side that reported nothing does not, so the key survives.
+  const readKnown = a.cacheReadTokens !== undefined || b.cacheReadTokens !== undefined;
+  const writeKnown = a.cacheWriteTokens !== undefined || b.cacheWriteTokens !== undefined;
   const cacheRead = Math.max(a.cacheReadTokens ?? 0, b.cacheReadTokens ?? 0);
   const cacheWrite = Math.max(a.cacheWriteTokens ?? 0, b.cacheWriteTokens ?? 0);
   return {
     inputTokens: Math.max(a.inputTokens, b.inputTokens),
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
-    ...(cacheRead ? { cacheReadTokens: cacheRead } : {}),
-    ...(cacheWrite ? { cacheWriteTokens: cacheWrite } : {}),
+    ...(readKnown ? { cacheReadTokens: cacheRead } : {}),
+    ...(writeKnown ? { cacheWriteTokens: cacheWrite } : {}),
   };
 }
 
@@ -174,12 +193,12 @@ function parseArgs(raw: string): Record<string, unknown> {
 function anthropicAttachmentBlocks(msg: ChatMessage): Anthropic.ContentBlockParam[] {
   const blocks: Anthropic.ContentBlockParam[] = [];
   for (const a of msg.attachments ?? []) {
-    if (a.type === "image" && a.mimeType.startsWith("image/")) {
+    if (isModelImage(a)) {
       blocks.push({
         type: "image",
         source: { type: "base64", media_type: a.mimeType as "image/png", data: a.data },
       });
-    } else if (a.mimeType === "application/pdf") {
+    } else if (a.mimeType === "application/pdf" && a.data) {
       blocks.push({
         type: "document",
         source: { type: "base64", media_type: "application/pdf", data: a.data },
@@ -193,7 +212,7 @@ function anthropicAttachmentBlocks(msg: ChatMessage): Anthropic.ContentBlockPara
 // document/PDF) — narrower than the general attachment converter above.
 function anthropicImageBlocks(msg: ChatMessage): (Anthropic.TextBlockParam | Anthropic.ImageBlockParam)[] {
   return (msg.attachments ?? [])
-    .filter((a) => a.type === "image" && a.mimeType.startsWith("image/"))
+    .filter(isModelImage)
     .map((a) => ({
       type: "image" as const,
       source: { type: "base64" as const, media_type: a.mimeType as "image/png", data: a.data },
@@ -301,7 +320,7 @@ function toOpenAiMessages(system: string, messages: ChatMessage[]): OpenAI.Chat.
   const out: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [{ role: "system", content: system }];
   for (const m of messages) {
     if (m.role === "user") {
-      const images = (m.attachments ?? []).filter((a) => a.type === "image" && a.mimeType.startsWith("image/"));
+      const images = (m.attachments ?? []).filter(isModelImage);
       if (images.length) {
         // OpenAI chat multimodal: content is an array of text + image_url parts.
         out.push({
@@ -334,7 +353,7 @@ function toOpenAiMessages(system: string, messages: ChatMessage[]): OpenAI.Chat.
       // attach an image to the tool_call_id result itself. Fall back to a
       // synthetic follow-up user turn carrying just the image(s), so the model
       // still sees them immediately after the tool result they belong to.
-      const images = (m.attachments ?? []).filter((a) => a.type === "image" && a.mimeType.startsWith("image/"));
+      const images = (m.attachments ?? []).filter(isModelImage);
       if (images.length) {
         out.push({
           role: "user",
@@ -414,7 +433,7 @@ function toResponsesInput(messages: ChatMessage[]): unknown[] {
   const input: unknown[] = [];
   for (const m of messages) {
     if (m.role === "user") {
-      const images = (m.attachments ?? []).filter((a) => a.type === "image" && a.mimeType.startsWith("image/"));
+      const images = (m.attachments ?? []).filter(isModelImage);
       if (images.length) {
         input.push({
           role: "user",
@@ -436,7 +455,7 @@ function toResponsesInput(messages: ChatMessage[]): unknown[] {
       // Same limitation as Chat Completions above — function_call_output.output
       // here is text-only, so an attached image rides a synthetic follow-up
       // user turn instead.
-      const images = (m.attachments ?? []).filter((a) => a.type === "image" && a.mimeType.startsWith("image/"));
+      const images = (m.attachments ?? []).filter(isModelImage);
       if (images.length) {
         input.push({
           role: "user",

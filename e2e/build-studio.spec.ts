@@ -1,12 +1,13 @@
 import { test, expect } from "./fixtures";
 import { join } from "path";
 import { mkdirSync, writeFileSync, symlinkSync, rmSync } from "fs";
+import { suiteDataDir } from "./rig/env.mjs";
 
 // 048 T002 — an item with a `spec/` facet, so the "grouped under User Apps"
 // assertion below has something to assert on regardless of what the deployment
 // has installed. Namespaced `e2e-` and removed in afterAll.
 const ITEM_ID = "e2e-fixture-spec-item";
-const dataDir = () => process.env.BOS_DATA_DIR?.trim() || join(process.cwd(), "data");
+const dataDir = () => suiteDataDir(process.env);
 
 function writeSpecItem(): void {
   const p = join(dataDir(), "user-apps", "items", ITEM_ID);

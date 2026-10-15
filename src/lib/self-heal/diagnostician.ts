@@ -6,7 +6,8 @@ import { readSelfHealConfig } from "./config";
 import { recordCaseCost } from "./cost";
 import { markSelfHealConversation } from "./reentrancy";
 import { casePayload, emitSelfHeal, summaryFor, SELF_HEAL_LOG } from "./events";
-import { createRunObserver } from "./runs";
+import { createRunObserver, createDetachedStuckWatcher } from "./runs";
+import { readMode1Watermarks, recordMode1Review, recordMode1Attempt, isCoveredBy, lastAttemptAt } from "./mode1-watermarks";
 import {
   parseDiagnosticsReport,
   renderDiagnosticsReport,
@@ -382,8 +383,19 @@ export async function runMode1Review(conversationId: string): Promise<{ ok: bool
     "`agent-behavior-review` skill. Read every page. If there are no behavioral issues,",
     "write a short report saying so — that is a valid outcome and no case is created.",
   ].join("\n");
-  const result = await runSubAgent(agent, task, { conversationId, contentOnly: true });
-  return result.error ? { ok: false, error: result.error } : { ok: true };
+  // Mode 1 has no case, so the case-bound observer does not apply — but the
+  // detector does. Without it this is the only scheduled path that cannot
+  // notice itself looping, which is exactly how a reviewer fetched the same
+  // page fourteen times and still reported as if it had reviewed.
+  const watcher = await createDetachedStuckWatcher();
+  const result = await runSubAgent(agent, task, { conversationId, contentOnly: true, onEvent: watcher.onEvent });
+  if (result.error) return { ok: false, error: result.error };
+  const stuck = watcher.finish({ endedReason: result.endedReason });
+  // A stuck review is a FAILURE, not a completed one: the scheduled pass must
+  // report it, and must not watermark the conversation as covered when nothing
+  // was actually read.
+  if (stuck) return { ok: false, error: stuck };
+  return { ok: true };
 }
 
 // ── The scheduled pass (FR-021, design R6) ──────────────────────────────────
@@ -422,17 +434,44 @@ export interface ScheduledPassSummary {
  *  files rather than a raw glob (design R6). Self-heal-origin conversations are
  *  excluded: reviewing our own runs is exactly the recursion FR-025 forbids. */
 export async function idleConversationIds(idleThresholdSec: number, now: number = Date.now()): Promise<string[]> {
+  return (await idleConversations(idleThresholdSec, now)).map((c) => c.id);
+}
+
+/** As above, keeping each conversation's mtime — the version the watermark is
+ *  taken against. */
+export async function idleConversations(
+  idleThresholdSec: number,
+  now: number = Date.now(),
+): Promise<{ id: string; modified: number }[]> {
   const entries = await vfs.list("/Documents/Chats").catch(() => []);
-  const out: string[] = [];
+  const out: { id: string; modified: number }[] = [];
   for (const entry of entries) {
     if (entry.type !== "file" || !entry.name.endsWith(".json")) continue;
     const id = entry.name.replace(/\.json$/, "");
     if (id.startsWith("c-self-heal-")) continue;
     const modified = entry.modified ?? 0;
     if (!modified || now - modified < idleThresholdSec * 1000) continue;
-    out.push(id);
+    out.push({ id, modified });
   }
   return out;
+}
+
+/** The conversations this pass should review: idle, and not already covered by
+ *  a completed review of the SAME version. Never-reviewed first, then
+ *  least-recently-reviewed, so the rotation the per-pass cap always implied is
+ *  actually performed instead of re-reading the head of the list forever. */
+export async function selectMode1Candidates(
+  idleThresholdSec: number,
+  now: number = Date.now(),
+): Promise<{ id: string; modified: number }[]> {
+  const idle = await idleConversations(idleThresholdSec, now);
+  const watermarks = await readMode1Watermarks();
+  return idle
+    .filter((c) => !isCoveredBy(watermarks, c.id, c.modified))
+    // Ordered by last ATTEMPT, not last success. A review that keeps failing is
+    // still eligible (a failure covers nothing) but must not hold the front of
+    // the queue forever — see Mode1Record.attemptedAt.
+    .sort((a, b) => lastAttemptAt(watermarks, a.id) - lastAttemptAt(watermarks, b.id));
 }
 
 /**
@@ -485,18 +524,26 @@ export async function runScheduledDiagnosticianPass(opts?: {
     }
   }
 
-  // ── Mode 1: behavioral review of idle conversations.
-  const ids = await idleConversationIds(cfg.diagnostician.idleThresholdSec, opts?.now);
-  if (ids.length > maxMode1) {
-    summary.errors.push(`${ids.length - maxMode1} idle conversation(s) deferred to the next pass (per-pass cap ${maxMode1})`);
+  // ── Mode 1: behavioral review of idle conversations not yet covered.
+  const candidates = await selectMode1Candidates(cfg.diagnostician.idleThresholdSec, opts?.now);
+  if (candidates.length > maxMode1) {
+    summary.errors.push(`${candidates.length - maxMode1} idle conversation(s) deferred to the next pass (per-pass cap ${maxMode1})`);
   }
-  for (const conversationId of ids.slice(0, maxMode1)) {
+  for (const candidate of candidates.slice(0, maxMode1)) {
     try {
-      const result = await runners.mode1(conversationId);
-      if (result.ok) summary.mode1Reviewed.push(conversationId);
-      else summary.errors.push(`${conversationId}: ${result.error ?? "review failed"}`);
+      const result = await runners.mode1(candidate.id);
+      if (result.ok) {
+        summary.mode1Reviewed.push(candidate.id);
+        // ONLY on success. A crashed review covered nothing, and watermarking
+        // it would retire the conversation from the rotation unread.
+        await recordMode1Review(candidate.id, candidate.modified, opts?.now);
+      } else {
+        summary.errors.push(`${candidate.id}: ${result.error ?? "review failed"}`);
+        await recordMode1Attempt(candidate.id, opts?.now);
+      }
     } catch (err) {
-      summary.errors.push(`${conversationId}: ${(err as Error).message}`);
+      summary.errors.push(`${candidate.id}: ${(err as Error).message}`);
+      await recordMode1Attempt(candidate.id, opts?.now);
     }
   }
   return summary;

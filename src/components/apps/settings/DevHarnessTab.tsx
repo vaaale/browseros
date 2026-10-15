@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { DEFAULT_OPENCODE_OUTPUT_TOKENS } from "@/lib/devharness/limits";
 import { Loader2, PlugZap, Plug, Save, Check, KeyRound, Trash2, RefreshCw } from "lucide-react";
 
 // Mirrors src/lib/devharness/provider.ts's server-only types (that module can't
@@ -55,6 +56,7 @@ interface Values {
   opencodeCustomModelId: string;
   opencodeModel: string;
   opencodeContextSize: number | undefined;
+  opencodeOutputSize: number | undefined;
   cliTimeoutSec: number;
 }
 interface TestResult {
@@ -281,6 +283,7 @@ export function DevHarnessTab() {
           opencodeCustomModelId: vals.opencodeCustomModelId || "",
           opencodeModel: vals.opencodeModel || "",
           opencodeContextSize: typeof vals.opencodeContextSize === "number" ? vals.opencodeContextSize : undefined,
+          opencodeOutputSize: typeof vals.opencodeOutputSize === "number" ? vals.opencodeOutputSize : undefined,
           cliTimeoutSec: typeof vals.cliTimeoutSec === "number" ? vals.cliTimeoutSec : 1000,
         });
         setSecretsSet((s?.secretsSet ?? {}) as Record<string, boolean>);
@@ -734,6 +737,23 @@ export function DevHarnessTab() {
         </label>
         <p className="text-white/40">
           Context window (tokens) of the model above, written into opencode.json so OpenCode stops before overflowing it.
+        </p>
+        <label className={rowLabelCls}>
+          <span className="text-white/60">Max response tokens</span>
+          <input
+            type="number"
+            min={1}
+            value={v.opencodeOutputSize ?? ""}
+            disabled={!opencodeEnabled || !v.opencodeContextSize}
+            onChange={(e) => set({ opencodeOutputSize: e.target.value ? Number(e.target.value) : undefined })}
+            placeholder={`blank = ${DEFAULT_OPENCODE_OUTPUT_TOKENS.toLocaleString()}`}
+            className={fieldCls}
+          />
+        </label>
+        <p className="text-white/40">
+          Largest response the model may produce, written as <code>limit.output</code>. OpenCode requires it alongside the context
+          window and rejects the whole config if either is missing — so leaving this blank writes{" "}
+          {DEFAULT_OPENCODE_OUTPUT_TOKENS.toLocaleString()} rather than nothing. Only applies once a context window is set.
         </p>
         <p className="rounded border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-amber-100/80">
           OpenCode runs with <code>--auto</code> (no edit/command prompts). Intended to be sandboxed (e.g. Docker). BOS source edits

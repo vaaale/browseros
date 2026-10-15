@@ -36,6 +36,7 @@ function Overlay({ children, onDismiss }: { children: React.ReactNode; onDismiss
 export function ConfirmDialog({
   title,
   message,
+  detail,
   confirmLabel = "Confirm",
   danger = true,
   busy = false,
@@ -44,6 +45,12 @@ export function ConfirmDialog({
 }: {
   title: string;
   message: string;
+  /** The count a destructive confirmation is answered AGAINST (052 FR-006),
+   *  in its own callout rather than inside the prose: "delete the empty folder
+   *  I just made" and "delete 30 specs" are the same sentence otherwise. Also
+   *  carries the "checking…" state, so the body copy does not change under the
+   *  user while the server is asked. */
+  detail?: string;
   confirmLabel?: string;
   danger?: boolean;
   busy?: boolean;
@@ -53,7 +60,12 @@ export function ConfirmDialog({
   return (
     <Overlay onDismiss={onCancel}>
       <h3 className="mb-1.5 text-sm font-semibold text-white/90">{title}</h3>
-      <p className="mb-4 text-xs text-white/60">{message}</p>
+      <p className={detail ? "mb-2.5 text-xs text-white/60" : "mb-4 text-xs text-white/60"}>{message}</p>
+      {detail && (
+        <p className="mb-4 rounded border border-white/10 bg-white/[0.03] px-2.5 py-2 font-mono text-[11px] leading-relaxed text-sky-200">
+          {detail}
+        </p>
+      )}
       <div className="flex justify-end gap-2">
         <button disabled={busy} onClick={onCancel} className="rounded px-3 py-1.5 text-xs text-white/60 hover:bg-white/10 disabled:opacity-50">
           Cancel

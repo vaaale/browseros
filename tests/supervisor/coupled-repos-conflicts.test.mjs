@@ -33,10 +33,17 @@ const { coupledConflicts, resolveCoupledConflicts, promoteCoupled, mountCoupled 
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
 initLogStore(env.dataDir);
 
-function autoDoneHandler(outcome) {
+/** `onDone` is what a real resolution DOES (land the merge) — not just what it
+ *  reports. Without it a fixture stands in for the very step under test:
+ *  resolveCoupledConflicts now verifies the branch actually became an ancestor
+ *  of base, so a stub that only returns {status:"success"} is correctly
+ *  rejected. That is the point of the check — an escalation that merged nothing
+ *  once deleted a real feature branch. */
+function autoDoneHandler(outcome, onDone) {
   let started = false;
   return ({ pathname }) => {
     if (pathname === "/api/gitfs/reconcile" && !started) { started = true; return { status: 200, json: { jobId: "j1" } }; }
+    onDone?.();
     return { status: 200, json: { phase: "done", outcome } };
   };
 }
@@ -44,13 +51,14 @@ function autoDoneHandler(outcome) {
 /** Simulates one intermediate "escalated" poll (which is what actually
  *  fires onEscalate — a DIFFERENT thing from outcome.status) before
  *  resolving to `outcome`. */
-function autoEscalateThenDoneHandler(outcome, { devopsConversationId = "conv-live", sessionId = "sess-live" } = {}) {
+function autoEscalateThenDoneHandler(outcome, { devopsConversationId = "conv-live", sessionId = "sess-live", onDone } = {}) {
   let started = false;
   let pollCount = 0;
   return ({ pathname }) => {
     if (pathname === "/api/gitfs/reconcile" && !started) { started = true; return { status: 200, json: { jobId: "j1" } }; }
     pollCount++;
     if (pollCount === 1) return { status: 200, json: { phase: "escalated", devopsConversationId, sessionId } };
+    onDone?.();
     return { status: 200, json: { phase: "done", outcome } };
   };
 }
@@ -106,7 +114,16 @@ test("resolveCoupledConflicts: a conflict that resolves via the pipeline returns
   git(store, ["add", "-A"]);
   git(store, ["commit", "-q", "-m", "master edit"]);
 
-  handler = autoEscalateThenDoneHandler({ status: "success", sessionId: "sess-42" }, { devopsConversationId: "conv-42", sessionId: "sess-42" });
+  handler = autoEscalateThenDoneHandler(
+    { status: "success", sessionId: "sess-42" },
+    {
+      devopsConversationId: "conv-42",
+      sessionId: "sess-42",
+      // What the conflict-resolution agent actually does. Reporting success
+      // without this is the production failure, not a shortcut.
+      onDone: () => git(store, ["-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-edit", "-X", "theirs", "bos/testfixture-resolves"]),
+    },
+  );
   const escalations = [];
   const result = await resolveCoupledConflicts({ id: "s4", root: store, kind: "spec-store" }, "bos/testfixture-resolves", (conv, sess) => escalations.push([conv, sess]));
   assert.equal(result.ok, true);
@@ -202,7 +219,9 @@ test("promoteCoupled: a merge conflict after code-promote escalates and, once re
   git(store, ["add", "-A"]);
   git(store, ["commit", "-q", "-m", "master edit"]);
 
-  handler = autoDoneHandler({ status: "success", sessionId: "sess-77" });
+  handler = autoDoneHandler({ status: "success", sessionId: "sess-77" }, () =>
+    git(store, ["-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-edit", "-X", "theirs", "bos/testfixture-promote-conflict"]),
+  );
   const warnings = [];
   await promoteCoupled(repo, "bos/testfixture-promote-conflict", dst, warnings, () => {});
 

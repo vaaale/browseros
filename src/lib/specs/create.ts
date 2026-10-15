@@ -87,7 +87,13 @@ export interface CreateItemSpecInput {
   name: string;
   /** Explicit item id (new or existing). Omit to derive a fresh, collision-free id from `name`. */
   id?: string;
-  specBody: string;
+  /** The primary artifact's content — a fresh spec. Exactly one of `specBody`
+   *  and `specFiles` is given. */
+  specBody?: string;
+  /** A whole existing spec folder, keyed by path relative to `spec/` — an
+   *  ADOPTED spec (028), forked in as-is. It must contain the method's primary
+   *  artifact, or the new item would hold a spec nothing discovers. */
+  specFiles?: Record<string, string>;
   /** 049 FR-002: the workflow this item's specs are authored under. Decides the
    *  PRIMARY ARTIFACT'S NAME, so it must be known at creation — binding
    *  afterwards orphans the first artifact, which was written under the old
@@ -123,6 +129,9 @@ export interface CreateItemSpecInput {
 export async function createItemSpec(input: CreateItemSpecInput): Promise<{ id: string; path: string }> {
   const name = input.name.trim();
   if (!name) throw new Error("A name is required.");
+  if ((input.specBody === undefined) === (input.specFiles === undefined)) {
+    throw new Error("Give exactly one of specBody (a new spec) or specFiles (an existing spec folder).");
+  }
   if (!input.branch) {
     throw new Error(
       "Creating an item's spec needs an active feature branch. Call dev_branch_request (task = a one-line description of this work), " +
@@ -152,7 +161,14 @@ export async function createItemSpec(input: CreateItemSpecInput): Promise<{ id: 
       throw new Error(`Item "${id}" already has a spec — use app_spec_write/app_spec_edit/app_spec_patch to modify it.`);
     }
     const primary = await primaryArtifactName(input.workflow);
-    await installItem({ name, id, files: { [`spec/${primary}`]: input.specBody } }, { draft: true, branch: input.branch });
+    const specFiles = input.specFiles ?? { [primary]: input.specBody ?? "" };
+    if (!(primary in specFiles)) {
+      throw new Error(
+        `The spec has no ${primary} — the primary artifact its method looks for — so it would be invisible once created.`,
+      );
+    }
+    const files = Object.fromEntries(Object.entries(specFiles).map(([rel, content]) => [`spec/${rel}`, content]));
+    await installItem({ name, id, files }, { draft: true, branch: input.branch });
     // BIND AT BIRTH, here rather than in each caller. The workflow already
     // decided this file's NAME; recording it is the other half of the same
     // fact, and leaving it to the caller is why an app created by the AGENT

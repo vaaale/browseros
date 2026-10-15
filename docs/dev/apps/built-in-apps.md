@@ -39,11 +39,11 @@ folder with a manifest" model as installed apps.
 
 | id | name | icon | order | singleton | notes |
 |---|---|---|---|---|---|
-| `files` | Files | `Folder` | 10 | no | VFS browser/editor; image preview; set‑wallpaper; "Open with" → [file-handlers.md](./file-handlers.md) |
+| `files` | Files | `Folder` | 10 | no | VFS browser/editor; multi‑select, whole‑selection context menu, drag‑and‑drop move/copy (incl. cross‑window) → [files.md](./files.md); image preview; set‑wallpaper; "Open with" → [file-handlers.md](./file-handlers.md) |
 | `browser` | Browser | `Globe` | 20 | no | proxy web view |
 | `chat` | **Assistant** | `Bot` | 30 | yes | the CopilotKit chat |
 | `memory` | Memory | `Brain` | 40 | yes | user profile + agent memory editor |
-| `docs` | Docs | `BookOpen` | 50 | yes | in‑OS docs hub reader |
+| `docs` | Docs | `BookOpen` | 50 | yes | in‑OS docs hub reader; text via `/api/docs`, embedded images via `/api/docs/asset/[...path]` — see [`docs/README.md`](../../README.md) § "Screenshots and other images" |
 | `settings` | Settings | `Settings` | 60 | yes | config tabs |
 | `marketplace` | Marketplace | `Store` | — | yes | browse every content source, install items, adopt specs — master-detail UI, see [marketplace-app.md](./marketplace-app.md) |
 

@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
+import { SwitchTrack } from "@/components/ui/Switch";
+
 const MEMORY_PLUGIN_ID = "bos-memory";
 
 // Keys used both in the config-registry payload and in the local editor state.
@@ -535,18 +537,7 @@ function ToggleField({
       onClick={() => onChange(!checked)}
       className="flex w-full items-center gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06]"
     >
-      <span
-        aria-hidden="true"
-        className={`relative h-4 w-7 shrink-0 rounded-full transition-colors ${
-          checked ? "bg-emerald-400/70" : "bg-white/15"
-        }`}
-      >
-        <span
-          className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow-sm transition-all ${
-            checked ? "left-3.5" : "left-0.5"
-          }`}
-        />
-      </span>
+      <SwitchTrack size="sm" checked={checked} onClassName="bg-emerald-400/70" />
       <span className="flex-1 text-[11px] font-medium text-white/90">{label}</span>
       <span className={`text-[10px] ${checked ? "text-emerald-300" : "text-white/40"}`}>
         {checked ? "Enabled" : "Disabled"}

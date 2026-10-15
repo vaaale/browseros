@@ -44,6 +44,9 @@ interface PostBody {
   action: "enable" | "disable" | "rotate" | "delete";
   patch?: Partial<WebhookConfig>;
   browserOrigin?: string;
+  /** Opt out of minting a secret on enable — see `enableWebhook`. Omitted
+   *  means "mint", which is what every provider-registered webhook wants. */
+  mintSecret?: boolean;
 }
 
 export async function POST(
@@ -70,6 +73,7 @@ export async function POST(
           serviceId,
           patch: body.patch,
           origin,
+          ...(body.mintSecret === undefined ? {} : { mintSecret: body.mintSecret }),
         });
         return NextResponse.json(snapshot);
       }

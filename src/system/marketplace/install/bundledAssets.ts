@@ -338,8 +338,19 @@ async function seedOneKind(
   version: string | undefined,
   result: SeedBundledAssetsResult,
   root?: string,
+  /** The ITEM root to link through, when the assets live in a facet BELOW it.
+   *  Defaults to `itemPath`, which is the item root for an ordinary item.
+   *
+   *  A method pack's assets sit at `<item>/method/skills/`, so `itemPath` is
+   *  the facet and `data/system/<id>` can never resolve to it — which silently
+   *  forced every pack down the copy path, and would have written a link target
+   *  (`../system/<id>/skills/<x>`) that does not exist. Both follow from the
+   *  same missing distinction: where the assets ARE versus what the item link
+   *  POINTS AT. */
+  linkRoot?: string,
 ): Promise<void> {
   const sourceRoot = sourceRootFor(itemPath, kind);
+  const linkBase = linkRoot ?? itemPath;
   // ENOENT is the NORMAL case — most items bundle no agents and no skills — but
   // it is the only one. Any other failure means the source could not be READ,
   // and returning `[]` for that makes it indistinguishable from "this item
@@ -356,14 +367,18 @@ async function seedOneKind(
   // Skills of an INSTALLED item are symlinked through the item link; agents,
   // and skills of a non-installed pack root (built-in spec-kit), keep the
   // copy-with-provenance contract — see the module header.
-  const linkMode = kind === "skill" && (await itemLinkResolvesTo(itemId, itemPath, root));
+  const linkMode = kind === "skill" && (await itemLinkResolvesTo(itemId, linkBase, root));
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const id = entry.name;
     const sourcePath = path.join(sourceRoot, id);
     const destPath = path.join(destRootFor(kind, root), id);
-    const target = skillLinkTarget(itemId, path.join("skills", id));
+    // Relative to the ITEM, so a facet's assets resolve through the item link
+    // at their real depth (`method/skills/<id>` for a pack, `skills/<id>` for
+    // an ordinary item). Derived rather than hardcoded — the hardcoded form is
+    // what made a pack's target wrong even where link mode was reachable.
+    const target = skillLinkTarget(itemId, path.relative(linkBase, sourcePath));
 
     const destStat = await fs.lstat(destPath).catch(() => null);
 
@@ -626,13 +641,39 @@ export async function resolvePendingBundledAssetConflict(
  * copy the pack's `agents/` into `data/agents/` — resurrecting exactly the
  * copies 046 T007 archives, and writing into a root that 045 FR-001b reserves
  * for BOS's own seed. Agents are DISCOVERED from the pack root in place;
- * skills are COPIED. That asymmetry is real and is documented as such.
+ * skills go through the seeder.
+ *
+ * WHICH REPRESENTATION a skill gets is decided by `packLinkRoot`, not by being
+ * a pack: an INSTALLED pack is an item like any other, so its skills are
+ * symlinked through `data/system/<id>` (035 — install copies nothing), and only
+ * the built-in pack, which is not an item, keeps copy-with-provenance. Packs
+ * used to be copied unconditionally, and not by decision: the link check was
+ * handed the pack root while `data/system/<id>` points at the ITEM, so it could
+ * never be true. Both costs of a copy were then paid for real — a pack skill
+ * deleted upstream lingered as an unexplained stale skill, and 36 copies
+ * outlived the uninstall that took every symlinked skill with it.
  *
  * `sourceRoot` is the pack's own directory — `sourceRootFor` pluralises the
  * kind, so the pack must keep its skills under `skills/`, not `skill/`. A
  * singular directory makes this a SILENT no-op, because the readdir below
  * catches to `[]`.
  */
+/** The ITEM root a pack's skills should link through, or undefined when this
+ *  pack is not an installed item at all.
+ *
+ *  A pack reaches us as its own root — usually `<item>/method`, the method
+ *  facet — while `data/system/<id>` points at the ITEM. Both shapes are tried,
+ *  nearest first, and neither matching is the built-in pack's normal state: it
+ *  lives in the checkout under `seed/method-packs/`, no item link exists for
+ *  it, and copy-with-provenance stays correct because `data/` is shared across
+ *  code versions and must never link into one version's source tree. */
+async function packLinkRoot(packPath: string, packId: string, root?: string): Promise<string | undefined> {
+  for (const candidate of [packPath, path.dirname(packPath)]) {
+    if (await itemLinkResolvesTo(packId, candidate, root)) return candidate;
+  }
+  return undefined;
+}
+
 export async function seedPackBundledSkills(
   packPath: string,
   packId: string,
@@ -641,7 +682,7 @@ export async function seedPackBundledSkills(
 ): Promise<SeedBundledAssetsResult> {
   const result: SeedBundledAssetsResult = { installed: [], replaced: [], conflicts: [], failures: [] };
   try {
-    await seedOneKind(packPath, packId, "skill", version, result, root);
+    await seedOneKind(packPath, packId, "skill", version, result, root, await packLinkRoot(packPath, packId, root));
   } catch (err) {
     logger().warn(COMPONENT, "pack.skills.seed.failed", { packId, packPath, error: (err as Error).message });
   }

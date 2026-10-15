@@ -1,7 +1,8 @@
 import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
-import { SECTIONS, isSection, sectionRoots, type DocSection } from "@/lib/docs/roots";
+import { SECTIONS, isSection, docsRoots, sectionRoots, type DocSection } from "@/lib/docs/roots";
+import { docAssetType } from "@/lib/docs/asset-url";
 
 export { SECTIONS, isSection };
 export type { DocSection };
@@ -152,6 +153,50 @@ export async function getDoc(section: DocSection, relPath: string): Promise<Doc 
     return { section, path: rel, title: headingOf(content) ?? prettify(path.basename(abs)), content };
   }
   return undefined;
+}
+
+export interface DocAsset {
+  /** Absolute path on disk, for the caller to stream. */
+  absPath: string;
+  contentType: string;
+  size: number;
+}
+
+/** Locate one image (or other embedded medium) a docs page points at, by its
+ *  DOCS-ROOT-relative path. Resolved against the same roots, in the same order,
+ *  as `getDoc` — a page and the pictures in it have to come from one version of
+ *  the tree, or a preview shows this branch's prose with another branch's
+ *  screenshots.
+ *
+ *  Undefined covers every "not servable here": absent, a directory, outside the
+ *  roots, or not an allowlisted medium (markdown included — /api/docs owns
+ *  pages). A real stat failure still throws. */
+export async function getDocAsset(relPath: string): Promise<DocAsset | undefined> {
+  const contentType = docAssetType(relPath);
+  if (contentType === null) return undefined;
+
+  for (const root of await docsRoots(DOCS_ROOT)) {
+    const absPath = path.resolve(root, relPath.replace(/^[/\\]+/, ""));
+    // Containment is checked per root and AFTER resolution, so "..", symlinked
+    // segments and absolute-looking input all reduce to the same question.
+    if (!absPath.startsWith(root + path.sep)) continue;
+    const info = await statIfPresent(absPath);
+    if (info?.isFile()) return { absPath, contentType, size: info.size };
+  }
+  return undefined;
+}
+
+/** Absence is a normal answer here (an item simply has no such asset); anything
+ *  else — a permission error, a bad disk — is a failure and must propagate
+ *  rather than being reported to the caller as "not found". */
+async function statIfPresent(abs: string) {
+  try {
+    return await fs.stat(abs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw err;
+  }
 }
 
 // Flattened list of every page across all sections (for the assistant's listDocs).

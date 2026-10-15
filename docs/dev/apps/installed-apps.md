@@ -23,9 +23,17 @@ There is no separate apps repo and no `appsDir()`/`BOS_APPS_DIR` anymore.
 - **No central registry.** The desktop discovers apps by **listing
   `dataDir()/system/app/`**; Settings → Apps lists all app-carrying items under
   `user-apps/` (installed and restorable). Metadata lives in an optional
-  `app/app.json` (`name, icon, createdAt, entry?, capabilities?, origin?,
+  `app/app.json` (`name, icon?, createdAt, entry?, capabilities?, origin?,
   marketplaceId?`); items without one (e.g. a service item that ships a UI)
   fall back to their `services/service.json` name.
+- **The icon is resolved from the item's CATALOG entry first** —
+  `marketplace.json` → `items[].app.icon` in the marketplace the item came from
+  (`user-apps/marketplace.json` for the user's own), then `app/app.json`'s icon,
+  then `pickIcon(name)`. That catalog entry is the record the install path
+  applies (`installItemApp({ icon: item.app.icon })`) and an install persists
+  nothing (035 FR-001/FR-009), so it must also be the record a RESTART resolves
+  from. Reading `app.json` alone is how a marketplace item's icon used to be
+  correct until the next boot and then revert to `Puzzle`.
 
 ---
 
@@ -36,6 +44,7 @@ own `docs/`**, each audience namespaced by one folder named after the item:
 
 ```
 <item>/docs/
+├── assets/…            # screenshots the pages embed
 ├── usage/<Name>/…      # end-user pages
 └── dev/<Name>/…        # developer/agent pages
 ```
@@ -44,6 +53,13 @@ own `docs/`**, each audience namespaced by one folder named after the item:
 **overlays** every installed item's `docs/usage` and `docs/dev` onto BOS's own
 two trees at read time — so `/api/docs` and the Docs app show an item's pages
 alongside BOS's, with no build step and nothing written outside the item.
+
+The same overlay covers the **images** those pages embed: `src/lib/docs/roots.ts`
+resolves one ordered list of docs roots (BOS's own first, then each item's
+`<item>/docs/`), and both the page tree and `/api/docs/asset/[...path]` are
+built from it — so an item's `docs/assets/x.png` is served, while a name BOS
+already uses resolves to BOS's file. Reference it from an item page the same way
+BOS's own pages do, relative to the page.
 
 Rules that fall out of that:
 
@@ -91,10 +107,13 @@ Rules that fall out of that:
   starts it on boot. You therefore stay on BASE for the whole job and switch to
   the Preview only to test — see
   [Live version control](../self-modification/live-version-control.md).
-- `installItemApp(id, meta?)` — the marketplace path: the item is already under
-  `user-apps/items/<id>/`; writes/updates its `app.json` (provenance: remote
-  marketplace installs get `origin:"marketplace"` → opaque-origin sandbox;
-  local items are the user's own → same-origin) and creates the symlink.
+- `installItemApp(id, meta?)` — the marketplace path: the item is already linked
+  at `system/<id>`, wherever it lives. Writes NOTHING and creates no symlink
+  (035 FR-001/FR-009) — it only returns the manifest to register, with
+  provenance derived from the link (remote marketplace installs get
+  `origin:"marketplace"` → opaque-origin sandbox; local items are the user's own
+  → same-origin). Everything it reports has to be re-derivable on the next boot;
+  see the icon-resolution order above.
 - `uninstallApp(id)` — removes the symlink. Files are kept on disk (so a
   `local`-origin item's content is never destroyed), but under 035 this is
   **final** — there is no restore action; reinstalling is a Marketplace action.
@@ -108,7 +127,14 @@ Rules that fall out of that:
   scan (`src/system/items/installed.ts`), filtered to items with an `app`
   facet (dangling symlinks, e.g. after a discarded draft, are skipped), as
   iframe `AppManifest`s (SSR-seeded by `src/app/page.tsx`).
-- `pickIcon(name, spec)` auto-selects a lucide icon by keyword (default `Puzzle`).
+- `pickIcon(name, spec)` auto-selects a lucide icon by keyword (default
+  `Puzzle`). It is a READ-TIME fallback only: a guessed icon is never written to
+  `app.json`, because a persisted guess is indistinguishable from a declaration
+  and permanently shadows the catalog entry. `installItem`/`/api/apps`/
+  `/api/apps/build` persist an icon only when the caller declared one — and an
+  explicitly declared icon is also merged into the local catalog entry
+  (`setLocalItemAppIcon`, one field, existing entries only — 034 FR-003), so
+  rebuilding an item can still change its icon.
 
 API: `/api/apps` (GET list, POST install via `installItem`, DELETE
 uninstall/`?purge=1` — no restore endpoint), `/api/apps/build` (POST — build &

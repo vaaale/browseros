@@ -34,41 +34,11 @@
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from "fs";
-import { tmpdir } from "os";
+import { mkdtempSync, rmSync, mkdirSync } from "fs";
+import { crossDeviceRoot } from "./_cross-device";
 
-/**
- * A directory that is on a DIFFERENT filesystem from `from`, or null when this
- * machine offers none. Verified by actually attempting the link rather than by
- * comparing `statfs` — the kernel rule being reproduced (`do_linkat` rejecting
- * a cross-MOUNT link) is not visible in a filesystem type.
- */
-function crossDeviceRoot(from: string): string | null {
-  const probeSrc = join(from, ".xdev-probe");
-  writeFileSync(probeSrc, "x");
-  try {
-    for (const candidate of ["/dev/shm", "/run/shm", tmpdir()]) {
-      let root: string;
-      try {
-        root = mkdtempSync(join(candidate, "bos-xdev-"));
-      } catch {
-        continue; // candidate absent or not writable on this machine
-      }
-      const link = join(root, "probe.lnk");
-      try {
-        linkSync(probeSrc, link);
-        unlinkSync(link); // same device after all — not the pair we need
-        rmSync(root, { recursive: true, force: true });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "EXDEV") return root;
-        rmSync(root, { recursive: true, force: true });
-      }
-    }
-    return null;
-  } finally {
-    rmSync(probeSrc, { force: true });
-  }
-}
+// Directories on OTHER filesystems that a test created and must take back out.
+const afterward: string[] = [];
 
 function useDirs() {
   // Under the repo tree, NOT the temp dir: the point is to put the data dir
@@ -92,6 +62,7 @@ function useDirs() {
       if (prevClones === undefined) delete process.env.BOS_DATA_CLONES;
       else process.env.BOS_DATA_CLONES = prevClones;
       rmSync(root, { recursive: true, force: true });
+      while (afterward.length) rmSync(afterward.pop()!, { recursive: true, force: true });
     },
   };
 }
@@ -106,6 +77,10 @@ test("hardlink capability is probed against the CLONE ROOT — a cross-mount clo
       "no second filesystem available on this machine (tried /dev/shm, /run/shm, os.tmpdir) — the cross-mount case cannot be reproduced here",
     );
     dirs.setCloneRoot(foreign!);
+    // crossDeviceRoot()'s directory lives on a foreign filesystem (/dev/shm on
+    // most containers) and is the caller's to remove — a leaked one per run
+    // eventually fills a small tmpfs, and the probe then answers ENOSPC.
+    afterward.push(foreign!);
 
     const { detectDataFsCapabilities } = await import("../../src/lib/datafs/probe");
     const caps = await detectDataFsCapabilities(true);

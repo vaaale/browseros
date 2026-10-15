@@ -15,6 +15,10 @@ panels, and how the assistant shows its work.
   conversation without deleting anything.
 - **Archived section** — the always-visible list at the bottom of each agent's
   conversations, holding what you've archived.
+- **Green dot** — a conversation with a run in progress *right now*. Conversations
+  run independently, so you can start one, switch away, start another, and come
+  back: nothing is paused, killed, or truncated by switching. See
+  [Running several conversations at once](#running-several-conversations-at-once).
 
 Each conversation is saved as a file in your VFS (`Documents/Chats/<id>.json`),
 so history survives reloads. New conversations get an **auto‑generated title**
@@ -36,8 +40,40 @@ rendering:
 - **MCP‑UI panels** — some MCP tools return interactive HTML, also shown safely in
   a sandbox.
 
-A **Working… / Ready** indicator in the header tells you whether the assistant is
+A **running / Ready** indicator in the header tells you whether the assistant is
 busy or finished.
+
+### Steering a reply while it is being written
+
+You don't have to wait for the assistant to finish. The message box stays usable
+while a reply is streaming or a tool is running — type a correction ("try
+searching for X instead of Y") and send it.
+
+- It appears in the transcript straight away, marked **Steering**, so it reads as
+  *extra information about the current task*, not as a new request.
+- The assistant folds it in at its next step. It does **not** restart, and it does
+  **not** interrupt a tool that is already running — so nothing in progress is
+  thrown away.
+- Send as many as you like; they arrive in the order you sent them.
+- If the run happens to finish before the assistant gets to it, your message is
+  simply kept in the conversation as the next thing you said. It is never lost.
+- The **Stop** button stays next to **Send** while a run is going, because
+  stopping and steering are different things.
+
+Steering works from any window: if you have the same conversation open twice,
+a correction typed in one appears in both and reaches the run either way.
+
+### Running several conversations at once
+
+Start a long task, switch to another conversation, and start a second one. Both
+keep running:
+
+- Each running conversation shows a **green dot** in the list.
+- Coming back to one shows its full transcript, including whatever it did while
+  you were away.
+- When a conversation you are *not* looking at finishes, a **Background run
+  finished** notice appears in the corner with **Open** and **Dismiss**. You won't
+  get one for the conversation already on your screen — you can see that yourself.
 
 ### Talking and listening
 

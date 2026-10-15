@@ -62,3 +62,54 @@ export function findBranchInTree(tree: SpecTreeNode[], path: string): string {
   return findInTree(tree, path)?.node.branch ?? "";
 }
 
+
+/** 052 — which context menu a CONTAINER row gets, or null for none (FR-004,
+ *  FR-009).
+ *
+ *  The gate used to be `node.type === "project"`, so a plain `dir` and a
+ *  `feature` folder had no right-click menu at all and could not be deleted by
+ *  any means. Every writable container is menued now; what differs is only
+ *  WHICH ops apply:
+ *
+ *    "project" — Rename… (its `project.json` label) + Delete… via the
+ *                project-addressed op that already existed
+ *    "folder"  — Delete… via the path-addressed folder op (ADR-3)
+ *
+ *  Refused (null), each for its own reason rather than one blanket rule:
+ *    - a file: it has its own menu (openFileMenu)
+ *    - a read-only store: nothing here can be written, so nothing is offered
+ *    - a marketplace ITEM's row (`path` IS the store id): deleting an app is an
+ *      uninstall plus a repository change, not a folder delete
+ *    - a Project in an item store: an item's projects ARE items, same reason */
+export function containerMenuKind(tree: SpecTreeNode[], node: SpecTreeNode): "project" | "folder" | null {
+  if (node.type !== "project" && node.type !== "dir" && node.type !== "feature") return null;
+  const storeId = storeIdOf(node.path);
+  const group = tree.find((g) => g.path === storeId);
+  if (!group?.writable) return null;
+  // A bare store id is the store's own root — an item's synthetic row, or a
+  // group. Removing it is not a folder delete in either case.
+  if (node.path === storeId) return null;
+  if (node.type === "project") return group.projectUnit === "folders" ? "project" : null;
+  return "folder";
+}
+
+/** Why Delete… is disabled for a node in `group`, or "" when it is allowed
+ *  (ADR-4).
+ *
+ *  The tree already knows which stores the active branch covers
+ *  (`group.liveBranch`, computed server-side from the branch's scope), so a
+ *  delete against a store it does not cover is a request we know will be
+ *  refused — and sending it anyway is what put the user in front of a refusal
+ *  dialog in the first place.
+ *
+ *  No branch at ALL is deliberately NOT disabled: that case routes through the
+ *  branch-elicitation flow, which is the only place in the product a feature
+ *  branch can be created (FR-010). Greying it out would state the requirement
+ *  and offer no way to meet it. */
+export function offBranchHint(group: SpecTreeNode | undefined, activeBranch: string): string {
+  if (!group || !activeBranch || group.liveBranch) return "";
+  return (
+    `"${activeBranch}" does not cover "${group.name}" — it was created for different work, so a delete here ` +
+    `has no branch to ride. Pick one scoped to this store in the chat's "Active feature branch" dropdown.`
+  );
+}

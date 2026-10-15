@@ -136,6 +136,25 @@ export async function register(): Promise<void> {
     const { startDaemon } = await import("@/lib/scheduler/daemon");
     startDaemon();
 
+    // Integrations poll daemon (003-poll-daemon-boot). This used to be started
+    // ONLY by `GET /api/integrations` — "lazy-start on first UI load" — so after
+    // a restart a connected Gmail account delivered NO events until somebody
+    // opened Settings → Integrations (GitLab #56). It is the one background
+    // component that was never wired here.
+    //
+    // Election-gated for the same reason startDaemon() above is: every server
+    // process runs this hook, and the poll daemon's per-process eligibility map
+    // plus its non-atomic `lastSync` read-then-write mean two booting processes
+    // would poll the same window and emit the same email event twice. It
+    // competes for its OWN container-wide lock (integrations-poll.lock, not the
+    // job engine's daemon.lock) and only the winner ticks.
+    try {
+      const { ensureSchedulerStarted } = await import("@/lib/integrations/scheduler/daemon");
+      ensureSchedulerStarted();
+    } catch (err) {
+      console.error("[instrumentation] starting the integrations poll daemon failed:", err);
+    }
+
     // Event & notification kernel (034-event-notification-system): migrate
     // the legacy notifications inbox BEFORE the kernel starts serving, so the
     // first dispatch cycle already sees migrated events (R6), then start the
@@ -151,6 +170,19 @@ export async function register(): Promise<void> {
     await registerAllUiHandlers().catch((err) => {
       console.error("[instrumentation] registering UI event handlers failed:", err);
     });
+
+    // GitLab issue triage (002-gitlab-integration). A core headless handler, so
+    // it must come after the kernel is up. Registration is what makes the
+    // handler appear in the Event Viewer's Configuration list at all, so it
+    // happens on every boot regardless of whether the webhook is enabled —
+    // a user who has disabled the handler keeps that state (the registration
+    // deliberately omits `enabled`).
+    try {
+      const { registerGitLabTriageHandler } = await import("@/lib/integrations/services/gitlab/triage/handler");
+      await registerGitLabTriageHandler();
+    } catch (err) {
+      console.error("[instrumentation] registering the GitLab triage handler failed:", err);
+    }
 
     // Git conflict-resolution sessions (035, FR-024). Must run AFTER the event
     // kernel and the UI-handler registration: the sweep re-emits

@@ -62,6 +62,18 @@ export function isFeatureBranch(branch, baseBranch) {
 
 export function requireFeatureBranch(branch, baseBranch) {
   if (!isFeatureBranch(branch, baseBranch)) {
+    // A `prj/*` branch here is not a malformed name — it is the right name on
+    // the wrong surface (053 R2). The guard stays strict; only the message gets
+    // smarter, because "must match bos/<kebab-name>" sends a caller off to fix
+    // a name that was already correct. A project is DRIVEN by BOS and not
+    // HOSTED by it: there is no preview to provision, no candidate to build and
+    // nothing to promote, so these routes have no meaning for one.
+    if (typeof branch === "string" && branch.startsWith("prj/")) {
+      throw new Error(
+        `"${branch}" is a project branch and BrowserOS's preview/build/promote routes do not apply to it — ` +
+          `BOS drives a registered project but does not host one. Use /__supervisor/workspace/* instead.`,
+      );
+    }
     throw new Error(`feature branch must match ${FEATURE_BRANCH_PREFIX}<kebab-name> with 1-4 lowercase dash-separated segments`);
   }
   return branch;
@@ -84,4 +96,60 @@ export function meaningfulDirtyLines(dirty) {
   return (dirty || "")
     .split("\n")
     .filter((line) => line.trim() && !line.trim().endsWith("package-lock.json"));
+}
+
+/**
+ * Delete a feature branch, but ONLY once git confirms its work is on `base`.
+ *
+ * THE ONE PLACE this decision is made. `git branch -D` is destructive and
+ * irreversible from the caller's point of view, and twice in two days a branch
+ * was deleted after a merge that had not happened — once on the strength of a
+ * status string ("escalated" read as "merged"), once on "the pre-check found no
+ * conflict" after a merge that refused to start. Both were fixed at the call
+ * site that was looked at. A rule that lives at call sites is a rule a new call
+ * site does not have.
+ *
+ * Returns whether the branch was deleted. An absent branch is not a failure —
+ * there is nothing to clean up — but an UNMERGED one is reported through
+ * `warnings`, because a caller that hears nothing concludes the cleanup worked.
+ */
+export async function deleteMergedBranch(repo, branch, base, warnings) {
+  const root = repo?.root ?? REPO;
+  const label = repo?.id ? `${repo.id}: ` : "";
+  if (!(await refExists(root, `refs/heads/${branch}`))) return false;
+
+  let merged = false;
+  try {
+    await git(["merge-base", "--is-ancestor", branch, base], root);
+    merged = true;
+  } catch {
+    // `--is-ancestor` exits non-zero for "no" — the answer, not a fault. A real
+    // git failure lands here too and is treated as "not merged", which is the
+    // safe direction: the branch survives and the caller is told.
+    merged = false;
+  }
+  if (!merged) {
+    const msg =
+      `${label}${branch} is NOT merged into ${base} — keeping it. ` +
+      `Nothing was deleted; the work is still on the branch. Merge it (or discard it deliberately) and retry.`;
+    slog("warn", "mutate", msg);
+    if (Array.isArray(warnings)) warnings.push(msg);
+    return false;
+  }
+  const ok = await mutate(`${label}delete merged branch ${branch}`, () => git(["branch", "-D", branch], root), warnings);
+  return ok !== undefined;
+}
+
+/**
+ * Delete a feature branch BECAUSE THE USER ASKED TO THROW IT AWAY (discard).
+ *
+ * Deliberately unconditional, and deliberately a different name: discard means
+ * "destroy this work", so consulting merged-ness here would refuse the one
+ * operation whose whole purpose is to delete unmerged commits. Two verbs so a
+ * reader can tell, at the call site, which one was meant.
+ */
+export async function deleteBranchForDiscard(repo, branch, warnings) {
+  const root = repo?.root ?? REPO;
+  const label = repo?.id ? `${repo.id}: ` : "";
+  return mutate(`${label}delete branch ${branch}`, () => git(["branch", "-D", branch], root), warnings);
 }

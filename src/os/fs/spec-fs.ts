@@ -7,10 +7,10 @@ import {
   pruneWorktree,
   listWorktrees,
   hasUncommitted,
-  commit,
   workingDiff,
 } from "./git-fs";
 import { ensureRepo } from "@/lib/gitfs/store";
+import { commitOnSave } from "@/lib/specs/store-git";
 import { STORE_MANIFEST, PROJECT_MANIFEST } from "@/lib/specs/stores";
 import { boundDiff, deterministicMessage } from "./commit-message";
 import { encodeBranchDir } from "@/lib/specs/feature-id";
@@ -76,7 +76,8 @@ export class SpecFS implements FSBackend {
   private sweptOnce = false;
 
   constructor(
-    /** The user spec store repo (data/specs/user). */
+    /** The store's GIT REPO root — every git command runs here. NOT necessarily
+     *  the content root: see `repoOffset`. */
     private readonly repoRoot: string,
     /** Store id, used for the Supervisor worktree mount path (…/specs/<id>). */
     private readonly storeId: string,
@@ -86,7 +87,65 @@ export class SpecFS implements FSBackend {
      *  bos-system-specs — every write throws SpecFSReadOnlyError regardless
      *  of any active feature branch. */
     private readonly writable: boolean,
+    /** The store's CONTENT root within its repo — `""` when the store IS its
+     *  repo (user-specs, bos-system-specs), `"openspec"`/`"specs"` for a
+     *  registered repository, which keeps its specs where the framework's own
+     *  CLI expects them (050 FR-003).
+     *
+     *  Taken verbatim from `SpecStore.repoOffset`, recorded at discovery —
+     *  never derived from `root`/`repoRoot`, which is wrong for any store
+     *  reached by symlink (see lib/specs/stores.ts). Content resolves at
+     *  `<git root>/<repoOffset>`; git keeps running at `<git root>`, because
+     *  a commit is a whole-repo operation and the store may legitimately be one
+     *  folder of a project the user also writes code in. */
+    private readonly repoOffset = "",
+    /** Store POLICY that is not gate policy.
+     *
+     *  Everything else in this class — the writable gate, the active-branch
+     *  requirement, atomic write, `commitOnSave`, the self-worktree hand-off —
+     *  is one implementation shared by every store, and must stay that way: a
+     *  second copy of the branch gate is a security hole, not a quirk
+     *  (AGENTS.md §1.3 L). These two are different. They encode what a SPEC
+     *  STORE is, and applying them to a repository root is actively wrong:
+     *
+     *  - `hideDotfiles` keeps a store listing free of `.git`; at a repository
+     *    root it hides `.gitignore`, `.github/` and `.eslintrc`, which are
+     *    source.
+     *  - `startupSweep` commits whatever it finds uncommitted. It is kept off a
+     *    user's own code today ONLY because a project's spec folder is a
+     *    subdirectory, so `repoOffset` scopes it. Mount the repository root and
+     *    that protection disappears while the sweep remains — BOS would commit
+     *    a user's unstaged edits under a chore message, in a repository it
+     *    merely contributes to (050 FR-003b).
+     */
+    private readonly policy: {
+      hideDotfiles?: boolean;
+      startupSweep?: boolean;
+      /** How a branch becomes a git root, when the default is wrong.
+       *
+       *  The default computes `<codeWorktree>/specs/<storeId>` — which is not a
+       *  fact about a filesystem at all, it is knowledge of how the SUPERVISOR
+       *  lays out coupled mounts for a BrowserOS preview. A registered project
+       *  has no such mount: its workspace IS the repository, provisioned by a
+       *  different control route, and a branch there is `prj/*`, which the
+       *  preview routes refuse by design.
+       *
+       *  Injected rather than branched on, so one implementation of the gate,
+       *  the write and the commit scheduling serves both. */
+      branchRoot?: (branch: string) => Promise<{ gitRoot: string; mountError?: string }>;
+    } = {},
   ) {}
+
+  /** True when this store's content is a SUBDIRECTORY of its repo, so every git
+   *  operation must be pathspec-scoped to it. */
+  private get scoped(): boolean {
+    return this.repoOffset !== "";
+  }
+
+  /** The CONTENT root inside a given git root (base checkout or worktree). */
+  private contentRoot(gitRoot: string): string {
+    return this.repoOffset ? path.join(gitRoot, this.repoOffset) : gitRoot;
+  }
 
   setCommitMessageFn(fn: CommitMessageFn | null): void {
     this.commitMessageFn = fn;
@@ -102,7 +161,9 @@ export class SpecFS implements FSBackend {
     return fs.access(dir).then(() => true).catch(() => false);
   }
 
-  /** Where a WRITE on `branch` should land. Under the Supervisor, this is
+  /** The GIT ROOT a WRITE on `branch` lands in — the worktree, not the
+   *  store's content root inside it (`contentRoot()` descends the final
+   *  `repoOffset`). Under the Supervisor, this is
    *  ALWAYS its mounted worktree (`<codeWorktree>/specs/<storeId>`) — never a
    *  self-provisioned one. Self-provisioning is reserved for standalone dev
    *  (no Supervisor at all); doing it under the Supervisor "just in case" the
@@ -113,7 +174,17 @@ export class SpecFS implements FSBackend {
    *  worktrees that no reader agrees on. Any stale self-worktree from before
    *  this fix (or from a Supervisor outage) is cleared FIRST so the
    *  Supervisor's own mount always gets a fair, uncontested attempt. */
-  private async writeRoot(branch: string): Promise<string> {
+  private async writeGitRoot(branch: string): Promise<string> {
+    if (this.policy.branchRoot && supervisorEnabled()) {
+      const { gitRoot, mountError } = await this.policy.branchRoot(branch);
+      if (await SpecFS.dirExists(gitRoot)) {
+        logger().debug(COMPONENT, "using injected branch root", { branch, gitRoot });
+        return gitRoot;
+      }
+      throw new Error(
+        `"${this.storeId}" has no workspace on branch "${branch}": ${mountError ?? "the workspace did not materialise"}`,
+      );
+    }
     if (supervisorEnabled()) {
       await this.handOffSelfWorktree(branch);
       // Let a real failure here propagate with its actual cause (a broken
@@ -156,11 +227,27 @@ export class SpecFS implements FSBackend {
    *  materialized (shows pending writes), else the base checkout. Never
    *  provisions. Under the Supervisor, its mounted worktree is authoritative
    *  and checked first — a self-provisioned worktree is only ever consulted
-   *  as a fallback (legacy state from before a fix to writeRoot, or the
-   *  Supervisor being transiently unavailable), never preferred over it. */
+   *  as a fallback (legacy state from before a fix to writeGitRoot, or the
+   *  Supervisor being transiently unavailable), never preferred over it.
+   *
+   *  Returns the CONTENT root — reads go through LocalFS, never through git. */
   private async readRoot(): Promise<string> {
     const branch = await getActiveBranch();
-    if (!branch) return this.repoRoot;
+    if (!branch) return this.contentRoot(this.repoRoot);
+    if (this.policy.branchRoot && supervisorEnabled()) {
+      // Same fall-back-to-base rule as below: an unwritten branch is a normal
+      // state for a READ, but a real failure must still leave a trace rather
+      // than looking identical to "not written yet".
+      const root = await this.policy
+        .branchRoot(branch)
+        .then(({ gitRoot }) => gitRoot)
+        .catch((err) => {
+          logger().warn(COMPONENT, "branch root lookup failed on read; falling back", { branch, err: String(err) });
+          return "";
+        });
+      if (root && (await SpecFS.dirExists(root))) return this.contentRoot(root);
+      return this.contentRoot(this.repoRoot);
+    }
     if (supervisorEnabled()) {
       // A read intentionally falls back to the base checkout when nothing's
       // mounted yet (an unwritten branch is a normal, expected state) — but
@@ -173,11 +260,11 @@ export class SpecFS implements FSBackend {
           logger().warn(COMPONENT, "supervisorBegin failed on read; falling back", { branch, err: String(err) });
           return "";
         });
-      if (supRoot && (await SpecFS.dirExists(supRoot))) return supRoot;
+      if (supRoot && (await SpecFS.dirExists(supRoot))) return this.contentRoot(supRoot);
     }
     const self = this.selfWorktreePath(branch);
-    if (await SpecFS.dirExists(self)) return self;
-    return this.repoRoot; // branch not materialized yet → base
+    if (await SpecFS.dirExists(self)) return this.contentRoot(self);
+    return this.contentRoot(this.repoRoot); // branch not materialized yet → base
   }
 
   /** Refused outright for a non-writable store, regardless of branch.
@@ -187,8 +274,10 @@ export class SpecFS implements FSBackend {
     if (!this.writable) throw new SpecFSReadOnlyError(this.storeId);
     const branch = await getActiveBranch();
     if (!branch) throw new SpecFSNoContextError();
-    const root = await this.writeRoot(branch);
-    return { backend: new LocalFS(root), commitKey: `branch:${branch}`, root };
+    // `root` is the GIT root — it is what gets committed, and a commit is a
+    // whole-repo operation. Content is written one `repoOffset` below it.
+    const root = await this.writeGitRoot(branch);
+    return { backend: new LocalFS(this.contentRoot(root)), commitKey: `branch:${branch}`, root };
   }
 
   private async readBackend(): Promise<LocalFS> {
@@ -210,15 +299,23 @@ export class SpecFS implements FSBackend {
     this.pending.set(commitKey, { timer, root });
   }
 
-  private async flushDir(commitKey: string, root: string): Promise<void> {
+  /** `gitRoot` is a repo root or worktree dir; the commit is taken over this
+   *  store's CONTENT root inside it. For a store that IS its repo the two are
+   *  the same and this is exactly the previous behaviour; for a store rooted in
+   *  a repo SUBDIRECTORY, `commitOnSave` pathspec-scopes it so a spec save never
+   *  sweeps in the user's unrelated source changes elsewhere in their project.
+   *  That routing is `commitOnSave`'s — the ONE spec-save commit policy, already
+   *  used by lib/dev/spec-fs.ts — not a second copy of it here. */
+  private async flushDir(commitKey: string, gitRoot: string): Promise<void> {
     const p = this.pending.get(commitKey);
     if (p) {
       clearTimeout(p.timer);
       this.pending.delete(commitKey);
     }
-    if (!(await hasUncommitted(root))) return;
-    const message = await this.buildCommitMessage(root);
-    await commit(root, message);
+    const content = this.contentRoot(gitRoot);
+    if (!(await hasUncommitted(content, this.scoped))) return;
+    const message = await this.buildCommitMessage(content);
+    await commitOnSave(content, message);
   }
 
   /** Force any pending writes for `branch` to commit now. Precondition for any
@@ -233,7 +330,7 @@ export class SpecFS implements FSBackend {
   }
 
   private async buildCommitMessage(root: string): Promise<string> {
-    const diff = await workingDiff(root).catch(() => "");
+    const diff = await workingDiff(root, this.scoped).catch(() => "");
     const bounded = boundDiff(diff);
     if (this.commitMessageFn) {
       try {
@@ -251,13 +348,20 @@ export class SpecFS implements FSBackend {
   private async maybeStartupSweep(): Promise<void> {
     if (this.sweptOnce) return;
     this.sweptOnce = true;
+    // A store that opts out has nothing BOS may commit on the user's behalf.
+    if (this.policy.startupSweep === false) return;
     try {
       await ensureRepo(this.repoRoot);
       const roots = [this.repoRoot, ...(await listWorktrees(this.repoRoot))];
-      for (const root of roots) {
-        if (await hasUncommitted(root)) {
+      for (const gitRoot of roots) {
+        // Scoped to this store's content, same as flushDir — a registered
+        // repository's repo root is the USER'S PROJECT, and "recovering" their
+        // uncommitted source into a BOS chore commit is not this sweep's to do.
+        const root = this.contentRoot(gitRoot);
+        if (!(await SpecFS.dirExists(root))) continue;
+        if (await hasUncommitted(root, this.scoped)) {
           logger().debug(COMPONENT, "startup sweep: committing recovered edits", { root });
-          await commit(root, "chore: recover uncommitted spec edits (startup sweep)");
+          await commitOnSave(root, "chore: recover uncommitted spec edits (startup sweep)");
         }
       }
     } catch (err) {
@@ -271,6 +375,8 @@ export class SpecFS implements FSBackend {
     const entries = await (await this.readBackend()).list(relPath).catch(() => []);
     // Hide git internals and the store/Project manifests from the file view
     // (matches the pre-027 spec listing behaviour, extended for Projects).
+    // A PROJECT opts out: its dot-prefixed files are source.
+    if (this.policy.hideDotfiles === false) return entries;
     return entries.filter((e) => !e.name.startsWith(".") && e.name !== STORE_MANIFEST && e.name !== PROJECT_MANIFEST);
   }
   async stat(relPath: string): Promise<VfsEntry> {

@@ -120,6 +120,7 @@ export const CAPABILITIES: Capability[] = [
   { id: "browser_handle_dialog", group: "web", context: "both", description: "Accept or dismiss a browser dialog (alert/confirm/prompt)." },
   { id: "browser_wait_for", group: "web", context: "both", description: "Wait for text to appear/disappear or for a fixed time in the driven browser." },
   { id: "browser_evaluate", group: "web", aliases: ["extract data", "scrape structured"], context: "both", description: "Run a JavaScript function on the page and return its result (structured scraping)." },
+  { id: "browser_save_page", group: "web", aliases: ["save page", "download article", "save web page to file"], context: "both", description: "Save the page open in the driven browser to a VFS file as markdown; returns only a receipt." },
   { id: "browser_take_screenshot", group: "web", aliases: ["screenshot", "capture page", "documentation image"], context: "both", description: "Screenshot the current page into /Screenshots and return it as a vision block." },
   { id: "browser_console_messages", group: "web", context: "both", description: "Read the page's console messages from the driven browser." },
   { id: "browser_resize", group: "web", context: "both", description: "Resize the driven browser viewport." },
@@ -169,6 +170,15 @@ export const CAPABILITIES: Capability[] = [
   // conversation-reviewer agent)
   { id: "conversation_overview", group: "conversation-review", context: "action", description: "Get a past conversation's shape (title, agents involved, total pages) before reviewing it." },
   { id: "conversation_page", group: "conversation-review", context: "action", description: "Fetch one page of a past conversation's transcript, condensed for review." },
+  { id: "conversation_query", group: "conversation-review", context: "action", description: "Index a past conversation's tool calls — including inside delegated sub-agent traces — as small addressed rows, without loading the transcript." },
+  { id: "conversation_event", group: "conversation-review", context: "action", description: "Read one tool-call event of a past conversation in full, addressed by a path from conversation_query." },
+  // 031: the Diagnostician's Mode-2 prompt tells it to use these when a failure
+  // signature names an event, and backfillSelfHealTools grants them — but they
+  // had no registry entry, so `filterAllowed` dropped them SILENTLY and the
+  // agent's own tool list reported them as unresolved. Granted, instructed, and
+  // unreachable: the same shape as architect-reviewer's app_spec_read.
+  { id: "query_events", group: "self-heal", context: "action", description: "List BOS events (summaries), filtered by type, processing status, read state, or time range." },
+  { id: "get_event", group: "self-heal", context: "action", description: "Fetch one event's full record: payload, processing status, and handler acknowledgment history." },
   { id: "submit_review_report", group: "conversation-review", context: "action", description: "Save a conversation-behavior review report — refuses unless every page was actually reviewed." },
 
   // Memory
@@ -222,6 +232,12 @@ export const CAPABILITIES: Capability[] = [
   { id: "methods_phase_instructions", group: "methods", context: "tool", description: "Read the prompt a method's phase runs." },
   { id: "methods_phase_instructions_set", group: "methods", context: "tool", description: "Replace the prompt a method's phase runs, as an overlay — no fork needed." },
   { id: "methods_project_runtime", group: "methods", context: "tool", description: "Report, and optionally install, the supporting files a method needs inside the user's own repository — BMAD's `_bmad/` scripts and team customisations, without which 75 of its skills cannot run." },
+  // Project lifecycle (037). Build Studio was granted all three from the start,
+  // but with no entry here `filterAllowed` dropped them from its gate on every
+  // run — the agent was told to use tools it never had.
+  { id: "create_project", group: "specs", context: "tool", description: "Create a project in a spec store — a new item in a marketplace store, a folder that groups features in a user-spec store or repository.", aliases: ["new project", "module", "folder", "group features"] },
+  { id: "rename_project", group: "specs", context: "tool", description: "Rename a project in a spec store, moving its directory and its manifest label together.", aliases: ["rename", "move project"] },
+  { id: "delete_project", group: "specs", context: "tool", description: "Delete a project and every spec in it. Reports what would be removed first; deletes only on a confirmed second call.", aliases: ["remove project"] },
   { id: "app_spec_create", group: "specs", context: "both", description: "Create a marketplace item's spec, bringing the item into existence even before any code does." },
   { id: "app_spec_list", group: "specs", context: "both", description: "List a marketplace item's spec artifacts." },
   { id: "app_spec_read", group: "specs", context: "both", description: "Read a marketplace item's spec artifact." },
@@ -232,6 +248,22 @@ export const CAPABILITIES: Capability[] = [
   // Dev (repo + harness)
   { id: "dev_git_status", group: "dev", aliases: ["what changed", "uncommitted", "working tree", "branch status", "diff"], context: "both", description: "Show git branch and changes (read-only)." },
   { id: "dev_branch_request", group: "dev", context: "action", description: "Set up the active feature branch needed to modify BOS source." },
+  // The GitLab-triage counterpart of dev_branch_request: same outcome (an
+  // active feature branch bound to this conversation), but allocated from the
+  // spec store rather than named by a user, because triage runs headless with
+  // nobody to ask. Grouped with `dev` rather than with the triage pipeline:
+  // `find_tools` is asked "how do I start work on this", and the answer must
+  // sit beside the other way of answering it.
+  {
+    id: "gitlab_start_feature",
+    group: "dev",
+    aliases: ["approved issue", "start work on an issue", "triage approval", "allocate feature number"],
+    context: "tool",
+    description:
+      "Create the feature branch for an APPROVED GitLab issue and make it this conversation's active branch, " +
+      "allocating the next free feature number in the chosen user-specs project. Returns the branch and the " +
+      "spec-store path to write the feature's artifacts to. Idempotent per issue; does not promote or merge.",
+  },
   { id: "dev_delegate", group: "dev", context: "tool", description: "Delegate implementation to the Developer (from a delegated agent)." },
   { id: "bos_source_list", group: "dev", context: "both", description: "List BOS source (read-only, sub-agent)." },
   { id: "bos_source_read", group: "dev", context: "both", description: "Read a BOS source file (read-only, sub-agent)." },
@@ -310,6 +342,7 @@ export const CAPABILITIES: Capability[] = [
 // warning styling — matching happens by exact id against the capability id.
 const DANGEROUS_TOOL_NAMES: readonly string[] = [
   "file_delete", // destructive VFS delete
+  "delete_project", // destructive: removes a spec project and every unit in it
   "run_command", // arbitrary command execution (sandboxed, but still powerful)
   "bot_messages_delete", // destructive Telegram message delete
 ];

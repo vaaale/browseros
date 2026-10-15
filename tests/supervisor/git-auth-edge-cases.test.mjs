@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const { setEncrypted } = await import("../../tools/supervisor/lib/secrets.mjs");
-const { isGitAuthFailure, refreshOAuthToken, resolveRemoteTokenFresh, fetchOriginWithAuth } = await import("../../tools/supervisor/lib/git-auth.mjs");
+const { isGitAuthFailure, refreshOAuthToken, resolveRemoteTokenFresh, runGitWithAuth } = await import("../../tools/supervisor/lib/git-auth.mjs");
 
 function makeDataDir() {
   const dataDir = mkdtempSync(join(tmpdir(), "git-auth-edge-test-"));
@@ -142,7 +142,7 @@ test("resolveRemoteTokenFresh: near-expiry with NO stale token and a failed refr
   }
 });
 
-test("fetchOriginWithAuth: refresh succeeds but the retried git call fails for a NEW reason — composed error names both", async () => {
+test("runGitWithAuth: refresh succeeds but the retried git call fails for a NEW reason — composed error names both", async () => {
   const dataDir = makeDataDir();
   try {
     setEncrypted(dataDir, "git_remote_oauth:gitlab:client", { clientId: "id", clientSecret: "secret" });
@@ -158,7 +158,7 @@ test("fetchOriginWithAuth: refresh succeeds but the retried git call fails for a
       };
       const remote = { name: "origin", authType: "oauth", provider: "gitlab" };
       await assert.rejects(
-        fetchOriginWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"),
+        runGitWithAuth(dataDir, git, remote, ["fetch", "origin", "claude"], "/repo"),
         (err) => {
           assert.match(err.message, /disk full/);
           assert.match(err.message, /NEW failure, not the original/);

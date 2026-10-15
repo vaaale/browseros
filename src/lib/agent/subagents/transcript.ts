@@ -4,6 +4,7 @@ import path from "node:path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { transcriptEnabled } from "@/lib/config/registry";
+import type { AgentRunEndedReason } from "./types";
 import { logger } from "@/lib/logging";
 
 // Durable per-run transcription for HEADLESS agent runs (031-self-healing
@@ -230,6 +231,22 @@ export interface TranscriptOpenOptions {
  * run's events, `finalize()` it in the run's `finally` — that is the whole
  * contract, and every method is safe to call on a disabled or broken writer.
  */
+/**
+ * The marker a transcript closes with.
+ *
+ * `finalize` used to take only `aborted` and write "— completed" for
+ * everything else, so a run that died on a CLI startup error was recorded as
+ * completed — directly below the `↳ <agent> → error:` line saying it hadn't.
+ * The transcript is what you read when a delegation misbehaves, so it is the
+ * one place that must not round a failure up.
+ */
+export function runEndLine(opts: { aborted?: boolean; endedReason?: AgentRunEndedReason }): string {
+  if (opts.aborted || opts.endedReason === "cancelled") return "**assistant (aborted)** — run stopped";
+  if (opts.endedReason === "error") return "**run ended** — failed";
+  if (opts.endedReason === "max_steps") return "**run ended** — hit the step limit";
+  return "**run ended** — completed";
+}
+
 export class TranscriptionWriter {
   private active = false;
   private file = "";
@@ -330,11 +347,11 @@ export class TranscriptionWriter {
    * The frontmatter is re-read from disk first, so a `caseId` another writer
    * stamped in the meantime (ADR-10's consumer stamp) survives.
    */
-  async finalize(opts?: { endedAt?: number; aborted?: boolean }): Promise<void> {
+  async finalize(opts?: { endedAt?: number; aborted?: boolean; endedReason?: AgentRunEndedReason }): Promise<void> {
     if (!this.active) return;
     const endedAt = new Date(opts?.endedAt ?? Date.now());
     const aborted = opts?.aborted === true;
-    await this.line(aborted ? "**assistant (aborted)** — run stopped" : "**run ended** — completed");
+    await this.line(runEndLine({ aborted, endedReason: opts?.endedReason }));
     await this.enqueue(async () => {
       const parsed = parseTranscript(await fs.readFile(this.file, "utf8"));
       const meta = { ...this.meta, ...parsed.meta, endedAt: endedAt.toISOString(), ...(aborted ? { aborted: "true" } : {}) };

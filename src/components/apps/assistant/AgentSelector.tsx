@@ -14,6 +14,7 @@ import {
 } from "@/lib/agent/conversations";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
 import { createAndActivateFeatureBranch } from "@/lib/agent/create-feature-branch";
+import type { FeatureBranchGroup } from "@/lib/agent/feature-branch";
 
 interface AgentMeta {
   id: string;
@@ -58,15 +59,16 @@ export function AgentSelector({ agentId = DEFAULT_AGENT_ID }: { agentId?: string
 
 export function FeatureBranchSelector({ agentId = DEFAULT_AGENT_ID }: { agentId?: string }) {
   const conv = useActiveConversation(agentId);
-  const [branches, setBranches] = useState<{ featureBranches: string[] }>({ featureBranches: [] });
+  // GROUPED by the repository each branch belongs to (053 FR-007c). A flat list
+  // cannot distinguish `prj/x` in one project from `prj/x` in another, and that
+  // distinction decides which repository a write reaches.
+  const [groups, setGroups] = useState<FeatureBranchGroup[]>([]);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/assistant/feature-branches")
       .then((r) => r.json())
       .catch(() => null);
-    setBranches({
-      featureBranches: Array.isArray(res?.featureBranches) ? res.featureBranches : [],
-    });
+    setGroups(Array.isArray(res?.groups) ? (res.groups as FeatureBranchGroup[]) : []);
   }, []);
 
   useEffect(() => {
@@ -77,9 +79,13 @@ export function FeatureBranchSelector({ agentId = DEFAULT_AGENT_ID }: { agentId?
   if (!conv) return null;
 
   const value = conv.activeFeatureBranch ?? "";
-  const shownBranches = value && !branches.featureBranches.includes(value)
-    ? [value, ...branches.featureBranches]
-    : branches.featureBranches;
+  // The branch this conversation is actually on always appears, even when no
+  // repository reports it — a selection the control cannot display is one the
+  // user cannot see is set, and it still governs every write.
+  const known = groups.some((g) => g.branches.includes(value));
+  const shown: FeatureBranchGroup[] = value && !known
+    ? [{ repoId: "__current__", label: "Current", branches: [value] }, ...groups]
+    : groups;
 
   const onChange = async (next: string) => {
     if (next === "__new__") {
@@ -102,9 +108,11 @@ export function FeatureBranchSelector({ agentId = DEFAULT_AGENT_ID }: { agentId?
       // of that pair is one too many.
       try {
         const { branch } = await createAndActivateFeatureBranch(name, conv.id);
-        setBranches((b) => ({
-          featureBranches: b.featureBranches.includes(branch) ? b.featureBranches : [branch, ...b.featureBranches],
-        }));
+        // Re-read rather than splice the new name in locally: the route already
+        // answers with the groups, and a hand-maintained second copy of "which
+        // branches exist" is the shape this list was just fixed for.
+        await load();
+        void branch;
       } catch (e) {
         window.alert((e as Error).message);
       }
@@ -123,8 +131,12 @@ export function FeatureBranchSelector({ agentId = DEFAULT_AGENT_ID }: { agentId?
         className="max-w-[220px] rounded border border-white/10 bg-black/30 px-1.5 py-1 text-xs text-white/85 outline-none focus:border-white/30"
       >
         <option value="">Select branch...</option>
-        {shownBranches.map((branch) => (
-          <option key={branch} value={branch}>{branch}</option>
+        {shown.map((group) => (
+          <optgroup key={group.repoId} label={group.label}>
+            {group.branches.map((branch) => (
+              <option key={`${group.repoId}:${branch}`} value={branch}>{branch}</option>
+            ))}
+          </optgroup>
         ))}
         <option value="__new__">New feature branch...</option>
       </select>

@@ -19,7 +19,10 @@ import { promisify } from "util";
 import { specsRoot } from "@/os/specs-dir";
 import { dataDir } from "@/os/data-dir";
 import { logger } from "@/lib/logging";
+import { remoteHost } from "@/lib/gitops/remote-url";
+import type { GitError } from "@/lib/gitops/git-ops";
 import { listStores, STORE_MANIFEST, type StoreManifest } from "./stores";
+import { remountSpecStores } from "./spec-mount";
 
 const exec = promisify(execFile);
 const COMPONENT = "specs.repositories";
@@ -176,6 +179,30 @@ async function remoteAlreadyRegistered(url: string): Promise<string | undefined>
   return undefined;
 }
 
+/** Turn a failed clone into something the user can act on.
+ *
+ *  git's own words for "I have no credential and no terminal to ask on" are
+ *  `fatal: could not read Username for '<host>': No such device or address`,
+ *  which reads as a broken URL rather than as missing configuration. Both auth
+ *  outcomes get a named cause and a place to fix it, and they are told apart —
+ *  "nothing is configured" and "what is configured was refused" have different
+ *  fixes. git's own message is kept, after the explanation, so a diagnosis is
+ *  still possible from the error alone.
+ *
+ *  Anything that is NOT an auth failure is passed through untouched. */
+function cloneFailure(err: unknown, url: string, hadCredential: boolean): Error {
+  const gitErr = err as Partial<GitError> | undefined;
+  const detail = (gitErr?.message ?? String(err)).trim();
+  if (gitErr?.code !== "GIT_AUTH_FAILURE") {
+    return err instanceof Error ? err : new Error(detail);
+  }
+  const host = remoteHost(url) ?? url;
+  const cause = hadCredential
+    ? `${host} rejected the credential BrowserOS has for it. Reconnect it in Settings -> Integrations -> Git Providers, or update that host's token, and try again.`
+    : `no credential is configured for ${host}. Connect it in Settings -> Integrations -> Git Providers — or add a remote for that host with a personal access token — and try again.`;
+  return new Error(`Could not clone ${url}: ${cause}\n\ngit said: ${detail}`);
+}
+
 /** Register a repository: clone it or create it, then make it discoverable.
  *
  *  On ANY failure this leaves nothing behind (FR-006). A half-registered
@@ -186,9 +213,16 @@ export async function registerRepository(input: RegisterInput): Promise<Register
 
   const repoRoot = path.join(repositoriesDir(), input.id);
   const created: string[] = [];
+  // The URL and its provider travel together, and the provider is decided
+  // BEFORE the clone rather than after it: it is what picks the credential the
+  // clone authenticates with, and the very same one is then recorded so
+  // pull/push resolve it identically.
+  const remote = input.url
+    ? { url: input.url, provider: input.provider ?? detectProvider(input.url) }
+    : undefined;
 
-  if (input.url) {
-    const clash = await remoteAlreadyRegistered(input.url);
+  if (remote) {
+    const clash = await remoteAlreadyRegistered(remote.url);
     if (clash) throw new Error(`That repository is already registered as "${clash}".`);
   }
   if (await pathExists(repoRoot)) {
@@ -198,8 +232,21 @@ export async function registerRepository(input: RegisterInput): Promise<Register
   try {
     await fs.mkdir(repositoriesDir(), { recursive: true });
 
-    if (input.url) {
-      await exec("git", ["clone", "--", input.url, repoRoot]);
+    if (remote) {
+      // Through the SHARED git runner, never a bare `git clone`: it is what
+      // wires up the credential helper (and GIT_TERMINAL_PROMPT=0) that every
+      // other HTTPS operation in BOS authenticates with. A direct shell-out
+      // here is how this path came to fail on every private repository with
+      // "could not read Username" — git had no credential and no terminal to
+      // ask on.
+      const { cloneRepo } = await import("@/lib/gitops/git-ops");
+      const { resolveAuthForUrl } = await import("@/lib/gitops/auth");
+      const auth = await resolveAuthForUrl(remote.url, remote.provider);
+      try {
+        await cloneRepo(remote.url, repoRoot, undefined, auth ?? undefined);
+      } catch (err) {
+        throw cloneFailure(err, remote.url, auth !== null);
+      }
     } else {
       await fs.mkdir(repoRoot, { recursive: true });
       await exec("git", ["init", "-q"], { cwd: repoRoot });
@@ -245,10 +292,9 @@ export async function registerRepository(input: RegisterInput): Promise<Register
     // Settings -> Integrations -> Git Providers. Without this the repository
     // clones fine and then cannot fetch, which reads as a broken repo rather
     // than as missing credentials.
-    if (input.url) {
+    if (remote) {
       try {
         const { addRemoteConfig, removeRemoteConfigsForFilesystem } = await import("@/lib/gitops/remote-config");
-        const provider = input.provider ?? detectProvider(input.url);
         // Nothing under this id can legitimately pre-date a registration that
         // just created the checkout, so anything here is residue from an earlier
         // one. Left in place it does not merely clutter: `getUniqueRemoteName`
@@ -260,9 +306,9 @@ export async function registerRepository(input: RegisterInput): Promise<Register
         }
         addRemoteConfig({
           name: "origin",
-          url: input.url,
-          provider,
-          authType: provider === "generic" ? "token" : "oauth",
+          url: remote.url,
+          provider: remote.provider,
+          authType: remote.provider === "generic" ? "token" : "oauth",
           autoPush: false,
           filesystem: input.id,
           // The branch `git clone` actually checked out — the remote's own
@@ -282,6 +328,19 @@ export async function registerRepository(input: RegisterInput): Promise<Register
         });
       }
     }
+
+    // The new store is a VFS mount too (`/Specs/<id>`) — without this it is not
+    // reachable through the file_* tools until the next restart, and an
+    // unmounted `/Specs/<id>` path does not fail: it falls through to the plain
+    // VFS and silently writes a decoy directory there. Reported, not swallowed:
+    // the registration itself succeeded, so this must not roll it back, but a
+    // user whose specs are landing outside their repository needs to know.
+    await remountSpecStores().catch((err) =>
+      logger().error(COMPONENT, "registered, but could not mount the store at /Specs", undefined, {
+        id: input.id,
+        error: (err as Error).message,
+      }),
+    );
 
     logger().info(COMPONENT, "repository registered", { id: input.id, repoRoot, storeRoot, kind: input.kind });
     return { id: input.id, repoRoot, storeRoot, kind: input.kind, workflow: wf?.qualified };
@@ -334,5 +393,10 @@ export async function deregisterRepository(id: string, mode: "forget" | "delete"
       logger().warn(COMPONENT, "forgot a repository BOS does not manage; files left in place", { id, repoRoot: repo });
     }
   }
+  // Drop the `/Specs/<id>` mount with the store. A mount left behind is not
+  // inert — it keeps the path resolvable, which reads as "still registered".
+  await remountSpecStores().catch((err) =>
+    logger().error(COMPONENT, "deregistered, but could not update the /Specs mounts", undefined, { id, error: (err as Error).message }),
+  );
   logger().info(COMPONENT, "repository deregistered", { id, mode, remoteConfigsRemoved: removed });
 }

@@ -295,7 +295,16 @@ returns both; `PATCH` only ever touches the named user config file (never
 `restartCount <= maxRestarts` (default 5) before giving up. Crash is detected via
 the worker's own `crash` message OR the Worker object's `exit`(non-zero)/`error`
 events — a worker that dies before ever sending `initialized` still triggers
-recovery.
+recovery. Whichever of those arrives first is the crash: one worker emits
+several (an uncaught throw, a heap-limit kill included, fires `error` and then
+`exit`), and counting each spent two or three restart attempts on one death.
+
+After the backoff, recovery calls `start()` with the service in `restarting`,
+so `start()` does **not** refuse that state — it refuses only `running` and
+`corrupted`, and a concurrent `start()` for the same service joins the one in
+flight. A manual Start during the backoff takes over: `start()` cancels the
+pending automatic restart, so exactly one worker comes up. (Refusing
+`restarting` once meant no crashed service ever restarted on its own.)
 
 **Timeouts**: startup/shutdown waits are configurable (`startupTimeout`/
 `shutdownTimeout` on the start/stop API calls), default 30s; `0` disables
@@ -453,6 +462,13 @@ const httpBaseUrl = data.httpPath
   : `${location.protocol}//${location.hostname}:${runtime.port}/`;
 ```
 
+**From an installed app, don't write this yourself — use the broker.** The
+pattern above is what `window.__bos.services.connect(id)` (WebSocket) and
+`window.__bos.services.call(id, path)` (HTTP) resolve to, in
+`src/components/apps/service-endpoint.ts`. A `marketplace`-origin app runs in
+an opaque-origin sandbox, and a socket it opens itself reaches the Supervisor
+WITHOUT the user's session cookie — behind Bastion that is a 401 (see §14).
+
 **Any new service with its own network port — WebSocket or plain HTTP — must
 follow this `wsPath`/`httpPath`-if-present-else-direct-port pattern.** Never
 hardcode or guess a public URL for a service (e.g. assuming a specific reverse
@@ -519,26 +535,33 @@ terminal/
     └── index.html       # self-contained UI: fetches its own config, opens a WS
 ```
 
-The bundled `app/index.html` fetches `GET /api/services/terminal/config` to
-learn the (possibly runtime-reassigned) port/host. Installed from the LOCAL
-marketplace (user-apps/items/), the app runs same-origin (origin `"local"`), so a
-direct `fetch()` works; it falls back to the iframe SDK broker
-(`services:read`) when running opaque-origin (installed from a remote
-marketplace). It then connects:
+Running as an installed app (a window on the desktop), the bundled
+`app/index.html` opens its shell socket through the broker:
 
 ```js
-const wsScheme = location.protocol === "https:" ? "wss:" : "ws:";
-const wsUrl = data.wsPath
-  ? `${wsScheme}//${location.host}${data.wsPath}`   // Supervisor-managed: proxied
-  : `${wsScheme}//${location.hostname}:${runtime.port}`; // plain `npm run dev`: direct
+const ws = window.__bos.services.connect("terminal"); // needs services:read
+ws.onopen = () => ws.send("ls\n");
+ws.onmessage = (e) => append(e.data);
 ```
 
-— preferring the server-provided `wsPath` (present whenever
-`supervisorEnabled()` is true, i.e. any Docker deployment) over a direct
-connection to its own port, since that port generally isn't reachable once
-deployed behind a reverse proxy (§11, which also covers the plain-HTTP
-`httpPath` case for a service that isn't a WebSocket). Any service with its
-own network port should follow this same pattern.
+`connect` behaves like `new WebSocket(url)` — `onopen`/`onmessage`/`onerror`/
+`onclose`, `send`, `close`, `readyState` — but the socket lives in the trusted
+parent frame (`src/components/apps/service-socket-broker.ts`), which resolves
+the §11 URL (`wsPath` through the Supervisor, or the direct port under plain
+`npm run dev`) and opens it with the user's session cookie. A refused open
+(capability not granted, service not running) fires `error` with a `message`
+saying why, then `close` with code 1006.
+
+Opened directly in a tab instead (the ServiceCard's **Open App**), there is no
+`window.__bos`; that page is same-origin, so it reads
+`GET /api/services/terminal/config` and builds the §11 URL itself.
+
+**Never open the socket from inside the app frame.** A `marketplace`-origin
+app's frame has an opaque origin, so its own `new WebSocket(...)` is cross-site:
+it connects on a dev box, and is refused with a 401 behind Bastion because the
+browser leaves `bos_session` off the handshake. That is how Terminal failed in
+production (2026-10-15); `e2e/service-socket-broker.spec.ts` asserts the
+difference on the handshake's `Cookie` header.
 
 BOS itself doesn't ship this item — `dataDir()/user-apps/` is the user's own
 GitFS repo (§4), so there's nothing built in to seed. `tests/services/`'s
@@ -603,7 +626,9 @@ installer passes `dataDir()/system/<id>/services`.
   and [Apps guide](../guides/apps.md#trust-tiers-the-sdk--sandbox-028). The
   user must explicitly grant that capability in Settings → Apps after
   installing — it is never granted automatically. Three broker methods share
-  the `services:read` capability: `services.getConfig(id)` (config files +
+  the `services:read` capability (four, counting `services.connect(id)` — a
+  WebSocket to the service's own socket, opened by the parent so it carries
+  the user's session; §12): `services.getConfig(id)` (config files +
   runtime state, e.g. the bound port), `services.status(id)` (`{ service:
   { state, boundPort, ... } }` — is it actually running), and `services.call(id,
   path, init?)` (proxy an HTTP call to the service's own REST bridge — the
@@ -742,7 +767,7 @@ Worker→Main, FR-003, FR-008)
 When the agent loop dispatches a call to a service tool (`runServerTool` in
 `src/lib/assistant/agent-loop.ts`, same code path as every other server
 tool), the generated `execute` hands off to
-`serviceToolBridge().invoke(serviceId, name, args, signal)`, which:
+`serviceToolBridge().invoke(serviceId, name, args, signal, caller)`, which:
 
 1. **Validates `args` against the tool's compiled `inputSchema` first**
    (FR-004) — a failing validation returns an in-band error string
@@ -751,12 +776,19 @@ tool), the generated `execute` hands off to
 2. On valid args, dispatches through a `ToolDispatcher` that `ServiceManager`
    wires into the bridge at module load: `sendToolCall`/`waitForToolResult`
    in `src/core/service/workerIpc.ts` post a `{ type: "tool_call", payload:
-   { callId, name, args } }` and wait for the **matching `callId`** on a
+   { callId, name, args, caller? } }` and wait for the **matching `callId`** on a
    `tool_result`/`tool_error` reply — concurrent calls never cross-talk
    because each waits on its own `callId`, not a bare message-type match.
 3. The worker answers `{ type: "tool_result", payload: { callId, result } }`
    on success or `{ type: "tool_error", payload: { callId, error: { code,
    message, stack? } } }` on failure; either resolves the pending waiter.
+
+`caller` is `{ runId, agentId }` — the run that made the call and the agent it
+runs as — and is absent when no agent run made it. It is the service's only
+authoritative answer to "who is calling": use it, never an argument the model
+fills in, for anything that bounds the caller. The OKF Knowledge Base derives a
+nested ingest's reference depth from the job whose run is calling; a depth the
+model passed itself was a bound it could switch off by leaving it out.
 
 The v1 transport is worker IPC only (`ServiceTool.transport === "worker-ipc"`
 in `src/core/service/serviceToolTypes.ts`); a `"loopback-http"` transport
@@ -778,11 +810,11 @@ re-derived **per model step**, not a module-level constant) both source their
 `registryIds` from `listCapabilities()` — which includes every dynamically
 registered capability, not just the static `CAPABILITIES` table. **This is
 why `registerTool` above also calls `registerAdditionalCapabilities()`**: a
-tool name that never lands in `listCapabilities()` falls into
-`tool-gate.ts`'s "not in the registry ⇒ always allowed" branch (the same
-branch that lets non-registry things like consent/AGUI tools always pass
-through) and would bypass allowlist/deferred gating entirely, regardless of
-the agent's configuration. The capability id **must** equal the tool's
+tool name that never lands in `listCapabilities()` is a server tool with no
+registry entry, and `isToolOffered` (`src/lib/assistant/tools.ts`, used by
+both gates) offers such a tool to **no** agent — deny by default. (It used to
+be the opposite: an unregistered tool bypassed allowlist/deferred gating
+entirely and reached every agent.) The capability id **must** equal the tool's
 model-facing name (not a namespaced id) for this to line up — see
 `tests/services/tool-integration.test.ts`'s "a real worker's declared tool is
 gated by allowlist exactly like a built-in" test for the end-to-end proof

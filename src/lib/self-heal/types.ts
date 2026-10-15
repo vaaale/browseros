@@ -153,10 +153,21 @@ export interface TimelineEntry {
 /** A concrete, reviewable edit the Diagnostician proposes for class b / c
  *  (FR-010/FR-011). Application is consent-gated (see consent.ts). */
 export interface ProposedEdit {
-  /** `skill` → a skill body patch; `workflow` → a `/Workflows/*.json` patch. */
+  /** `skill` → a skill patch; `workflow` → a `/Workflows/*.json` patch. */
   artifactType: "skill" | "workflow";
   /** Skill id, or the VFS path of the workflow definition. */
   target: string;
+  /**
+   * For a `skill` edit only: the relative path, INSIDE the skill, of the
+   * bundled file the anchor lives in — e.g. `references/design.md`,
+   * `scripts/run.sh`, `assets/template.md`. Omitted means the SKILL.md body.
+   *
+   * OPTIONAL, and it stays optional: edits stored before this field existed
+   * (case 0062 among them) carry no `file`, and must keep applying. When it is
+   * absent the store falls back to searching the whole skill and applies the
+   * edit if exactly ONE file in it contains the anchor — see `patchSkill`.
+   */
+  file?: string;
   /** Exact existing text to replace (must match once). */
   before: string;
   /** Exact replacement text. */

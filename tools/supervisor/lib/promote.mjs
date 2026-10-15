@@ -4,9 +4,10 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BASE_PORT, CANONICAL_DATA, REMOTE, REPO } from "./config.mjs";
-import { git, mutate, meaningfulDirtyLines, GIT_IDENTITY, tagStamp, requireFeatureBranch } from "./gitutil.mjs";
-import { coupledReposFor, commitCoupled, resolveCoupledConflicts, promoteCoupled, clearCoupledBranchScope } from "./coupled-repos.mjs";
+import { git, mutate, meaningfulDirtyLines, GIT_IDENTITY, tagStamp, requireFeatureBranch, deleteMergedBranch } from "./gitutil.mjs";
+import { coupledReposFor, commitCoupled, commitCoupledPrimary, resolveCoupledConflicts, promoteCoupled, clearCoupledBranchScope } from "./coupled-repos.mjs";
 import { buildAndStart, runBuild } from "./build.mjs";
+import { assertRepoIntegrity } from "./worktree.mjs";
 import { regenApps, startBaseDevProc } from "./base.mjs";
 import { startProc, stopProc, waitHealthy } from "./proc.mjs";
 import { reconcileViaApi, requireReconciled } from "./reconcile-client.mjs";
@@ -237,14 +238,44 @@ export async function promote(branch) {
   }
   if (cand.state !== "ready") throw new Error(`preview ${cand.branch} is not ready (state: ${cand.state}).`);
 
-  // A failed status check must abort the promote, not be silently read as
-  // "clean" — a plain throwing git() call does that naturally.
-  const dirty = await git(["status", "--porcelain"], REPO);
-  const meaningfulDirty = meaningfulDirtyLines(dirty);
-  if (meaningfulDirty.length > 0) {
-    throw new Error(`base checkout (${REPO}) has uncommitted changes — commit, stash, or discard them before promoting:\n${meaningfulDirty.join("\n")}`);
-  }
   const warnings = [];
+  // Per-coupled-repo outcome, structured. A dedicated field rather than a line
+  // in `warnings[]` for the same reason `dataLossWarnings` is one: the UI has
+  // to be able to tell "the code promoted but user-apps did not" from "a
+  // worktree cleanup printed something", and a string cannot say which.
+  const coupledResults = [];
+  // ONE gate for "the live base checkout must be clean" — the same one startup
+  // and every build already go through. This used to be a second, divergent
+  // implementation: it shared only `meaningfulDirtyLines` and then hard-FAILED
+  // with a porcelain dump, while assertRepoIntegrity RESTORES and reports. So
+  // promote refused over dirt that the build one step later would have cleaned
+  // on its own — and an agent's leftover `okf-item-pw.config.ts`, written by a
+  // `run_command` that did `cd /app` hours earlier, blocked a promote with an
+  // error naming a file nobody remembered creating.
+  //
+  // Nothing legitimate lives in the base checkout; that is what worktrees are
+  // for, and the restore behaviour elsewhere already encodes that. Clean it,
+  // SAY what was cleaned (silently discarding would be the workaround), and
+  // continue.
+  const integrity = await assertRepoIntegrity("promote");
+  if (integrity.touched && integrity.dirty) {
+    warnings.push(
+      `safety gate: the base checkout was dirty and has been restored before promoting. Cleaned: ${integrity.dirty}. ` +
+        `Nothing in ${REPO} survives a promote — a feature's work belongs in its own worktree.`,
+    );
+  }
+  // Post-condition, not trust: assertRepoIntegrity's restore is best-effort by
+  // nature (it runs in an already-unexpected state), and promoting over a base
+  // it failed to clean would merge into, or build from, something nobody
+  // authored. Re-read and refuse if it did not work.
+  const stillDirty = meaningfulDirtyLines(await git(["status", "--porcelain"], REPO));
+  if (stillDirty.length > 0) {
+    throw new Error(
+      `base checkout (${REPO}) is still dirty after the safety gate tried to restore it — ` +
+        `promote cannot continue. Resolve these by hand:\n${stillDirty.join("\n")}`,
+    );
+  }
+  const dirty = await git(["status", "--porcelain"], REPO);
   // 035 (FR-018): whichever step escalated, the promote response carries the
   // resolution session id so the UI can link straight into the conflict pane.
   let conflictSessionId;
@@ -287,6 +318,22 @@ export async function promote(branch) {
       // and then destroy the real one. Nothing irreversible has happened
       // yet at this point, so failing here is still safe.
       throw new Error(`promote blocked — could not commit pending ${repo.id} changes in ${repo.dst}: ${e?.message || e}. Nothing was promoted; fix the issue and retry.`);
+    }
+    try {
+      // And the CANONICAL checkout, which is live content too: an installed
+      // item is a symlink into it, so agent and e2e edits land there
+      // uncommitted. The pre-check below reads the object store (merge-tree)
+      // and cannot see them — so without this it clears a merge that then
+      // cannot run, or conflicts, on the far side of the point of no return.
+      // Same reason to fail here rather than warn: nothing is irreversible yet,
+      // and a merge into a tree that refused to commit cannot work later.
+      const live = await commitCoupledPrimary(repo, cand.branch);
+      if (live.committed) {
+        warnings.push(`${repo.id}: committed uncommitted live edits in ${repo.root} before merging: ${live.committed}`);
+        slog("warn", "promote", `${repo.id}: committed live edits in the canonical checkout before promoting: ${live.committed}`, { branch: cand.branch });
+      }
+    } catch (e) {
+      throw new Error(`promote blocked — could not commit live edits in the ${repo.id} checkout (${repo.root}): ${e?.message || e}. Nothing was promoted; fix the issue and retry.`);
     }
     const resolved = await resolveCoupledConflicts(repo, cand.branch, onCoupledEscalate);
     if (resolved.sessionId) conflictSessionId = resolved.sessionId;
@@ -401,7 +448,7 @@ export async function promote(branch) {
   // this refactor.
   await stopProc(cand); // the preview's pool-port server is now redundant — reap it so it doesn't leak
   for (const repo of repos) {
-    await promoteCoupled(repo, cand.branch, repo.dst, warnings, onCoupledEscalate);
+    coupledResults.push(await promoteCoupled(repo, cand.branch, repo.dst, warnings, onCoupledEscalate));
     if (cand.conflictSessionId) conflictSessionId = cand.conflictSessionId;
   }
 
@@ -420,7 +467,9 @@ export async function promote(branch) {
     return [];
   });
   await mutate(`remove data clone ${cand.dataDir}`, () => fs.rm(cand.dataDir, { recursive: true, force: true }), warnings);
-  await mutate(`delete merged branch ${cand.branch}`, () => git(["branch", "-D", cand.branch]), warnings);
+  // The code half: `deployToBase` has already merged and committed it, so this
+  // asks git the same question every other delete site now asks.
+  await deleteMergedBranch({ id: "", root: REPO }, cand.branch, state.baseBranch, warnings);
   // Any conversation still pointing at this now-deleted branch must be reset
   // to base — otherwise the next thing that resolves its active branch
   // (a dev-harness call, an app install, …) recreates one of the same name,
@@ -431,5 +480,5 @@ export async function promote(branch) {
   // created kept an entry and a REUSED name silently inherited the old scope.
   await clearCoupledBranchScope(cand.branch, warnings);
 
-  return { tag: deploy.tag, branch: cand.branch, pushResults: deploy.pushResults, needsRestart: deploy.needsRestart, message: deploy.message, dev: deploy.mode === "dev", reused: deploy.mode === "reused", warnings, ...(dataLossWarnings.length ? { dataLossWarnings } : {}), ...(conflictSessionId ? { sessionId: conflictSessionId } : {}) };
+  return { tag: deploy.tag, branch: cand.branch, pushResults: deploy.pushResults, needsRestart: deploy.needsRestart, message: deploy.message, dev: deploy.mode === "dev", reused: deploy.mode === "reused", warnings, ...(coupledResults.length ? { coupled: coupledResults } : {}), ...(dataLossWarnings.length ? { dataLossWarnings } : {}), ...(conflictSessionId ? { sessionId: conflictSessionId } : {}) };
 }

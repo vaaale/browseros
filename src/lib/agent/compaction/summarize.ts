@@ -258,7 +258,14 @@ export async function formNewBlocks(convId: string, opts: { manual?: boolean } =
       assumedContextTokens: config.assumedContextTokens,
     });
     const tailCutIndex = findTailCutIndex(client, config.keepTailTurns, config.tailBudgetFraction, budget);
-    const eligible = findEligibleBlocks(client, locked, tailCutIndex, config.unrecoverableTools, config.blockSize);
+    const eligible = findEligibleBlocks(
+      client,
+      locked,
+      tailCutIndex,
+      config.unrecoverableTools,
+      config.blockSize,
+      Math.floor(budget * config.pinBudgetFraction),
+    );
     if (eligible.length === 0) return skip(convId, "nothing-to-summarize");
 
     const charBudget = chunkCharBudget(config.assumedContextTokens);

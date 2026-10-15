@@ -100,6 +100,15 @@ export interface AgentLoopDeps {
   io: AgentLoopIO;
   /** Dispatch a frontend tool call and await result/timeout/cancel. */
   awaitFrontendResult: (callId: string, timeoutMs: number) => Promise<FrontendOutcome>;
+  /** 049-chat-steering FR-004 — take everything the run's inbox has collected
+   *  since the last call, in arrival order. Mirrors `awaitFrontendResult`: the
+   *  queue itself lives in the RunManager; the loop only owns when it lands in
+   *  the transcript. Absent in tests/callers that never steer. */
+  drainInjections?: () => ChatMessage[];
+  /** Same, for the LAST drain: returns the remainder and refuses further
+   *  injections atomically, so nothing can be accepted after the loop has no
+   *  drain left to deliver it (FR-010). */
+  closeInjections?: () => ChatMessage[];
   maxSteps: number;
   /** Total timeout for server tools / await budget for frontend tools. Server
    *  tool progress events reset the deadline (idle semantics for streamers). */
@@ -286,14 +295,62 @@ export async function runAgentLoop(deps: AgentLoopDeps, input: AgentLoopInput): 
   // available on EVERY exit path (completed, cancelled, error, max_steps) —
   // a cancelled run still cost what it cost (031-self-healing ADR-5).
   let runUsage: TokenUsage | undefined;
+
+  // Hoisted out of the try: the finish path below flushes any still-queued
+  // steering message into these, on EVERY exit (completed, cancelled, error,
+  // max_steps) — see absorbInjections.
+  let messages: ChatMessage[] = [];
+  let contextMessages: ChatMessage[] = [];
+
+  /**
+   * 049-chat-steering FR-004/FR-005 — move everything the run's inbox has
+   * collected into the transcript as PLAIN user messages (no wrapper), in
+   * arrival order, and persist.
+   *
+   * Called at the top of each step, which is what makes replay deterministic:
+   * wherever in the previous step a message actually arrived, it lands after
+   * that step's last SETTLED tool result and before the next model turn, so the
+   * transcript reads the same way every time regardless of timing. It is
+   * appended to `contextMessages` too — that is how the model sees the
+   * correction on its very next turn without the run restarting.
+   *
+   * No `message` event: `injected_message` already went out at enqueue
+   * (ADR-4), and re-emitting would render it twice for a live viewer.
+   */
+  const absorbInjections = async (drain: (() => ChatMessage[]) | undefined): Promise<boolean> => {
+    const queued = drain?.() ?? [];
+    if (queued.length === 0) return false;
+    messages = [...messages, ...queued];
+    contextMessages = [...contextMessages, ...queued];
+    await io.saveMessages(messages);
+    return true;
+  };
+
+  // The final flush happens exactly once, whichever exit path gets there first
+  // (and before onRunFinished, so a hook sees the real final transcript).
+  let inboxFlushed = false;
+  // Guards the finish-path flush: until the transcript has actually been read,
+  // `messages` is an empty placeholder, and saving it would REPLACE the
+  // conversation on disk with just the injections (io.saveMessages is a
+  // whole-file write). A run that dies in io.loadMessages must leave the file
+  // untouched.
+  let transcriptLoaded = false;
   const finish = async (r: AgentLoopResult): Promise<AgentLoopResult> => {
+    if (!inboxFlushed && transcriptLoaded) {
+      inboxFlushed = true;
+      // FR-010: a steer that arrived after the last step boundary is NOT lost —
+      // it becomes an ordinary queued user message at the end of the transcript
+      // (a settled tail, so a reload never reads it as an interrupted turn).
+      await absorbInjections(deps.closeInjections ?? deps.drainInjections);
+    }
     await hooks?.onRunFinished?.({ reason: r.reason, error: r.error }, hookCtx);
     return runUsage ? { ...r, usage: runUsage } : r;
   };
 
   try {
     // ── Transcript entry: (truncate +) append the user message, atomically. ──
-    let messages = await io.loadMessages();
+    messages = await io.loadMessages();
+    transcriptLoaded = true;
     if (input.editOfMessageId) {
       messages = truncateForEdit(messages, input.editOfMessageId);
     }
@@ -312,7 +369,7 @@ export async function runAgentLoop(deps: AgentLoopDeps, input: AgentLoopInput): 
     // this run but is NEVER persisted — `messages` stays as the canonical
     // transcript for every io.saveMessages call.
     const hookModified = await hooks?.beforeRun?.(messages, hookCtx);
-    let contextMessages = hookModified ?? messages;
+    contextMessages = hookModified ?? messages;
 
     let system = await deps.composeSystem();
     const extra = await hooks?.extendSystemPrompt?.(hookCtx);
@@ -323,6 +380,11 @@ export async function runAgentLoop(deps: AgentLoopDeps, input: AgentLoopInput): 
     for (let step = 0; step < deps.maxSteps; step++) {
       if (signal.aborted) return finish({ reason: "cancelled" });
       emit({ type: "step_started", step });
+
+      // 049 FR-004: fold in anything steered into this run since the last step,
+      // BEFORE the model turn — so the correction is in the context the very
+      // next turn reads, and the run continues rather than restarting (FR-005).
+      await absorbInjections(deps.drainInjections);
 
       // Visibility is re-derived per step so tools revealed by the previous
       // step's find_tools become callable now.

@@ -1,14 +1,15 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { clonePath, FEATURE_BRANCH_PREFIX, APPS_REPO, REPO, CANONICAL_DATA } from "./config.mjs";
-import { git, refExists, mutate, isFeatureBranch, requireFeatureBranch } from "./gitutil.mjs";
+import { git, refExists, mutate, isFeatureBranch, requireFeatureBranch, deleteBranchForDiscard } from "./gitutil.mjs";
 import { addWorktreeForBranch, provisionClone } from "./worktree.mjs";
 import { mountCoupled, discardCoupled, coupledReposFor, listSpecStores, clearCoupledBranchScope } from "./coupled-repos.mjs";
 import { buildAndStart } from "./build.mjs";
 import { startProc, stopProc, waitHealthy, allocPreviewPort } from "./proc.mjs";
 import { state, previews, previewProvisioning } from "./state.mjs";
 import { log, slog } from "./log.mjs";
-import { fetchOriginWithAuth } from "./git-auth.mjs";
+import { runGitWithAuth } from "./git-auth.mjs";
+import { clearActiveFeatureBranch } from "./conversations.mjs";
 
 /**
  * Symlink the CODE worktree's own `data/user-apps` at the properly
@@ -135,7 +136,7 @@ export async function firstSourceRemote() {
 // "MUST pull before creating a new branch" — only applies to a NEW branch
 // (never when resuming one that already exists), and only when a remote is
 // actually configured; a fresh BOS instance with no remote is unaffected.
-// fetchOriginWithAuth resolves a stored credential the same way
+// runGitWithAuth resolves a stored credential the same way
 // bastion/src/secrets-reader.ts does (the Supervisor is likewise a
 // standalone Node process with no import access to src/lib's SecretsStore,
 // but shares the same `data/` directory), refreshing it first if it's
@@ -160,7 +161,7 @@ export async function pullBaseBeforeNewBranch() {
   const remote = await firstSourceRemote();
   if (!remote) return null;
   try {
-    await fetchOriginWithAuth(CANONICAL_DATA, git, remote, ["fetch", remote.name, state.baseBranch], REPO);
+    await runGitWithAuth(CANONICAL_DATA, git, remote, ["fetch", remote.name, state.baseBranch], REPO);
     await git(["merge", "--ff-only", `${remote.name}/${state.baseBranch}`]);
     return null;
   } catch (e) {
@@ -243,6 +244,7 @@ export async function discardPreview(branch) {
     for (const s of await listSpecStores()) await discardCoupled(s, branch, null, warnings);
     await discardCoupled({ id: "user-apps", root: APPS_REPO, kind: "user-apps" }, branch, null, warnings);
     await clearCoupledBranchScope(branch, warnings);
+    await clearActiveFeatureBranch(branch, warnings);
     log(`discarded preview ${branch} (branch deleted)${warnings.length ? ` — warnings: ${warnings.join("; ")}` : ""}`);
     return { warnings };
   }
@@ -252,8 +254,15 @@ export async function discardPreview(branch) {
   }
   await mutate(`remove preview worktree ${p.worktree}`, () => git(["worktree", "remove", "--force", p.worktree]), warnings);
   await mutate(`remove data clone ${p.dataDir}`, () => fs.rm(p.dataDir, { recursive: true, force: true }), warnings);
-  await mutate(`delete branch ${p.branch}`, () => git(["branch", "-D", p.branch]), warnings);
+  // Discard: the user asked for this work to be thrown away, so it is
+  // deliberately unconditional — see deleteBranchForDiscard's own comment.
+  await deleteBranchForDiscard({ id: "", root: REPO }, p.branch, warnings);
   await clearCoupledBranchScope(p.branch, warnings);
+  // 053 FR-007a: the pointer is cleared at the SOURCE. Promote already did this;
+  // discard deletes the same branch and did not, so a discarded branch stayed in
+  // every picker — and the next thing to resolve that conversation's active
+  // branch recreated it off base, which reads as "the branch came back".
+  await clearActiveFeatureBranch(p.branch, warnings);
   log(`discarded preview ${p.branch} (branch deleted)${warnings.length ? ` — warnings: ${warnings.join("; ")}` : ""}`);
   return { warnings };
 }

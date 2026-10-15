@@ -22,6 +22,11 @@ const ALL_CAPABILITIES: {
   { id: "settings:read", label: "Read settings",     description: "Read OS settings (theme, accent, etc.)" },
   { id: "notify",        label: "Notifications",     description: "Send desktop notifications" },
   { id: "window:title",  label: "Set window title",  description: "Update the window title bar" },
+  // Grantable at install time from the app's manifest, but for a long time it
+  // had no row here — so an app's own storage grant was invisible, and the user
+  // had no way to see (or revoke) where an app keeps its state. Every entry in
+  // `APP_CAPABILITIES` belongs in this list.
+  { id: "storage",       label: "App storage",       description: "Keep this app's own settings and state (its tabs, drafts and preferences) in BrowserOS" },
   { id: "services:read", label: "Read services",     description: "Read a service's config (e.g. its bound port) — needed by an app bundled with its own service, like Terminal" },
   { id: "assistant",     label: "Assistant",         description: "Drive the BOS assistant — start runs and see the assistant's replies for runs this app starts", requiresDeclaration: true },
 ];

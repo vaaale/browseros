@@ -1,5 +1,59 @@
 # Changelog
 
+## 2026-10-15
+
+### Highlights
+
+- **BrowserOS can develop your own repositories.** Register a repository and it becomes a project: the assistant works on a `prj/*` branch inside it, with your own toolchain, then merges into your default branch and pushes. BrowserOS never builds, runs, or installs a project, so the evidence it works is your project's own test output.
+- **GitLab issues become implementations.** An opened issue is classified and answered with a proposed fix or a draft spec. You approve by commenting, the agent writes the real spec and design on a feature branch, and on a second approval it implements, stopping at `Needs Review`. It never promotes or merges.
+- **Steer the assistant while it works, and run several conversations at once.** Corrections sent mid-reply are folded in at the next step without restarting anything, and every conversation keeps running when you switch away.
+- **Images and MCP Apps appear in the chat.** Tool-returned images render inline and are visible to the assistant, and MCP Apps render inside the message.
+- **Agents get only the tools they were granted.** Server tools are now deny-by-default, closing a gap that handed 18 unregistered tools, including `git_push` and `skill_patch`, to every agent.
+
+### Added
+
+- **Registered projects**: `prj/*` branches in your own repositories, delegation inside the project's worktree, merge into its default branch with a truthful pushed / local-only / failed result, and `/Projects/<id>` in the VFS.
+- **A GitLab integration**: webhook receiver, an issue-triage agent with two comment-driven approval gates and status labels, comment-driven resumption, and per-account webhook routing on multi-user deployments.
+- **Chat steering** and **concurrent conversations**, with a running indicator per conversation and background-run-finished notices.
+- **Inline images** from tools (saved under `/Attachments`) and **inline MCP Apps** that size themselves and can call their own server's tools.
+- **Files app** multi-select (Shift, Ctrl/⌘, marquee, Ctrl/⌘+A), a selection-wide right-click menu with Copy, Move…, and Download as zip, and drag-and-drop moves and copies, including between two windows.
+- **Appearance**: wallpaper upload, UI transparency, and frosted glass.
+- **Log record cards** that open in place with full message, stack, and payload, plus a toolbar Log button with an error badge.
+- **Browser automation** storage-state sign-in, User-Agent override, and `browser_save_page`.
+- **Build Studio** delete-from-tree with an exact count before confirming, and adopt-a-Marketplace-spec into a new app of your own.
+- **Branch-scoped test runs**: a feature's or item's tests run from its branch worktree against its preview, plus an e2e rig that provisions its own instance.
+
+### Changed
+
+- Settings tabs are sorted alphabetically; the **Assistant** tab is now **Agents**.
+- The system prompt is stable across turns, so provider prompt caching works.
+- PDF conversion keeps section headings and no longer fuses prose around table pages.
+- Integration polling starts at boot, under the same single-process election as the scheduler.
+- Private repositories clone with the credential BrowserOS already holds, and remote-less repositories show **local only**.
+- Marketplace apps' sockets to their own services go through the broker carrying your session.
+- `run_command` describes the sandbox it actually runs in and reports files a command added to BOS's checkout; promote and startup share one cleanliness check.
+- Seeded agents were brought in line with production.
+
+### Removed
+
+- The System Tools settings page and the legacy `POST /api/system/bash` endpoint.
+- The Knowledge bases tab in the per-agent editor.
+
+### Fixed
+
+- Server tools without a registry entry reached every agent regardless of its allowlist. They are now deny-by-default.
+- Build Studio never actually had `create_project`, `rename_project`, or `delete_project`.
+- Crashed services never restarted on their own.
+- Promote left the previous version's server running, still holding the scheduler lock.
+- A merge that never ran, or an escalation, deleted the feature branch.
+- A marketplace-item branch could be reclaimed mid-session.
+- One answered self-heal decision could resume the case up to three times.
+- A directory listing failed on a file renamed away mid-listing.
+- GitLab webhooks were rejected with 401 on multi-user deployments.
+- `mcp_server_list` advertised servers outside the agent's allowlist.
+- Marketplace app icons reverted to the default after a restart.
+- Repositories whose specs live in a subfolder had no Push/Pull and failed to load OpenSpec artifacts.
+
 ## 2026-09-24
 
 ### Highlights

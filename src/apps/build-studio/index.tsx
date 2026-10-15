@@ -5,12 +5,14 @@ import { Markdown } from "@copilotkit/react-ui";
 import "@copilotkit/react-ui/styles.css";
 import { markdownRenderers } from "@/components/agent/MarkdownRenderers";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   FileText,
   HeartPulse,
   Folder,
   FolderTree,
+  GitBranch,
   Hammer,
   Pencil,
   RefreshCw,
@@ -27,12 +29,13 @@ import { registerAppSurfaceTools } from "@/lib/assistant/client/surface-tools";
 import { useActiveConversation, selectConversationById } from "@/lib/agent/conversations";
 import type { AppProps } from "@/components/apps/types";
 import { buildStudioSurfaceTools } from "./agent-tools-v2";
-import { featureIdOf, findBranchInTree, findInTree, storeIdOf } from "./tree-helpers";
+import { containerMenuKind, featureIdOf, findBranchInTree, findInTree, offBranchHint, storeIdOf } from "./tree-helpers";
 import { BRANCH_REQUIRED } from "@/lib/specs/error-codes";
 import { resolveCentreMode } from "./centre-mode";
 import { WorkflowCanvas } from "./workflow/WorkflowCanvas";
 import { suggestFeatureBranchName } from "@/lib/agent/feature-branch";
 import { createAndActivateFeatureBranch } from "@/lib/agent/create-feature-branch";
+import { BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
 import { ContextMenu, ConfirmDialog, PromptDialog, type MenuItem } from "./Dialogs";
 import { HistoryDialog } from "./HistoryDialog";
 import { ConflictPane } from "./conflict/ConflictPane";
@@ -40,6 +43,25 @@ import { MethodPicker } from "./MethodPicker";
 import { SelfHealPane } from "./selfheal/SelfHealPane";
 import { findActiveConflictSession } from "./conflict/useConflictSession";
 import type { ConflictSession } from "@/lib/gitops/sessions/types";
+
+/** The one refusal whose message is written for an AGENT: it tells the caller
+ *  to use `dev_branch_request`, a tool a person does not have, to do what the
+ *  branch dropdown above them already does. Every other refusal is shown
+ *  verbatim — each names WHY, and paraphrasing loses the part that says what to
+ *  do instead.
+ *
+ *  Lives at module scope because BOTH delete paths need it now: it used to be
+ *  inside `lifecycleOp`, so the file delete (a plain DELETE, not a lifecycle
+ *  op) showed the agent-facing text for the very same refusal. */
+const BRANCH_REQUIRED_MESSAGE =
+  "Pick a feature branch first — use the branch selector at the top of the assistant chat. " +
+  "Every change to a repository lands on a branch, never on its default branch.";
+
+/** The message to show for a refused `/api/specs` response body. */
+function refusalMessage(res: { code?: unknown; error?: unknown }, fallback: string): string {
+  if (res?.code === BRANCH_REQUIRED) return BRANCH_REQUIRED_MESSAGE;
+  return String(res?.error ?? fallback);
+}
 
 const LEFT_W_KEY = "bos.buildStudio.leftWidth";
 const RIGHT_W_KEY = "bos.buildStudio.rightWidth";
@@ -332,6 +354,9 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
+    /** The count a destructive confirmation quotes (052 FR-006), filled in by
+     *  a describe round-trip after the dialog is already on screen. */
+    detail?: string;
     confirmLabel?: string;
     danger?: boolean;
     onConfirm: () => void | Promise<void>;
@@ -411,9 +436,20 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   // needed. There is no more per-Project activation for this store; the
   // whole store is editable, or not, based on this ONE value.
   const conv = useActiveConversation(buildStudioAgent);
+  /** Hoisted so callbacks can depend on a plain value: an optional-chain
+   *  expression in a dependency array defeats the React Compiler's memoisation. */
+  const convId = conv?.id;
   const userBranch = conv?.activeFeatureBranch ?? "";
   const userBranchRef = useRef(userBranch);
   useEffect(() => { userBranchRef.current = userBranch; }, [userBranch]);
+  /** The project a `prj/*` active branch belongs to, read off the tree that is
+   *  already loaded — no new state, no round trip. Empty for a `bos/*` branch,
+   *  which belongs to BrowserOS and needs no attribution. */
+  const activeBranchProject = userBranch.startsWith(BRANCH_PREFIXES.project)
+    ? (tree.find((g) => g.storeKind === "arbitrary" && g.liveBranch === userBranch)?.label
+      ?? tree.find((g) => g.storeKind === "arbitrary")?.label
+      ?? "")
+    : "";
 
   // ── Conflict-resolution pane (035, D1/D5) ────────────────────────────────
   //
@@ -987,6 +1023,49 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     [loadTree, activePath],
   );
 
+  /** FR-011 — the centre viewer must not keep showing an artifact that no
+   *  longer exists. A FOLDER delete takes the open file with it without ever
+   *  naming that file, so the check is "is the open path the removed one, or
+   *  under it", not equality. Reads the ref, so it sees the path as of the
+   *  moment the delete completed rather than the one captured when the dialog
+   *  opened. */
+  const clearViewerIfRemoved = useCallback((removed: string) => {
+    const open = activePathRef.current;
+    if (open && (open === removed || open.startsWith(`${removed}/`))) setActivePath("");
+  }, []);
+
+  /** Both outcomes of a delete are the same shape: the dialog CLOSES.
+   *
+   *  It used to close only on success — a refusal called `setDialogError` and
+   *  left the box up, where `ConfirmDialog` appended the error to its own
+   *  message and re-enabled Delete. Clicking it re-fired the identical failing
+   *  request, so the user saw "the same warning box" again and again with no
+   *  way out but Cancel (052 D1, FR-001/FR-002). The reason belongs in the
+   *  persistent banner, once, out of a dialog. */
+  const finishDelete = useCallback(
+    (
+      outcome:
+        // `refreshed` for an op that has already reloaded the tree itself
+        // (lifecycleOp does), so the folder path does not fetch it twice.
+        | { ok: true; removed: string; refreshed?: boolean }
+        // `reason` omitted when the caller's op already put it in the banner.
+        | { ok: false; reason?: string },
+    ) => {
+      setConfirmDialog(null);
+      // Cleared either way: left set, it is appended to the NEXT confirmation's
+      // message, which is its own way of showing a warning the user already
+      // dismissed.
+      setDialogError("");
+      if (!outcome.ok) {
+        if (outcome.reason) setError(outcome.reason);
+        return;
+      }
+      clearViewerIfRemoved(outcome.removed);
+      if (!outcome.refreshed) loadTree();
+    },
+    [clearViewerIfRemoved, loadTree],
+  );
+
   const deleteFileAction = useCallback(
     (node: SpecTreeNode) => {
       const branch = liveBranchForPath(node.path);
@@ -1004,19 +1083,17 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
             if (branch) params.set("branch", branch);
             const r = await fetch(`/api/specs?${params}`, { method: "DELETE" });
             const res = await r.json();
-            if (!r.ok) throw new Error(res.error || "Delete failed.");
-            setConfirmDialog(null);
-            if (activePath === node.path) setActivePath("");
-            loadTree();
+            if (!r.ok) throw new Error(refusalMessage(res, "Delete failed."));
+            finishDelete({ ok: true, removed: node.path });
           } catch (e) {
-            setDialogError((e as Error).message);
+            finishDelete({ ok: false, reason: (e as Error).message });
           } finally {
             setDialogBusy(false);
           }
         },
       });
     },
-    [loadTree, activePath],
+    [finishDelete],
   );
 
   /** 049 T012/T013 — project lifecycle from the tree. Calls the SAME API ops the
@@ -1044,20 +1121,16 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
           // Show the server's refusal verbatim — each one names WHY (read-only
           // store, a store that binds one workflow, an item whose id is its
           // install identity) — EXCEPT the one refusal whose message is written
-          // for an agent. A person was being told to call `dev_branch_request`,
-          // a tool they do not have, to do what the branch dropdown above them
-          // already does.
-          const msg =
-            d.code === BRANCH_REQUIRED
-              ? "Pick a feature branch first — use the branch selector at the top of the assistant chat. Every change to a repository lands on a branch, never on its default branch."
-              : String(d.error ?? "Operation failed.");
+          // for an agent (refusalMessage, module scope: the file-delete path
+          // needs the same translation).
+          const msg = refusalMessage(d, "Operation failed.");
           setError(msg);
           setDialogError(msg);
           return null;
         }
-        // A read (describe-project-deletion) changes nothing, so refreshing the
-        // whole tree after it is pure latency in front of a confirmation dialog.
-        if (body.op !== "describe-project-deletion") await refreshTree();
+        // A describe op changes nothing, so refreshing the whole tree after it
+        // is pure latency in front of a confirmation dialog.
+        if (!String(body.op ?? "").startsWith("describe-")) await refreshTree();
         return d;
       } catch (e) {
         const msg = (e as Error).message;
@@ -1096,6 +1169,53 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     [],
   );
 
+  /** Adopt a marketplace item's spec (028: "Adopt hands off to Build Studio").
+   *  The Marketplace app launches this window with `params.adopt`; the fork is
+   *  a new user-apps item written on a feature branch, so it goes through
+   *  withFeatureBranch exactly like "New app" — asking for a branch at the
+   *  point of the action rather than refusing for want of one. The Marketplace
+   *  has no conversation, and therefore no branch, of its own to send. */
+  const adoptParam =
+    params?.adopt && typeof params.adopt === "object" ? (params.adopt as Record<string, unknown>) : null;
+  const adoptNonce = typeof adoptParam?.nonce === "number" ? adoptParam.nonce : 0;
+  const handledAdoptRef = useRef(0);
+  useEffect(() => {
+    // Wait for the conversation: its active branch decides whether to ask for
+    // one, and before it loads every adopt would look branchless.
+    if (!adoptParam || !adoptNonce || !convId || handledAdoptRef.current === adoptNonce) return;
+    handledAdoptRef.current = adoptNonce;
+    const marketplaceId = String(adoptParam.marketplaceId ?? "");
+    const itemId = String(adoptParam.itemId ?? "");
+    const name = String(adoptParam.name ?? itemId);
+    withFeatureBranch(
+      `adopt ${name}`,
+      () => {
+        void (async () => {
+          setDialogBusy(true);
+          try {
+            const r = await fetch("/api/marketplace", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ op: "adopt-spec", id: marketplaceId, itemId, branch: userBranchRef.current || undefined }),
+            });
+            const d = (await r.json()) as { adopted?: { specPath?: string }; error?: string };
+            if (!r.ok || !d.adopted?.specPath) {
+              setError(`Could not adopt "${name}": ${d.error ?? `HTTP ${r.status}`}`);
+              return;
+            }
+            await refreshTree();
+            openFile(d.adopted.specPath);
+          } catch (e) {
+            setError(`Could not adopt "${name}": ${(e as Error).message}`);
+          } finally {
+            setDialogBusy(false);
+          }
+        })();
+      },
+      { scope: "marketplace-item" },
+    );
+  }, [adoptParam, adoptNonce, convId, withFeatureBranch, refreshTree, openFile]);
+
   /** Right-click a STORE row → New folder / New app. */
   const openStoreMenu = useCallback(
     (e: React.MouseEvent, group: SpecTreeNode) => {
@@ -1104,6 +1224,12 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       // Nothing is offered where nothing can happen: a read-only store, or one
       // whose kind has no projects (an item IS a project).
       if (!group.writable || group.projectUnit === "none") return;
+      // 053 FR-006 — a registered PROJECT is a repository BOS drives, so
+      // "start work on this" is a thing a user can say about it directly.
+      // Everywhere else a branch is still elicited at the point of a write; this
+      // is an additional entry point, not a replacement (FR-006c), and it routes
+      // to the SAME create-and-activate pair (create-feature-branch.ts).
+      const isProject = group.storeKind === "arbitrary";
       // A marketplace's projects ARE its items, so creating one creates an app.
       // Everywhere else the thing being made is an ORGANISATIONAL FOLDER, and
       // saying "project" for it was actively misleading: a repository the user
@@ -1117,6 +1243,39 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         x: e.clientX,
         y: e.clientY,
         items: [
+          ...(isProject
+            ? [
+                {
+                  label: "New feature branch…",
+                  onSelect: () => {
+                    setPromptDialog({
+                      title: `New feature branch in ${label}`,
+                      message:
+                        `Work on ${label} happens on a branch in that repository. BrowserOS builds, runs and serves ` +
+                        `nothing here — you finish by merging the branch back into the project's own default branch.`,
+                      confirmLabel: "Create branch",
+                      initialValue: "",
+                      onConfirm: async (name: string) => {
+                        if (!name.trim()) return;
+                        try {
+                          // NO SCOPE PICKER (FR-006a). The row that was
+                          // right-clicked already answered which repository this
+                          // is for; offering the question again invites a wrong
+                          // answer to a settled one.
+                          await createAndActivateFeatureBranch(name.trim(), convId, {
+                            scope: "repository",
+                            scopeId: group.name,
+                          });
+                          setPromptDialog(null);
+                        } catch (err) {
+                          setDialogError((err as Error).message);
+                        }
+                      },
+                    });
+                  },
+                },
+              ]
+            : []),
           {
             label: `New ${unit}…`,
             // ENABLED with no branch. An item store never needs one; everything
@@ -1176,80 +1335,119 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         ],
       });
     },
-    [lifecycleOp, withFeatureBranch, workflows],
+    [lifecycleOp, withFeatureBranch, workflows, convId],
   );
 
-  /** Right-click a PROJECT row → Rename / Delete. */
-  const openProjectMenu = useCallback(
+  /** Delete… on a Project row, and on a plain `dir`/`feature` folder (052).
+   *
+   *  ONE flow for both, differing only in the op pair it drives: the dialog
+   *  opens FIRST and then fills in, because asking the server what would be
+   *  lost is a round trip, and doing it before showing anything meant the menu
+   *  closed and nothing visibly happened — long enough that the click read as
+   *  ignored. Confirm stays disabled (`dialogBusy`) until the count arrives, so
+   *  nothing can be confirmed against a number that is not there yet.
+   *
+   *  The count is deliberately ALWAYS fetched and ALWAYS confirmed, including
+   *  when it comes back 0: there is no fast-path for an "obviously empty"
+   *  folder (ADR-5 / Story 3). A 0 the user reads and accepts is the point —
+   *  it is what separates "delete the empty folder I just made" from "delete 30
+   *  specs" (FR-006). */
+  const deleteContainerAction = useCallback(
+    async (node: SpecTreeNode, kind: "project" | "folder", label: string) => {
+      const storeId = storeIdOf(node.path);
+      const projectId = node.path.split("/").pop() ?? "";
+      const describe =
+        kind === "project"
+          ? { op: "describe-project-deletion", store: storeId, project: projectId }
+          : { op: "describe-dir-deletion", path: node.path };
+      const perform =
+        kind === "project"
+          ? { op: "delete-project", store: storeId, project: projectId, confirm: true }
+          : { op: "delete-dir", path: node.path, confirm: true };
+
+      setDialogError("");
+      setConfirmDialog({
+        title: `Delete "${label}"?`,
+        message: "This removes everything in the folder and lands on your active feature branch.",
+        detail: "Checking what this would remove…",
+        confirmLabel: "Delete",
+        danger: true,
+        onConfirm: async () => {
+          const done = await lifecycleOp(perform);
+          // Both outcomes close the dialog (FR-001). lifecycleOp has already
+          // put any refusal in the banner, so there is nothing more to say —
+          // only a box to get out of.
+          finishDelete(done ? { ok: true, removed: node.path, refreshed: true } : { ok: false });
+        },
+      });
+
+      const d = await lifecycleOp(describe);
+      const info = d?.deletion as { units?: number; files?: number } | undefined;
+      // lifecycleOp already surfaced the reason; closing avoids leaving a
+      // dialog that can only ever say "Checking…".
+      if (!info) { setConfirmDialog(null); return; }
+      // A folder delete counts its files too: "0 unit(s)" alone would read as
+      // "nothing here" for a folder holding a dozen loose notes.
+      const scope =
+        typeof info.files === "number"
+          ? `${info.units} unit(s) and ${info.files} file(s)`
+          : `${info.units} unit(s)`;
+      setConfirmDialog((c) => c && { ...c, detail: `This removes ${scope}.` });
+    },
+    [lifecycleOp, finishDelete],
+  );
+
+  /** Right-click a CONTAINER row — a Project, a plain `dir`, or a `feature`
+   *  (052 FR-004/FR-005).
+   *
+   *  It used to be Projects only, which is why "right-click a folder → Delete"
+   *  was unreachable for every folder that is not one. `containerMenuKind`
+   *  owns the decision (and the refusals: a file, a read-only store, an item's
+   *  own row); this builds the menu it names. */
+  const openContainerMenu = useCallback(
     (e: React.MouseEvent, node: SpecTreeNode) => {
       e.preventDefault();
       e.stopPropagation();
+      const kind = containerMenuKind(treeRef.current, node);
+      if (!kind) return;
       const storeId = storeIdOf(node.path);
       const group = treeRef.current.find((g) => g.path === storeId);
-      if (!group?.writable) return;
-      // An ITEM's rename/delete are refused server-side — its id is its install
-      // identity, and deleting it is an uninstall. An action that always errors
-      // is worse than no action.
-      if (group.projectUnit !== "folders") return;
       const projectId = node.path.split("/").pop() ?? "";
       const label = node.label ?? node.name;
-      setMenu({
-        x: e.clientX,
-        y: e.clientY,
-        items: [
-          {
-            label: "Rename…",
-            onSelect: () =>
-              withFeatureBranch(`rename ${label}`, () =>
-                setPromptDialog({
-                  title: `Rename ${label}`,
-                  confirmLabel: "Rename",
-                  initialValue: label,
-                  onConfirm: async (name: string) => {
-                    if (!name.trim()) return;
-                    if (await lifecycleOp({ op: "rename-project", store: storeId, project: projectId, name })) setPromptDialog(null);
-                  },
-                }),
-              ),
-          },
-          {
-            label: "Delete…",
-            danger: true,
-            onSelect: () => withFeatureBranch(`delete ${label}`, async () => {
-              // The dialog opens FIRST, then fills in. Asking the server what
-              // would be lost is a round trip, and doing it before showing
-              // anything meant the menu closed and nothing happened — for long
-              // enough that the click read as ignored. Confirm stays disabled
-              // (dialogBusy) until the count arrives, so nothing can be
-              // confirmed against a number that is not there yet.
-              setConfirmDialog({
-                title: `Delete ${label}?`,
-                message: "Checking what this would remove…",
-                confirmLabel: "Delete",
-                danger: true,
-                onConfirm: async () => {
-                  if (await lifecycleOp({ op: "delete-project", store: storeId, project: projectId, confirm: true })) setConfirmDialog(null);
+      // ADR-4: the tree already knows this store is not on the active branch,
+      // so the delete would be refused. Say so on the menu instead of sending
+      // it — a guaranteed refusal is exactly what used to trap the user.
+      const blocked = offBranchHint(group, userBranchRef.current);
+      const items: MenuItem[] = [];
+      // Rename stays where it already applied: a Project has a `project.json`
+      // label to rename; a plain folder and a feature leaf do not.
+      if (kind === "project") {
+        items.push({
+          label: "Rename…",
+          onSelect: () =>
+            withFeatureBranch(`rename ${label}`, () =>
+              setPromptDialog({
+                title: `Rename ${label}`,
+                confirmLabel: "Rename",
+                initialValue: label,
+                onConfirm: async (name: string) => {
+                  if (!name.trim()) return;
+                  if (await lifecycleOp({ op: "rename-project", store: storeId, project: projectId, name })) setPromptDialog(null);
                 },
-              });
-              // A count is what separates "delete the empty folder I just made"
-              // from "delete 30 specs" (FR-006).
-              const d = await lifecycleOp({ op: "describe-project-deletion", store: storeId, project: projectId });
-              const info = d?.deletion as { label?: string; units?: number } | undefined;
-              // lifecycleOp already surfaced the reason; closing avoids leaving
-              // a dialog that can only ever say "Checking…".
-              if (!info) { setConfirmDialog(null); return; }
-              setConfirmDialog((c) =>
-                c && {
-                  ...c,
-                  message: `This removes ${info.units} unit(s) and everything in the folder. It lands on your active feature branch.`,
-                },
-              );
-            }),
-          },
-        ],
+              }),
+            ),
+        });
+      }
+      items.push({
+        label: "Delete…",
+        danger: true,
+        disabled: Boolean(blocked),
+        hint: blocked || undefined,
+        onSelect: () => withFeatureBranch(`delete ${label}`, () => void deleteContainerAction(node, kind, label)),
       });
+      setMenu({ x: e.clientX, y: e.clientY, items });
     },
-    [lifecycleOp, withFeatureBranch],
+    [lifecycleOp, withFeatureBranch, deleteContainerAction],
   );
 
   const openFileMenu = useCallback(
@@ -1258,6 +1456,9 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       e.stopPropagation();
       const group = treeRef.current.find((g) => g.path === storeIdOf(node.path));
       if (!group?.writable) return; // read-only store — right-click does nothing
+      // ADR-4 — same pre-refusal as the container menu: if the active branch
+      // does not cover this store, the delete is already known to fail.
+      const blocked = offBranchHint(group, userBranchRef.current);
       setMenu({
         x: e.clientX,
         y: e.clientY,
@@ -1266,7 +1467,13 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
           // repository the user has not started work in.
           { label: "View history", onSelect: () => setHistoryPath(node.path) },
           { label: "Rename", onSelect: () => withFeatureBranch(`rename ${node.name}`, () => renameFileAction(node)) },
-          { label: "Delete", danger: true, onSelect: () => withFeatureBranch(`delete ${node.name}`, () => deleteFileAction(node)) },
+          {
+            label: "Delete",
+            danger: true,
+            disabled: Boolean(blocked),
+            hint: blocked || undefined,
+            onSelect: () => withFeatureBranch(`delete ${node.name}`, () => deleteFileAction(node)),
+          },
         ],
       });
     },
@@ -1396,10 +1603,12 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
             if (node.type === "feature") setActiveFeature(node.path);
             toggle(nodeKey);
           }}
-          // 049 T013. Only a "project" node: a plain "dir" is organisational
-          // with no manifest to rename, and a "feature" is a unit, not a
-          // project. openProjectMenu refuses the rest by store kind.
-          onContextMenu={node.type === "project" ? (e) => openProjectMenu(e, node) : undefined}
+          // 052 FR-004. EVERY writable container — project, plain dir, feature
+          // — gets a menu; this used to be `node.type === "project"`, which is
+          // why a folder could not be deleted at all. openContainerMenu (via
+          // containerMenuKind) refuses the rest: a read-only store, an item's
+          // own row, a Project in a store whose projects are items.
+          onContextMenu={(e) => openContainerMenu(e, node)}
           style={{ paddingLeft }}
           className={`flex min-w-0 flex-1 items-center gap-1 rounded py-1 text-left text-xs font-medium hover:bg-white/5 ${
             node.type === "feature" && activeFeature === node.path && !activePath ? "text-white" : "text-white/70"
@@ -1561,6 +1770,28 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
             <HeartPulse size={12} /> Self-Heal
           </button>
         </div>
+        {/* 053 FR-006b — WHICH branch is active, and what it belongs to, without
+            opening anything. The branch decides where every write in this window
+            lands; a user who has to open a dropdown to find out has to remember
+            to ask. The project name is what makes it answerable: `prj/core` says
+            nothing on its own about which of the user's repositories it is. */}
+        {userBranch && (
+          <div
+            data-testid="build-studio-active-branch"
+            className="mx-2 mt-2 flex items-center gap-1.5 rounded border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px]"
+            title={
+              activeBranchProject
+                ? `Editing the "${activeBranchProject}" repository on ${userBranch}. BrowserOS does not build, run or serve it — finish by merging into that project's own default branch.`
+                : `Editing BrowserOS on ${userBranch}.`
+            }
+          >
+            <GitBranch size={11} className="shrink-0 text-white/40" />
+            {activeBranchProject && (
+              <span className="shrink-0 rounded bg-sky-400/15 px-1 text-sky-200/80">{activeBranchProject}</span>
+            )}
+            <span className="truncate text-white/70">{userBranch}</span>
+          </div>
+        )}
         <div ref={treeScrollRef} className="min-h-0 flex-1 overflow-auto px-1 py-2">
           {/* 051 — the pipelines themselves, not the specs written under them.
               Above the stores because a workflow is what a store is BOUND to. */}
@@ -1667,7 +1898,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
                               group.liveBranch ? "bg-emerald-500/20 text-emerald-200" : "bg-white/10 text-white/40"
                             }`}
                           >
-                            {group.liveBranch || "not on this branch"}
+                            {group.liveBranch || (userBranch ? "not on this branch" : "no branch selected")}
                           </span>
                         )}
                       </div>
@@ -1683,8 +1914,10 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
                   top-level category per item, since to the user they're all
                   just "my apps", not independent stores. */}
               {(() => {
+                // Shown even with no items yet: this heading is the only place
+                // "New app" lives, so hiding it while user-apps is empty left a
+                // fresh user no way to create a first app here.
                 const itemGroups = tree.filter((group) => group.owner === "item");
-                if (itemGroups.length === 0) return null;
                 const rawChildren = itemGroups.flatMap((group) => group.children ?? []);
                 const children = isSearchingTree ? filterTreeNodes(rawChildren, treeQuery, specByPath) : rawChildren;
                 if (isSearchingTree && children.length === 0) return null;
@@ -1724,6 +1957,22 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
 
       {/* Center: ONE resolved mode (centre-mode.ts), never a chain of booleans
           that each have to remember to exclude the others. */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {/* 052 FR-001/SC-002 — the app's one persistent failure banner, ABOVE the
+          mode switch. It used to live inside the artifact viewer, so a refusal
+          raised while the workflow canvas (or the conflict/self-heal pane)
+          owned the centre was set and never drawn: the delete failed silently,
+          which is the same dead end as the dialog that would not close.
+          Dismissible, because the reason outlives the action it explains. */}
+      {error && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-amber-400/20 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
+          <AlertTriangle size={14} className="shrink-0" />
+          <span className="flex-1">{error}</span>
+          <button onClick={() => setError("")} title="Dismiss" className="shrink-0 rounded p-0.5 text-amber-100/70 hover:bg-white/10 hover:text-amber-100">
+            <X size={13} />
+          </button>
+        </div>
+      )}
       {centre.kind === "self-heal" ? (
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <SelfHealPane initialCaseId={centre.caseId} />
@@ -1752,7 +2001,6 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
           </div>
         )}
         <div ref={viewerRef} onClick={onViewerClick} className={`min-h-0 flex-1 overflow-auto ${isHtmlPath && !editing ? "" : "p-5"}`}>
-          {error && <p className="mb-2 text-xs text-red-400">{error}</p>}
           {!activePath ? (
             <p className="text-xs text-white/40">Select a specification on the left to view it, or use the chat to author one.</p>
           ) : loading ? (
@@ -1824,6 +2072,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         )}
       </div>
       )}
+      </div>
 
       <ResizeHandle getWidth={() => rightWidth} setWidth={setRightWidth} min={RIGHT_MIN_W} max={rightMaxWidth} invert />
 
@@ -1924,7 +2173,13 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       {confirmDialog && (
         <ConfirmDialog
           title={confirmDialog.title}
-          message={confirmDialog.message + (dialogError ? `\n\n${dialogError}` : "")}
+          // `dialogError` is no longer appended here: a delete's failure closes
+          // this dialog and banners its reason once (052 FR-001), so an error
+          // still set while the box is open could only be a stale one from the
+          // previous attempt — which is exactly the "same warning box appeared
+          // again" the user reported.
+          message={confirmDialog.message}
+          detail={confirmDialog.detail}
           confirmLabel={confirmDialog.confirmLabel}
           danger={confirmDialog.danger}
           busy={dialogBusy}

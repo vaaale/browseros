@@ -11,6 +11,9 @@ import { buildToolNameIndex, findKeepPairsCutIndex, protectedTurnMessageIds } fr
 export interface RenderConfig {
   keepToolResults: number;
   unrecoverableTools: string[];
+  /** Ceiling on how much of the pinned first turn stays verbatim. Omitted =
+   *  uncapped (the pre-cap contract); see protectedTurnMessageIds. */
+  pinBudgetTokens?: number;
 }
 
 const PLACEHOLDER_FULL = (name: string) => `<tool_result:${name}>output elided to save context — re-run the tool if the output is needed again</tool_result:${name}>`;
@@ -80,7 +83,7 @@ export interface RenderResult {
  *  Layer 1. Pure — same message array + same sidecar always yields the same
  *  output. */
 export function renderView(messages: ChatMessage[], sidecar: Sidecar, config: RenderConfig): RenderResult {
-  const protectedIds = protectedTurnMessageIds(messages, config.unrecoverableTools);
+  const protectedIds = protectedTurnMessageIds(messages, config.unrecoverableTools, config.pinBudgetTokens);
   const placeholders = computeLayer1Placeholders(messages, config, sidecar.projections, protectedIds);
 
   const out: ChatMessage[] = [];

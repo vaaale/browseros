@@ -27,11 +27,15 @@ function textLength(v: unknown): number {
 }
 
 /** Char-count of a single ChatMessage: role, content, tool-call name+args,
- *  and attachments (base64 payload counted directly, not JSON-wrapped). */
+ *  and attachments (base64 payload counted directly, not JSON-wrapped).
+ *
+ *  An attachment read from a transcript has NO `data` — the bytes live in the
+ *  VFS and the loader puts them back only for the agent loop. It costs what it
+ *  weighs here: the reference, not the picture. */
 function messageChars(m: ChatMessage): number {
   let total = m.role.length + textLength(m.content);
   for (const tc of m.toolCalls ?? []) total += tc.function.name.length + textLength(tc.function.arguments);
-  for (const a of m.attachments ?? []) total += a.mimeType.length + a.data.length;
+  for (const a of m.attachments ?? []) total += a.mimeType.length + (a.data?.length ?? 0);
   return total;
 }
 

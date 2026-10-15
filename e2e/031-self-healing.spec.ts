@@ -156,7 +156,9 @@ const KNOWN_STALE_BRANCHES = ["bos/testfixture-feature", "bos/testfixture-never-
 
 test.afterAll(async ({ request }) => {
   await (async () => {
-    const { featureBranches = [] } = await request.get("/api/assistant/feature-branches").then((r) => r.json());
+    // Grouped by repository since 053; this cleanup wants membership, not grouping.
+    const { groups = [] } = await request.get("/api/assistant/feature-branches").then((r) => r.json());
+    const featureBranches = (groups as { branches: string[] }[]).flatMap((g) => g.branches);
     const targets = (featureBranches as string[]).filter(
       (b) => b.startsWith("bos/self-heal-") || KNOWN_STALE_BRANCHES.includes(b),
     );
@@ -491,14 +493,17 @@ test.describe("Build Studio → Self-Heal", () => {
       await expect(win.getByTestId("self-heal-pane")).toBeVisible({ timeout: 15_000 });
 
       // The binding column order from the mockup (Status → Case → Trigger →
-      // Scope Class).
+      // Scope Class → Run). The Run column arrived with the per-row triage
+      // controls (scope-add FR-033/034/036: the stuck indicator, Stop/Start and
+      // Discard live in the LIST, not the detail view) and CaseList.tsx names
+      // that order binding; this assertion was left on the four-column shape.
       const list = win.getByTestId("self-heal-case-list");
       await expect(list).toBeVisible({ timeout: 15_000 });
       // `allInnerTexts` returns the RENDERED text, which the header's
       // `uppercase` class has already transformed — compare case-insensitively
       // so this asserts the column ORDER (the binding part) and not the casing.
       const headers = (await list.locator("thead th").allInnerTexts()).map((h) => h.trim().toLowerCase());
-      expect(headers).toEqual(["status", "case", "trigger", "scope class"]);
+      expect(headers).toEqual(["status", "case", "trigger", "scope class", "run"]);
 
       // Our case is in it, rendered with the EHS- human id.
       const row = win.getByTestId(`self-heal-row-${outcome.caseId}`);

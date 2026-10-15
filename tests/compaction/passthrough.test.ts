@@ -9,7 +9,8 @@
 // always produce the same output, and an empty sidecar with nothing eligible
 // to clear leaves ordinary content untouched.
 //
-//   node --test --experimental-strip-types --conditions=react-server tests/compaction/passthrough.test.ts
+//   npm run test:compaction      (one file: node --import ./tests/_ts-esm-loader.mjs
+//                                --conditions=react-server --test tests/compaction/passthrough.test.ts)
 
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";

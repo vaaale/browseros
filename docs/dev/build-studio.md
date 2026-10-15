@@ -91,9 +91,13 @@ Developer.
   `requireWriteBackend()` — closed during this redesign: it previously had no writable
   check at all, so the agent's `file_write` could write to `bos-system-specs` whenever a
   feature branch was active, despite the app's own `/api/specs` route already refusing
-  it): `/Specs/user-specs` (writable, branch-coupled), `/Specs/bos-system-specs`
-  (**read-only**), `/Methods/<id>/templates` (read-only, one per method), `/Docs` (writable, branch-coupled, backs
-  `docs/`).
+  it): `/Specs/<store-id>` — ONE mount per discovered store, `user-specs` and every
+  registered repository writable and branch-coupled, `bos-system-specs`
+  (**read-only**) — plus `/Methods/<id>/templates` (read-only, one per method) and `/Docs` (writable, branch-coupled, backs
+  `docs/`). A store rooted in a repo SUBDIRECTORY (`<repo>/openspec`) is mounted with its
+  `repoOffset`; both spec-fs implementations must apply it, and `storeRepoRelative()` must
+  use it rather than `path.relative(repoRoot, root)`, which walks out of the data dir for a
+  symlinked store.
 - **Spec model** — `src/lib/specs/types.ts` (framework-free) and
   `src/lib/specs/pipeline.ts` (recursively walks store → Project → arbitrary plain
   sub-folders → feature leaf, i.e. any directory directly containing `spec.md`; derives
@@ -167,6 +171,29 @@ Developer.
   the `file_*` tools** the agent uses to actually read/write spec content; opening an
   artifact in the viewer does not put its text into the agent's context, so always pair
   `buildstudio_artifact_open` with a `file_read` on the `/Specs/...`-prefixed path.
+- **`buildstudio_run_tests` is branch-scoped** — `src/lib/specs/run-tests.ts`
+  (the route is a thin delegate). An **item** is named by its store id alone
+  (`item-<id>`): its spec is flat, and demanding a trailing feature segment is
+  what made an agent invent one and write every artifact into a folder that does
+  not exist. An item's run requires an active feature branch and a READY preview
+  for it, and runs from **that branch's** copy of the item, resolved through the
+  same `branchItemStoreRoot` every spec read and write already uses. Base is
+  refused, in `BranchRequiredError`'s own words: base is the live deployment, a
+  run there exercises code that is not what will be promoted, and its output
+  lands in a checkout whose next merge it breaks. The child gets
+  `BOS_PREVIEW_URL` (the **Supervisor's** origin — the only one that routes
+  `/__supervisor/services/<id>/`) and `BOS_PIN_BRANCH`; sending the `bos_pin`
+  cookie is the item config's job, since `request.newContext()` inherits neither
+  cookies nor headers from `use`. "Ready" is verified first: an unready pin
+  resolves to base *silently*, which is the one failure that looks like success.
+  A **repo-rooted** store (a `user-specs` feature, whose e2e is BOS's own) is
+  gated the same way and runs from that branch's **code worktree**, with
+  `BOS_E2E_BASE_URL` set to the preview's own port — BOS's root
+  `playwright.config.ts` reuses whatever is already listening, so without it a
+  run finds base on :3000 and tests that, or starts `npm run dev` on base's port
+  as a side effect. The item is addressed through the Supervisor and the repo
+  store through the preview's port because they drive different servers: a
+  service daemon's own HTTP, routed on that listener alone, versus the BOS app.
 
 ## The conflict pane (035)
 
@@ -242,6 +269,48 @@ Three tools, and the tree's context menus, share one implementation
 
 Right-click a store row for **New project**; right-click a project row for
 **Rename** / **Delete**.
+
+### Deleting a folder
+
+A Project is not the only deletable container. Every **writable container** row —
+`project`, a plain `dir`, and a `feature` leaf — carries a context menu with
+**Delete…** (`containerMenuKind` in `src/apps/build-studio/tree-helpers.ts` owns
+that decision, and its refusals: a file has its own menu, a read-only store gets
+none, and a marketplace item's own row is an *uninstall*, not a folder delete).
+
+Folders ride a second op pair on the same dispatch, addressed by
+**store-prefixed path** rather than by project id — a plain `dir` is not a
+project and has no id:
+
+- `POST /api/specs { op: "describe-dir-deletion", path }` →
+  `{ deletion: { label, path, units, files } }` — a read; fills the confirmation's
+  count.
+- `POST /api/specs { op: "delete-dir", path, confirm, branch? }` — refused with
+  **409** plus that count unless `confirm: true`, **including when the count is
+  zero** (there is no fast-path for an "obviously empty" folder). It then applies
+  the frozen-section gate (`assertEditablePath`) and removes the directory
+  recursively through `specfs.remove`, committing on the active feature branch.
+
+The store is derived from the path, never read from `body.store`, so a request
+cannot name one store and a path in another. The bare
+`DELETE /api/specs?path=` is deliberately **not** reused for folders: it carries
+neither the count nor the unconfirmed-409 guard.
+
+### When a delete is refused
+
+Both outcomes of a delete are the same shape: **the dialog closes.** Failure
+additionally posts its reason, once, to the app's persistent banner (above the
+centre column, dismissible). The confirmation used to close only on success, so
+a server-side refusal left the box up with the error appended and the Delete
+button re-enabled — every click re-fired the identical failing request, which is
+the "same warning box keeps appearing" loop from GitLab #53.
+
+Where the tree already knows the refusal is certain — the active branch's scope
+does not cover this store, so `group.liveBranch` is empty — **Delete… is
+rendered disabled with the reason** instead of sending a request that can only
+fail. Having *no* branch at all is not that case: it routes through the normal
+branch-elicitation prompt, which is the only place a feature branch can be
+created.
 
 `workflow` names a framework's pipeline (`bmad`, `bmad:enterprise`, `openspec`)
 and is accepted **only** where binding is per-project. A bare method id means

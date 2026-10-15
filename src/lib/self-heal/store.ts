@@ -226,25 +226,51 @@ export async function updateCase(id: string, patch: UpdateCaseInput): Promise<He
   return withIndex(async (index) => {
     const record = await readCaseFile(id);
     if (!record) return undefined;
-    const { note, ...fields } = patch;
-    const now = Date.now();
-    const statusChanged = typeof fields.status === "string" && fields.status !== record.status;
-    Object.assign(record, fields);
-    record.updatedAt = now;
-    if (statusChanged || note) {
-      record.timeline.push({ at: now, status: record.status, ...(note ? { note } : {}) });
-    }
-    index.cases[id] = { status: record.status, updatedAt: now };
-    const dedupe = index.dedupe[record.signature.dedupeKey];
-    if (dedupe && dedupe.caseId === id) dedupe.status = record.status;
-    // The slow-path slot is released on ANY terminal state, in the same
-    // transaction as the status write, so it can never leak (design ADR-9).
-    if (index.inFlightSlowPathCaseId === id && isTerminalStatus(record.status)) {
-      index.inFlightSlowPathCaseId = null;
-    }
-    await writeCaseFile(record);
-    return record;
+    return applyCasePatch(index, record, patch);
   });
+}
+
+/**
+ * `updateCase`, but only while the case is still in `from` — checked inside
+ * the same critical section as the write, so of any number of concurrent
+ * callers exactly ONE wins the transition. Returns the updated record, or
+ * `undefined` when the case is missing or has already left `from`.
+ *
+ * For a transition that LAUNCHES something, a read-then-update is not enough:
+ * every caller that reads before the first write lands sees the old status and
+ * proceeds. resumeCase did exactly that, and one answered decision started up
+ * to three Build Studio pipelines on the same case.
+ */
+export async function transitionCase(id: string, from: CaseStatus, patch: UpdateCaseInput): Promise<HealingCase | undefined> {
+  return withIndex(async (index) => {
+    const record = await readCaseFile(id);
+    if (!record || record.status !== from) return undefined;
+    return applyCasePatch(index, record, patch);
+  });
+}
+
+/** The one place a patch becomes a write — shared by updateCase and
+ *  transitionCase so the timeline, dedupe and slot rules cannot drift apart.
+ *  MUST be called inside `withIndex`. */
+async function applyCasePatch(index: SelfHealIndex, record: HealingCase, patch: UpdateCaseInput): Promise<HealingCase> {
+  const { note, ...fields } = patch;
+  const now = Date.now();
+  const statusChanged = typeof fields.status === "string" && fields.status !== record.status;
+  Object.assign(record, fields);
+  record.updatedAt = now;
+  if (statusChanged || note) {
+    record.timeline.push({ at: now, status: record.status, ...(note ? { note } : {}) });
+  }
+  index.cases[record.id] = { status: record.status, updatedAt: now };
+  const dedupe = index.dedupe[record.signature.dedupeKey];
+  if (dedupe && dedupe.caseId === record.id) dedupe.status = record.status;
+  // The slow-path slot is released on ANY terminal state, in the same
+  // transaction as the status write, so it can never leak (design ADR-9).
+  if (index.inFlightSlowPathCaseId === record.id && isTerminalStatus(record.status)) {
+    index.inFlightSlowPathCaseId = null;
+  }
+  await writeCaseFile(record);
+  return record;
 }
 
 /** Append a timeline note without changing status (progress within a state). */

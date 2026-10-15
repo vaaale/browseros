@@ -1,7 +1,7 @@
 // ServiceManager: start/stop/restart/startAll lifecycle — real worker_threads
 // (fixture entrypoints under _worker-fixtures.ts), real fs under a temp
-// BOS_DATA_DIR, no mocking. Crash-recovery paths are covered end-to-end in
-// integration.test.ts.
+// BOS_DATA_DIR, no mocking. Crash recovery's automatic restart is covered end
+// to end at the bottom of this file ("crash recovery (real workers)").
 //   npx playwright test -c playwright.unit.config.ts tests/services/ServiceManager.test.ts
 import "./_stub-server-only";
 import { test, expect } from "@playwright/test";
@@ -441,11 +441,8 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       await waitFor(() => !serviceToolBridge().registry.has("svc:echo_tool"), 30_000);
       expect(registry.getService("svc")?.restartCount).toBeGreaterThan(0);
 
-      // Drive the restart ourselves rather than waiting out crash-recovery's
-      // own backoff timer — cancel its pending auto-restart first so our
-      // start() isn't rejected by the "already restarting" guard.
-      cancelPendingRestart("svc");
-      registry.setState("svc", "stopped");
+      // Take over crash recovery's pending restart with an explicit start():
+      // start() cancels the pending one, so exactly one worker comes up.
       await manager.start("svc", { startupTimeout: 30_000 });
 
       // Second run sees the crash marker and behaves like a normal
@@ -509,4 +506,96 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       dispose();
     }
   });
+});
+
+// ── Crash recovery, end to end ───────────────────────────────────────────────
+//
+// Nothing exercised the AUTOMATIC restart. This file's header pointed at
+// integration.test.ts, which has no crash test at all, and the crash test above
+// drives the restart by hand — cancelling crash recovery's own pending restart
+// first "so our start() isn't rejected by the 'already restarting' guard". That
+// guard rejected crash recovery's start() too: handleCrash sets `restarting`,
+// waits out the backoff, then calls start(), which refused `restarting`. No
+// crashed service ever came back on its own. On production the OKF Knowledge
+// Base service hit its heap limit at 13:50:20 and sat in `restarting` for over
+// an hour:
+//
+//   crashed: Worker terminated due to reaching memory limit: JS heap out of memory
+//   will restart in 1000ms (attempt 1/5)
+//   crashed: Worker exited unexpectedly with code 1
+//   will restart in 2000ms (attempt 2/5)
+//   start: service "okf-knowledge-base" is already restarting
+//
+// The two "crashed" lines are the second defect: one worker death fires `error`
+// AND `exit`, each called handleCrash, and one crash spent two attempts.
+//   npm run test:unit -- tests/services/ServiceManager.test.ts -g "crash recovery"
+
+/** Crashes ONCE when the test drops `.crash-now` — by `process.exit(1)` (an
+ *  `exit` alone) or by an uncaught throw (`error` THEN `exit`, the heap-limit
+ *  shape) — and runs normally on every later start. */
+function crashOnceOnSignal(how: "exit" | "throw"): string {
+  return `
+const { parentPort, workerData } = require("node:worker_threads");
+const fs = require("fs");
+const path = require("path");
+if (parentPort) {
+  const marker = path.join(workerData.configDirPath, ".crashed-once");
+  const signal = path.join(workerData.configDirPath, ".crash-now");
+  parentPort.on("message", (msg) => {
+    if (msg && msg.type === "initialize") {
+      parentPort.postMessage({ type: "initialized" });
+      if (!fs.existsSync(marker)) {
+        fs.writeFileSync(marker, "1");
+        const t = setInterval(() => {
+          if (!fs.existsSync(signal)) return;
+          clearInterval(t);
+          ${how === "exit" ? "process.exit(1);" : 'throw new Error("boom: simulated heap exhaustion");'}
+        }, 10);
+      }
+    }
+    if (msg && msg.type === "dispose") parentPort.postMessage({ type: "disposed" });
+  });
+}
+`;
+}
+
+test.describe("crash recovery (real workers)", () => {
+  for (const how of ["exit", "throw"] as const) {
+    test(`a service that crashes (${how}) is restarted on its own, and one death counts as ONE crash`, async () => {
+      test.setTimeout(60_000);
+      const { dir, registry, dispose } = setupTest(`manager-crash-recovers-${how}`);
+      // The singleton: handleCrash restarts through serviceManager(), so the
+      // test must start and stop through the same instance.
+      const manager = serviceManager();
+      const crashes: number[] = [];
+      const off = registry.on((e) => {
+        if (e.type === "service:crash" && e.id === "svc") crashes.push(e.restartCount);
+      });
+      try {
+        mkdirSync(join(dir, "system", "config", "svc"), { recursive: true });
+        installFixtureService(dir, "svc", { entrySource: crashOnceOnSignal(how) });
+        registry.registerInstalled("svc", manifest("svc"), "/items/svc");
+
+        await manager.start("svc", { startupTimeout: 30_000 });
+        const first = registry.getService("svc")?.worker;
+        expect(first).toBeTruthy();
+
+        writeFileSync(join(dir, "system", "config", "svc", ".crash-now"), "1");
+
+        // Back to running on a NEW worker, with nobody calling start() but
+        // crash recovery itself.
+        await waitFor(() => {
+          const s = registry.getService("svc");
+          return s?.state === "running" && !!s.worker && s.worker !== first;
+        }, 30_000);
+        expect(crashes, "one worker death is one crash, not one per signal it emits").toEqual([1]);
+
+        await manager.stop("svc", { shutdownTimeout: 30_000 });
+      } finally {
+        off();
+        cancelPendingRestart("svc");
+        dispose();
+      }
+    });
+  }
 });

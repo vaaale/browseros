@@ -35,6 +35,7 @@ import { conversationReviewTools } from "./tools/server/conversation-review";
 import { conflictResolveTools } from "./tools/server/conflict-resolve";
 import { selfHealTools } from "./tools/server/self-heal";
 import { diagnosticsTools } from "./tools/server/diagnostics";
+import { gitlabFeatureBranchTools } from "./tools/server/gitlab-feature-branch";
 
 // The assistant tool registry (Milestone C). Server tools call their lib
 // functions in-process; frontend tools are declared here (single source of
@@ -86,8 +87,10 @@ function serviceAssistantTools(): Record<string, AssistantTool> {
       ...(declaration.parallelSafe === true ? { parallelSafe: true as const } : {}),
       // 039-service-tool-exposure T033: forward the per-call abort signal so
       // a run-abort/idle-timeout (runServerTool's `callAbort`) cancels the
-      // pending worker-IPC waiter instead of leaking it (R10).
-      execute: (input, ctx) => serviceToolBridge().invoke(serviceId, declaration.name, input, ctx.signal),
+      // pending worker-IPC waiter instead of leaking it (R10). The caller (run +
+      // agent) rides along so the service knows WHICH run is calling.
+      execute: (input, ctx) =>
+        serviceToolBridge().invoke(serviceId, declaration.name, input, ctx.signal, { runId: ctx.runId, agentId: ctx.agentId }),
     };
   }
   return out;
@@ -134,6 +137,11 @@ export function assistantTools(): Record<string, AssistantTool> {
     ...conflictResolveTools(),
     ...selfHealTools(),
     ...diagnosticsTools(),
+    // Statically imported like every other server tool, so it is present from
+    // the first build of the map. A lazily registered tool would be missing
+    // from the gate the headless GitLab run computes at start-up, and the
+    // agent would be told to call something it cannot see.
+    ...gitlabFeatureBranchTools(),
   };
   cache = { ...combined, ...discoveryTools((id) => combined[id]) };
   cacheServiceToolsVersion = bridgeVersion;

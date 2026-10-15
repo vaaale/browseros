@@ -242,9 +242,13 @@ const REGISTRATIONS: ConfigRegistration[] = [
     schema: {
       namespace: "appearance",
       title: "Appearance",
-      description: "Wallpaper and accent color.",
+      description: "Wallpaper, accent color, and window-chrome transparency.",
       order: 10,
       customComponent: "appearance",
+      // `customComponent` means Settings renders AppearanceTab rather than the
+      // generic ConfigForm, so these declarations produce no UI — but /api/config's
+      // PATCH coerces against `fields` and drops anything undeclared, so an
+      // omitted field is one the assistant (and config_set) cannot change.
       fields: [
         { key: "wallpaper", label: "Wallpaper", type: "text", description: "Preset id, URL, or VFS path" },
         {
@@ -257,6 +261,25 @@ const REGISTRATIONS: ConfigRegistration[] = [
           ],
         },
         { key: "accent", label: "Accent color", type: "text", placeholder: "#5b8cff" },
+        {
+          key: "uiOpacity",
+          label: "UI transparency",
+          type: "number",
+          description: "How opaque the window chrome is over the wallpaper, 0-100 (100 = fully opaque, the default).",
+        },
+        {
+          key: "frostedGlass",
+          label: "Frosted glass",
+          type: "boolean",
+          description:
+            "Blur the wallpaper behind the window chrome. On by default (at 12px, the chrome's long-standing blur); off removes the blur entirely.",
+        },
+        {
+          key: "frostedGlassBlur",
+          label: "Frosted glass blur",
+          type: "number",
+          description: "Frosted-glass blur radius in px, 0-24 (default 12).",
+        },
       ],
     },
     load: async () => ({ ...(await getSettings()) }),
@@ -439,6 +462,13 @@ const REGISTRATIONS: ConfigRegistration[] = [
           description:
             "Context window (tokens) of the model above. Written into opencode.json as this model's limit.context, since OpenCode has no way to know BOS's own model catalog. Leave blank to use OpenCode's built-in default for this model (may not match BrowserOS's selected model and can overflow).",
         },
+        {
+          key: "opencodeOutputSize",
+          label: "OpenCode max response tokens",
+          type: "number",
+          description:
+            "Largest response the model may produce, written as this model's limit.output. Only applies when a context window is set above — OpenCode requires both keys together and rejects the whole config if either is missing. Leave blank for a safe default.",
+        },
         // Shared by both CLI transports (Local run mode only — the MCP modes use
         // their own Agent-tool call timeout, unaffected by this).
         {
@@ -483,6 +513,7 @@ const REGISTRATIONS: ConfigRegistration[] = [
         opencodeCustomModelId: opencode.customModelId || "",
         opencodeModel,
         opencodeContextSize: opencode.contextSize,
+        opencodeOutputSize: opencode.outputSize,
         cliTimeoutSec: clampCliTimeoutSec(typeof stored.cliTimeoutSec === "number" ? stored.cliTimeoutSec : CLI_TIMEOUT_SEC_DEFAULT),
       };
     },
@@ -522,6 +553,22 @@ const REGISTRATIONS: ConfigRegistration[] = [
         { key: "blockedOrigins", label: "Blocked origins", type: "textarea", description: "Origins to always block." },
         { key: "headless", label: "Headless", type: "boolean" },
         { key: "isolated", label: "Isolated profile", type: "boolean", description: "Fresh in-memory profile (no access to saved cookies/sessions)." },
+        {
+          key: "storageState",
+          label: "Storage state file",
+          type: "text",
+          placeholder: "cookies/medium-state.json",
+          description:
+            "Optional. Path to a Playwright storage state JSON (cookies + localStorage) loaded into every isolated session, so the browser starts signed in to sites you have an account on. Capture one with `npx playwright open --save-storage=<file> <url>`. Relative paths resolve against the data dir. Requires Isolated profile. Treat the file as a credential: keep it OUT of the VFS, where the assistant's file_* tools could read it back.",
+        },
+        {
+          key: "userAgent",
+          label: "User agent",
+          type: "text",
+          placeholder: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+          description:
+            "Optional. Overrides the browser's User-Agent header. Empty (default) uses Chromium's own, which in headless mode identifies itself as HeadlessChrome — some sites answer that with a 403 before your session is ever considered. Setting this presents the automation browser as an ordinary one; check the target site's terms before relying on it.",
+        },
         { key: "downloads", label: "Allow downloads", type: "boolean" },
         {
           key: "consentPolicy",
@@ -544,6 +591,8 @@ const REGISTRATIONS: ConfigRegistration[] = [
         blockedOrigins: (s.blockedOrigins as string) ?? "",
         headless: s.headless !== false,
         isolated: s.isolated !== false,
+        storageState: (s.storageState as string) ?? "",
+        userAgent: (s.userAgent as string) ?? "",
         downloads: s.downloads === true,
         consentPolicy: (s.consentPolicy as string) || "per-use",
         command: (s.command as string) || "npx @playwright/mcp",
@@ -709,25 +758,6 @@ const REGISTRATIONS: ConfigRegistration[] = [
   },
   {
     schema: {
-      namespace: "system-tools",
-      title: "System Tools",
-      description:
-        "Host-level command execution for the assistant. The legacy unsandboxed `bash -lc` tool has been removed; a sandboxed `run_command` (with Docker/local backends) replaces it. Leave disabled unless you trust the assistant to run commands in this environment.",
-      order: 37,
-      fields: [
-        { key: "enabled", label: "Command execution enabled", type: "boolean", description: "Master switch for host-level command execution. Off by default." },
-      ],
-    },
-    load: async () => {
-      const s = await readNamespace("system-tools");
-      return { enabled: s.enabled === true };
-    },
-    save: async (patch) => {
-      await patchNamespace("system-tools", patch);
-    },
-  },
-  {
-    schema: {
       namespace: "run-command",
       title: "Command Execution",
       description:
@@ -816,6 +846,7 @@ const REGISTRATIONS: ConfigRegistration[] = [
         { key: "keepToolResults", label: "Keep last N tool-result pairs", type: "number", description: "Tool results older than the newest N pairs are eligible for Layer 1 clearing. Default 2." },
         { key: "keepTailTurns", label: "Keep tail turns", type: "number", description: "Minimum number of most-recent turns kept fully verbatim, never cleared/grouped. A floor — the token-based tail-budget fraction usually dominates in tool-heavy conversations. Default 3." },
         { key: "tailBudgetFraction", label: "Tail budget fraction", type: "number", description: "Target size of the kept tail as a fraction of the effective budget. Default 0.20." },
+        { key: "pinBudgetFraction", label: "First-turn pin budget fraction", type: "number", description: "Ceiling on how much of the first turn stays pinned verbatim, as a fraction of the effective budget. The first user message is always kept; beyond this ceiling the rest of that turn becomes clearable like any other. Raising it past ~0.5 risks a single oversized opening turn crowding out the live tail. Default 0.25." },
         { key: "unrecoverableTools", label: "Unrecoverable tools", type: "textarea", description: "Comma or newline separated tool names whose calls/results are never cleared or summarized away." },
         { key: "model", label: "Summarizer model override", type: "text", description: "Optional cheaper model id for block summarization." },
         { key: "lockStalenessMs", label: "Lock staleness (ms)", type: "number", description: "How long a stale block-formation lock is honored before being reclaimed. Default 600000 (10 min)." },
@@ -909,8 +940,14 @@ function pluginSchemaFor(panel: SettingsPanelRegistration): ConfigSchema {
 
 export function listConfigSchemas(): ConfigSchema[] {
   const pluginSchemas = listSettingsPanels().map(pluginSchemaFor);
+  // Sidebar order is A→Z by display title, case-insensitive, so built-ins and
+  // plugin panels interleave and a new module slots itself into place. The
+  // `order` field is retained as data but no longer drives position; the
+  // namespace tie-break keeps equal titles deterministic across renders.
   return [...REGISTRATIONS.map((r) => r.schema), ...pluginSchemas]
-    .sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+    .sort((a, b) =>
+      a.title.localeCompare(b.title, undefined, { sensitivity: "base" })
+      || a.namespace.localeCompare(b.namespace, undefined, { sensitivity: "base" }));
 }
 
 export function getRegistration(namespace: string): ConfigRegistration | undefined {

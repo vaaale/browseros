@@ -75,11 +75,13 @@ export function buildStudioSurfaceTools(opts: {
       declaration: {
         name: "buildstudio_run_tests",
         description:
-          "Run the Playwright e2e tests for a feature and write test-results.md to its spec folder. Call after the Developer has written tests. The test file must be named e2e/<feature-id>.spec.ts (e.g. e2e/001-my-feature.spec.ts). Refreshes the spec tree when done so the Test phase badge updates.",
+          "Run the Playwright e2e tests for a feature and write test-results.md to its spec folder. Call after the Developer has written tests. The test file must be named e2e/<feature-id>.spec.ts (e.g. e2e/001-my-feature.spec.ts). Refreshes the spec tree when done so the Test phase badge updates. " +
+          "An ITEM is named by its store id ALONE (e.g. 'item-okf-knowledge-base') — it has no feature folder beneath it, so do not append a segment. " +
+          "An item's tests need an active feature branch and a READY preview for it: they run from that branch's copy of the item, against that preview. Base is the live deployment and is refused.",
         parameters: {
           type: "object",
           properties: {
-            featurePath: { type: "string", description: "Store-prefixed feature path, e.g. 'user-specs/001-my-feature'" },
+            featurePath: { type: "string", description: "Store-prefixed feature path, e.g. 'user-specs/<project>/001-my-feature' — or, for an item, its store id alone: 'item-<id>'" },
           },
           required: ["featurePath"],
         },

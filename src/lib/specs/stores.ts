@@ -92,6 +92,8 @@ export interface SpecStore extends StoreManifest {
    *  method descriptor, its LOCATION is a property of the store KIND and so
    *  belongs here rather than in the descriptor. */
   testRoot?: "repo";
+  // Item stores carry no testRoot: their tests live inside the item and run
+  // under the item's own config — see src/lib/specs/test-target.ts.
 }
 
 /** True when the entry is a directory, or a symlink that resolves to one. */
@@ -246,6 +248,43 @@ export async function listStores(branch?: string): Promise<SpecStore[]> {
 
 export async function getStore(id: string, branch?: string): Promise<SpecStore | undefined> {
   return (await listStores(branch)).find((s) => s.id === id);
+}
+
+/** Is this store a registered PROJECT — a repository BOS drives but does not
+ *  host (053)? Judged by `kindOf`, so the declared manifest value wins and an
+ *  undeclared legacy store keeps meaning what it always meant. */
+export function isProjectStore(store: SpecStore): boolean {
+  return (store.kind ?? (store.owner === "user" ? "user-specs" : store.owner)) === "arbitrary";
+}
+
+/**
+ * The VFS prefix this store is mounted at — the ONE function from a store to
+ * its path (053 FR-004c).
+ *
+ * `/Projects/<id>` for a registered project, rooted at its REPOSITORY;
+ * `/Specs/<id>` for a spec store BrowserOS owns. Composing either by hand is
+ * what turns a mount change into a scattered edit, and a missed site into a
+ * silent decoy write under `data/vfs/` that reads back perfectly and never
+ * reaches the repository.
+ */
+export function storeMountPath(store: SpecStore): string {
+  return isProjectStore(store) ? `/Projects/${store.id}` : `/Specs/${store.id}`;
+}
+
+/**
+ * Where this store's SPECS are, in VFS terms: the mount plus the offset the
+ * method declared.
+ *
+ * For a BOS-owned store the two are the same (the store IS its repo). For a
+ * project they usually differ by one segment (`openspec`, `specs`) — and
+ * sometimes do NOT, because `registerRepository` writes the manifest at the
+ * repository root whenever no workflow is bound. That case is ordinary, not
+ * exceptional: it means the project's specs and its root are the same
+ * directory, which is still exactly one path to one place.
+ */
+export function storeContentPath(store: SpecStore): string {
+  const mount = storeMountPath(store);
+  return store.repoOffset ? `${mount}/${store.repoOffset}` : mount;
 }
 
 /** The default target for NEW user specs: the writable user store, else any writable store. */

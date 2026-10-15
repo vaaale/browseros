@@ -4,7 +4,8 @@
 // over while still counting" — otherwise a block's summary would render out
 // of chronological order relative to the turn it skipped past.
 //
-//   node --test --experimental-strip-types --conditions=react-server tests/compaction/blocks.test.ts
+//   npm run test:compaction      (one file: node --import ./tests/_ts-esm-loader.mjs
+//                                --conditions=react-server --test tests/compaction/blocks.test.ts)
 
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";

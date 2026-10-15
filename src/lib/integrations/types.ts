@@ -45,6 +45,17 @@ export interface IntegrationManifest {
   icon: string;
   services: ServiceDefinition[];
   oauthConfig: OAuthConfig;
+  /**
+   * This integration has nothing to connect TO — it only receives (a webhook,
+   * a push). There is no OAuth flow, no credential, and therefore nothing that
+   * could ever set `connected = true`, so `readState` derives it instead (see
+   * `state/store.ts`). Without this, the receiver's `!state.connected` gate
+   * 404s every delivery and the panel's Enable button stays disabled forever.
+   *
+   * Additive: an integration that omits it keeps the OAuth-driven `connected`
+   * it has always had.
+   */
+  authless?: boolean;
 }
 
 /**

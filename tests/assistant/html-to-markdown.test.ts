@@ -73,6 +73,27 @@ test.describe("htmlToMarkdown", () => {
     expect(out).toContain("Three");
   });
 
+  // A <pre> block used to go through the same pipeline as prose: its <code>
+  // became an inline `span`, every line was trimmed (Python's indentation gone)
+  // and markup inside it was treated as page structure.
+  test("turns <pre> into a fenced block with its indentation and text verbatim", () => {
+    const out = htmlToMarkdown(
+      `<p>Before</p><pre><code class="language-python">def f(x):\n    return x &lt; 1 and "&lt;b&gt;"</code></pre><p>After</p>`,
+      PAGE,
+    );
+    expect(out).toContain('```python\ndef f(x):\n    return x < 1 and "<b>"\n```');
+    expect(out).toContain("Before");
+    expect(out).toContain("After");
+  });
+
+  test("reads a highlighted <pre> (Medium's shape): spans dropped, <br> as newlines, data-code-block-lang", () => {
+    const out = htmlToMarkdown(
+      `<pre><span data-code-block-lang="bash"><span class="hljs-built_in">echo</span> hi<br>  ls -la</span></pre>`,
+      PAGE,
+    );
+    expect(out).toContain("```bash\necho hi\n  ls -la\n```");
+  });
+
   test("is resilient to malformed markup", () => {
     const out = htmlToMarkdown(`<p>unclosed <a href="/x">link<div>next`, PAGE);
     expect(typeof out).toBe("string");

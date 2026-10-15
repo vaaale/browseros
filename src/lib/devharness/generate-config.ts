@@ -1,4 +1,5 @@
 import "server-only";
+import { DEFAULT_OPENCODE_OUTPUT_TOKENS } from "./limits";
 import { promises as fs } from "fs";
 import path from "path";
 import { readNamespace } from "@/lib/config/store";
@@ -116,6 +117,23 @@ function claudeEnvBlock(cfg: ClaudeProviderConfig): Record<string, string> {
   return {};
 }
 
+/**
+ * The `limit` block for a model, or undefined when none should be written.
+ *
+ * ONE function so the invariant holds everywhere: every `limit` BOS generates
+ * has both keys, and a partial one is never emitted. Setting only the context
+ * size in Settings → Dev Harness used to produce `limit: { context }`, which
+ * made every `dev_delegate` fail in under a second with "Missing key
+ * provider.<id>.models.<model>.limit.output" — one settings field was enough to
+ * brick the Developer agent. An output size with no context size is the same
+ * bug with the fields swapped, so that emits nothing too; blank/blank keeps
+ * deferring to OpenCode's own catalog, which is valid.
+ */
+function modelLimit(cfg: OpenCodeProviderConfig): { limit: { context: number; output: number } } | undefined {
+  if (!cfg.contextSize) return undefined;
+  return { limit: { context: cfg.contextSize, output: cfg.outputSize || DEFAULT_OPENCODE_OUTPUT_TOKENS } };
+}
+
 // OpenCode: the `provider.<id>` entry to write into opencode.json, if any.
 // google-vertex has no `options` surface — its required parameters are
 // environment-variable-only (openCodeProviderEnv below), confirmed against
@@ -124,13 +142,15 @@ function claudeEnvBlock(cfg: ClaudeProviderConfig): Record<string, string> {
 //
 // modelId is the bare (unqualified) model id — same one written into
 // opencode.json's top-level `model` field as `<providerId>/<modelId>` — used
-// as the key for a `models.<modelId>.limit.context` override when the user
-// has set a context size (context-size propagation follow-up).
-function openCodeProviderFileEntry(cfg: OpenCodeProviderConfig, modelId: string | undefined): Record<string, unknown> | undefined {
+// as the key for the `models.<modelId>.limit` block (see modelLimit above)
+// when the user has set a context size.
+
+export function openCodeProviderFileEntry(cfg: OpenCodeProviderConfig, modelId: string | undefined): Record<string, unknown> | undefined {
   if (cfg.mode === "credential-file") return undefined;
 
+  const limit = modelLimit(cfg);
   const contextOverride: Record<string, unknown> | undefined =
-    cfg.mode !== "custom" && cfg.contextSize && modelId ? { [modelId]: { limit: { context: cfg.contextSize } } } : undefined;
+    cfg.mode !== "custom" && limit && modelId ? { [modelId]: limit } : undefined;
 
   if (cfg.mode === "google-vertex") {
     return contextOverride ? { models: contextOverride } : undefined;
@@ -167,7 +187,7 @@ function openCodeProviderFileEntry(cfg: OpenCodeProviderConfig, modelId: string 
     return {
       npm: cfg.customNpmPackage || "@ai-sdk/openai-compatible",
       ...(Object.keys(options).length ? { options } : {}),
-      models: { [cfg.customModelId || "default"]: cfg.contextSize ? { limit: { context: cfg.contextSize } } : {} },
+      models: { [cfg.customModelId || "default"]: limit ?? {} },
     };
   }
 

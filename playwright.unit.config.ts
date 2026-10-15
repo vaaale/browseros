@@ -48,4 +48,22 @@ export default defineConfig({
   fullyParallel: true,
   reporter: [["list"]],
   outputDir: "test-results/unit",
+  // A SECOND root, deliberately narrow. `tests/` stays the home for unit tests
+  // (AGENTS.md §3) and this is not an invitation to colocate more of them under
+  // `src/`; the GitLab integration's specification pins its tests to the
+  // module's own `__tests__/` folder, and a test directory the runner does not
+  // look in is a test that never runs. It names ONE directory rather than a
+  // `src/**/__tests__` glob because of the trap next door: the older
+  // `src/lib/integrations/__tests__/` files are not Playwright specs at all
+  // (they export a `runAll()`; no runner was ever wired to them).
+  projects: [
+    { name: "tests" },
+    { name: "gitlab-integration", testDir: "./src/lib/integrations/services/gitlab/__tests__" },
+    // The GitLab integration's specification pins `gitlab_start_feature`'s test
+    // beside the tool, the same way it pins the integration's own. Named
+    // explicitly for the same reason as the entry above: a `src/**/__tests__`
+    // glob would sweep in `src/lib/integrations/__tests__/`, which is not
+    // Playwright specs at all.
+    { name: "gitlab-feature-branch-tool", testDir: "./src/lib/assistant/tools/server/__tests__" },
+  ],
 });

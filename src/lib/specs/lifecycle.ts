@@ -20,6 +20,9 @@ import "server-only";
 import { listStores, type SpecStore } from "./stores";
 import { bindingScopeOf, projectsAre, kindOf } from "./store-kind";
 import { createProject, renameProject, deleteProject, listProjects, projectUnitCount } from "./projects";
+import * as specfs from "@/lib/dev/spec-fs";
+import { stat } from "fs/promises";
+import { posix } from "path";
 
 export interface LifecycleCtx {
   /** The active `bos/*` feature branch. Every lifecycle write rides it (FR-013). */
@@ -199,4 +202,118 @@ export async function deleteProjectIn(storeId: string, projectId: string, ctx: L
     );
   }
   await deleteProject(storeId, projectId, ctx);
+}
+
+// ── 052 — FOLDER deletion (D2) ───────────────────────────────────────────────
+//
+// A Project is not the only deletable container. The tree draws plain `dir` and
+// `feature` folders too, and neither could be removed at all: the only
+// destructive ops here were project-addressed, and the bare
+// `DELETE /api/specs?path=` files use has no count and no unconfirmed guard
+// (ADR-2). So folder delete is a SECOND op pair on the SAME code path, with the
+// same confirm-and-count discipline — not a third way to destroy a directory.
+//
+// Addressed by store-prefixed PATH, not by id (ADR-3): a plain `dir` is not a
+// project and has no id; the path is the only thing the tree holds.
+
+/** What a folder deletion would remove — the number the confirmation quotes. */
+export interface DirDeletion {
+  /** The folder's own name, which is what the user right-clicked. */
+  label: string;
+  /** Store-prefixed path, echoed back so a stale dialog cannot confirm a
+   *  different folder than the one it described. */
+  path: string;
+  /** Feature units (directories that are a leaf under the store's method). */
+  units: number;
+  /** Files below it, at any depth — the half that makes "0 units" honest for a
+   *  folder holding loose notes. */
+  files: number;
+}
+
+/** Resolve a store-prefixed folder path for an operation: the store (through
+ *  the SAME synthesis every other op uses) plus the store-relative part.
+ *
+ *  NORMALISED first, then required to name something below the store root.
+ *  Both halves matter for a recursive delete: `"user-specs/."` has a non-empty
+ *  relative part and resolves to the store ROOT, and `prepareWrite`'s "writes
+ *  must target a file inside a Project" — the only thing that catches it today
+ *  — does not apply to item-owned stores at all, so one mis-sent path would
+ *  take an item's whole spec facet with it. */
+async function resolveFolderOp(fullPath: string, branch?: string): Promise<{ store: SpecStore; rel: string }> {
+  const norm = posix
+    .normalize((fullPath ?? "").replace(/\\/g, "/"))
+    .replace(/^\/+|\/+$/g, "");
+  const [storeId, ...rest] = norm.split("/");
+  const rel = rest.join("/");
+  // After normalising, a surviving "." or ".." can only be an attempt to climb
+  // out — `resolveInStore` would catch the escape, but a destructive op says so
+  // itself rather than relying on the layer below to notice.
+  const walksOut = rel.split("/").some((seg) => seg === "." || seg === "..");
+  if (!storeId || !rel || walksOut) {
+    throw new Error(`"${fullPath || "(empty)"}" is not a folder inside a store — expected "<store>/<folder>".`);
+  }
+  const store = await resolveOpStore(storeId, branch);
+  if (!store) throw new Error(`Unknown spec store "${storeId}".`);
+  return { store, rel };
+}
+
+/** What a folder delete would remove (FR-006).
+ *
+ *  The walk goes through `specfs`, so it honours the same branch/worktree
+ *  routing the delete itself will use — counting base while deleting the
+ *  branch's copy would quote a number about a different directory. */
+export async function describeDirDeletion(fullPath: string, ctx: LifecycleCtx = {}): Promise<DirDeletion> {
+  const { store, rel } = await resolveFolderOp(fullPath, ctx.branch);
+  // NOT `exists()`. This number gates a destructive confirmation, so the
+  // difference between "empty" and "unreadable" has to reach the caller: a
+  // count that failed and reported 0 tells the user "this removes nothing" and
+  // they confirm deleting thirty specs. `stat` throws with the real errno.
+  const st = await stat(await specfs.resolveAbsolutePath(`${store.id}/${rel}`, ctx));
+  if (!st.isDirectory()) {
+    throw new Error(`"${fullPath}" is a file, not a folder — delete it as a file.`);
+  }
+
+  const { methodForStore } = await import("./pipeline");
+  const descriptor = await methodForStore(store.id);
+  const { isLeafListing } = await import("./leaf");
+  // `insideUnit` keeps the unit count comparable to projectUnitCount's: a
+  // feature's own sub-folders (contracts/, research/) are part of that one
+  // unit, not units of their own. Files keep counting all the way down.
+  const walk = async (at: string, insideUnit: boolean): Promise<{ units: number; files: number }> => {
+    const entries = await specfs.listDir(`${store.id}/${at}`, ctx);
+    const isLeaf = !insideUnit && isLeafListing(entries, descriptor, at);
+    let units = isLeaf ? 1 : 0;
+    let files = entries.filter((e) => e.type === "file").length;
+    for (const e of entries) {
+      if (e.type !== "dir") continue;
+      const sub = await walk(`${at}/${e.name}`, insideUnit || isLeaf);
+      units += sub.units;
+      files += sub.files;
+    }
+    return { units, files };
+  };
+
+  const { units, files } = await walk(rel, false);
+  return { label: rel.split("/").pop() ?? rel, path: `${store.id}/${rel}`, units, files };
+}
+
+/** Delete a folder and everything in it, on the active feature branch (FR-007).
+ *
+ *  Like `deleteProject`, it takes no confirm flag: a boolean passed through an
+ *  API is a parameter, not a confirmation. The unconfirmed-request guard lives
+ *  at the route, where the request arrives (FR-008).
+ *
+ *  The frozen-section gate is applied HERE rather than only at the route. The
+ *  file DELETE handler applies it at the route and that is where the rule has
+ *  been re-forgotten once already; a destructive op that enforces its own gate
+ *  cannot be reached around by a second caller. */
+export async function deleteDirIn(fullPath: string, ctx: LifecycleCtx = {}): Promise<void> {
+  const { store, rel } = await resolveFolderOp(fullPath, ctx.branch);
+  if (!store.writable) throw new Error(`Store "${store.id}" is read-only.`);
+  const { assertEditablePath } = await import("./pipeline");
+  await assertEditablePath(`${store.id}/${rel}`);
+  // Already recursive (fs.rm { recursive: true }) and already commits on save,
+  // behind the same branch/writability gate as any write — one implementation,
+  // not a second removal path.
+  await specfs.remove(`${store.id}/${rel}`, ctx);
 }

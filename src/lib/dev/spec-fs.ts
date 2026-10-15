@@ -6,10 +6,16 @@ import { listStores, getStore, STORE_MANIFEST, PROJECT_MANIFEST, type SpecStore 
 import { ITEM_STORE_PREFIX } from "@/lib/specs/item-stores";
 import { commitOnSave, readFileAtBranch } from "@/lib/specs/store-git";
 import { ensureStoresOnce } from "@/lib/specs/seed";
-import { supervisorEnabled, supervisorBeginOrThrow } from "@/lib/devharness/supervisor";
+import { supervisorEnabled, supervisorBeginOrThrow, forgetBranch } from "@/lib/devharness/supervisor";
 import { logger } from "@/lib/logging/server-logger";
 import { searchTerms, lineMatchesTerms } from "./text-search";
 import { BRANCH_REQUIRED } from "@/lib/specs/error-codes";
+import { BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
+
+/** 053: a project branch routes to that project's workspace, not to a preview's
+ *  coupled mount. Imported rather than spelled, so the two spellings of one
+ *  prefix cannot drift — the exact failure mode this subsystem has a test for. */
+const PROJECT_BRANCH_PREFIX = BRANCH_PREFIXES.project;
 
 const COMPONENT = "dev-spec-fs";
 
@@ -67,6 +73,12 @@ export class BranchRequiredError extends Error {
 // rather than a separate policy. The former app-candidate mechanism, a second
 // in-place branch scheme over the same repo, is retired.
 
+/** Cheap existence check, used to tell "this mount is missing" from "the whole
+ *  worktree/clone is gone" — only the latter invalidates a memoised begin. */
+async function pathExists(p: string): Promise<boolean> {
+  return fs.access(p).then(() => true).catch(() => false);
+}
+
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SEARCH_RESULTS = 200;
 const SEARCH_TEXT_EXT = new Set([".md", ".markdown", ".txt", ".json", ".yml", ".yaml"]);
@@ -99,6 +111,11 @@ export interface SpecCtx {
 async function branchSpecsRoot(branch: string, storeId?: string): Promise<string | null> {
   if (!branch || !supervisorEnabled()) return null;
   if (!storeId) {
+    // A PROJECT branch has no `specs/` fan-out to search across: it belongs to
+    // exactly one repository, so the only honest narrowing is "nothing extra" —
+    // search falls back to the base checkout rather than asking the preview
+    // routes for a mount that cannot exist (053).
+    if (branch.startsWith(PROJECT_BRANCH_PREFIX)) return null;
     try {
       const { worktree } = await supervisorBeginOrThrow(branch);
       const specsDir = path.join(worktree, "specs");
@@ -109,12 +126,27 @@ async function branchSpecsRoot(branch: string, storeId?: string): Promise<string
       return null;
     }
   }
+  // A PROJECT branch resolves to that project's WORKSPACE — a worktree of the
+  // project's own repository — not to a BrowserOS preview's coupled mount
+  // (053). The two are different control routes on purpose, and the preview one
+  // REFUSES a `prj/*` branch: without this, the first thing a user does after
+  // starting a project branch (open Build Studio) throws on every read, because
+  // every row in the tree resolves a store root through here.
+  if (branch.startsWith(PROJECT_BRANCH_PREFIX)) {
+    const { supervisorWorkspaceBeginOrThrow } = await import("@/lib/devharness/supervisor");
+    const { worktree } = await supervisorWorkspaceBeginOrThrow(branch, storeId);
+    return worktree;
+  }
   const { worktree, mountErrors } = await supervisorBeginOrThrow(branch);
   const mount = path.join(worktree, "specs", storeId);
   try {
     await fs.access(mount);
     return mount;
   } catch {
+    // The provisioning answer is memoised; if the worktree it named is not
+    // there, the memo is what has to go, or every later call repeats this
+    // failure against a path that will never appear.
+    if (!(await pathExists(worktree))) forgetBranch(branch);
     const cause = mountErrors?.[storeId] ?? "mount did not complete for an unknown reason";
     throw new Error(`Store "${storeId}" is not mounted on branch "${branch}": ${cause}`);
   }
@@ -177,6 +209,11 @@ async function branchItemStoreRoot(branch: string, storeId: string): Promise<str
   try {
     await fs.access(userApps);
   } catch (err) {
+    // A branch that does not couple user-apps is the NORMAL case here
+    // (UserAppsNotCoupled below), so the absence of the mount says nothing
+    // about the memo. The DATA CLONE being gone does: that is a discarded
+    // branch, and the remembered answer is stale.
+    if (!(await pathExists(dataDir))) forgetBranch(branch);
     // The real errno (ENOENT = never mounted, EACCES = a permissions problem
     // needing a different fix) is preserved rather than flattened away.
     logger().warn(COMPONENT, "user-apps mount missing for branch", { branch, storeId, userApps, err: String(err) });
@@ -385,9 +422,21 @@ async function prepareWrite(store: SpecStore, rel: string, ctx?: SpecCtx): Promi
  *  that store's root is a subdirectory of the shared `user-apps` repo. Every
  *  git surface that addresses a path by REPO — `git log -- <path>`, and
  *  `git show <ref>:<path>`, which resolves against the repo root rather than
- *  the cwd — must go through this instead of using the store-relative path. */
+ *  the cwd — must go through this instead of using the store-relative path.
+ *
+ *  `repoOffset`, recorded at discovery — NOT `path.relative(repoRoot, root)`,
+ *  which is the same trap resolveInStore's mount join fell into above. For a
+ *  store reached by SYMLINK (every registered repository: `data/specs/<id>` ->
+ *  `<repo>/openspec`) `root` is the link and `repoRoot` the real path, so the
+ *  relative path between them walks out of the data dir and back —
+ *  `../../specs/fpsoffice/changes/…`. `git show <ref>:<that>` fails, and the
+ *  Build Studio viewer reports it as `Could not load "<store>/<path>"`, which
+ *  reads as a missing file rather than a mis-resolved one. */
 export function storeRepoRelative(store: SpecStore, rel: string): string {
-  return path.relative(store.repoRoot, path.join(store.root, rel)).split(path.sep).join("/");
+  const joined = path.posix.join(store.repoOffset.split(path.sep).join("/"), rel.replace(/\\/g, "/"));
+  // `path.posix.join("", "")` is "."; the whole repo IS the store there, and
+  // callers (history's `git log -- <path>`) already read "" as "no pathspec".
+  return joined === "." ? "" : joined;
 }
 
 /** Read a file's content at a draft branch of its store (no checkout). */

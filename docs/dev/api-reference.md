@@ -41,7 +41,7 @@ delimited JSON), not a single body.
 | `/api/services/[id]/app` | GET | Serves the item's bundled `app/index.html` (404 if none) |
 | `/api/services/events` | GET | NDJSON `ServiceRegistryEvent` stream (`?since=` replay) |
 | `/api/plugins` | GET, PATCH, PUT, DELETE | List; toggle/reconfigure one `{ pluginId, active?, config? }`; reorder `{ orderedIds }`; uninstall `{ pluginId }` |
-| `/api/marketplace` | GET, POST | GET returns registered marketplaces + catalogue **and `installedItemIds`** (the 035 scan); `op` in `{ add, remove, sync, adopt-spec, install-item, install-skill, uninstall-item, uninstall-plugin }` (`{ id, itemId }` for item ops, `{ itemId }` for `uninstall-item`; `{ url }` for `add`) |
+| `/api/marketplace` | GET, POST | GET returns registered marketplaces + catalogue **and `installedItemIds`** (the 035 scan); `op` in `{ add, remove, sync, adopt-spec, install-item, install-skill, uninstall-item, uninstall-plugin }` (`{ id, itemId }` for item ops, `{ itemId }` for `uninstall-item`; `{ url }` for `add`; `adopt-spec` also takes `branch` — the active feature branch, required — and returns `{ adopted: { id, storePath, specPath } }`) |
 | `/api/items` | GET | Installed ITEMS from the one shared scan (035): id, name, facets, origin, `broken`. The read surface for shapes with no registry of their own — a plugin-only item appears in neither `/api/apps` nor `/api/services` |
 
 See [Service Daemons](apps/services.md) and [Plugin pipeline](plugins/plugin-pipeline.md)
@@ -64,6 +64,7 @@ delegate
 | `/api/assistant/reflect` | POST | Self‑improvement review pass |
 | `/api/subagents` | GET, POST, DELETE | Sub‑agent registry |
 | `/api/subagents/delegate` | POST | Run a sub-agent (**NDJSON** stream). Developer/source edits require a server-resolved active `featureBranch`; chat passes `conversationId` only for lookup |
+| `/api/subagents/[id]/abort` | POST | Abort in-flight headless run `<runId>` and its family (ADR-11 cascade). Idempotent: unknown/finished run → `{aborted:false}` |
 
 ## Memory / skills
 
@@ -79,7 +80,10 @@ delegate
 | Route | Methods | Purpose |
 |---|---|---|
 | `/api/mcp` | GET (`?probe=`), POST, DELETE | MCP server list + probe |
-| `/api/docs` | GET | Read‑only project docs tree (`docs/usage` + `docs/dev`) |
+| `/api/mcp/ui` | GET (`?server=&uri=&agent=`) | Read an MCP app's `ui://` resource (MCP Apps) |
+| `/api/mcp/ui/call` | POST | Proxy a framed MCP app's `tools/call` to its own server |
+| `/api/docs` | GET | Read‑only project docs tree (`docs/usage` + `docs/dev`) — **markdown only** |
+| `/api/docs/asset/[...path]` | GET | The images a docs page embeds, by docs‑root‑relative path (`assets/foo.png`) |
 | `/api/datafs` | GET | Filesystem isolation capabilities/methods |
 | `/api/dev-harness` | GET, POST | Dev‑harness config + test probe |
 

@@ -107,6 +107,41 @@ The Supervisor shares one canonical `data/` across versions and **promote is
 code‑only**; a (deferred) **rollback** would run older code on the same data. So any
 storage change must be readable by the previous version. Migrate forward‑compatibly.
 
+## Never capture a `data/` path at module load — resolve it per call
+
+`dataDir()` is not a constant for the life of a process: every Supervisor-managed
+preview runs with its own `BOS_DATA_DIR`. A module-level
+`const FILE = path.join(dataDir(), "x.json")` binds whichever directory was current
+when the module was *first imported*, so later reads and writes land in a directory
+the caller has already left.
+
+```ts
+const FILE = path.join(dataDir(), "mcp-servers.json");   // ✗ bound once
+function file() { return path.join(dataDir(), "mcp-servers.json"); }  // ✓
+```
+
+Found twice now — `src/lib/agent/provider.ts` and `src/lib/mcp/store.ts`. It is
+also invisible to most tests, because a fixture that sets `BOS_DATA_DIR` inside a
+test body runs *after* the import that captured the path: the sandbox appears to
+work and the module quietly reads the real `data/`.
+
+## A component inside a collapsed accordion does not run — put anything that fetches outside one
+
+Tool-card sections render `{open && children}` and default to closed, so a
+component placed there is not merely hidden, it is **unmounted**: no effects, no
+fetches, no subscriptions. An MCP app rendered from the Output section therefore
+never requested its own document, and the failure looked exactly like a broken
+remote server — correct data on the wire, nothing in the server's log.
+
+If a component has a side effect that the feature depends on, it belongs outside
+the collapse. "Hidden" and "not rendered" are different, and only one of them
+still does its work.
+
+The deeper mistake there was choosing the surface by *provenance* rather than by
+*role*. A thing arrived via a tool call, so it went in the tool card — but an MCP
+app, like a generated image, IS the answer, and answers belong in the message
+body. Ask what the artifact is to the user, not which machinery produced it.
+
 ## Streaming events live outside React
 
 Card‑collapse timers live in a **module‑level** store (`card-collapse.ts`), not in
@@ -116,9 +151,23 @@ appears live, not batched at the end (`subagent-events.ts`, the run routes).
 
 ## Never resume an in-flight turn
 
-`loadConversationMessages` trims to a settled tail (`trimToSettledTail`);
-`saveConversationMessages` refuses to overwrite a non‑empty thread with an empty
-snapshot. Guarded by `no-uncommanded-run.spec.ts`. Don't bypass these.
+`loadConversationMessages` makes a mid‑run tail inert (`sanitizeLoadedMessages`:
+it drops a trailing assistant turn whose tool calls were never answered, then
+closes a trailing tool result with a settled note — history is kept, never
+trimmed away); `saveConversationMessages` refuses to overwrite a non‑empty thread
+with an empty snapshot. Guarded by `no-uncommanded-run.spec.ts`. Don't bypass these.
+
+**…but only for a tail that is actually stale.** The loop persists after every
+step, so a conversation with a LIVE run is mid‑run too, and treating it as
+interrupted put a fake "the previous turn was interrupted" message into a running
+chat whenever the user switched to it. The sanitize is therefore run‑aware:
+`loadConversationMessagesForViewer` (what `GET …/messages` serves a browser)
+passes `{ runActive }` from `runManager().activeFor(conversationId)` and skips the
+rewrite while the run is going — the viewer attaches to the run's event stream
+instead. `loadConversationMessages` keeps the unconditional behaviour for every
+MODEL‑facing read (the loop, plugins, the scratchpad), where an unanswered tool
+call is a malformed request. Guarded by `tests/assistant/sanitize-run-active.test.ts`
+and `e2e/049-concurrent-conversation-switch.spec.ts`.
 
 ## Reasoning models need token headroom
 
@@ -270,6 +319,21 @@ needs more than a single round-trip, put the state in a module-level registry
 next to `IframeApp` rather than reaching for new infrastructure. See
 [the assistant broker](assistant/assistant-broker.md).
 
+**A WebSocket is the trap in this rule, because it is NOT blocked.** CORS does
+not apply to a WebSocket, so `new WebSocket(...)` from an opaque-origin frame
+connects — on a plain dev box. What it loses is the user's session: the frame
+is cross-site to BOS, so the browser sends the handshake without the
+`SameSite=Lax` `bos_session` cookie, and behind Bastion that upgrade is refused
+with a 401. Chrome's only report is `failed: HTTP Authentication failed; no
+valid credentials available`, with no status in DevTools. Terminal shipped this
+way and worked everywhere except the one deployment that authenticates
+(2026-10-15). The socket must be opened by the parent frame —
+`window.__bos.services.connect(id)` (`service-socket-broker.ts`, under
+`services:read`), which returns a WebSocket-shaped handle and relays frames
+over the broker. The lesson generalizes to any credentialed request a sandboxed
+frame makes: "it connected" is not "it was authenticated", and only a
+deployment with a real front door can tell them apart.
+
 ## An app with zero granted capabilities gets no broker responses — calls hang, they don't reject
 
 `IframeApp.tsx`'s message listener used to skip registering itself entirely
@@ -318,7 +382,7 @@ Still true from the earlier iteration: BOS does **not** seed example items (the
 old additive `copyMissing()` from `seed/user-apps/` is gone — a seed-file fix
 never reached an already-materialized copy), and `uninstallService()` MUST NOT
 delete an item's directory. Uninstalling is purely symlink create/remove, exactly
-as adopting a spec never deletes the user's spec store. For a runnable example,
+as adopting a spec never deletes anything — it creates a new user-apps item. For a runnable example,
 build one under `items/<id>/` or see `tests/services/`'s synthetic fixtures.
 
 **Moving item directories means re-pointing symlinks.** Installed state is a set
@@ -362,7 +426,10 @@ Supervisor in front — already works, unaffected). The initial instinct here
 was "we need a proxy in the multi-user `bastion/` reverse proxy" — turned out
 to be unnecessary: bastion already forwards WebSocket upgrades transparently
 (`http-proxy-middleware` with `ws: true`) to the Supervisor's port, so the fix
-only needed to happen once, downstream, in the Supervisor itself. Any new
+only needed to happen once, downstream, in the Supervisor itself — **for a
+socket that carries the session cookie**, which an opaque-origin app's own
+socket does not (see "A WebSocket is the trap in this rule" above; such an app
+uses `window.__bos.services.connect(id)`). Any new
 service with its own network port should follow this same pattern from the
 start.
 
@@ -681,6 +748,80 @@ The general rule: **an item's management surface must not depend on it happening
 ship a window.** Install, list and uninstall are properties of an item, so they
 belong on the item — one `install-item`, one `uninstall-item`, one scan that
 answers "is this installed", each dispatching on the facets actually present.
+
+## Volatile content at the head of a prompt costs you the entire cache
+
+Every prompt-caching scheme matches a **prefix, from token 0**: llama.cpp's
+longest-common-prefix, OpenAI's automatic caching, Anthropic's `cache_control`
+breakpoint. One changed character at position 0 discards the whole thing.
+
+BOS opened every system prompt with `Current date/time: 2026-09-26 09:00:13 UTC`
+— second resolution, at character 0. Measured against the production llama.cpp
+server with a 2,470-token prompt and one output token:
+
+| prompt | `prompt_n` | `cached_tokens` | wall |
+|---|---|---|---|
+| identical repeat | 4 | 2466 | 378 ms |
+| timestamp +1 second | 2470 | 0 | 2,173 ms |
+
+Same prompt, one character different, 6x slower and nothing cached.
+
+The rules:
+
+- **Order prompt content by volatility, most stable first.** Policy, agent
+  personality, skills index, tool definitions — then the conversation. Anything
+  that changes per request goes last or goes in a tool.
+- **"Move it to the end of the system prompt" is not the fix.** The system
+  prompt is the first element of the message array, so a divergence in its last
+  line still invalidates every conversation message after it. Volatile content
+  has to go after the *conversation*, or be made stable (rounded, bucketed),
+  or be fetched on demand.
+- **Round, don't drop.** An hour-resolution clock keeps a whole session on one
+  prefix and is accurate enough for almost everything. An agent that genuinely
+  needs the second should call a tool for it.
+
+The same reasoning applies to compaction: rewriting history mid-conversation
+moves the divergence point backwards and throws away everything after it, which
+is why the compaction design says compact rarely and in large chunks rather than
+trimming a little on every turn.
+
+## You cannot tell "the feature is off" from "the feature is unmeasured"
+
+The caching bug above sat there indefinitely because BOS could not observe it.
+`toTokenUsage` read a FLAT `cached_tokens`, but every OpenAI-compatible server
+nests it under `prompt_tokens_details` (the Responses API uses
+`input_tokens_details`). The field was always `undefined`, so cache hits and
+cache misses looked identical from inside BOS — and nothing wrote token usage to
+the timeline log either, so there was no history to check.
+
+Two habits fall out:
+
+- **When you integrate a provider field, verify it against a real response
+  body**, not the shape you expect. The fix here was three lines; finding it
+  required running two requests against the live server and reading the JSON.
+- **Distinguish zero from absent.** `...(cacheRead ? {...} : {})` drops a
+  reported `0`, which is exactly the "the provider answered and it was a miss"
+  signal you need when debugging a cache. Test for `undefined`, not truthiness —
+  the same trap as `projectUnitCount(...).catch(() => 0)` reporting a failed
+  count as "removes 0 specs".
+
+## A whole-file writer must not run before the file has been read
+
+`AgentLoopIO.saveMessages` replaces the conversation on disk. The agent loop
+reads the transcript into `messages` as its first act and appends from there, so
+every save is naturally "what was there, plus what we added" — until you add a
+flush on the *exit* path (049's FR-010: a steering message accepted after the
+last step boundary still has to be persisted). An exit path runs for failures
+too, including a failure in `loadMessages` itself, and at that moment `messages`
+is an empty placeholder. One `saveMessages` there replaces the user's whole
+conversation with the one message that arrived late.
+
+The guard is a flag set immediately after the read (`transcriptLoaded`), not a
+`messages.length > 0` test — "the transcript is empty" and "the transcript was
+never read" are different facts, and only one of them is safe to write over.
+Generally: whenever a read-modify-**replace** writer gains a second call site,
+ask what the in-memory copy holds on the path that reaches it, not on the path
+you were thinking about.
 
 ## Keep mirrors in sync
 

@@ -36,6 +36,28 @@ export interface SelfHealTestRoot {
   cleanup: () => Promise<void>;
 }
 
+/**
+ * Wait for the self-heal writes a call left IN FLIGHT to land.
+ *
+ * The spine launches the Diagnostician and the BS pipeline without awaiting
+ * them on purpose (a 034 core executor has to settle its ack fast), so when
+ * `resolveDiagnosedCase`/`startRun`/`stopRun` returns, the case's new status is
+ * still queued on the store's promise chain. Three tests stood in a fixed
+ * `setTimeout(50)`/`setTimeout(100)` for that, which is a bet on the machine
+ * being idle: under a loaded suite the write had not landed and the assertion
+ * read the PREVIOUS status. AGENTS.md §3 — no absolute wall-clock assertions,
+ * "have the fixture signal instead".
+ *
+ * Drain, yield once so any queued continuation gets to enqueue its own write,
+ * drain again — the same three steps `cleanup` has always used, now with a
+ * name so a test can ask for them without tearing its root down.
+ */
+export async function settleSelfHeal(): Promise<void> {
+  await _drainStoreForTests().catch(() => undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  await _drainStoreForTests().catch(() => undefined);
+}
+
 export function useSelfHealTestRoot(label: string): SelfHealTestRoot {
   const dir = join(TMP_ROOT, `${label}-${process.pid}-${++counter}`);
   rmSync(dir, { recursive: true, force: true });
@@ -61,9 +83,7 @@ export function useSelfHealTestRoot(label: string): SelfHealTestRoot {
       // gets to enqueue its own write, then drain again — otherwise a passing
       // test tears down the directory underneath its own background work and
       // the ENOENT surfaces against whichever test runs next.
-      await _drainStoreForTests().catch(() => undefined);
-      await new Promise((resolve) => setImmediate(resolve));
-      await _drainStoreForTests().catch(() => undefined);
+      await settleSelfHeal();
       _resetStoreForTests();
       if (previousDataDir === undefined) delete process.env.BOS_DATA_DIR;
       else process.env.BOS_DATA_DIR = previousDataDir;

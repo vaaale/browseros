@@ -20,7 +20,7 @@ import {
 } from "./types";
 import { parseTasks } from "./tasks";
 import { isLeafListing, leafDirsFromPaths, leafMarkerFor, sectionFor } from "./leaf";
-import { bindingScopeOf, projectsAre, honoursProjectBinding } from "./store-kind";
+import { bindingScopeOf, projectsAre, honoursProjectBinding, kindOf } from "./store-kind";
 import { evaluatePhases, globMatches, type EvalUnit } from "./method/evaluate";
 import { resolveMethod } from "./method/resolve";
 import { toMethodSummary, type MethodDescriptor, type MethodSummary, type SectionSpec, type StoreRoot } from "./method/types";
@@ -273,6 +273,13 @@ async function methodForOrNull(storeId: string, projectId?: string, branch?: str
  *  Returned from GET /api/specs so the client never re-derives phase metadata
  *  — it has no phase vocabulary of its own any more (FR-007). */
 export async function activeMethodSummary(): Promise<MethodSummary | undefined> {
+  // A public entry point — /api/specs calls it alongside specTree and
+  // listSpecifications, both of which reset. This one did not, and produced
+  // precisely the symptom resetStoreReadCache's own comment predicts: a test
+  // that failed only when it shared a worker with one that had already resolved
+  // `user-specs`, because the memoised descriptor outlived the binding. Two
+  // runs in three.
+  resetStoreReadCache();
   const d = await methodForOrNull("user-specs");
   return d ? toMethodSummary(d) : undefined;
 }
@@ -883,6 +890,7 @@ export async function specTree(branch?: string): Promise<SpecTreeNode[]> {
         originLabel: store.originLabel,
         bindingScope: bindingScopeOf(store),
         projectUnit: projectsAre(store),
+        storeKind: kindOf(store),
         method: itemMethod,
         // The SAME pair the binding chain resolves (`workflow ?? method`) —
         // reading only `method` here reported "inherited the default" for an
@@ -977,6 +985,7 @@ export async function specTree(branch?: string): Promise<SpecTreeNode[]> {
       ...(storeIsOnBranch(store) ? { liveBranch: branch } : {}),
       bindingScope: bindingScopeOf(store),
       projectUnit: projectsAre(store),
+      storeKind: kindOf(store),
       methodBound: !!(store.workflow ?? store.method),
       children: sortTreeNodes(children),
     });

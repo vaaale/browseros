@@ -2,6 +2,7 @@ import "server-only";
 import { promises as fs } from "fs";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { ensureIntegrationDir, stateFile } from "../paths";
+import { getIntegration } from "../registry";
 import type { IntegrationState } from "../types";
 
 // Per-integration state.json store. State is non-sensitive metadata (connect
@@ -35,20 +36,35 @@ async function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * An `authless` integration (one with no OAuth flow — a webhook-only receiver
+ * like `gitlab`) is connected as soon as it is registered: there is no connect
+ * step that could ever flip the flag, and both the webhook receiver and the
+ * panel's Enable button gate on it.
+ *
+ * DERIVED on every read rather than written at registration time, so the flag
+ * is always in step with the manifest — flipping `authless` off would
+ * otherwise leave a stale `connected: true` persisted in state.json.
+ */
+function withDerivedConnected(integrationId: string, state: IntegrationState): IntegrationState {
+  if (state.connected) return state;
+  return getIntegration(integrationId)?.authless ? { ...state, connected: true } : state;
+}
+
 export async function readState(integrationId: string): Promise<IntegrationState> {
+  let parsed: Partial<IntegrationState>;
   try {
-    const raw = await fs.readFile(stateFile(integrationId), "utf8");
-    const parsed = JSON.parse(raw) as Partial<IntegrationState>;
-    return {
-      ...defaultState(),
-      ...parsed,
-      services: parsed.services ?? {},
-      scopeOverrides: parsed.scopeOverrides ?? {},
-    };
+    parsed = JSON.parse(await fs.readFile(stateFile(integrationId), "utf8")) as Partial<IntegrationState>;
   } catch {
     // Missing file or malformed JSON — treat as no state rather than crashing.
-    return defaultState();
+    parsed = {};
   }
+  return withDerivedConnected(integrationId, {
+    ...defaultState(),
+    ...parsed,
+    services: parsed.services ?? {},
+    scopeOverrides: parsed.scopeOverrides ?? {},
+  });
 }
 
 export async function writeState(integrationId: string, state: IntegrationState): Promise<void> {

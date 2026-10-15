@@ -158,7 +158,27 @@ my-method/
 
 `agentVisibility: "delegate-only"` keeps a pack's internal cast out of the
 agent picker while leaving it fully delegatable. Use it for agents a driver
-delegates to rather than ones a user starts a conversation with.
+delegates to rather than ones a user starts a conversation with. spec-kit
+declares `picker`, so **its four process agents — `architect`,
+`architect-reviewer`, `ui-designer`, `devil-s-advocate` — appear in
+Settings → Agents**, labelled by the pack rather than by this deployment.
+
+They did not, for a while, and the reason is worth knowing before adding a
+third registration path: registering a pack is TWO steps (the method, and its
+agent root), and for the built-in pack they lived in two functions.
+`registerBuiltinPack()` did both but runs only from `instrumentation.ts`;
+`ensureBuiltinMethod()` — the repair every route calls, because routes get
+their own module instances under Next — did only the method. An instance that
+never ran instrumentation resolved spec-kit perfectly and believed the pack
+shipped no agents. Both now go through `registerBuiltinPackAgents()`, and
+`listSubAgents`/`listDelegatableAgents` call the repair themselves, so no
+caller has to remember.
+
+An INSTALLED pack's agents are registered at boot and at install
+(`registerInstalledMethodPacks`), and by any method resolution. Listing agents
+deliberately does NOT re-run that discovery: `uninstallMethodPack` unregisters
+a pack in memory while its item stays on disk, so a rediscovery pass triggered
+by a read would bring an uninstalled pack's agents back.
 
 ### Agents are discovered; skills are linked (or copied)
 
@@ -166,12 +186,22 @@ A pack's **agents** are read from its own root in place. Its **skills** land in
 the single skill root `data/skills/` — in one of two forms, decided by whether
 the pack is an **installed item**:
 
-- **Installed item** (`data/system/<id>` resolves to the pack root): each skill
-  becomes a RELATIVE SYMLINK `data/skills/<skillId>` → `../system/<id>/skills/<skillId>`,
-  and the skill store treats it as **read-only** (`Skill.readOnly`). Content
-  updates arrive with the item (`git pull` of its marketplace clone); the
-  reflective optimizer, Settings edits, and deletion all refuse — uninstalling
-  the item removes the links.
+- **Installed item** (`data/system/<id>` resolves to the pack's ITEM): each skill
+  becomes a RELATIVE SYMLINK `data/skills/<skillId>` →
+  `../system/<id>/<pathOfTheSkillInsideTheItem>` — for a pack shipped as a
+  `method/` facet that is `../system/<id>/method/skills/<skillId>`. The skill
+  store treats it as **read-only** (`Skill.readOnly`). Content updates arrive
+  with the item (`git pull` of its marketplace clone); the reflective optimizer,
+  Settings edits, and deletion all refuse — uninstalling the item removes the
+  links.
+
+  **The depth matters, and getting it wrong cost both of a copy's failure
+  modes.** The seeder decided link-vs-copy by asking whether the item link
+  resolved to the path it was handed — and it was handed the PACK ROOT
+  (`<item>/method`), which `data/system/<id>` never resolves to. So every pack
+  silently took the copy branch below, and the link it would have written
+  (`../system/<id>/skills/<x>`) pointed at a path that does not exist. The check
+  and the target are now both computed against the item root.
 - **Not an installed item** (the built-in spec-kit, whose root lives in the
   SOURCE TREE — `data/` may never symlink into a worktree): the skill is COPIED
   with `.installed-from.json` provenance, and stays locally mutable.
@@ -179,7 +209,7 @@ the pack is an **installed item**:
 | | agents | skills (installed item) | skills (built-in pack) |
 |---|---|---|---|
 | resolution | multi-root, in place | symlink through the item link | single root (`data/skills/`) |
-| how a pack's arrive | discovered | linked at install/reconcile | copied at seed time |
+| how a pack's arrive | discovered | linked at install/reconcile, at the skill's real depth inside the item | copied at seed time |
 | reconciliation | `.seed-rev` two-hash stamp | the link IS the state | `.installed-from.json` provenance |
 | a local edit | wins by precedence | refused (read-only) | reported as a conflict |
 

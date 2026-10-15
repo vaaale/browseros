@@ -626,6 +626,11 @@ export async function saveSkill(input: {
   score?: number;
   scripts?: SkillAsset[];
   references?: SkillAsset[];
+  /** Everything outside `scripts/`/`references/`, keyed by relative path. Pass
+   *  it only when you mean to rewrite those files — `undefined` leaves whatever
+   *  is on disk alone (see `writeSkillFiles`), which is what every caller that
+   *  only touches the body relies on. */
+  files?: SkillAsset[];
   createdBy?: Skill["createdBy"];
   pinned?: boolean;
   /** When renaming an existing skill, pass its current id so the old directory is removed. */
@@ -644,6 +649,7 @@ export async function saveSkill(input: {
     score: input.score,
     scripts: input.scripts,
     references: input.references,
+    files: input.files,
     createdBy: input.createdBy ?? prior?.createdBy ?? "agent",
     pinned: input.pinned ?? prior?.pinned ?? false,
   };
@@ -656,23 +662,146 @@ export async function saveSkill(input: {
 
 const ARCHIVE_DIR = path.join(skillsDir(), ".archive");
 
-/** Targeted edit: replace the first occurrence of `find` in the skill body. */
-export async function patchSkill(idOrName: string, find: string, replace: string): Promise<Skill | { error: string }> {
+/** Which asset array a bundled file lives in, and where inside it. A skill's
+ *  sub-files are split across three arrays with two different naming schemes —
+ *  `scripts`/`references` hold BARE names under their directory, `files` holds
+ *  relative paths — so every lookup here goes through one flattening. */
+interface SubFile {
+  /** The path as the skill itself writes it: `references/design.md`. */
+  rel: string;
+  kind: "scripts" | "references" | "files";
+  index: number;
+  content: string;
+}
+
+/** Every bundled file of a skill, addressed by its relative path. Mirrors
+ *  `listSkillFiles` — the same set, read off the already-loaded Skill rather
+ *  than off the disk a second time. */
+function subFilesOf(skill: Skill): SubFile[] {
+  const out: SubFile[] = [];
+  for (const [kind, prefix, assets] of [
+    ["scripts", `${SCRIPTS_DIR}/`, skill.scripts],
+    ["references", `${REFERENCES_DIR}/`, skill.references],
+    ["files", "", skill.files],
+  ] as const) {
+    (assets ?? []).forEach((a, index) => out.push({ rel: `${prefix}${a.name}`, kind, index, content: a.content }));
+  }
+  return out;
+}
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+/** The asset arrays to hand `saveSkill` so that ONE sub-file's edit persists.
+ *  Only the edited array is passed through for `files`: left `undefined`,
+ *  `writeSkillFiles` is a no-op, which is exactly what a body-only patch wants. */
+function withEditedSubFile(skill: Skill, hit: SubFile, content: string): Pick<Skill, "scripts" | "references" | "files"> {
+  const replaceAt = (assets: SkillAsset[] | undefined) =>
+    (assets ?? []).map((a, i) => (i === hit.index ? { ...a, content } : a));
+  return {
+    scripts: hit.kind === "scripts" ? replaceAt(skill.scripts) : skill.scripts,
+    references: hit.kind === "references" ? replaceAt(skill.references) : skill.references,
+    // Untouched unless the edit landed there — see the `files` note on saveSkill.
+    ...(hit.kind === "files" ? { files: replaceAt(skill.files) } : {}),
+  };
+}
+
+/**
+ * Targeted edit: replace the first occurrence of `find` ANYWHERE in the skill.
+ *
+ * A skill is not one file (048 FR-024), and self-heal case 0062 proved the cost
+ * of pretending otherwise: the Diagnostician correctly anchored a class-b edit
+ * in `bos-domain/references/design.md`, and Approve answered `Search text not
+ * found in "bos-domain"` because this function only ever searched
+ * `skill.content` — the SKILL.md body. The reference files were loaded on the
+ * Skill object the whole time and never looked at.
+ *
+ * Resolution order, deliberately:
+ *   1. the SKILL.md body (unchanged behaviour, so every existing caller is
+ *      byte-for-byte unaffected);
+ *   2. `file`, when the caller named one — path-guarded to the skill directory;
+ *   3. the whole skill, and only if EXACTLY ONE bundled file contains the
+ *      anchor. Two candidates is an ambiguity error naming both, never a guess:
+ *      picking the wrong file here silently edits a document nobody reviewed.
+ *
+ * Errors go through the return value rather than a throw: this is the LLM tool
+ * surface and the consent gate, and both need the reason in-band.
+ */
+export async function patchSkill(
+  idOrName: string,
+  find: string,
+  replace: string,
+  file?: string,
+): Promise<Skill | { error: string }> {
   const skill = await getSkill(idOrName);
   if (!skill) return { error: `No skill "${idOrName}".` };
   // Through the error channel, not a throw — this is the LLM tool surface, and
   // the model needs the "duplicate it to edit it" recovery path in-band.
   if (skill.readOnly) return { error: readOnlySkillError(skill.id, skill.sourceItemId).message };
-  if (!skill.content.includes(find)) return { error: `Search text not found in "${skill.name}".` };
-  return saveSkill({
+
+  const base = {
     name: skill.name,
     description: skill.description,
     whenToUse: skill.whenToUse,
-    content: skill.content.replace(find, replace),
     score: skill.score,
-    scripts: skill.scripts,
-    references: skill.references,
-  });
+  };
+
+  // (a) The SKILL.md body wins when the caller did not name a file.
+  if (!file && skill.content.includes(find)) {
+    return saveSkill({
+      ...base,
+      content: skill.content.replace(find, replace),
+      scripts: skill.scripts,
+      references: skill.references,
+    });
+  }
+
+  const subFiles = subFilesOf(skill);
+
+  // (b) An explicitly named bundled file.
+  if (file) {
+    let rel: string;
+    try {
+      rel = safeRelPath(file);
+    } catch {
+      return { error: `Path escapes skill directory: ${file}` };
+    }
+    if (rel === SKILL_FILE) {
+      if (!skill.content.includes(find)) return { error: `Search text not found in ${SKILL_FILE} of "${skill.name}".` };
+      return saveSkill({
+        ...base,
+        content: skill.content.replace(find, replace),
+        scripts: skill.scripts,
+        references: skill.references,
+      });
+    }
+    const hit = subFiles.find((f) => f.rel === rel);
+    if (!hit) return { error: `No file "${rel}" in skill "${skill.name}".` };
+    const count = occurrences(hit.content, find);
+    if (count === 0) return { error: `Search text not found in ${rel} of "${skill.name}".` };
+    if (count > 1) {
+      return { error: `Search text occurs ${count} times in ${rel} of "${skill.name}" — extend it until it is unique.` };
+    }
+    return saveSkill({ ...base, content: skill.content, ...withEditedSubFile(skill, hit, hit.content.replace(find, replace)) });
+  }
+
+  // (c) Whole-skill fallback — unique match or nothing.
+  const matches = subFiles.filter((f) => f.content.includes(find));
+  if (matches.length === 0) return { error: `Search text not found in "${skill.name}".` };
+  if (matches.length > 1) {
+    return {
+      error:
+        `Search text appears in ${matches.length} files of "${skill.name}" (${matches.map((m) => m.rel).join(", ")}) — ` +
+        "name the one to edit with `file`.",
+    };
+  }
+  const hit = matches[0];
+  const count = occurrences(hit.content, find);
+  if (count > 1) {
+    return { error: `Search text occurs ${count} times in ${hit.rel} of "${skill.name}" — extend it until it is unique.` };
+  }
+  return saveSkill({ ...base, content: skill.content, ...withEditedSubFile(skill, hit, hit.content.replace(find, replace)) });
 }
 
 export async function setSkillPinned(idOrName: string, pinned: boolean): Promise<Skill | undefined> {

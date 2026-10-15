@@ -81,14 +81,27 @@ export async function GET(req: NextRequest) {
 //   "preflight-method" is the dry run the confirm step shows; "set-method"
 //   re-runs the SAME check before writing, so a stale preview cannot be
 //   confirmed into an orphaning change.
+// POST /api/specs { op: "describe-dir-deletion" | "delete-dir", path, confirm?, branch? }
+//   052 — folder deletion for the tree's `dir`/`feature` rows. Addressed by
+//   store-prefixed PATH (ADR-3); `delete-dir` is refused with 409 + the count
+//   unless `confirm: true`, at any count including zero (ADR-5).
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const op = String(body.op ?? "");
-    const storeId = String(body.store ?? "");
     const methodId = String(body.method ?? "");
     const projectId = typeof body.project === "string" && body.project.trim() ? body.project.trim() : undefined;
-    if (!op || !storeId) return NextResponse.json({ error: "op and store are required" }, { status: 400 });
+    // 052 — the folder ops are addressed by store-prefixed PATH, not by project
+    // id (ADR-3): a plain `dir` is not a project and has no id. The store is
+    // DERIVED from that path rather than read from `body.store`, so a request
+    // cannot name one store and a path in another — one source of truth for
+    // which store is being written to.
+    const dirOp = op === "describe-dir-deletion" || op === "delete-dir";
+    const dirPath = typeof body.path === "string" ? body.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+    const storeId = dirOp ? dirPath.split("/")[0] : String(body.store ?? "");
+    if (!op || !storeId) {
+      return NextResponse.json({ error: dirOp ? "op and path are required" : "op and store are required" }, { status: 400 });
+    }
 
     // The SAME resolution the lifecycle ops use, marketplace included. This was
     // its own `listStores()` lookup, which never yields the synthesised
@@ -103,6 +116,35 @@ export async function POST(req: NextRequest) {
     if (!store) return NextResponse.json({ error: `Unknown spec store "${storeId}".` }, { status: 400 });
     // bos-system-specs is permanently spec-kit and unconditionally read-only.
     if (!store.writable) return NextResponse.json({ error: `Store "${storeId}" is read-only.` }, { status: 400 });
+
+    // 052 — folder lifecycle (FR-006 … FR-008). The SAME describe-then-confirm
+    // discipline as the project ops below, because a folder delete is the more
+    // destructive of the two: `delete-project` at least names a thing the user
+    // created deliberately.
+    if (dirOp) {
+      const lc = await import("@/lib/specs/lifecycle");
+      if (op === "describe-dir-deletion") {
+        return NextResponse.json({ deletion: await lc.describeDirDeletion(dirPath, { branch: opBranch }) });
+      }
+      // The confirmation is the CALLER's, but the server still refuses an
+      // unconfirmed delete — a destructive op reachable by one unguarded POST
+      // is not protected by a dialog that lives somewhere else. This holds at
+      // zero too: there is no fast-path for an empty folder (ADR-5).
+      if (body.confirm !== true) {
+        const d = await lc.describeDirDeletion(dirPath, { branch: opBranch });
+        return NextResponse.json(
+          {
+            error: `Deleting "${d.label}" removes ${d.units} unit(s) and ${d.files} file(s). Re-send with confirm: true.`,
+            deletion: d,
+          },
+          { status: 409 },
+        );
+      }
+      // The frozen-section gate (assertEditablePath) is deleteDirIn's own, not
+      // re-applied here: a guard a second caller can forget is not a guard.
+      await lc.deleteDirIn(dirPath, { branch: opBranch });
+      return NextResponse.json({ ok: true });
+    }
 
     // 049 — project lifecycle. The SAME implementation the agent tools call
     // (FR-010): two paths to one outcome is the shape every divergence in this

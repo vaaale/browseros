@@ -7,6 +7,7 @@ import { Dock } from "./Dock";
 import { WindowManager } from "./WindowManager";
 import { SetupWizard } from "./SetupWizard";
 import { PresenceHost } from "@/components/voice/PresenceHost";
+import { BackgroundRunToasts } from "@/components/agent/v2/BackgroundRunToasts";
 import { AppIcon } from "./icons";
 
 export function Desktop() {
@@ -41,6 +42,9 @@ export function Desktop() {
       <Dock />
       <SetupWizard />
       <PresenceHost />
+      {/* 049-chat-steering FR-013: shell-level, because a BACKGROUND run is one
+          whose chat window the user may well have closed. */}
+      <BackgroundRunToasts />
     </div>
   );
 }

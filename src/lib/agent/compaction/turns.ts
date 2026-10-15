@@ -27,11 +27,34 @@ export function firstUserMessageId(messages: ChatMessage[]): string | undefined 
 }
 
 /** Ids of every message inside a "protected" turn: the first turn (original
- *  intent — pinned in full, not just its user message, so an assistant reply/
- *  tool-call from that turn never silently vanishes into a later block), plus
- *  any turn containing a call to a tool in `unrecoverableTools`. Protected
- *  turns are never placeholdered (Layer 1) or grouped into a block (Layer 2). */
-export function protectedTurnMessageIds(messages: ChatMessage[], unrecoverableTools: string[]): Set<string> {
+ *  intent), plus any turn containing a call to a tool in `unrecoverableTools`.
+ *  Protected turns are never placeholdered (Layer 1) or grouped into a block
+ *  (Layer 2).
+ *
+ *  The first-turn pin is CAPPED by `pinBudgetTokens` when one is given. It used
+ *  to be unconditional — pin the whole turn, whatever it cost — which deadlocks
+ *  compaction outright as soon as one turn outgrows the context window: nothing
+ *  can reclaim it, so every later turn is squeezed into whatever is left, and
+ *  once that runs out the model stops seeing even the tool results it just
+ *  asked for. Production conversation c-muh7p5rvhbsf pinned 283,113 tokens
+ *  against a 229,272-token budget and never recovered
+ *  (tests/agent/compaction-oversized-turn.test.ts).
+ *
+ *  Capping walks the turn oldest-first and keeps pinning while the running cost
+ *  fits. The user message is pinned unconditionally and does not consume the
+ *  cap: it IS the original intent, it is cheap, and losing it is the one
+ *  outcome this pin exists to prevent. A message that does not fit is skipped
+ *  rather than ending the walk, so cheap trailing messages (an assistant's
+ *  closing summary) still make it in behind an oversized tool result.
+ *
+ *  `unrecoverableTools` turns are NOT capped: naming a tool there is an explicit
+ *  "never lose this" from the operator, and Layer 3's emergency pass already
+ *  honours it unconditionally. */
+export function protectedTurnMessageIds(
+  messages: ChatMessage[],
+  unrecoverableTools: string[],
+  pinBudgetTokens?: number,
+): Set<string> {
   const protectedIds = new Set<string>();
   const starts = turnStarts(messages);
   if (starts.length === 0) return protectedIds;
@@ -40,15 +63,83 @@ export function protectedTurnMessageIds(messages: ChatMessage[], unrecoverableTo
     const from = starts[t];
     const to = t + 1 < starts.length ? starts[t + 1] : messages.length;
     const turnMsgs = messages.slice(from, to);
-    const isFirstTurn = t === 0;
     const hasUnrecoverableCall =
       unrecoverable.size > 0 &&
       turnMsgs.some((m) => m.role === "assistant" && (m.toolCalls ?? []).some((tc) => unrecoverable.has(tc.function.name)));
-    if (isFirstTurn || hasUnrecoverableCall) {
+
+    if (hasUnrecoverableCall) {
       for (const m of turnMsgs) protectedIds.add(m.id);
+      continue;
+    }
+    if (t !== 0) continue;
+
+    if (pinBudgetTokens === undefined) {
+      for (const m of turnMsgs) protectedIds.add(m.id);
+      continue;
+    }
+    // Charge whole TOOL GROUPS, never individual messages. Charging per message
+    // pins the cheap assistant shell and drops its expensive results, which
+    // leaves a half-pinned group that nothing downstream can act on: Layer 1
+    // would clear results under a pinned assistant, and Layer 3 would refuse to
+    // collapse the group because its assistant is protected — so the cap would
+    // free no space at all.
+    const groups = findToolGroups(turnMsgs);
+    const byAssistantId = new Map(groups.map((g) => [g.assistantId, g]));
+    const ownedResults = new Set<string>();
+    for (const g of groups) for (const rid of g.resultIds) ownedResults.add(rid);
+
+    let spent = 0;
+    for (const m of turnMsgs) {
+      // The user message is pinned whatever it costs, but is still charged, so
+      // the pinned total can only exceed the cap when that message alone does.
+      if (m.role === "user") {
+        protectedIds.add(m.id);
+        spent += estimateChatTokens("", [m]);
+        continue;
+      }
+      if (ownedResults.has(m.id)) continue; // priced with its group's assistant
+      const group = byAssistantId.get(m.id);
+      const unit = group ? [m, ...turnMsgs.filter((x) => group.resultIds.has(x.id))] : [m];
+      const cost = estimateChatTokens("", unit);
+      if (spent + cost > pinBudgetTokens) continue;
+      for (const u of unit) protectedIds.add(u.id);
+      spent += cost;
     }
   }
   return protectedIds;
+}
+
+/** One assistant tool-call message together with every tool-result message
+ *  answering it — the indivisible unit for anything that adds or removes tool
+ *  traffic wholesale. Splitting one leaves an orphan `tool_result` (or a
+ *  `tool_use` with no reply), which every provider rejects. */
+export interface ToolGroup {
+  assistantIndex: number;
+  assistantId: string;
+  resultIds: Set<string>;
+  toolNames: string[];
+}
+
+/** Every tool group in `messages`, in transcript order. */
+export function findToolGroups(messages: ChatMessage[]): ToolGroup[] {
+  const groups: ToolGroup[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role !== "assistant" || !m.toolCalls?.length) continue;
+    const callIds = new Set(m.toolCalls.map((tc) => tc.id));
+    const resultIds = new Set<string>();
+    for (let j = i + 1; j < messages.length; j++) {
+      const r = messages[j];
+      if (r.role === "tool" && r.toolCallId && callIds.has(r.toolCallId)) resultIds.add(r.id);
+    }
+    groups.push({
+      assistantIndex: i,
+      assistantId: m.id,
+      resultIds,
+      toolNames: [...new Set(m.toolCalls.map((tc) => tc.function.name))],
+    });
+  }
+  return groups;
 }
 
 /** Map every assistant tool-call id to its tool name, so a role:"tool" result

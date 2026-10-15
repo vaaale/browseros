@@ -64,6 +64,7 @@ Three folders in your file system are not ordinary folders.
 | Folder | What it is | Can the assistant write to it? |
 |---|---|---|
 | `/Specs/user-specs` | Your specifications | Yes — **with an active feature branch** |
+| `/Specs/<repository>` | A repository you registered, one folder per store | Yes — **with an active feature branch** |
 | `/Specs/bos-system-specs` | The specs BrowserOS ships with | **Never.** Read-only |
 | `/Docs` | This documentation | Yes — with an active feature branch |
 | `/Methods` | Installed spec-framework templates | No — read-only |

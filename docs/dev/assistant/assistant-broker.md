@@ -51,8 +51,8 @@ place is a whole module, because the assistant methods are stateful:
 
 | Place | File | Change |
 |---|---|---|
-| 1. capability type | `src/os/types.ts` | `"assistant"` in the `AppCapability` union |
-| 2. server allowlist | `src/app/api/apps/[id]/capabilities/route.ts` | `"assistant"` in `VALID_CAPS` (**a capability missing here is silently dropped by `PUT` — no error**) + the `DECLARATION_GATED` check |
+| 1. capability type | `src/os/types.ts` | `"assistant"` in `APP_CAPABILITIES` (the one list; the `AppCapability` union is derived from it) |
+| 2. server allowlist | `src/app/api/apps/[id]/capabilities/route.ts` | nothing — `VALID_CAPS` is built from `APP_CAPABILITIES`. Only the `DECLARATION_GATED` set is per-capability. (**A capability missing from that allowlist is silently dropped by `PUT` — no error — which is why it is no longer written by hand.**) |
 | 3. grant UI | `src/components/apps/settings/AppsTab.tsx` | the `assistant` row, `requiresDeclaration: true` |
 | 4. broker gate + route | `src/components/apps/IframeApp.tsx` | `CAP_FOR_METHOD` entries; `assistant:*` routed to the broker instead of `dispatch()` |
 | 5. the broker | `src/components/apps/assistant-broker.ts` | **new** — the per-run stream owner |
@@ -222,9 +222,16 @@ tail, so asking twice buys nothing and a second replay would duplicate events.
 not deliverables. Direct-HTTP consumers — same-origin (`origin: "local"`) apps and BOS's
 own chat via `run-client.ts` — are untouched; the broker is a parallel path.
 
-### Known drift (pre-existing, not introduced here)
+### Known drift (closed)
 
-`storage` is in `AppCapability` and `CAP_FOR_METHOD` but in **neither** `VALID_CAPS` nor the
-`AppsTab` list — it is grantable at install time but not from the Settings toggle. Do not
-copy that pattern: a new capability must be added to both, as `assistant` is. Recorded in
-`user-specs/discrepancies.md`.
+`storage` used to be in `AppCapability` and `CAP_FOR_METHOD` but in **neither** `VALID_CAPS`
+nor the `AppsTab` list: grantable at install time, invisible in Settings — and worse,
+`PUT` filters the requested set through `VALID_CAPS`, so granting ANY capability from
+Settings silently **revoked** storage from an app that had it. (The Agentic Text Editor
+keeps its open documents, settings and custom-style registry there.)
+
+Both halves are closed: `VALID_CAPS` is now derived from `APP_CAPABILITIES` in
+`src/os/types.ts` rather than re-typed, and `AppsTab` has a `storage` row.
+`tests/apps/app-capabilities-route.test.ts` pins it. Do not re-introduce a hand-written
+capability list anywhere: a copy that falls behind the union does not reject a grant, it
+takes the capability away.

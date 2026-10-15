@@ -4,7 +4,8 @@
 // the provider's prompt-cache prefix match only holds if the bytes before the
 // new turn never change.
 //
-//   node --test --experimental-strip-types --conditions=react-server tests/compaction/cache.test.ts
+//   npm run test:compaction      (one file: node --import ./tests/_ts-esm-loader.mjs
+//                                --conditions=react-server --test tests/compaction/cache.test.ts)
 
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";

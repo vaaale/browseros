@@ -46,6 +46,38 @@ Step 5 now: reads the configured agent, captures the conflict snapshot from
 refs, creates the session, tags the conversation, emits the auto-launch event,
 starts the run, and waits for the **session** (not the run) to settle.
 
+### "escalated" is not "merged" — verify, don't trust the status
+
+An escalation means the conflict was **handed to** the resolution agent. It says
+nothing about whether anything landed, and the caller acts on that answer by
+force-**deleting the source branch**.
+
+`resolveCoupledConflicts` used to accept both:
+
+```js
+if (outcome.status === "success" || outcome.status === "escalated") return { ok: true, … };
+```
+
+On 2026-10-09 a real promote escalated a `user-apps` conflict and logged
+"merged … via conflict resolution" **one second later**. Nothing had merged —
+canonical `user-apps` had not moved in four days and no session was ever
+created — but `promoteCoupled` ran `git branch -D` on the strength of that
+status and destroyed an entire item redesign (new service, new app, five spec
+artifacts). It was recoverable only because the commit was still dangling in the
+object store.
+
+The sibling CODE path never had this bug: `requireReconciled`
+(`reconcile-client.mjs`) treats `escalated` as *unverified* and checks the repo
+before accepting it. The coupled path now asks git the sharper question —
+**did `branch` actually become an ancestor of `base`?** — and on "no" keeps the
+branch, deletes nothing, and returns a message naming the resolution
+conversation.
+
+The matching lesson for tests: the fixtures that covered this path stubbed the
+pipeline to *report* success while merging nothing, and asserted the branch was
+deleted. A fixture that stands in for the step under test cannot detect that the
+step is missing. They now perform the merge when they claim to have resolved.
+
 ### 2. The working context — the only per-repo variable
 
 ```ts

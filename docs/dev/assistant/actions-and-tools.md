@@ -17,6 +17,18 @@ What BOS controls is *which* tools go into it. `visibleTools(tools, gate, reveal
    revealed in this conversation,
 3. per-tool **description overrides** from Settings → Tools.
 
+Both steps 1–2 are one predicate, `isToolOffered` (same file), which the
+CopilotKit middleware (`src/lib/agent/tool-gate.ts`) calls too. It is **deny by
+default for server tools**: a server tool is offered only if the allowlist
+grants it, which requires a capabilities-registry entry. `find_tools` and
+`find_agent` (`ALWAYS_VISIBLE_TOOLS`) are offered to every agent; an
+unregistered **non-server** tool (consent, elicitation, a client action) still
+passes. The old rule let *anything* missing from the registry through, so the
+server tools that had no entry — `git_*`, `skill_patch`, the event tools — were
+held by every agent, granted by no allowlist. They are now held by none; to give
+one to an agent, register it and grant it explicitly. (The memory loops keep
+their own `skill_patch`: they call the model directly, not through this gate.)
+
 ### Where tools are defined
 
 | Source | Where |
@@ -125,7 +137,10 @@ schema — so copying the schema into the tool result duplicated data nothing
 reads back. Results carry id, description, group and why they matched.
 
 `find_tools` does NOT reach MCP server tools; those go through the MCP gateway
-(`mcp_tool_search` → `mcp_tool_schema` → `mcp_tool_call`).
+(`mcp_tool_search` → `mcp_tool_schema` → `mcp_tool_call`). The gateway tool set is
+scoped by the agent's MCP allowlist (011): every tool — including `mcp_server_list`,
+which lists the agent's permitted servers — resolves through the same gate, so the
+servers it advertises are exactly the ones the others will accept (`048`).
 
 ### How "revealed" works
 
@@ -275,10 +290,19 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
 - `useConversations()` / `useActiveConversationId()` (a `useSyncExternalStore`),
   plus `newConversation`, `selectConversation`, `deleteConversation`,
   `renameConversation`, `loadConversationMessages`, `saveConversationMessages`.
-- **Safety:** `loadConversationMessages` trims to a settled tail
-  (`conversations-sanitize.ts` `trimToSettledTail`) so reopening a chat never
-  resumes an in‑flight turn; `saveConversationMessages` refuses to overwrite a
-  non‑empty thread with an empty snapshot (guards against remount wipes).
+- **Safety:** `loadConversationMessages` makes a mid‑run tail inert
+  (`conversations-sanitize.ts` `sanitizeLoadedMessages` — history is kept, the
+  tail is closed with a settled note) so reopening a chat never resumes an
+  in‑flight turn; `saveConversationMessages` refuses to overwrite a non‑empty
+  thread with an empty snapshot (guards against remount wipes).
+- **…unless the run is still live.** `loadConversationMessagesForViewer`
+  (`src/lib/assistant/conversation-store.ts`, behind `GET
+  /api/assistant/conversations/<id>/messages`) passes `{ runActive }` from
+  `runManager().activeFor(id)`; with an active run the transcript is served
+  exactly as persisted, because the viewer attaches to that run's event stream
+  next and the run settles its own tail. Without this, switching between two
+  concurrently running conversations injected a spurious "the previous turn was
+  interrupted" note into a live chat (049‑chat‑steering US2/FR‑011).
 - **Auto‑title:** after the first settled user/assistant pair,
   `maybeGenerateTitleInBackground` posts to `/api/assistant/title` and renames the
   thread — never overwriting a user‑set title; isolated from the visible chat.
@@ -304,6 +328,37 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
    appear — that array's order is the display order everywhere.
 4. Prefer extending an existing group over inventing one. A group with two tools
    is noise in the system-prompt index.
+
+---
+
+## Returning an image from a tool
+
+A tool that reads or generates an image returns a **`ToolExecuteResult`** —
+`{ text, attachments }` — not a string. This is the one way an image reaches the
+chat. **Never** answer with a markdown image link: `rehype-sanitize` allows only
+`http`/`https` in `img src` (so a `data:` URI is stripped to a bare `<img>`), and
+any other URL has to be reachable from *the user's browser*, which a LAN service,
+a container-local port, or an HTTPS deployment each break differently.
+
+```ts
+return { text: "Rendered 1 image.", attachments: await persistAttachments(images) };
+```
+
+`persistAttachments` (`src/lib/assistant/attachments.ts`) owns the whole policy and
+is the only place that implements it:
+
+| | |
+|---|---|
+| Bytes | written once to `/Attachments/<sha256-16>.<ext>` — content-addressed, so the same output twice is one file |
+| `Attachment.data` | raw base64, what `model-turn.ts` turns into a provider image block |
+| `Attachment.vfsPath` | where the bytes live, what the UI renders from |
+| Transcript | keeps the **path only** — `conversation-store.ts` strips `data` on save and reads it back on load. A 1.7 MB render would otherwise be ~2.3 MB of base64 in `/Documents/Chats/<id>.json`, re-parsed on every open |
+| Rendering | `toolImagesFor(cards)` → inline in the **assistant message body**, beside an MCP app, via `attachmentSrc()` → `/api/fs/raw?path=…` (same-origin, so it works however BOS is reached) |
+
+A missing file on reload is an expected absence (the user can delete anything in
+the VFS) and leaves the attachment pathed but data-less; every other read error
+propagates. An attachment with no `vfsPath` still renders inline from `data` —
+that is what keeps transcripts written before this existed working.
 
 ---
 
@@ -335,3 +390,27 @@ Constraints:
 
 `web_fetch` remains unchanged: use it when the agent already has a specific URL to
 read. Use `webSearch`/`web_search` when the agent needs to discover current sources.
+
+### Binary resources
+
+`src/lib/net.ts` decides text-vs-bytes from the response's content type *before*
+reading the body, because `res.text()` UTF-8-decodes it and turns every invalid
+byte into U+FFFD — on an image or a video that is a destroyed file, not a lossy
+conversion. `fetchResource()` returns `{ kind: "text" }` or `{ kind: "binary" }`
+accordingly; `fetchText()` is the text-only wrapper and throws on a binary body
+rather than returning mojibake.
+
+So, in `web_fetch`:
+
+- a binary body **with** `output_path` is written verbatim with `vfs.writeBuffer`
+  and acknowledged in bytes (this is how an agent downloads an image or video it
+  will then interpret);
+- a binary body **without** `output_path` is an in-band error telling the agent to
+  set one — there is no string form of those bytes worth returning.
+
+`view_image` sniffs the file's magic bytes and refuses anything that is not a real
+PNG/JPEG/GIF/WebP, using the sniffed type rather than the file extension. That
+check is load-bearing rather than defensive: an image attachment is replayed on
+every later model turn, so bytes a provider rejects (`400 Failed to load image or
+audio file`) fail not just that turn but every retry — the whole run. A tool error
+is recoverable; an attachment is not.

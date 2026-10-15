@@ -237,3 +237,67 @@ test.describe("createBosProxy — webhook secret-header routing (Telegram)", () 
     expect(captured.headers["WWW-Authenticate"]).toBe('Basic realm="BrowserOS"');
   });
 });
+
+// ── GitLab ───────────────────────────────────────────────────────────────────
+// Second reproduction, same shape, found later: a GitLab delivery got a 401 in
+// a Bastion-fronted deployment even with a freshly rotated, verbatim-pasted
+// token. GitLab's scheme echoes the configured secret in `X-Gitlab-Token`
+// (not HMAC), but `WEBHOOK_SECRET_HEADERS` listed only Telegram's header, so
+// `parseWebhookSecret` returned null and the delivery fell through to the
+// credential-less branch's 401 + WWW-Authenticate challenge — a challenge no
+// webhook provider can answer. Adding a provider is TWO edits (see that
+// constant's comment): the header name here, and the container-side handler
+// writing sha256(secret) into the credentials index. Both are required; either
+// one alone still 401s.
+test.describe("createBosProxy — webhook secret-header routing (GitLab)", () => {
+  test("a delivery carrying a generated X-Gitlab-Token routes to the owning user, header preserved", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    try {
+      const secret = "gitlab-webhook-routing-secret";
+      await writeIndex(root, "alice", {
+        [sha256(secret)]: { service: "gitlab-webhook", createdAt: new Date().toISOString() },
+      });
+
+      const cfg = makeConfig({ volumeBase: root });
+      const middleware = createBosProxy(cfg);
+
+      const req = makeWebhookReq({ "x-gitlab-token": secret });
+      const { res, captured, done } = makeRes();
+      middleware(req, res, noopNext);
+      await done;
+
+      // 503 (routeToUser's "no container yet" branch) proves routing happened;
+      // a 401 here is the bug.
+      expect(captured.statusCode).toBe(503);
+      expect(req.headers["x-bos-auth-scope"]).toBe("secret:gitlab-webhook");
+      // GitLabWebhookHandler.verify stays the authoritative check, so the
+      // provider's own header must arrive untouched.
+      expect(req.headers["x-gitlab-token"]).toBe(secret);
+      expect(req.headers.authorization).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("a delivery with an unknown gitlab token is rejected 401 and never routed", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    try {
+      await writeIndex(root, "alice", {
+        [sha256("some-other-secret")]: { service: "gitlab-webhook", createdAt: new Date().toISOString() },
+      });
+
+      const cfg = makeConfig({ volumeBase: root });
+      const middleware = createBosProxy(cfg);
+
+      const req = makeWebhookReq({ "x-gitlab-token": "revoked-token" });
+      const { res, captured, done } = makeRes();
+      middleware(req, res, noopNext);
+      await done;
+
+      expect(captured.statusCode).toBe(401);
+      expect(captured.redirectLocation).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+});

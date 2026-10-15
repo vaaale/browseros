@@ -1,6 +1,6 @@
 import "server-only";
 import type { ToolContext } from "../../tools";
-import type { Agent } from "@/lib/agent/subagents/types";
+import type { Agent, AgentRunResult } from "@/lib/agent/subagents/types";
 import { getAgent } from "@/lib/agent/subagents/store";
 import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-server";
 import { runSubAgent } from "@/lib/agent/subagents/runner";
@@ -26,6 +26,48 @@ import { runLocalDelegation } from "./delegate-local";
 // this spec's registry unification (FR-024(a)) and continues exactly as
 // today via runSubAgent/runClaudeAgent. `type: "local"` (named or ephemeral)
 // runs through the new inner-loop path.
+
+/**
+ * Render a finished sub-agent run as the delegating agent's tool result.
+ *
+ * The rule that matters: **a run that ended in error reads as an error, no
+ * matter what text it also produced.** This used to be
+ *
+ *     if (result.error && !result.output) return `Error: …`;
+ *     const output = result.output || result.error || "";
+ *
+ * — the error surfaced only when the output happened to be empty. Since
+ * `candidateNote` is appended to every delegation with a candidate branch, the
+ * output was never empty, so `result.error` was unreachable. An OpenCode
+ * startup failure (invalid config, zero steps, nothing written) reached the
+ * Build Studio agent as a promotable preview; it correctly disbelieved the
+ * banner, then guessed a wrong cause and re-ran the same failing delegation.
+ *
+ * Partial output is still reported after the error — a run that wrote three
+ * files before dying should not lose that — but never *instead* of it.
+ */
+export function renderDelegationResult(toolName: string, result: AgentRunResult): string {
+  const output = result.output || "";
+  // `cancelled` is a user pressing Stop, not a failure: it keeps the normal
+  // shape so the partial work reads as partial work.
+  if (result.error && result.endedReason !== "cancelled") {
+    return `Error: ${toolName}: ${result.error}${output ? `\n\n${output}` : ""}`;
+  }
+  const stopped = result.endedReason === "cancelled";
+  const head = `[${result.agent} · ${result.type}] ${result.steps} step(s)${stopped ? " — stopped before finishing" : ""}`;
+  const body = [stopped ? result.error : "", output].filter(Boolean).join("\n\n");
+  return (
+    `${head}\n\n${body}` +
+    encodeNested({
+      // 045 US2 (S1): the claude/OpenCode harness is starts-only — it never
+      // emits a per-tool tool_result (the CLI reports its final text once). So
+      // the child entries carry `status: "done"` and NO per-child result; the
+      // card renders them as done cards with no per-child Output.
+      events: (result.toolCalls ?? []).map((t) => ({ tool: t.tool, input: t.input, status: "done" as const })),
+      output,
+    })
+  );
+}
 
 export async function delegateToAgent(
   def: Agent,
@@ -81,20 +123,7 @@ export async function delegateToAgent(
       // orphaning it mid-edit.
       parentRunId: ctx.runId,
     });
-    if (result.error && !result.output) return `Error: ${toolName}: ${result.error}`;
-    const output = result.output || result.error || "";
-    const summary = `[${result.agent} · ${result.type}] ${result.steps} step(s)\n\n${output}`;
-    return (
-      summary +
-      encodeNested({
-        // 045 US2 (S1): the claude/OpenCode harness is starts-only — it never
-        // emits a per-tool tool_result (the CLI reports its final text once). So
-        // the child entries carry `status: "done"` and NO per-child result; the
-        // card renders them as done cards with no per-child Output.
-        events: (result.toolCalls ?? []).map((t) => ({ tool: t.tool, input: t.input, status: "done" as const })),
-        output,
-      })
-    );
+    return renderDelegationResult(toolName, result);
   }
 
   const run = runManager().get(ctx.runId);

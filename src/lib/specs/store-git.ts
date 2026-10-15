@@ -33,6 +33,23 @@ async function git(root: string, args: string[]): Promise<string> {
   return stdout.trim();
 }
 
+// EVERY path in and out of this module is STORE-RELATIVE — relative to the
+// `root` the caller passes, which is the store's content root, not necessarily
+// its repo root. A store root may be a SUBDIRECTORY of its repo (050: a
+// registered repository keeps its specs where the framework's CLI expects them,
+// `<repo>/openspec`), and the two git commands used here disagree by default:
+//
+//   git ls-tree -r <ref>      scopes to the cwd prefix AND strips it
+//   git diff --name-only      ignores the cwd entirely, repo-relative paths
+//
+// `touchedFeaturesOnBranch` intersects the two listings, so that disagreement
+// made the intersection empty for every offset store — the draft-branch overlay
+// grafted nothing and an OpenSpec change written on a feature branch never
+// appeared in the Build Studio sidebar at all. `--relative` below is what makes
+// diff speak the same vocabulary; it also scopes the diff to the store, so a
+// repository branch that only touches source code is correctly NOT a spec draft.
+const RELATIVE = "--relative";
+
 function requireDraftBranch(branch: string): string {
   if (!DRAFT_BRANCH.test(branch)) throw new Error(`Not a draft branch: "${branch}" (expected bos/<name>).`);
   return branch;
@@ -79,7 +96,7 @@ export async function listDraftBranches(root: string): Promise<string[]> {
     // look like the work was never done. Only an actually-empty diff means
     // "no changes"; a failed command still counts the branch as a draft.
     try {
-      const diff = await git(root, ["diff", "--name-only", `${base}...${b}`]);
+      const diff = await git(root, ["diff", "--name-only", RELATIVE, `${base}...${b}`]);
       if (diff) drafts.push(b);
     } catch (e) {
       logger().warn("specs.store-git", `failed to diff draft branch ${b} against ${base} in ${root}`, { error: (e as Error).message });
@@ -89,17 +106,19 @@ export async function listDraftBranches(root: string): Promise<string[]> {
   return drafts;
 }
 
-/** Files changed on a draft branch since it diverged from the default branch. */
+/** Files changed on a draft branch since it diverged from the default branch,
+ *  STORE-relative (see the note on RELATIVE above). */
 export async function draftChangedFiles(root: string, branch: string): Promise<string[]> {
   requireDraftBranch(branch);
   const base = await defaultBranch(root);
-  const out = await git(root, ["diff", "--name-only", `${base}...${branch}`]).catch(() => "");
+  const out = await git(root, ["diff", "--name-only", RELATIVE, `${base}...${branch}`]).catch(() => "");
   return out.split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
 /** All files under a directory as they exist ON a draft branch — a full listing
  *  (not a diff), so the tree matches the branch/worktree including artifacts that
- *  are unchanged since the fork point. `dir` is store-relative (e.g. a feature id). */
+ *  are unchanged since the fork point. `dir` is store-relative (e.g. a feature
+ *  id), and so are the returned paths. */
 export async function listBranchDirFiles(root: string, branch: string, dir: string): Promise<string[]> {
   requireDraftBranch(branch);
   const clean = dir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -111,7 +130,12 @@ export async function listBranchDirFiles(root: string, branch: string, dir: stri
 /** Every file in the WHOLE store as it exists on a draft branch — no `dir`
  *  filter. Used to find feature leaves (dirs directly containing spec.md) at
  *  any depth under a project (033), since a changed file's nearest ancestor
- *  leaf can't be assumed to be its first path segment anymore. */
+ *  leaf can't be assumed to be its first path segment anymore.
+ *
+ *  STORE-relative, and scoped to the store: `ls-tree` run inside a repo
+ *  SUBDIRECTORY lists that subtree only, with the prefix stripped. That is the
+ *  vocabulary `draftChangedFiles` was taught to match, not the other way
+ *  round — the store is what callers address, not the repo. */
 export async function listAllBranchFiles(root: string, branch: string): Promise<string[]> {
   requireDraftBranch(branch);
   const out = await git(root, ["ls-tree", "-r", "--name-only", branch]).catch(() => "");

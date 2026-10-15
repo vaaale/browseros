@@ -15,7 +15,10 @@ make any value user‑editable.
   blanked) + `secretsSet`.
 - **`src/lib/config/registry.ts`** — `REGISTRATIONS: ConfigRegistration[]`, each
   `{ schema, load(), save(patch) }`. Helpers: `listConfigSchemas()`,
-  `getRegistration(ns)`, `getConfigValue(ns, key)`.
+  `getRegistration(ns)`, `getConfigValue(ns, key)`. `listConfigSchemas()` is the
+  single point where built‑ins and plugin panels are merged **and ordered**: it
+  returns them sorted **A→Z by `title`** (case‑insensitive, tie‑broken by
+  `namespace`), so the sidebar stays alphabetical as modules are added.
 - **`src/lib/config/store.ts`** — generic per‑namespace JSON at
   `data/config/<ns>.json` (`readNamespace` / `patchNamespace`). Some namespaces
   delegate to their own stores instead (provider → `provider.ts`, appearance →
@@ -58,6 +61,10 @@ form).
 
 ## Registered namespaces (today)
 
+Listed below by `order` for historical reference — note that `order` no longer
+drives sidebar position (see `listConfigSchemas()` above); the sidebar is A→Z by
+title and `order` is retained only as inert schema data.
+
 | Namespace | Title | order | UI |
 |---|---|---|---|
 | `assistant` | Assistant | 5 | custom |
@@ -75,8 +82,11 @@ form).
 ## Adding a tab (recipe)
 
 1. Add a `ConfigRegistration` to `REGISTRATIONS` in `registry.ts`
-   (`schema.namespace`, `title`, `order`, `fields` and/or `customComponent`;
+   (`schema.namespace`, `title`, `fields` and/or `customComponent`;
    `load`/`save`). For simple key/values, `save` can use `patchNamespace(ns, patch)`.
+   You do **not** need to pick a position: the sidebar sorts A→Z by `title`, so a
+   new tab slots itself in. (`order` is still accepted on the schema, but nothing
+   reads it for ordering.)
 2. For a custom UI, add `src/components/apps/settings/MyTab.tsx` and map it in
    `CUSTOM_TABS` in `src/apps/settings/index.tsx` by the `customComponent` key.
 3. The fields are auto‑exposed to the assistant via `updateSetting` — no extra work.

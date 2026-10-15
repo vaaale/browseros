@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo } from "react";
 import { Ban, ChevronDown, ChevronRight, Wrench } from "lucide-react";
 import { registerCard, toggleCard, useCardOpen, useCardScope } from "@/lib/agent/card-collapse";
 import { summarizeToolCall, type ChildCardData } from "./ToolCardSummary";
+import type { Attachment } from "@/lib/assistant/messages";
 import { toggleSection, useSectionOpen } from "./ToolCardSectionState";
 import { InputSection, OutputSection } from "./ToolCardSections";
 
@@ -18,6 +19,12 @@ import { InputSection, OutputSection } from "./ToolCardSections";
 // before; a NESTED child's header uses the card-local section state so multiple
 // cards (parent + children) can be open at once (the mockup's binding contract).
 // The Input/Output sections ALWAYS use the card-local state.
+//
+// A card NEVER renders an MCP app. An app is the turn's answer and is rendered
+// inline in the assistant message (MessageListV2, `mcpAppsFor`), the way an
+// image attachment is; the card shows the call's trace and the tool's summary
+// text. Rendering it in both places would put two live App instances on one
+// window, each with its own `ui/initialize` handshake.
 
 export interface ToolCardData {
   callId: string;
@@ -25,6 +32,9 @@ export interface ToolCardData {
   args: string;
   status: "running" | "done" | "cancelled";
   result?: string;
+  /** Images/files the tool returned alongside its text result. The card does
+   *  NOT draw these — they belong to the message body (see `toolImagesFor`). */
+  attachments?: Attachment[];
   /** Live nested progress (tool_progress events) while running. */
   progress?: unknown[];
 }

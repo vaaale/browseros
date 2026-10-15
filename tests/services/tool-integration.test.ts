@@ -24,6 +24,26 @@ import type { ServiceManifest } from "../../src/core/service/types";
 import { useTestDataDir, resetServiceSingletons } from "./_test-env";
 import { installToolFixtureService, ECHO_TOOL_NAME } from "./_tool-service-fixtures";
 
+/** Declares echo_tool and answers every call with the `caller` it was given. */
+const CALLER_ECHO_WORKER = `
+const { parentPort } = require("node:worker_threads");
+if (parentPort) {
+  parentPort.on("message", (msg) => {
+    if (!msg) return;
+    if (msg.type === "initialize") {
+      parentPort.postMessage({ type: "initialized" });
+      parentPort.postMessage({ type: "tool_declare", payload: { callId: "d", declaration: {
+        name: "echo_tool", description: "Echoes its caller",
+        inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } } } });
+    }
+    if (msg.type === "dispose") parentPort.postMessage({ type: "disposed" });
+    if (msg.type === "tool_call") {
+      parentPort.postMessage({ type: "tool_result", payload: { callId: msg.payload.callId, result: JSON.stringify(msg.payload.caller ?? null) } });
+    }
+  });
+}
+`;
+
 // 041-tool-groups: a tools-mode manifest must declare the group(s) its tools
 // appear under — registerTool rejects anything that resolves to none, since the
 // old "Service Tools" fallback bucket is gone.
@@ -135,6 +155,54 @@ test.describe("service tool exposure — end to end (US1)", () => {
       expect(toolMessage?.toolCallId).toBe("c1");
       expect(events.some((e) => e.type === "tool_result" && e.result === "hi")).toBe(true);
 
+      await manager.stop("svc");
+    } finally {
+      dispose();
+    }
+  });
+
+  // A service could not tell WHO called its tool: `tool_call` carried only
+  // {callId, name, args}. The OKF Knowledge Base needs exactly that — an
+  // `okf_ingest` made from INSIDE one of its own ingest runs must inherit that
+  // run's remaining reference depth, and without the caller every child job got
+  // the full default depth again. On production one PDF fanned out into seven
+  // concurrent ingest jobs (run-1005 → 1008, 1009 → 1010–1014). A depth the
+  // agent passes itself would be a bound the model can switch off by omitting
+  // it; the run id BOS already holds cannot be. So the caller rides on the call.
+  test("a tool call tells the service which run and agent made it", async () => {
+    const { dir, dispose } = setupTest("tool-integration-caller");
+    try {
+      installToolFixtureService(dir, "svc", { entrySource: CALLER_ECHO_WORKER });
+      serviceRegistry().registerInstalled("svc", manifest("svc"), "/items/svc");
+      const manager = new ServiceManager();
+      await manager.start("svc", { startupTimeout: 5_000 });
+      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
+
+      let messages: ChatMessage[] = [];
+      await runAgentLoop(
+        {
+          runId: "headless-okf-ingest-1",
+          conversationId: "c-1",
+          agentId: "okf-ingest",
+          signal: new AbortController().signal,
+          emit: () => {},
+          streamTurn: scriptedProvider([
+            { text: "", toolCalls: [{ id: "c1", name: ECHO_TOOL_NAME, arguments: JSON.stringify({ text: "hi" }) }] },
+            { text: "done", toolCalls: [] },
+          ]),
+          composeSystem: async () => "system prompt",
+          tools: assistantTools(),
+          gate: openGate(),
+          io: { loadMessages: async () => [...messages], saveMessages: async (m) => { messages = [...m]; } },
+          awaitFrontendResult: async () => ({ kind: "timeout" }),
+          maxSteps: 5,
+          toolTimeoutMs: 5_000,
+        },
+        { userMessage: { content: "go" } },
+      );
+
+      const reply = messages.find((m) => m.role === "tool")?.content;
+      expect(JSON.parse(String(reply))).toEqual({ runId: "headless-okf-ingest-1", agentId: "okf-ingest" });
       await manager.stop("svc");
     } finally {
       dispose();

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Markdown } from "@copilotkit/react-ui";
 import "@copilotkit/react-ui/styles.css";
 import { BookOpen, ChevronDown, ChevronRight, FileText, Folder, FolderOpen } from "lucide-react";
+import { docAssetUrl, safeDocUrl } from "@/lib/docs/asset-url";
 
 // Read-only viewer of the project documentation tree served by /api/docs:
 // docs/usage/** (end users) and docs/dev/** (developers). Pick the audience with
@@ -140,6 +141,20 @@ export default function DocsApp() {
   const loading = Boolean(activePath) && loadedKey !== activeKey;
   const nodes = tree[section] ?? [];
 
+  // A page's `![x](../../assets/x.png)` is relative to the FILE it was written
+  // in, but the markdown is rendered into the desktop document at `/` — the
+  // file's directory is nowhere in that URL, so the browser resolved every
+  // screenshot to `/assets/x.png` and got a 404. Point the image references at
+  // the route that serves docs assets instead; everything else (links between
+  // pages, external URLs) is passed through untouched.
+  const urlTransform = useCallback(
+    (url: string, key: string) => {
+      if (key !== "src") return safeDocUrl(url);
+      return docAssetUrl(section, activePath, url) ?? safeDocUrl(url);
+    },
+    [section, activePath],
+  );
+
   return (
     <div className="flex h-full text-sm" data-theme="dark">
       <nav className="flex w-56 shrink-0 flex-col overflow-hidden border-r border-white/10 bg-white/[0.02]">
@@ -172,7 +187,7 @@ export default function DocsApp() {
           <p className="text-xs text-white/40">Loading…</p>
         ) : activePath && content ? (
           <article className="prose-sm max-w-none text-white/85">
-            <Markdown content={content} />
+            <Markdown content={content} urlTransform={urlTransform} />
           </article>
         ) : (
           <p className="text-xs text-white/40">Select a document.</p>

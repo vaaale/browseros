@@ -3,26 +3,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, RefreshCw, Save } from "lucide-react";
 import { useLogContextMenu } from "@/components/logging/useLogContextMenu";
+import { LogRecordCard, LogRowChevron, STREAM_COLOR } from "@/components/logging/LogRecordCard";
+import { logRowId } from "@/components/logging/logRowId";
+import type { LogRecord } from "@/lib/logging/models/log-models";
 
 // Logs viewer (specs/017-central-logging). Reads the central timeline via /api/logs
 // (which, under the Supervisor, proxies to the single sink). The complete picture is
 // one time-ordered stream; pick a session to narrow to its timeline, and filter by
 // stream/level — all over ONE model (no file merging).
 
-interface LogRec {
-  ts: number;
-  level: string;
-  stream: string;
-  component?: string;
-  conversation?: string;
-  msg: string;
-  sessionId?: string;
-  versionLabel?: string;
-  branch?: string;
-  data?: unknown;
-  err?: { message: string; stack?: string };
-  buildLog?: string;
-}
 interface SessionSummary {
   id: string;
   mtime: number;
@@ -41,11 +30,6 @@ const LEVEL_COLOR: Record<string, string> = {
   info: "text-sky-300/80",
   warn: "text-amber-300/90",
   error: "text-red-300/90",
-};
-const STREAM_COLOR: Record<string, string> = {
-  frontend: "bg-violet-500/20 text-violet-100",
-  backend: "bg-emerald-500/20 text-emerald-100",
-  supervisor: "bg-amber-500/20 text-amber-100",
 };
 
 function fmtTime(ts: number): string {
@@ -177,7 +161,7 @@ export function LogsTab() {
   const [level, setLevel] = useState<string>("");
   const [component, setComponent] = useState<string>("");
   const [conversation, setConversation] = useState<string>("");
-  const [allRecords, setAllRecords] = useState<LogRec[]>([]);
+  const [allRecords, setAllRecords] = useState<LogRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [auto, setAuto] = useState(true);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -359,13 +343,19 @@ export function LogsTab() {
         {records.length === 0 ? (
           <p className="p-3 text-white/40">No records.</p>
         ) : (
-          records.map((r, i) => (
+          records.map((r) => (
+            // Keyed by the record's content, not its index: the timeline
+            // re-sorts on every 4 s auto-refresh, and an index key would hand a
+            // row's DOM (and its open state) to a different record.
             <details
-              key={i}
+              key={logRowId(r)}
+              data-testid="settings-log-row"
               onContextMenu={(e) => openMenu(e, r)}
-              className="select-text border-b border-white/5 px-2 py-1 open:bg-white/[0.03]"
+              className="group select-text border-b border-white/5 px-2 py-1 open:bg-white/[0.03]"
             >
-              <summary className="flex cursor-pointer items-center gap-2 whitespace-nowrap">
+              {/* Summary line unchanged (it keeps its `truncate` msg) — only the
+                  body below is shared with the toolbar. */}
+              <summary className="flex cursor-pointer list-none items-center gap-2 whitespace-nowrap [&::-webkit-details-marker]:hidden">
                 <span className="text-white/35">{fmtTime(r.ts)}</span>
                 <span className={`w-10 shrink-0 uppercase ${LEVEL_COLOR[r.level] ?? "text-white/60"}`}>{r.level}</span>
                 <span className={`shrink-0 rounded px-1 ${STREAM_COLOR[r.stream] ?? "bg-white/10 text-white/70"}`}>{r.stream}</span>
@@ -373,15 +363,9 @@ export function LogsTab() {
                 <span className="shrink-0 text-white/45">{r.component}</span>
                 {r.conversation && <span className="shrink-0 text-white/35">{r.conversation}</span>}
                 <span className="truncate text-white/85">{r.msg}</span>
+                <LogRowChevron />
               </summary>
-              <div className="mt-1 space-y-1 whitespace-pre-wrap break-words pl-4 text-white/60">
-                {r.sessionId && <div className="text-white/35">session: {r.sessionId}</div>}
-                {r.conversation && <div className="text-white/35">conversation: {r.conversation}</div>}
-                {r.branch && <div className="text-white/35">branch: {r.branch}</div>}
-                {r.err && <div className="text-red-300/80">{r.err.message}{r.err.stack ? `\n${r.err.stack}` : ""}</div>}
-                {r.data !== undefined && <div>{safeJson(r.data)}</div>}
-                {r.buildLog && <div className="text-amber-200/70">build log: {r.buildLog}</div>}
-              </div>
+              <LogRecordCard record={r} />
             </details>
           ))
         )}
@@ -421,12 +405,4 @@ export function LogsTab() {
       {menuNode}
     </div>
   );
-}
-
-function safeJson(v: unknown): string {
-  try {
-    return typeof v === "string" ? v : JSON.stringify(v, null, 2);
-  } catch {
-    return String(v);
-  }
 }

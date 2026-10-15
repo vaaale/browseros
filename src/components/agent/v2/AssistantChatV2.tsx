@@ -1,7 +1,7 @@
 "use client";
 
 import { memo, useCallback, useEffect, useState, type ReactNode } from "react";
-import { CheckCircle2, Loader2 } from "lucide-react";
+import { CheckCircle2 } from "lucide-react";
 import { CardScopeProvider } from "@/lib/agent/card-collapse";
 import { useConversations, useActiveConversation, newConversation, selectConversation } from "@/lib/agent/conversations";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
@@ -12,6 +12,7 @@ import { AgentSelector, ConversationSelector, FeatureBranchSelector } from "@/co
 import { SelfImproveIndicator } from "@/components/agent/SelfImproveIndicator";
 import { openConversation } from "@/lib/assistant/client/run-client";
 import { useChatSelector } from "@/lib/assistant/client/chat-store";
+import { markViewing } from "@/lib/assistant/client/active-runs";
 import { MessageListV2 } from "./MessageListV2";
 import { ChatInputV2 } from "./ChatInputV2";
 import { FrontendToolsV2 } from "./FrontendToolsV2";
@@ -64,6 +65,13 @@ export const AssistantChatV2 = memo(function AssistantChatV2(props: AssistantCha
     if (conversationId) void openConversation(conversationId);
   }, [conversationId]);
 
+  // 049-chat-steering FR-013: while this conversation is on screen, a run
+  // finishing in it is not a BACKGROUND finish and must not raise a toast. Any
+  // embedder of this component gets the suppression for free, and the moment it
+  // unmounts (window closed/minimized, conversation switched) the conversation
+  // becomes background again.
+  useEffect(() => markViewing(conversationId), [conversationId]);
+
   // Ensure this agent has an active conversation: select the most recent one, or
   // create the first if the agent has none. (activeByAgent does not auto-fall
   // back to an existing conversation, so without this the chat would hang with
@@ -114,10 +122,16 @@ export const AssistantChatV2 = memo(function AssistantChatV2(props: AssistantCha
               <FeatureBranchSelector agentId={props.allGroups ? currentAgentId : resolvedAgentId} />
               <span className="ml-auto flex items-center gap-1.5">
                 {running ? (
-                  <>
-                    <Loader2 size={12} className="animate-spin text-amber-300" />
-                    <span className="text-amber-200">Working…</span>
-                  </>
+                  // 049-chat-steering: the mockup's "running" pill. Carries a
+                  // testid because its presence/absence is the assertion for
+                  // "is this conversation executing right now?".
+                  <span
+                    data-testid="chat-running-pill"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400/15 px-2 py-0.5 text-emerald-300"
+                  >
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                    running
+                  </span>
                 ) : (
                   <>
                     <CheckCircle2 size={12} className="text-emerald-400" />

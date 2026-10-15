@@ -6,6 +6,7 @@ import { dataDir } from "./data-dir";
 import { writeFileAtomic, tempPathFor } from "./atomic-write";
 import type { VfsEntry } from "./types";
 import type { FSBackend } from "./fs-types";
+import { statDirEntries } from "./fs/dir-entries";
 import { resolveMountPath, normalizeMountPrefix } from "./mount-table";
 
 // Resolved per call, not cached at module load: dataDir()/BOS_CANONICAL_DATA are
@@ -184,19 +185,7 @@ export async function list(vfsPath: string): Promise<VfsEntry[]> {
     if (synthetic.length) return [] as string[];
     throw err;
   });
-  const entries = await Promise.all(
-    names.map(async (name): Promise<VfsEntry> => {
-      const childReal = path.join(real, name);
-      const st = await fs.stat(childReal);
-      return {
-        name,
-        path: path.posix.join(norm, name),
-        type: st.isDirectory() ? "dir" : "file",
-        size: st.size,
-        modified: st.mtimeMs,
-      };
-    }),
-  );
+  const entries = await statDirEntries(real, names, norm);
   // Union, de-duplicated — a real directory may also contain mount points.
   const seen = new Set(entries.map((e) => e.name));
   for (const e of synthetic) if (!seen.has(e.name)) entries.push(e);
@@ -375,4 +364,133 @@ export async function rename(fromPath: string, toPath: string): Promise<void> {
   const to = resolveSafe(toPath);
   await fs.mkdir(path.dirname(to), { recursive: true });
   await fs.rename(from, to);
+}
+
+// --- collision-safe copy & move (008-files-multiselect-dragdrop) ---------------
+
+/** Split a basename into its base + final extension (ext includes the dot).
+ *  "report.pdf" -> { base: "report", ext: ".pdf" }; "archive" -> { base:
+ *  "archive", ext: "" }; ".hidden" -> { base: ".hidden", ext: "" }. */
+function splitName(name: string): { base: string; ext: string } {
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return { base: name, ext: "" };
+  return { base: name.slice(0, dot), ext: name.slice(dot) };
+}
+
+/** Pick a non-colliding sibling name out of the destination's EXISTING names:
+ *  the plain name if it is free, otherwise `base (n).ext` for the first free n.
+ *  The single source of truth for collision-safe naming (FR-010) — the local
+ *  and the mounted branches of both copy and move funnel through it, so none of
+ *  them ever overwrites an existing item. */
+function uniqueSiblingAmong(taken: ReadonlySet<string>, base: string, ext: string): string {
+  const plain = base + ext;
+  if (!taken.has(plain)) return plain;
+  for (let n = 1; ; n++) {
+    const candidate = `${base} (${n})${ext}`;
+    if (!taken.has(candidate)) return candidate;
+    if (n > 10000) throw new Error(`Could not find a non-colliding name for ${plain}`);
+  }
+}
+
+/** `uniqueSiblingAmong` over a real directory's listing. */
+async function uniqueSiblingInDir(destReal: string, base: string, ext: string): Promise<string> {
+  let names: string[] = [];
+  try {
+    names = await fs.readdir(destReal);
+  } catch (err) {
+    // A not-yet-created destination has no siblings; anything else is real.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return uniqueSiblingAmong(new Set(names), base, ext);
+}
+
+/** `uniqueSiblingAmong` over a MOUNTED destination's listing. A backend has no
+ *  `readdir`, but it has `list()`, which is all the name pick needs. A
+ *  destination that does not exist yet lists as nothing to collide with —
+ *  distinguished from a real failure by `exists()` rather than by swallowing
+ *  the error, so a backend that is broken (or refusing) still propagates. */
+async function uniqueSiblingInMount(
+  backend: FSBackend,
+  destRel: string,
+  base: string,
+  ext: string,
+): Promise<string> {
+  if (!(await backend.exists(destRel))) return base + ext;
+  const entries = await backend.list(destRel);
+  return uniqueSiblingAmong(new Set(entries.map((e) => e.name)), base, ext);
+}
+
+/** Move a VFS entry into `destFolder`, collision-safe. `to` is the destination
+ *  FOLDER (not the final path) — the server picks a non-colliding sibling name
+ *  so a move never clobbers an existing item. Returns the resolved destination
+ *  path. Cross-mount is refused, consistent with `rename` (R5); a same-mount
+ *  move delegates to the backend's `rename` AFTER picking a unique name from
+ *  the backend's own listing — `rename(2)` replaces its destination silently,
+ *  so without that pick a move into a mounted folder destroyed the file already
+ *  sitting there. A retry-on-EEXIST loop guards the TOCTOU window between the
+ *  listing and the rename on the local branch (R4). */
+export async function move(from: string, destFolder: string): Promise<string> {
+  await ensureVfs();
+  const fromNorm = normalizeVfsPath(from);
+  const destNorm = normalizeVfsPath(destFolder);
+  const mFrom = findMount(fromNorm);
+  const mDest = findMount(destNorm);
+  if (mFrom || mDest) {
+    if (!mFrom || !mDest || mFrom.backend !== mDest.backend) {
+      throw new Error("Cannot move across a VFS mount boundary");
+    }
+    const { base, ext } = splitName(path.posix.basename(fromNorm));
+    const name = await uniqueSiblingInMount(mDest.backend, mDest.rel, base, ext);
+    await mFrom.backend.rename(mFrom.rel, path.posix.join(mDest.rel, name));
+    return path.posix.join(destNorm, name);
+  }
+  const fromReal = resolveSafe(from);
+  const destReal = resolveSafe(destFolder);
+  if (fromReal === vfsRoot()) throw new Error("Refusing to move the VFS root");
+  await fs.mkdir(destReal, { recursive: true });
+  const { base, ext } = splitName(path.posix.basename(fromNorm));
+  for (let attempt = 0; ; attempt++) {
+    const name = await uniqueSiblingInDir(destReal, base, ext);
+    const toReal = path.join(destReal, name);
+    try {
+      await fs.rename(fromReal, toReal);
+      return path.posix.join(destNorm, name);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5) continue;
+      throw err;
+    }
+  }
+}
+
+/** Copy a VFS entry (recursively, bytes-safe) into `destFolder`, collision-safe
+ *  — a copy never overwrites an existing item (FR-010). `to` is the destination
+ *  FOLDER. Returns the resolved destination path. A recursive copy primitive
+ *  exists only on the local backend (`fs.cp`); the mounted stores have no walk
+ *  surface, so a copy involving a mount is refused rather than done lossily
+ *  (R5, consistent with `rename`'s cross-mount refusal). */
+export async function copy(from: string, destFolder: string): Promise<string> {
+  await ensureVfs();
+  const fromNorm = normalizeVfsPath(from);
+  const destNorm = normalizeVfsPath(destFolder);
+  const mFrom = findMount(fromNorm);
+  const mDest = findMount(destNorm);
+  if (mFrom || mDest) {
+    throw new Error("Cannot copy into or out of a VFS mount");
+  }
+  const fromReal = resolveSafe(from);
+  const destReal = resolveSafe(destFolder);
+  if (fromReal === vfsRoot()) throw new Error("Refusing to copy the VFS root");
+  await fs.mkdir(destReal, { recursive: true });
+  const { base, ext } = splitName(path.posix.basename(fromNorm));
+  for (let attempt = 0; ; attempt++) {
+    const name = await uniqueSiblingInDir(destReal, base, ext);
+    const toReal = path.join(destReal, name);
+    try {
+      await fs.cp(fromReal, toReal, { recursive: true });
+      return path.posix.join(destNorm, name);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5) continue;
+      throw err;
+    }
+  }
 }

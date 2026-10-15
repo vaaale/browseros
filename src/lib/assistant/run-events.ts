@@ -16,6 +16,12 @@ export type RunEventInput =
   | { type: "tool_result"; callId: string; result: string }
   | { type: "tool_cancelled"; callId: string }
   | { type: "message"; message: ChatMessage }
+  // 049-chat-steering FR-008: a user message injected into THIS run mid-flight.
+  // Emitted at ENQUEUE (not at the drain) so every attached viewer renders it
+  // immediately; the agent loop persists the same message object — same id —
+  // at the next step boundary, so the drain must NOT re-emit it as `message`
+  // (a viewer would render it twice; the store de-dups by id either way).
+  | { type: "injected_message"; message: ChatMessage }
   | { type: "state_patch"; patch: Record<string, unknown> }
   | { type: "run_finished"; reason: RunFinishReason; error?: string };
 

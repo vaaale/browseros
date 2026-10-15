@@ -10,16 +10,75 @@ Related reading: [Architecture overview](./architecture-overview.md) ·
 | `npm run test:coverage` | Both of the above, merged into one report over all of BOS |
 | `npm run test:bench` | Performance benchmarks (`tests/benchmarks/`), serial |
 | `npm run test:e2e` | Browser e2e (`e2e/**`, real BOS via `playwright.config.ts`) |
-| `node --test tests/compaction/` | Compaction tests — `node:test`, not Playwright |
+| `npm run test:compaction` | Compaction tests (`tests/compaction/*.test.ts`) — `node:test` + a TS loader, not Playwright |
+| `npm run test:python` | The sandbox's markitdown PDF plugin (`docker/run-command/markitdown-pdf-plugin/tests`) — **pytest**, see below |
 | `npm run validate:methods` | Spec-method layer smoke test against a **running** BOS |
+
+### The one Python suite
+
+`docker/run-command/markitdown-pdf-plugin` is a Python package that ships
+inside the run_command sandbox image, so its tests are pytest rather than
+Playwright, and its dependencies are **not** installed by `npm install`:
+
+```bash
+python3 -m venv .venv-python && . .venv-python/bin/activate
+pip install -e "docker/run-command/markitdown-pdf-plugin[test]"
+npm run test:python
+```
+
+The suite builds its PDF fixtures at run time with reportlab rather than
+committing binary blobs, and it drives the real `MarkItDown().convert()` rather
+than the converter class, so it exercises the entry-point registration too —
+which matters, because markitdown *warns* rather than fails when a plugin does
+not load.
+
+
+---
+
+## `@/…` in a dynamically imported module
+
+Playwright rewrites `@/…` specifiers when it TRANSFORMS a file, and it transforms
+the statically-reachable import graph. So a static import of a `src/**` module
+that itself uses `@/` has always worked — and a **dynamic** one did not:
+
+```ts
+import * as store from "@/lib/integrations/secrets/store";   // fine
+await import("@/lib/integrations/secrets/store");            // threw
+// Error: Cannot find module '@/os/atomic-write'
+//   Require stack: …/src/lib/integrations/secrets/store.ts
+```
+
+The specifier in the TEST file is rewritten either way. What differs is the
+module it loads: reached at runtime, `store.ts` is transpiled but its own
+`@/os/atomic-write` is never rewritten.
+
+**It was load-order dependent, which is worse than a plain failure.** If any
+earlier file in the same worker pulled that module in through a static graph, it
+is already in the require cache and the dynamic import succeeds. The suite is
+`fullyParallel` with workers reused across files, so whether a test passed
+changed run to run — three `gitlab/__tests__/platform.test.ts` cases failed
+together in isolation while one of them passed in roughly one run in three as
+part of the whole suite, and `openspec-repo-store-artifact-load.test.ts` flaked
+the same way for the same reason.
+
+`tests/_tsconfig-paths.cjs` resolves the aliases declared in `tsconfig.json` at
+runtime. It is deliberately narrow: only a specifier matching a declared alias is
+touched, and a mapped target that does not exist falls through to the normal
+resolver, so a genuinely missing module still fails naming the specifier the
+author wrote.
+
+Do **not** "fix" a recurrence of this by rewriting a dynamic import to a static
+one. Several tests import dynamically on purpose — after a `beforeAll` has set
+`BOS_DATA_DIR`, so module-level state initialises against the right root — and
+changing the import form changes what they exercise.
 
 ---
 
 ## Always run the unit suite through `npm run test:unit`
 
-Not `npx playwright test -c playwright.unit.config.ts`. The npm script sets two
+Not `npx playwright test -c playwright.unit.config.ts`. The npm script sets four
 things through `NODE_OPTIONS` that a Playwright config cannot set for itself,
-and both are load-bearing:
+and all of them are load-bearing:
 
 - **`--conditions=react-server`** — `server-only` throws on import unless
   resolved under this export condition, so without it every test that
@@ -28,6 +87,8 @@ and both are load-bearing:
 - **`--require ./tests/_no-external-network.cjs`** — the network guard below.
 - **`--require ./tests/_no-live-deployment.cjs`** — the live-deployment guard
   below.
+- **`--require ./tests/_tsconfig-paths.cjs`** — makes `@/…` resolve at RUNTIME,
+  not only in the statically-reachable import graph. See below.
 
 Run it the other way and you get a pile of failures that look like product
 bugs and are not.
@@ -178,6 +239,47 @@ Comments are deliberately not scanned: prose quoting the real historical branch
 names (or a production log line containing one) is evidence, and rewriting it
 would destroy the explanation.
 
+## E2E fixtures go into the rig's data dir — `suiteDataDir()`
+
+`npm run test:e2e` runs against the **rig** (`e2e/rig/`), an instance with its
+own repo clone and its own data dir under `BOS_E2E_RIG_ROOT`
+(default `/tmp/bos-e2e-rig`). A spec that installs a fixture by writing files —
+an item, an install symlink, a method pack — must write them where that
+instance reads:
+
+```ts
+import { suiteDataDir } from "./rig/env.mjs";
+const DATA_DIR = suiteDataDir(process.env);
+```
+
+Never `process.env.BOS_DATA_DIR || path.join(process.cwd(), "data")`. That line
+predates the rig: nothing sets `BOS_DATA_DIR` for the suite (the rig sets it for
+the instance), so four specs wrote their fixtures into the developer's own
+`data/`. The instance never saw them, six tests failed for that reason alone,
+and a run that died before its `afterAll` left debris in a real data dir.
+`tests/specs/e2e-rig-env.test.ts` fails on any spec that resolves a data dir
+itself. The one exemption is a spec that starts its **own** instance
+(`follow-the-money.spec.ts`), and it is listed there with its reason.
+
+Two consequences:
+
+- Don't re-seed what the rig already seeds. `setupComplete` is written by the
+  rig (`seedFirstRun`), so a spec needs no first-run-wizard bypass of its own.
+- The rig's spec stores start **empty** — there is no spec seed. A spec that
+  needs a Project or a feature creates it (AGENTS.md §3); one that assumes a
+  developer's local specs fails in the rig.
+
+### First request takes ten seconds? Check `localhost`'s IPv6 lookup
+
+Playwright's request client looks `localhost` up for both address families
+before it connects. On a host whose `/etc/hosts` names `::1` only
+`ip6-localhost` (as stock Ubuntu ships it) and whose `nsswitch.conf` falls
+through to `dns`, the IPv6 lookup waits about 10 s for the DNS server — so the
+first `page.request` in every test costs 10 s, and a 10 s `expect.poll` budget
+is gone before its first answer. Measure it with
+`node -e 'require("dns").lookup("localhost",{family:6},()=>{})'` under `time`.
+The fix is the host's (`::1 localhost` in `/etc/hosts`), not a longer timeout.
+
 ## Determinism rules
 
 The unit suite is `fullyParallel` with one worker per core, and **Playwright
@@ -199,6 +301,40 @@ service-tool bridge but left the two registries the bridge populates
 (`__bos_dynamic_capabilities__`, `__bos_dynamic_tool_groups__`), which
 intermittently failed the ADR-1/R3 migration invariant over in
 `tests/agent/tool-groups.test.ts`.
+
+**A once-per-process memo is a leak too, and a quieter one.** The two above
+corrupt the next file; a memo does the opposite — it makes the next file's
+setup silently NOT happen. `ensureStoresOnce` was a bare `let ensured` flag, so
+the first test in a worker seeded ITS `BOS_SPECS_ROOT` and every later test got
+a no-op over an empty root. `specTree()` then returned no directory-scanned
+stores at all, and an assertion about `user-specs` passed or failed on test
+ORDER: `item-store-branch-badge.test.ts` passed in the full suite and failed
+when run alone, which reads as "the test is broken" rather than "the seed never
+ran". Key such a memo by whatever the work depends on — the spec root, the data
+dir — exactly as `installedPacksReady` does. A cache keyed by nothing is a
+cache that cannot be invalidated.
+
+**A memo keyed correctly can still carry one test's answer into the next.**
+The Supervisor `begin` memo (`src/lib/devharness/supervisor.ts`) is keyed by
+branch, which is right in production — and wrong between two tests that fake
+DIFFERENT Supervisors for the same fixture branch. In `spec-fs-core.test.ts`
+one test's fake worktree was handed to the next test after the first had
+deleted it. So a file that fakes the Supervisor calls
+`__resetBeginMemoForTest()` inside its own stub, on install AND on restore;
+`tests/specs/test-branch-naming.test.ts` enforces it for every such file.
+
+**Work a test starts and does not await outlives it.** The self-heal spine
+launches the Diagnostician and the Build Studio pipeline fire-and-forget, by
+design. A test that reaches either through the DEFAULT hook starts a real model
+run that keeps going after `cleanup()` — whose drain only covers writes already
+on the store's chain — and lands its writes in whatever data root the NEXT test
+set: `diagnosing` on another test's case `0001`, a capabilities migration over
+another test's agents. Stub every seam a test's path can reach, including the
+ones it does not assert on, and remember that an `emit` is delivered to every
+executor already registered in the worker — `registerSelfHealSpine()` stays
+registered after the file that called it. When the victim is not the culprit,
+attribute it with a trap rather than by reading (AGENTS.md §1.4): log the data
+root and stack at the write, loop the suite, then trap one level further up.
 
 **Don't wait on a window a fixture only holds open briefly.** Signal it
 instead. `ServiceManager.test.ts`'s crash fixture used to `process.exit()` on a

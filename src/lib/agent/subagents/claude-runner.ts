@@ -16,8 +16,6 @@ import type { Agent, AgentRunResult, AgentRunUsage, SubAgentEvent } from "./type
 
 const COMPONENT = "subagents.claude-runner";
 
-const COMPONENT = "subagents.claude-runner";
-
 // Marks an error as "the harness couldn't run the agent" (vs. a task failure).
 export const HARNESS_UNAVAILABLE = "harness-unavailable:";
 
@@ -86,7 +84,7 @@ async function openCliTranscript(ctx: RunContext, agent: Agent, task: string): P
 async function endCliTranscript(transcript: TranscriptionWriter, result: AgentRunResult, aborted: boolean): Promise<void> {
   if (result.error) await transcript.appendToolResult(result.agent, result.error, false);
   if (result.output) await transcript.appendAssistantText(result.output);
-  await transcript.finalize({ aborted });
+  await transcript.finalize({ aborted, endedReason: result.endedReason });
 }
 
 // Applies the Dev Harness's model override (Settings → Dev Harness) on top of
@@ -128,6 +126,135 @@ async function buildCandidateWithRetry(branch: string, attempts = 3): Promise<Re
   }
   logger().error(COMPONENT, `supervisorBuild(${branch}) failed after ${attempts} attempts — the candidate's commit may not have completed`, {});
   return null;
+}
+
+// ── project workspaces (053) ────────────────────────────────────────────────
+//
+// A SEAM, mirroring `_setAgentLayerForTests`. The working directory a
+// delegation is handed is the whole of this feature — the observed failure was
+// an agent standing in a BrowserOS checkout with nowhere legal to put game code
+// — so it must be assertable without a running Supervisor. If something is hard
+// to test, that is a design signal (AGENTS.md §1.3).
+
+interface WorkspaceClient {
+  begin(branch: string, repoId: string): Promise<{ worktree: string }>;
+  commit(branch: string): Promise<{ committed?: boolean; head?: string; commits?: number } | null>;
+  scopeFor(branch: string): Promise<{ kind: string; repoId?: string } | undefined>;
+}
+
+const realWorkspaceClient: WorkspaceClient = {
+  begin: async (branch, repoId) => {
+    const { supervisorWorkspaceBeginOrThrow } = await import("@/lib/devharness/supervisor");
+    return supervisorWorkspaceBeginOrThrow(branch, repoId);
+  },
+  commit: async (branch) => {
+    const { supervisorWorkspaceCommit } = await import("@/lib/devharness/supervisor");
+    return (await supervisorWorkspaceCommit(branch)) as { committed?: boolean; head?: string; commits?: number } | null;
+  },
+  scopeFor: async (branch) => {
+    const { getBranchScope } = await import("@/lib/specs/branch-scope");
+    return getBranchScope(branch);
+  },
+};
+
+let workspaceClient: WorkspaceClient = realWorkspaceClient;
+
+export function _setWorkspaceClientForTests(client: Partial<WorkspaceClient> | null): void {
+  workspaceClient = client ? ({ ...realWorkspaceClient, ...client } as WorkspaceClient) : realWorkspaceClient;
+}
+
+/** The CLI transport, swappable so a test can assert the cwd and system prompt
+ *  a run would have been given without spawning anything. */
+type HarnessTransport = (
+  agent: Agent,
+  task: string,
+  cwd: string,
+  timeoutMs: number,
+  ctx: RunContext,
+  onEvent?: OnEvent,
+) => Promise<AgentRunResult>;
+
+let transportOverride: HarnessTransport | null = null;
+
+export function _setHarnessTransportForTests(fn: HarnessTransport | null): void {
+  transportOverride = fn;
+}
+
+/**
+ * `supervisorWorkspaceCommit`, retried — the exact shape of
+ * `buildCandidateWithRetry` and for the identical reason. For a BrowserOS
+ * branch the build is what commits the agent's edits; a project has no build,
+ * so this call is the ONLY thing standing between the work and the next
+ * `worktree remove --force`. The Supervisor being briefly unreachable
+ * (mid-restart, a network blip) must not silently skip it.
+ *
+ * Returns null when it could not be reached at all, which the completion note
+ * reports as "your changes may not be committed" rather than as success.
+ */
+async function commitWorkspaceWithRetry(
+  branch: string,
+  attempts = 3,
+): Promise<{ committed?: boolean; head?: string; commits?: number } | null> {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const res = await workspaceClient.commit(branch).catch((err) => {
+      logger().warn(COMPONENT, `workspace commit for ${branch} attempt ${attempt}/${attempts} failed`, { err: String(err) });
+      return null;
+    });
+    if (res) return res;
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+  }
+  logger().error(COMPONENT, `workspace commit for ${branch} failed after ${attempts} attempts — the work may not be committed`, {});
+  return null;
+}
+
+/**
+ * The completion note for a PROJECT delegation.
+ *
+ * Pure and exported for the same reason `candidateNote` is: the wrong variant of
+ * that note was the load-bearing half of a production incident, where a run that
+ * did nothing at all was reported as a promotable preview. The rule is inherited
+ * rather than re-derived — a run that did not complete never earns confident
+ * wording, whatever anything else reports.
+ *
+ * What it must NOT say is as important as what it says (FR-003b, FR-009a).
+ * BrowserOS does not build, run, serve or preview a project, so there is no
+ * build state to report, nothing to promote, and — crucially — no green light:
+ * three consecutive delegations in the observed run reported verified work on a
+ * game that died on load. Any claim that the project works has to come from the
+ * agent having run the project's own checks.
+ */
+export function projectNote(opts: {
+  branch: string;
+  project: string;
+  failed: boolean;
+  commit: { committed?: boolean; commits?: number } | null;
+}): string {
+  const brand = `\`${opts.branch}\``;
+  const where = `the ${opts.project} repository`;
+  if (opts.failed) {
+    return (
+      `\n\n[project] The run did not complete, so ${brand} in ${where} may be incomplete or hold no changes ` +
+      `at all — any work that was on disk has still been committed so it is inspectable. Read the error above ` +
+      `and re-run; do not merge on the strength of this message.`
+    );
+  }
+  if (opts.commit === null) {
+    return (
+      `\n\n[project] Could not reach the Supervisor to commit ${brand} after several attempts — ` +
+      `**your changes may not be committed**. Retry this delegation before assuming the work is safe.`
+    );
+  }
+  if (opts.commit.committed === false) {
+    return `\n\n[project] The run completed but changed nothing in ${where}; ${brand} has no new commits.`;
+  }
+  const n = opts.commit.commits;
+  const count = typeof n === "number" ? `${n} commit${n === 1 ? "" : "s"}` : "new commits";
+  return (
+    `\n\n[project] ${count} on ${brand} in ${where}. BrowserOS does not build, run or serve a project, so ` +
+    `there is no preview and nothing to promote — and no green light: anything you report about whether this ` +
+    `works must come from the project's OWN build and test commands, which you ran yourself. ` +
+    `When it is ready, merge the branch into the project's default branch.`
+  );
 }
 
 /** Where a `contentOnly` run works: its own directory under `dataDir()`, never
@@ -705,6 +832,14 @@ export async function runClaudeAgent(
           ? `Refusing contentOnly developer harness run: the task names ${sourceTrigger}, which reads as work on BrowserOS's OWN source. Remove that reference (the item's design/spec already carries its module layout) and retry. `
           : "Refusing contentOnly developer harness run: the task does not say it is standalone item content, so this could not be told apart from a BOS-source change. Say so explicitly — include a phrase like \"staging directory\" or \"write a bos app project\" — and retry. ") +
         "`contentOnly:true` is only for standalone app content generation; BrowserOS source analysis or implementation must run through the Supervisor feature-branch worktree with contentOnly omitted/false. " +
+          // THE THIRD OUTCOME (053 FR-003c). This refusal used to offer two —
+          // BOS source, or standalone content in a scratch directory — so an
+          // agent steered off BOS source was steered into `contentOnly` by
+          // elimination. A registered project is neither, and that elimination
+          // is how an entire game came to be written into a scratch directory
+          // outside any git repository, requiring two further delegations to
+          // relocate and repair.
+          "If this work belongs to a REGISTERED PROJECT (a repository added in Settings → Repositories), it is neither of those: do not use `contentOnly`, and do not force a BrowserOS feature branch onto it. Start a `prj/*` branch on that project — Build Studio's project row, or `dev_branch_request` with scope `repository` — and delegate normally; the delegation then runs inside that project's own repository, where its code belongs. " +
           "If this IS standalone content (e.g. a marketplace item), do not switch to dev_delegate — that forces an unrelated BOS-source feature branch onto a plain item build. Instead rephrase this SAME task: include a trigger phrase like \"staging directory\"/\"write a bos app project\", and remove any spec-path references or BOS-source-sounding wording (\"api route\", \"server logic\", \"src/...\", etc.) — see the Build Studio skill's target-marketplace-item.md, Step 1, for the exact rule. " +
           "One thing NOT to strip: an item's own documentation. `docs/usage/<Name>/…` and `docs/dev/<Name>/…` inside the staging directory are part of the item and never trigger this refusal — only a path naming a page BOS itself ships (e.g. docs/dev/architecture-overview.md) does, and editing those is a separate dev_delegate.",
       );
@@ -755,6 +890,26 @@ export async function runClaudeAgent(
     return refusal(
       "Refusing to run a remote MCP developer harness for source edits. BOS cannot force a remote harness to use the Supervisor's preview worktree. Use Claude CLI, OpenCode CLI, or MCP stdio under the Supervisor.",
     );
+  }
+
+  // THE THIRD ARM (053 FR-003). Which workspace a delegation gets is decided by
+  // the active branch's SCOPE — already declared when the branch was created,
+  // already persisted where both processes read it, and already authoritative
+  // for which repositories couple to it. No new tool, argument or flag: the
+  // branch the user confirmed carries the answer, and every defect this feature
+  // fixes was a place that provisioned, mounted or delegated without asking.
+  const scope = await workspaceClient.scopeFor(opts.featureBranch).catch((err) => {
+    // A scope that cannot be READ is not a scope that is absent. Guessing
+    // "BrowserOS" here would hand a project branch a BOS source worktree —
+    // precisely the observed failure — so this fails loudly instead.
+    throw new Error(
+      `Could not read the scope for branch "${opts.featureBranch}", so BOS cannot tell which repository to ` +
+        `work in: ${(err as Error).message}`,
+    );
+  });
+
+  if (scope?.kind === "repository" && scope.repoId) {
+    return runProjectDelegation(agent, task, opts.featureBranch, scope.repoId, harness, ctx, opts);
   }
 
   let cwd = "";
@@ -818,14 +973,152 @@ export async function runClaudeAgent(
     // doesn't work" confusion (the user was viewing active) and the bad workaround
     // of re-editing the main checkout in place (which then breaks Promote).
     const state = built && typeof built.state === "string" ? (built.state as string) : "";
-    const brand = `\`${candidateBranch}\``;
     result.output =
       (result.output || "") +
-      (state === "ready"
-        ? `\n\n[candidate] Your changes are built as preview ${brand} — this is NOT yet the base version the user sees. To view it: top-bar **Base ▾** → **Preview**; then **Promote** to make it the base (or **Stop** to discard). Do NOT re-apply the change to the main checkout.`
-        : built === null
-          ? `\n\n[candidate] Could not reach the Supervisor to build preview ${brand} after several attempts — your changes may NOT be committed yet. Retry this delegation before assuming the change is safe; check Settings → Versions or the Supervisor logs if it keeps failing.`
-          : `\n\n[candidate] Built preview ${brand}, but its health check did not pass (state: ${state || "unknown"}); it is not the base. Review before promoting.`);
+      candidateNote({
+        state,
+        branch: candidateBranch,
+        built,
+        // Anything but a clean finish: error, cancel, or out of steps. The
+        // banner is a claim about what the caller can do next, and only a
+        // completed run earns the promote wording.
+        failed: result.endedReason !== "completed",
+      });
   }
   return result;
+}
+
+/**
+ * A delegation on a PROJECT branch: a worktree of that project's own
+ * repository, the project's own toolchain, and no BrowserOS machinery at all.
+ *
+ * Deliberately a separate function rather than conditionals threaded through
+ * the BrowserOS arm. The two share no step: there is no data clone, no preview
+ * port, no candidate build and no health gate here, and the one thing that
+ * looks shared — the commit — lives inside the BrowserOS BUILD, which is why
+ * removing the build from this path would have silently discarded every
+ * delegation's work.
+ */
+async function runProjectDelegation(
+  agent: Agent,
+  task: string,
+  branch: string,
+  repoId: string,
+  harness: HarnessConfig,
+  ctx: RunContext,
+  opts: { onEvent?: OnEvent; interactive?: boolean },
+): Promise<AgentRunResult> {
+  let cwd: string;
+  try {
+    const { worktree } = await workspaceClient.begin(branch, repoId);
+    cwd = worktree;
+    opts.onEvent?.({ tool: "Supervisor: provision project workspace", input: { worktree, branch, project: repoId } });
+  } catch (e) {
+    // Same contract as the BrowserOS arm's provisioning failure: refuse rather
+    // than fall back to editing anything in place. There is no safe fallback —
+    // the previous behaviour, writing into whatever directory happened to be
+    // current, is what put a game in the VFS outside any repository.
+    const reason = (e as Error).message;
+    opts.onEvent?.({ tool: "Supervisor: project workspace FAILED — change not applied", input: { reason } });
+    return {
+      agent: agent.name,
+      type: "claude",
+      task,
+      output: "",
+      steps: 0,
+      toolCalls: [],
+      runId: ctx.runId,
+      endedReason: "error",
+      error:
+        `Could not provision a workspace for "${branch}" in the "${repoId}" repository, so your change was ` +
+        `NOT applied. Reason: ${reason}`,
+    };
+  }
+
+  // WHAT THIS DIRECTORY ACTUALLY IS (FR-003a). The note the BrowserOS arm gives
+  // says "All spec stores are mounted here … they hold the authoritative,
+  // up-to-date specs". Handed to an agent standing in a project worktree, that
+  // sentence is the whole bug: told it was looking at specs, the agent believed
+  // the spec folder was the repository root and wrote the entire project
+  // somewhere else.
+  const workspaceNote =
+    `\n\n---\nWORKSPACE (runtime, authoritative): Your working directory is ${cwd}. ` +
+    `It is a worktree of the STANDALONE GIT REPOSITORY "${repoId}", checked out on the branch ${branch}. ` +
+    `This is NOT BrowserOS's source checkout, and BrowserOS's source is not reachable from here — ` +
+    `nothing under this directory is part of BOS, and no file you write here is served, installed or built by BOS. ` +
+    `The whole repository is yours to work in: put code where this project's own conventions put it, at the repo root. ` +
+    `If this project keeps specifications, they are in the subdirectory its method declared (commonly openspec/ or specs/), ` +
+    `which is one folder among its source and not the root of anything. ` +
+    `Build, run and test it with the project's OWN toolchain, read from the project itself (its package.json, Makefile, README) — ` +
+    `BrowserOS declares no build command for it and provides no health check, so the ONLY evidence that your change ` +
+    `works is a command you ran here and read the output of. Stay inside ${cwd}.`;
+
+  const runAgent: Agent = { ...agent, systemPrompt: agent.systemPrompt + workspaceNote };
+
+  const run =
+    transportOverride ??
+    (harness.mode === "mcp"
+      ? (a: Agent, t: string, c: string, _ms: number, rc: RunContext, oe?: OnEvent) =>
+          runViaMcp(a, t, { ...harness.server, cwd: c, env: { ...(harness.server.env ?? {}), PWD: c } }, rc, oe)
+      : harness.tool === "opencode"
+        ? runOpenCodeCli
+        : runClaudeCli);
+
+  const result = await run(
+    harness.mode === "mcp" ? runAgent : withHarnessModel(runAgent, harness),
+    task,
+    cwd,
+    harness.mode === "cli" ? harness.timeoutMs : 0,
+    ctx,
+    opts.onEvent,
+  );
+
+  // THE COMMIT, which is not the build (FR-003d). Unconditional, exactly as the
+  // BrowserOS arm builds unconditionally: even a failed run may have left
+  // partial work, and partial work that is committed is inspectable and
+  // recoverable while partial work that is not is destroyed by the next
+  // teardown.
+  opts.onEvent?.({ tool: "Supervisor: commit project work", input: { branch, project: repoId } });
+  const commit = await commitWorkspaceWithRetry(branch);
+
+  result.output =
+    (result.output || "") +
+    projectNote({ branch, project: repoId, failed: result.endedReason !== "completed", commit });
+  return result;
+}
+
+/**
+ * The `[candidate]` line appended to a delegation's output.
+ *
+ * Pure, and exported, because the wrong variant of it was the load-bearing
+ * half of a production incident: this note used to be appended on the strength
+ * of the BUILD's state alone, with no reference to whether the agent run had
+ * succeeded. OpenCode failed to start (invalid config, 819 ms, zero files), the
+ * build of the empty branch came back `ready`, and the caller was told
+ * "Your changes are built as preview … then **Promote** to make it the base"
+ * for a run that had done nothing at all.
+ *
+ * Worse, it did that by appending to an EMPTY `output`, which made the run look
+ * like it had produced text and defeated the one guard downstream that would
+ * have surfaced the error (see renderDelegationResult).
+ *
+ * So `failed` is not advisory here: a run that did not complete never gets
+ * promote wording, whatever the build says.
+ */
+export function candidateNote(opts: { state: string; branch: string; failed: boolean; built?: unknown }): string {
+  const brand = `\`${opts.branch}\``;
+  if (opts.failed) {
+    return (
+      `\n\n[candidate] The run did not complete, so preview ${brand} may be incomplete or hold no changes ` +
+      `at all — any partial work was still committed so it is inspectable. Read the error above and re-run; ` +
+      `do not promote on the strength of this message.`
+    );
+  }
+  if (opts.built === null) {
+    return `\n\n[candidate] Could not reach the Supervisor to build preview ${brand} after several attempts — your changes may NOT be committed yet. Retry this delegation before assuming the change is safe; check Settings → Versions or the Supervisor logs if it keeps failing.`;
+  }
+  if (opts.state === "ready") {
+    return `\n\n[candidate] Your changes are built as preview ${brand} — this is NOT yet the base version the user sees. To view it: top-bar **Base ▾** → **Preview**; then **Promote** to make it the base (or **Stop** to discard). Do NOT re-apply the change to the main checkout.`;
+  }
+  return `\n\n[candidate] Built preview ${brand}, but its health check did not pass (state: ${opts.state || "unknown"}); it is not the base. Review before promoting.`;
 }

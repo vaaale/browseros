@@ -47,15 +47,33 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 # rewritten. Kept in step with the root Dockerfile, which states these two
 # package sets must match so the local backend and the Docker-backend sandbox
 # behave identically.
+#
+# markitdown is PINNED, which the rest of this list is not. Its PDF converter
+# routes the WHOLE document through pdfplumber as soon as a single page looks
+# like a table, and pdfplumber infers word breaks from glyph geometry, so prose
+# comes back fused ("Wedescribethearchitectureandablationsof"). The plugin
+# installed just below corrects that, and it imports two private names from
+# markitdown to avoid vendoring 400 lines of its heuristics — so an unpinned
+# upgrade could break the import. markitdown only WARNS when a plugin fails to
+# load, so that break would silently restore the fused output rather than fail.
 RUN pip install --no-cache-dir \
     ipython \
-    "markitdown[all]" \
+    "markitdown[all]==0.1.8" \
     Pillow \
     python-pptx \
     python-docx \
     jq \
     uv \
     ruamel.yaml
+
+# Per-page PDF extractor routing (see the plugin's README for the upstream
+# regression). Plugins are opt-in on markitdown's CLI: `file_to_markdown`
+# passes `-p`, without which this is installed but inert.
+# The root Dockerfile installs this same directory, reaching it as
+# docker/run-command/markitdown-pdf-plugin — one copy of the source, so the
+# local backend and this sandbox cannot drift.
+COPY markitdown-pdf-plugin /tmp/markitdown-pdf-plugin
+RUN pip install --no-cache-dir /tmp/markitdown-pdf-plugin && rm -rf /tmp/markitdown-pdf-plugin
 
 RUN echo "Skipping chmod"
 #RUN chmod -R a+rwX "$VIRTUAL_ENV"

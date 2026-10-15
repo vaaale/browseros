@@ -1,3 +1,4 @@
+import { ALWAYS_VISIBLE_TOOLS } from "@/lib/assistant/tools";
 // Tool-state classification for the Assistant Info Panel's Tools tab
 // (042-tool-color-coding). Framework-free — no React, no `server-only`, no Node
 // APIs — so the client component, the server, and the hand-run test all import
@@ -24,16 +25,9 @@
 export type ToolState = "granted" | "deferredHidden" | "deferredRevealed" | "neutral";
 
 /** Always-available discovery tools — they bypass the allowlist entirely, so
- *  colouring them "granted" would misrepresent the gate.
- *
- *  Mirrored (not imported) from its two server-side twins, neither of which is
- *  reachable from a framework-free client module: `DISCOVERY_TOOLS` in
- *  `src/lib/assistant/tools.ts` (module-private) and `ALWAYS_AVAILABLE` in
- *  `src/lib/assistant/gate.ts` (`import "server-only"`).
- *
- *  This is defensive: neither id is in the capability registry, so
- *  `assistantToolsManifest()` never emits a row for them today. */
-export const DISCOVERY_TOOL_IDS: ReadonlySet<string> = new Set(["find_tools", "find_agent"]);
+ *  colouring them "granted" would misrepresent the gate. The ONE set, from the
+ *  framework-free tool contract (src/lib/assistant/tools.ts). */
+export const DISCOVERY_TOOL_IDS: ReadonlySet<string> = ALWAYS_VISIBLE_TOOLS;
 
 export interface ToolStateContext {
   /** The selected agent's allowlist. Empty ⇒ zero granted (strict membership —

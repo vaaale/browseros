@@ -5,6 +5,7 @@ import { Bell as BellIcon, Check, Inbox, SlidersHorizontal } from "lucide-react"
 import type { AppProps } from "@/components/apps/types";
 import { useOSStore } from "@/store/os-provider";
 import { subscribeEventStream } from "@/components/desktop/subscribeEventStream";
+import { Switch } from "@/components/ui/Switch";
 import type { EventSummaryView } from "@/lib/events/types";
 import { EventsList } from "./EventsList";
 import { EventDetail } from "./EventDetail";
@@ -263,21 +264,18 @@ export default function EventViewer(_props: AppProps) {
         <div className="ml-auto flex items-center gap-3">
           {tab === "events" && !selectedEventId ? (
             <>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-white/60 hover:text-white/80">
-                <span
-                  onClick={toggleHistorical}
-                  className={`relative inline-flex h-[17px] w-[30px] items-center rounded-full transition-colors ${
-                    showHistorical ? "bg-white/40" : "bg-white/15"
-                  }`}
-                >
-                  <span
-                    className={`absolute h-[13px] w-[13px] rounded-full bg-white transition-transform ${
-                      showHistorical ? "translate-x-[15px]" : "translate-x-[2px]"
-                    }`}
-                  />
-                </span>
-                <span onClick={toggleHistorical}>Show historical</span>
-              </label>
+              {/* One <button>, not a <label> wrapping one: <button> is a labelable
+                  element, so a label would forward its own click to the switch on
+                  top of the switch's own handler and toggle twice. */}
+              <Switch
+                size="sm"
+                checked={showHistorical}
+                onChange={toggleHistorical}
+                onClassName="bg-white/40"
+                className="gap-2 text-xs text-white/60 hover:text-white/80"
+              >
+                <span className="select-none">Show historical</span>
+              </Switch>
               <button
                 type="button"
                 onClick={() => void markAllRead()}

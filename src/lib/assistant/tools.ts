@@ -82,7 +82,35 @@ export interface ToolGateConfig {
   descriptions: Record<string, string | undefined>;
 }
 
-const DISCOVERY_TOOLS = new Set(["find_tools", "find_agent"]);
+/** Offered to every agent, whatever its allowlist: the discovery pair. */
+export const ALWAYS_VISIBLE_TOOLS: ReadonlySet<string> = new Set(["find_tools", "find_agent"]);
+
+/**
+ * Is tool `name` offered to the model under `gate`? THE rule — both gates (the
+ * v2 agent loop's `visibleTools` and the CopilotKit middleware in
+ * src/lib/agent/tool-gate.ts) call this, so they cannot disagree.
+ *
+ * DENY BY DEFAULT for server tools. A server tool is offered only if the
+ * agent's allowlist grants it — which requires a capabilities-registry entry.
+ * The old rule let anything NOT in the registry through, meant for consent,
+ * elicitation and UI tools; but 18 real server tools had no entry (git_push,
+ * git_merge, skill_patch, emit_event, …), so every agent held them, granted
+ * by no allowlist: the least-privilege okf-ingest agent's first call was
+ * skill_patch, and Build Studio pushed with git_push. An unregistered
+ * NON-server tool (consent, elicitation, a client action) still passes.
+ */
+export function isToolOffered(
+  name: string,
+  execution: AssistantTool["execution"] | undefined,
+  gate: Pick<ToolGateConfig, "allow" | "deferred" | "registryIds">,
+  revealed: Set<string>,
+): boolean {
+  if (ALWAYS_VISIBLE_TOOLS.has(name)) return true;
+  if (!gate.registryIds.has(name)) return execution !== "server";
+  if (!gate.allow.has(name)) return false;
+  if (gate.deferred.has(name) && !revealed.has(name)) return false;
+  return true;
+}
 
 /** The tools visible to the model on this step: allowlist + deferred-until-
  *  revealed + description overrides. Pure — called per step so tools revealed
@@ -94,10 +122,7 @@ export function visibleTools(
 ): ToolDeclaration[] {
   const out: ToolDeclaration[] = [];
   for (const [name, t] of Object.entries(tools)) {
-    if (!DISCOVERY_TOOLS.has(name) && gate.registryIds.has(name)) {
-      if (!gate.allow.has(name)) continue;
-      if (gate.deferred.has(name) && !revealed.has(name)) continue;
-    }
+    if (!isToolOffered(name, t.execution, gate, revealed)) continue;
     out.push({
       name,
       description: gate.descriptions[name] ?? t.description,

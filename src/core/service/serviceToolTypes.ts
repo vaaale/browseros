@@ -81,6 +81,16 @@ export interface ToolInvocation {
   callId: string;
   name: string;
   args: unknown;
+  /** Which run, and which agent, made the call — absent when the call did not
+   *  come from an agent run. Lets a service act on its OWN context: the OKF
+   *  Knowledge Base derives a nested ingest's reference depth from the job whose
+   *  run is calling, which no argument the model supplies can be trusted for. */
+  caller?: ToolCaller;
+}
+
+export interface ToolCaller {
+  runId: string;
+  agentId: string;
 }
 
 /** The result of a `ToolInvocation`, sent Worker→Main as the payload of a

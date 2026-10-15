@@ -2,6 +2,7 @@ import "server-only";
 import type { WebhookHandler } from "./handler";
 import { GmailWebhookHandler } from "../services/gsuite/adapters/gmail-webhook";
 import { TelegramBotWebhookHandler } from "../services/telegram/adapters/bot-webhook";
+import { GitLabWebhookHandler } from "../services/gitlab/adapters/webhook";
 
 // Server-side lookup: for a given (integrationId, serviceId), return the
 // registered handler. Modelled after `actions/adapter-registry.ts`.
@@ -14,6 +15,9 @@ const HANDLERS: Record<string, Record<string, WebhookHandler>> = {
   },
   telegram: {
     bot: new TelegramBotWebhookHandler(),
+  },
+  gitlab: {
+    webhooks: new GitLabWebhookHandler(),
   },
 };
 

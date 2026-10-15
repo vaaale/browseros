@@ -16,7 +16,8 @@ import net from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installFakeNpx } from "./_server-helpers.mjs";
+import { installFakeNpx, installFakeNpxChain } from "./_server-helpers.mjs";
+import { readFileSync } from "node:fs";
 
 // waitHealthy retries every 1500ms (fixed, not configurable) — this must be
 // long enough for a REAL freshly-spawned node process to come up (a couple
@@ -234,6 +235,46 @@ test("startProc + waitHealthy + stopProc: a real spawned server (via fake npx) b
     assert.equal(await probeOnce(port), false, "the port must be free after stopProc");
     rmSync(worktree, { recursive: true, force: true });
   } finally {
+    restore();
+  }
+});
+
+// THE ORPHAN. On production every promote left the old base's and the old
+// preview's next-server running, reparented to init (2026-10-12: PIDs 1149 and
+// 2400; 2026-10-13: 1136 and 4723). stopProc signalled the whole group but
+// waited for the LEADER: npm exits ~6 ms after SIGTERM, so stopProc resolved,
+// dropped its handle, and its SIGKILL backstop — which checked the same dead
+// leader — never fired. next-server, waiting on a browser's open event stream,
+// lived on: the old base kept the scheduler's daemon lock, so every scheduled
+// job ran pre-promote code, and kept its own service workers on shared data.
+test("stopProc: resolves only once the WHOLE group is gone — a graceful child held open by a stream is killed, not orphaned", async () => {
+  const { bin, restore } = installFakeNpxChain();
+  const pidFile = join(bin, "server.pid");
+  process.env.FAKE_SERVER_PID_FILE = pidFile;
+  let serverPid = null;
+  let stream = null;
+  try {
+    const port = await freePort();
+    const worktree = mkdtempSync(join(tmpdir(), "proc-chain-wt-"));
+    const v = { role: "preview", branch: "bos/testfixture-chain", worktree, dataDir: worktree, port, state: "building", proc: null };
+    startProc(v);
+    assert.equal(await waitHealthy(port, v), true);
+    serverPid = Number(readFileSync(pidFile, "utf8"));
+    assert.notEqual(serverPid, v.proc.pid, "the server must be the leader's CHILD, as next-server is npm's");
+
+    // a browser's long-lived stream through the proxy
+    stream = http.get({ hostname: "127.0.0.1", port, path: "/stream" });
+    await new Promise((resolve) => stream.once("response", (res) => { res.resume(); resolve(); }));
+
+    await stopProc(v);
+
+    assert.throws(() => process.kill(serverPid, 0), { code: "ESRCH" }, "the server child must be gone when stopProc resolves");
+    assert.equal(v.proc, null);
+    rmSync(worktree, { recursive: true, force: true });
+  } finally {
+    stream?.destroy();
+    if (serverPid) { try { process.kill(serverPid, "SIGKILL"); } catch { /* already gone */ } }
+    delete process.env.FAKE_SERVER_PID_FILE;
     restore();
   }
 });

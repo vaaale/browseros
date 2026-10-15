@@ -4,6 +4,8 @@ import { useEffect, useRef } from "react";
 import { useOSStore } from "@/store/os-provider";
 import type { AppCapability } from "@/os/types";
 import { getBroker, isAssistantBrokerMethod, releaseBroker, retainBroker } from "./assistant-broker";
+import { serviceHttpBase, type ServiceEndpointConfig } from "./service-endpoint";
+import { isServiceSocketMethod, serviceSocketBroker } from "./service-socket-broker";
 import type { AppProps } from "./types";
 
 // Renders a runtime-installed app in a sandboxed iframe. If the app's manifest
@@ -40,6 +42,12 @@ const CAP_FOR_METHOD: Record<string, AppCapability> = {
   "services:config": "services:read",
   "services:status": "services:read",
   "services:call":   "services:read",
+  // A service's own socket, opened HERE so it carries the user's session
+  // (service-socket-broker.ts). Same grant as services:call: both reach the
+  // app's service, one per request, one as a stream.
+  "services:socket-open":  "services:read",
+  "services:socket-send":  "services:read",
+  "services:socket-close": "services:read",
   // 040-assistant-broker-capability. All six map to the single "assistant"
   // capability, so the existing synchronous pre-dispatch gate below rejects
   // every one of them at once when the grant is missing (SC-002). Their
@@ -104,15 +112,8 @@ async function dispatch(
       // back over postMessage (docs/dev/apps/services.md §11/§14).
       const id = String(params.id ?? "");
       const subpath = String(params.path ?? "");
-      const config = (await fetch(`/api/services/${encodeURIComponent(id)}/config`).then((r) => r.json())) as {
-        runtime: { port: number; host: string } | null;
-        httpPath: string | null;
-      };
-      let base: string;
-      if (config.httpPath) base = `${window.location.origin}${config.httpPath}`;
-      else if (config.runtime?.port) base = `${window.location.protocol}//${window.location.hostname}:${config.runtime.port}/`;
-      else throw new Error(`service "${id}" has no bound port yet — is it running?`);
-      if (!base.endsWith("/")) base = `${base}/`;
+      const config = (await fetch(`/api/services/${encodeURIComponent(id)}/config`).then((r) => r.json())) as ServiceEndpointConfig;
+      const base = serviceHttpBase(id, config, window.location);
       const url = new URL(subpath.replace(/^\//, ""), base).toString();
       const method = params.method ? String(params.method) : "GET";
       const hasBody = params.body !== undefined;
@@ -233,6 +234,11 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
     return () => releaseBroker(appId, windowId);
   }, [appId, windowId]);
 
+  // A window's service sockets live exactly as long as the window — keyed on
+  // the same [windowId] as the refcount above, for the same reason: a
+  // capability toggle re-runs the listener effect and must not drop them.
+  useEffect(() => () => serviceSocketBroker().closeWindow(windowId), [windowId]);
+
   useEffect(() => {
     // Always register the listener, even with zero grants — an app that
     // calls window.__bos before checking what's granted (Terminal does, to
@@ -270,6 +276,19 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
       // one would silently swallow every event afterwards.
       if (isAssistantBrokerMethod(method)) {
         getBroker(appId)
+          .handle(method, msgParams, {
+            windowId,
+            push: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),
+          })
+          .then((result) => respond(result))
+          .catch((err: Error) => respond(null, err.message));
+        return;
+      }
+
+      // Service sockets are stateful too (a live connection per socket), and
+      // their events are pushed unsolicited, so they get the same lazy push.
+      if (isServiceSocketMethod(method)) {
+        serviceSocketBroker()
           .handle(method, msgParams, {
             windowId,
             push: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),

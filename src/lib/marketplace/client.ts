@@ -7,7 +7,7 @@ import { dataDir } from "@/os/data-dir";
 import { itemLinkPath, getInstalledItem } from "@/system/items/installed";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { commitAll } from "@/lib/gitfs/store";
-import { userSpecRoot } from "@/lib/specs/spec-mount";
+import { ITEM_STORE_PREFIX } from "@/lib/specs/item-stores";
 import { installItemApp } from "@/lib/apps/store";
 import { logger } from "@/lib/logging/server-logger";
 import { parseFrontmatter, asString } from "@/lib/agent/subagents/markdown";
@@ -448,6 +448,10 @@ async function defaultLocalMarketplaceName(): Promise<string> {
  * Writes + commits ONLY when something actually changed, so reading the catalog
  * never dirties a repo the user may be tracking against a remote (034 FR-004).
  */
+/** The facet keys an entry can carry. Listed once so "fill in what appeared"
+ *  and the per-facet liveness checks above cannot drift apart. */
+const FACET_KEYS = ["app", "spec", "services", "skill", "serverPlugin", "voiceEngine"] as const;
+
 async function reconcileLocalManifest(): Promise<MarketplaceManifest> {
   const root = userAppsDir();
   const manifestPath = path.join(root, MANIFEST);
@@ -555,7 +559,35 @@ async function reconcileLocalManifest(): Promise<MarketplaceManifest> {
   // nothing installable is left in it. A facet the scanner cannot produce is no
   // longer evidence that the entry is stale.
   const repaired = await Promise.all(base.items.map(repairItem));
-  const kept = repaired.filter(hasAnyFacet);
+
+  // A facet that APPEARED is as much a false catalog as one that vanished.
+  // repairItem drops a declared facet whose files are gone — "a facet whose
+  // files are gone is a false advertisement" — but the inverse went unhandled:
+  // an item already in the manifest was never re-examined against the scan, so
+  // a facet added after the entry was first written stayed uncatalogued
+  // forever. The OKF Knowledge Base was catalogued while services-only; its
+  // redesign added a built app/ facet, and because the entry declared no `app`
+  // the item had no icon (resolved from items[].app.icon) and offered nothing
+  // installable — so it vanished from the desktop on reinstall while Settings
+  // still called it installed.
+  //
+  // Merge only (034 FR-004): an ABSENT facet is filled in from the scan, a
+  // DECLARED one is left exactly as curated. Nothing else on the entry is
+  // touched — the user's own name and description are theirs.
+  const scannedById = new Map(scanned.map((i) => [i.id, i]));
+  const withAppearedFacets = repaired.map((item) => {
+    const found = scannedById.get(item.id);
+    if (!found) return item;
+    const next = { ...item };
+    for (const facet of FACET_KEYS) {
+      if (next[facet] === undefined && found[facet] !== undefined) {
+        Object.assign(next, { [facet]: found[facet] });
+      }
+    }
+    return next;
+  });
+
+  const kept = withAppearedFacets.filter(hasAnyFacet);
   const pruned = repaired.length - kept.length;
   const known = new Set(kept.map((i) => i.id));
   const added = scanned.filter((i) => !known.has(i.id));
@@ -811,34 +843,62 @@ function findItem(manifest: MarketplaceManifest, itemId: string): MarketplaceIte
   return item;
 }
 
-/** A collision-free spec-store folder id under the user store (N7 de-dup). */
-async function uniqueSpecId(base: string): Promise<string> {
-  const root = userSpecRoot();
-  let id = base;
-  for (let n = 2; await pathExists(path.join(root, id)); n++) id = `${base}-${n}`;
-  return id;
+/** Every file under `dir`, keyed by its `/`-separated path relative to `dir`,
+ *  decoded as UTF-8. `.git` is skipped. A file that is not valid UTF-8 is
+ *  refused by name: the item-install path carries text, and decoding binary
+ *  leniently would corrupt it without a word. */
+async function readTextTree(dir: string, rel = ""): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  for (const entry of await fs.readdir(path.join(dir, rel), { withFileTypes: true })) {
+    if (entry.name === ".git") continue;
+    const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      Object.assign(out, await readTextTree(dir, relPath));
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const bytes = await fs.readFile(path.join(dir, relPath));
+    try {
+      out[relPath] = decoder.decode(bytes);
+    } catch (err) {
+      throw new Error(`Cannot adopt: spec/${relPath} is not UTF-8 text, and only text spec files can be adopted.`, { cause: err });
+    }
+  }
+  return out;
 }
 
 /**
- * Adopt an item's spec: fork its `spec/` folder into the user spec store as a new
- * feature folder (de-duped id), then commit. The fork has no ongoing link to the
- * marketplace — the user owns it.
+ * Adopt an item's spec (028): fork its `spec/` folder into the user's OWN
+ * marketplace as a new item — `user-apps/items/<id>/spec/` — which the user then
+ * owns, with no ongoing link to the source.
+ *
+ * Through createItemSpec, the one path that creates an item with a spec (Build
+ * Studio's "New app" and the agent's app_spec_create are the others), so it is
+ * branch-gated like every other spec write and installed by the one item link.
+ * It used to `fs.cp` into the root of user-specs and commit straight onto its
+ * master: off-branch, and — since stores hold only Projects at their top level
+ * (037) — invisible in Build Studio.
+ *
+ * The id is derived from the item's name and de-duplicated, so a fork never
+ * collides with an installed original: one id, one install link.
  */
-export async function adoptSpec(marketplaceId: string, itemId: string): Promise<{ storePath: string }> {
+export async function adoptSpec(
+  marketplaceId: string,
+  itemId: string,
+  ctx: { branch?: string },
+): Promise<{ id: string; storePath: string; specPath: string }> {
   const manifest = await readManifest(marketplaceId);
   const item = findItem(manifest, itemId);
   if (!item.spec) throw new Error(`Item "${itemId}" has no adoptable spec.`);
   const src = path.join(cloneDir(marketplaceId), item.spec.path);
   if (!(await pathExists(src))) throw new Error(`Spec folder missing in marketplace clone: ${item.spec.path}`);
 
-  const destId = await uniqueSpecId(item.id);
-  const dest = path.join(userSpecRoot(), destId);
-  await fs.cp(src, dest, { recursive: true });
-  // Drop any nested .git from the source so it joins the user store cleanly.
-  await fs.rm(path.join(dest, ".git"), { recursive: true, force: true }).catch(() => {});
-  await commitAll(userSpecRoot(), `adopt ${item.name} from ${manifest.name}`);
-  logger().info(COMPONENT, "spec adopted", { marketplaceId, itemId, destId });
-  return { storePath: `user-specs/${destId}` };
+  const specFiles = await readTextTree(src);
+  const { createItemSpec } = await import("@/lib/specs/create");
+  const { id, path: specPath } = await createItemSpec({ name: item.name, specFiles, branch: ctx.branch });
+  logger().info(COMPONENT, "spec adopted", { marketplaceId, itemId, id, branch: ctx.branch });
+  return { id, storePath: `${ITEM_STORE_PREFIX}${id}`, specPath };
 }
 
 /**

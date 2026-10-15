@@ -73,15 +73,33 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 # documents a fallback, but `memlog.py` explicitly has none ("All writes go
 # through the shared script, never by hand"), so it is a silently broken run log
 # rather than degraded operation.
+#
+# markitdown is PINNED, which the rest of this list is not. Its PDF converter
+# routes the WHOLE document through pdfplumber as soon as a single page looks
+# like a table, and pdfplumber infers word breaks from glyph geometry, so prose
+# comes back fused ("Wedescribethearchitectureandablationsof"). The plugin
+# installed just below corrects that, and it imports two private names from
+# markitdown to avoid vendoring 400 lines of its heuristics — so an unpinned
+# upgrade could break the import. markitdown only WARNS when a plugin fails to
+# load, so that break would silently restore the fused output rather than fail.
 RUN pip install --no-cache-dir \
     ipython \
-    "markitdown[all]" \
+    "markitdown[all]==0.1.8" \
     Pillow \
     python-pptx \
     python-docx \
     jq \
     uv \
     ruamel.yaml
+
+# Per-page PDF extractor routing (see the plugin's README for the upstream
+# regression). Plugins are opt-in on markitdown's CLI: `file_to_markdown`
+# passes `-p`, without which this is installed but inert.
+# Copied on its own, ahead of `COPY . .`, so editing BOS source does not
+# invalidate the layer. Shared verbatim with docker/run-command/Dockerfile —
+# one copy of the source, so the two images cannot drift.
+COPY docker/run-command/markitdown-pdf-plugin /tmp/markitdown-pdf-plugin
+RUN pip install --no-cache-dir /tmp/markitdown-pdf-plugin && rm -rf /tmp/markitdown-pdf-plugin
 
 # pptxgenjs is a Node package (used by run_command skills for pptx generation).
 # Make it resolvable from /workspace scripts via NODE_PATH.

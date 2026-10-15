@@ -4,7 +4,7 @@ import { promises as fs } from "fs";
 import { dataDir } from "@/os/data-dir";
 import type { InstalledItem } from "@/system/items/installed";
 import { getItemDisplayName, getItemOriginLabel } from "@/lib/marketplace/item-manifest";
-import { supervisorEnabled, supervisorBeginOrThrow } from "@/lib/devharness/supervisor";
+import { supervisorEnabled, supervisorBeginOrThrow, forgetBranch } from "@/lib/devharness/supervisor";
 import { logger } from "@/lib/logging/server-logger";
 import { STORE_MANIFEST, type SpecStore } from "./stores";
 
@@ -69,6 +69,12 @@ async function branchItemsDir(branch: string): Promise<string | null> {
   // With no Supervisor there is no separate clone: the branch IS the base
   // checkout's current HEAD, so the canonical scan already sees its items.
   if (!branch || !supervisorEnabled()) return null;
+  // NO CACHE HERE. `supervisorBegin` memoises the branch's provisioning at the
+  // seam every consumer shares, so this is one map lookup after the first call.
+  // A second cache in this file was the first attempt and left the deployed
+  // count unchanged at 48 mounts per tree render, because the other consumer
+  // (spec-fs's branchItemStoreRoot) has its own path to the same call. Two
+  // caches for one fact is also a second place to invalidate wrongly.
   let clone: string;
   try {
     clone = (await supervisorBeginOrThrow(branch)).dataDir;
@@ -88,6 +94,14 @@ async function branchItemsDir(branch: string): Promise<string | null> {
     await fs.access(dir);
     return dir;
   } catch (err) {
+    // `items/` missing is the NORMAL state for a branch that does not couple
+    // user-apps at all (a `bos-core` or `repository` scope) — evicting on that
+    // would make every such branch re-ask the Supervisor on every listing,
+    // i.e. exactly the storm this cache exists to stop, for the branches most
+    // likely to be active. Only the CLONE ITSELF vanishing means the location
+    // we remember is wrong; that is a discarded branch, and then the next call
+    // should resolve afresh.
+    if (!(await pathExists(clone))) forgetBranch(branch);
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT") {
       logger().debug(COMPONENT, "branch does not couple user-apps; item discovery uses base only", { branch, dir });

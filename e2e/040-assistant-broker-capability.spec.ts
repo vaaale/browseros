@@ -1,6 +1,7 @@
 import path from "path";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { test, expect, type Page, type FrameLocator } from "@playwright/test";
+import { suiteDataDir } from "./rig/env.mjs";
 
 // 040-assistant-broker-capability — end-to-end self-test.
 //
@@ -17,15 +18,14 @@ import { test, expect, type Page, type FrameLocator } from "@playwright/test";
 // BOS_E2E_SCRIPTED=1 + an `@@e2e {…}` message) — the same mechanism
 // assistant-v2.spec.ts uses — so no live model call is involved.
 //
-// PARALLELISM / CLEANUP: like e2e/039-service-tool-exposure.spec.ts, this runs
-// against the app's real data dir, so it uses ids unique to this spec, keeps its
+// PARALLELISM / CLEANUP: like e2e/039-service-tool-exposure.spec.ts, this writes
+// into the instance's shared data dir, so it uses ids unique to this spec, keeps its
 // own tests serial, and removes everything it wrote in afterAll regardless of
 // pass/fail (including the BOS-owned capability grant under system/config/, which
 // deliberately survives uninstall).
 
-// Mirrors src/os/data-dir.ts's dataDir(); this file runs as a plain Node script,
-// so it can't import that `server-only` module.
-const DATA_DIR = process.env.BOS_DATA_DIR?.trim() || path.join(process.cwd(), "data");
+// The rig instance's data dir — where it reads installed items from.
+const DATA_DIR = suiteDataDir(process.env);
 
 /** Declares AND is granted `assistant`. */
 const GRANTED_ID = "e2e-040-broker-app";
@@ -156,22 +156,6 @@ const APP_HTML = String.raw`<!doctype html>
 </html>
 `;
 
-/** Mirrors e2e/global-setup.ts's first-run-wizard bypass, scoped to DATA_DIR. */
-function markSetupComplete(): void {
-  const dir = path.join(DATA_DIR, "config");
-  mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "system.json");
-  let current: Record<string, unknown> = {};
-  try {
-    current = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-  } catch {
-    /* no existing file */
-  }
-  if (current.setupComplete !== true) {
-    writeFileSync(file, JSON.stringify({ ...current, setupComplete: true }, null, 2), "utf8");
-  }
-}
-
 /**
  * Write a marketplace-origin app item and install it the way BOS does — ONE
  * symlink at data/system/<id> pointing at the item (035-install-by-symlink).
@@ -221,7 +205,6 @@ test.describe.configure({ mode: "serial" });
 
 test.describe("Assistant broker capability (040)", () => {
   test.beforeAll(() => {
-    markSetupComplete();
     // Declaring `assistant` in app.json is what makes it grantable (ADR-6); the
     // grant itself is then migrated into BOS-owned state on first read.
     installFixtureApp(GRANTED_ID, GRANTED_NAME, ["assistant"]);

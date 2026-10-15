@@ -2,7 +2,7 @@ import "server-only";
 import type { AssistantTool } from "../../tools";
 import { serverTool, parallel, schema, p } from "./util";
 import { webSearch, isNativeWebSearchAvailable, webFetch, isNativeWebFetchAvailable, type WebSearchInput } from "@/lib/agent/web-search";
-import { fetchText } from "@/lib/net";
+import { fetchResource, type FetchedResource } from "@/lib/net";
 import * as vfs from "@/os/vfs";
 
 // Web tools (ported from WebSearchActions.tsx): native provider web search and
@@ -32,6 +32,31 @@ export async function writeFetched(outputPath: string, url: string, content: str
     `Fetched ${url} → wrote ${content.length} characters to ${outputPath}. ` +
     `The content is deliberately NOT included here. Reference it by path (e.g. pass it as sourcePath, ` +
     `or file_read it) rather than asking for it again.`
+  );
+}
+
+/**
+ * The same receipt for a binary resource — an image, a video, a PDF — whose
+ * bytes are written verbatim.
+ *
+ * This is the asset half of FR-024/ADR-008: the ingest agent downloads a
+ * chapter's images with `output_path` and then interprets them with
+ * `view_image`. Routing those bytes through a string first replaced every
+ * non-UTF-8 byte with U+FFFD and destroyed the file at download time, which the
+ * provider only reported one turn later, as a fatal `400 Failed to load image
+ * or audio file` on the whole run.
+ */
+export async function writeFetchedBytes(
+  outputPath: string,
+  url: string,
+  bytes: Buffer,
+  contentType: string,
+): Promise<string> {
+  await vfs.writeBuffer(outputPath, bytes);
+  return (
+    `Fetched ${url} → wrote ${bytes.length} bytes${contentType ? ` of ${contentType}` : ""} to ${outputPath}. ` +
+    `The content is binary and deliberately NOT included here. Reference it by path (e.g. pass it as sourcePath, ` +
+    `or view_image it) rather than asking for it again.`
   );
 }
 
@@ -72,7 +97,8 @@ export function webSearchTools(): Record<string, AssistantTool> {
     web_fetch: parallel(serverTool(
       "web_fetch",
       "Fetch a specific URL and return its readable content as markdown, with links preserved. Use for a single known URL when web_search's summaries are not enough.\n\n" +
-        "Set output_path when you do not need to READ the page yourself — e.g. archiving it, or handing it to another tool. The content is written straight to that VFS path and only a short confirmation comes back, so a long document never enters your context and you never have to retype it to store it.",
+        "Set output_path when you do not need to READ the page yourself — e.g. archiving it, or handing it to another tool. The content is written straight to that VFS path and only a short confirmation comes back, so a long document never enters your context and you never have to retype it to store it.\n\n" +
+        "This is also how you download a binary asset — an image, a video, a PDF: its bytes are stored verbatim at output_path, ready for view_image or video_keyframes. A binary URL fetched WITHOUT output_path is an error, since there is nothing readable to return.",
       schema(
         {
           url: p.str("Absolute URL to fetch (http/https)."),
@@ -89,7 +115,22 @@ export function webSearchTools(): Record<string, AssistantTool> {
         if (outputPath && !isWritableVfsPath(outputPath)) {
           return "Error: web_fetch: output_path must be an absolute VFS path with no '..' segments (e.g. /workspace/article.md).";
         }
-        const deliver = (content: string) => (outputPath ? writeFetched(outputPath, url, content) : content);
+        const deliver = async (resource: FetchedResource): Promise<string> => {
+          if (resource.kind === "binary") {
+            // Bytes can only be delivered to a path. Returning them in-band
+            // would mean stringifying them, which is the corruption this tool
+            // now exists to avoid — so say what to do instead.
+            if (!outputPath) {
+              return (
+                `Error: web_fetch: ${url} is binary (${resource.contentType || "unknown type"}, ${resource.bytes.length} bytes), ` +
+                `not readable text. Set output_path to save it, then interpret it with view_image (image) or ` +
+                `video_keyframes (video).`
+              );
+            }
+            return writeFetchedBytes(outputPath, url, resource.bytes, resource.contentType);
+          }
+          return outputPath ? writeFetched(outputPath, url, resource.text) : resource.text;
+        };
 
         // Prefer the provider's own web-fetch server tool where one exists
         // (Anthropic): it does the extraction upstream and returns cleaner
@@ -100,7 +141,8 @@ export function webSearchTools(): Record<string, AssistantTool> {
         // straight downgrade for them.
         if (await isNativeWebFetchAvailable()) {
           try {
-            return await deliver((await webFetch(url, ctx.runId)).content);
+            const native = await webFetch(url, ctx.runId);
+            return await deliver({ kind: "text", contentType: "text/markdown", text: native.content });
           } catch (err) {
             // The native tool can decline for reasons the local path doesn't
             // share (most often: the URL never appeared earlier in the
@@ -108,7 +150,7 @@ export function webSearchTools(): Record<string, AssistantTool> {
             // surface a provider-specific rule as a dead end.
             const detail = err instanceof Error ? err.message : String(err);
             try {
-              return await deliver(await fetchText(url));
+              return await deliver(await fetchResource(url));
             } catch (fallbackErr) {
               const fallbackDetail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
               return `Error: web_fetch: ${detail} (direct fetch also failed: ${fallbackDetail})`;
@@ -117,7 +159,7 @@ export function webSearchTools(): Record<string, AssistantTool> {
         }
 
         try {
-          return await deliver(await fetchText(url));
+          return await deliver(await fetchResource(url));
         } catch (err) {
           return `Error: web_fetch: ${err instanceof Error ? err.message : String(err)}`;
         }

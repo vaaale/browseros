@@ -174,3 +174,29 @@ test("createItemSpec is refused with no active feature branch, writing nothing",
     cleanup();
   }
 });
+
+test("an existing spec folder without the method's primary artifact is refused — it would be invisible", async () => {
+  // specFiles is how an ADOPTED spec arrives (028): a whole folder, as-is. One
+  // with no spec.md would install fine and then never be discovered.
+  const { dir, cleanup } = useTestDataDir("create-item-spec-no-primary");
+  try {
+    await expect(createItemSpec({ name: "Loose", specFiles: { "plan.md": "# Plan\n" }, branch: BRANCH })).rejects.toThrow(
+      /spec\.md/,
+    );
+    expect(existsSync(join(dir, "user-apps", "items", "loose"))).toBe(false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("exactly one of specBody and specFiles is accepted", async () => {
+  const { cleanup } = useTestDataDir("create-item-spec-one-source");
+  try {
+    await expect(
+      createItemSpec({ name: "Both", specBody: "# a\n", specFiles: { "spec.md": "# b\n" }, branch: BRANCH }),
+    ).rejects.toThrow(/exactly one/i);
+    await expect(createItemSpec({ name: "Neither", branch: BRANCH })).rejects.toThrow(/exactly one/i);
+  } finally {
+    cleanup();
+  }
+});

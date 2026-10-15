@@ -16,6 +16,10 @@ right inside the OS.
 - Browse the **collapsible tree**: click a folder to expand or collapse it, click
   a page to read it in the main area.
 
+- **Screenshots and diagrams render inline**, alongside the text. They're served
+  from the same version of the documentation as the page you're reading, so a
+  page and its pictures never disagree.
+
 It's a **read‑only reader** — there's no editing inside the app.
 
 ---

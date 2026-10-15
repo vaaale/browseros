@@ -395,7 +395,7 @@ test.describe("completeFix (FR-017 / ADR-8)", () => {
       root.writeConfig(ALL_ON);
       const caseId = await diagnosedClassE(root);
       await updateCase(caseId, { status: "dismissed" });
-      const outcome = await intake.completeFix({ caseId, branch: "bos/testfixture-x", summary: "s" });
+      const outcome = await intake.completeFix({ caseId, branch: "bos/testfixture-spine-handoff", summary: "s" });
       expect(outcome.ok).toBe(false);
       if (!outcome.ok) expect(outcome.error).toContain("dismissed");
     } finally {

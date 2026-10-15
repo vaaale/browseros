@@ -17,9 +17,10 @@ import { test, expect } from "./fixtures";
 import { join } from "path";
 import { rmSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { writeMethodPack, installPack, uninstallPack, overlayPath } from "./_fixtures/method-pack";
+import { suiteDataDir } from "./rig/env.mjs";
 
 const PACK_ID = "e2e-fixture-method";
-const dataDir = () => process.env.BOS_DATA_DIR?.trim() || join(process.cwd(), "data");
+const dataDir = () => suiteDataDir(process.env);
 
 /** Remove every trace of the fixture: the item, the install link, the overlay,
  *  and its marketplace.json entry. Idempotent — safe to run when setup failed

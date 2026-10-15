@@ -4,11 +4,17 @@ import { defineConfig, devices } from "@playwright/test";
 // Tests run against a real production-like app on BASE_URL. `reuseExistingServer`
 // means a dev server already running on :3000 is reused; otherwise Playwright
 // starts `npm run dev` for the run.
-const BASE_URL = process.env.BOS_E2E_BASE_URL || "http://localhost:3000";
+// The rig's ports, from the one module that decides them (e2e/rig/env.mjs).
+// Not 3000: the rig must be able to run beside a BOS the developer already has
+// open, and must never be mistaken for it. `localhost`, never an IP — Next dev
+// blocks its own dev resources from an untrusted origin and the client then
+// never boots (see RIG_HOST).
+const BASE_URL = process.env.BOS_E2E_BASE_URL || "http://localhost:3100";
 
 export default defineConfig({
   testDir: "./e2e",
   globalSetup: "./e2e/global-setup.ts",
+  globalTeardown: "./e2e/global-teardown.ts",
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
@@ -25,21 +31,13 @@ export default defineConfig({
     screenshot: "only-on-failure",
     video: "retain-on-failure",
   },
-  // Use system Google Chrome (channel) rather than Playwright's bundled
-  // Chromium, which isn't downloaded in this environment.
+  // Playwright's BUNDLED Chromium, not the system channel: the Docker rig has
+  // no system Chrome, and a browser the rig installs is a browser the rig can
+  // guarantee. `npx playwright install chromium ffmpeg` is part of provisioning
+  // — a missing ffmpeg binary alone once produced 146 failures that read as
+  // product bugs, because video-on-failure makes every newPage need it.
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"], channel: "chrome" } }],
-  webServer: {
-    command: "npm run dev",
-    url: BASE_URL,
-    reuseExistingServer: true,
-    timeout: 120_000,
-    // Required for every spec using the `@@e2e {...}` scripted-turn format
-    // (src/lib/assistant/e2e-provider.ts) — without it, the directive is sent
-    // to a REAL model instead of being intercepted, which silently produces
-    // nondeterministic (and often much slower) runs rather than a clean
-    // failure. Only takes effect when Playwright starts the server itself;
-    // reusing an already-running `npm run dev` (reuseExistingServer above)
-    // needs this exported in that process's own environment instead.
-    env: { BOS_E2E_SCRIPTED: "1" },
-  },
+  // No `webServer`: the rig owns the instance's lifecycle (globalSetup /
+  // globalTeardown). `reuseExistingServer: true` is what let a run adopt a
+  // server it had not configured — see the spec.
 });

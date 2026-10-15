@@ -6,7 +6,7 @@ import { WORKTREES, CANONICAL_DATA, REPO, CLONES, FEATURE_BRANCH_PREFIX } from "
 import { git, meaningfulDirtyLines, GIT_IDENTITY, isFeatureBranch } from "./gitutil.mjs";
 import { state, previews } from "./state.mjs";
 import { slog } from "./log.mjs";
-import { mountedSpecStoresIn, commitCoupled } from "./coupled-repos.mjs";
+import { mountedSpecStoresIn, commitCoupled, branchScope, externalWorkScope } from "./coupled-repos.mjs";
 
 const exec = promisify(execFile);
 
@@ -112,6 +112,50 @@ async function canHardlinkInto(dir) {
   }
   hardlinkProbes.set(key, result);
   return result;
+}
+
+// cp names the DESTINATION first and the SOURCE second:
+//   cp: cannot create hard link 'DEST' to 'SRC': Operation not permitted
+// `SRC` is the file whose ownership the kernel objected to, so it is the one
+// worth quoting back.
+const HARDLINK_EPERM_RE = /cannot create hard link\s+'[^']*'\s+to\s+'([^']*)':\s*Operation not permitted/i;
+
+/**
+ * Append the mechanism to a clone failure that the probe above structurally
+ * cannot predict.
+ *
+ * `canHardlinkInto` links a file it created itself, so it answers "can this
+ * filesystem pair hardlink at all" — the EXDEV case. But with
+ * `fs.protected_hardlinks=1` (the default on most distros) linkability is a
+ * property of EACH SOURCE FILE's ownership, not of the filesystem: the kernel
+ * allows link(2) only when the caller owns the file or can both read and write
+ * it. The probe owns its probe file, so it passes by construction, and a
+ * single 0644 file owned by another uid anywhere under the data dir then
+ * aborts `cp -al` — turning a metadata operation into a full byte copy of the
+ * whole data dir, once per branch.
+ *
+ * That happened on production 2026-09-30 (one root-owned `.git/index` left by
+ * a `git status` run as root through `docker exec`), and the logged line was
+ * the bare cp stderr — true, but it named neither the sysctl nor ownership,
+ * so the cause had to be re-derived from a timeline. Everything the raw
+ * message said is preserved verbatim; this only adds what it omitted.
+ *
+ * Pure and total: any failure that is not this one is returned untouched, so
+ * a cross-device or out-of-space failure is never mis-explained as ownership.
+ */
+export function explainCloneFailure(method, reason) {
+  const raw = String(reason ?? "");
+  if (method !== "hardlink") return raw;
+  const m = HARDLINK_EPERM_RE.exec(raw);
+  if (!m) return raw;
+  return (
+    `${raw} — this is FILE OWNERSHIP, not the filesystem: with \`fs.protected_hardlinks=1\` the ` +
+    `kernel permits link(2) only when the caller owns the source file or can both read AND write ` +
+    `it, so one file owned by a different uid (at mode 0644) fails while every sibling links fine. ` +
+    `The probe cannot catch this — it links a file it created itself, which it owns. List the ` +
+    `offenders with \`find <data dir> ! -uid $(id -u) -print\` (this one: ${m[1]}) and restore ` +
+    `their ownership to the user the supervisor runs as.`
+  );
 }
 
 /** Same question for block cloning: `cp --reflink=always` on one scratch file.
@@ -326,7 +370,11 @@ export async function provisionClone(target) {
     // something genuinely went wrong mid-clone rather than "this filesystem
     // can't". Still recoverable by copying, but never quietly: the fallback
     // costs a full copy of the data dir and the caller is told it happened.
-    reason = e?.message || String(e);
+    // Explained, not just quoted: the probe passing and the clone then failing
+    // is the signature of a per-file ownership refusal, which the raw cp line
+    // does not name. `reason` carries the explanation too, so the caller's
+    // `degradedFrom`/`reason` is as actionable as the log.
+    reason = explainCloneFailure(method, e?.message || String(e));
     slog("error", "provision", `${method} clone of ${target} failed after probing as supported — falling back to a FULL COPY of ${source}: ${reason}`);
     degradedFrom = method;
     method = "copy";
@@ -396,7 +444,16 @@ export async function hydrateWorktree(wt) {
 // changed since the last time it ran. Restarting the Supervisor process
 // (i.e. every container restart, not just a full recreate) used to pay this
 // cost unconditionally for every known feature branch, every time.
-export async function isHealthyWorktree(wt, branch) {
+//
+// `requireNodeModules` is a BOS fact, not a worktree fact, and it is a
+// DESTRUCTIVE one (053 FR-002f): the caller's response to "unhealthy" is
+// `worktree remove --force` + `fs.rm`. A project workspace (053) is never
+// hydrated, so inheriting the requirement would judge every one of them
+// unhealthy and delete the agent's uncommitted work on the next call — and
+// `/workspace/begin` is reached on every file op, so that is not a rare path.
+// Parameterised rather than copied: the prune/teardown/add sequence below is
+// the part that has been got wrong before and must stay shared.
+export async function isHealthyWorktree(wt, branch, { requireNodeModules = true } = {}) {
   try {
     await git(["rev-parse", "--git-dir"], wt);
   } catch (e) {
@@ -411,26 +468,33 @@ export async function isHealthyWorktree(wt, branch) {
     head = await git(["rev-parse", "--abbrev-ref", "HEAD"], wt);
     if (head !== branch) return false;
     worktreeHead = await git(["rev-parse", "HEAD"], wt);
-    branchTip = await git(["rev-parse", branch]);
+    // From the WORKTREE, not from REPO: a project workspace's branch does not
+    // exist in BrowserOS's repository at all, so resolving it there answers
+    // about the wrong repo (or fails) — and `rev-parse` inside the worktree
+    // resolves against its own repo, whichever that is.
+    branchTip = await git(["rev-parse", branch], wt);
   } catch (e) {
     slog("debug", "provision", `worktree health check: reading branch/commit state of ${wt} failed: ${e?.message || e}`, { branch });
     return false;
   }
   if (worktreeHead !== branchTip) return false;
+  if (!requireNodeModules) return true;
   return !!(await fs.stat(path.join(wt, "node_modules")).catch(() => null));
 }
 
 // Create/replace a worktree for an EXISTING branch at WORKTREES/<branch>.
 // Branch names may contain '/', kept as nested dirs (git ref rules forbid
 // foo AND foo/bar at once, so no path collision); mkdir the parent.
-export async function addWorktreeForBranch(branch) {
-  const wt = path.join(WORKTREES, branch);
-  if (await isHealthyWorktree(wt, branch)) return wt;
+export async function addWorktreeForBranch(branch, opts = {}) {
+  const repoRoot = opts.repoRoot ?? REPO;
+  const wt = opts.wtPath ?? path.join(WORKTREES, branch);
+  const hydrate = opts.hydrate !== false;
+  if (await isHealthyWorktree(wt, branch, { requireNodeModules: hydrate })) return wt;
   // Best-effort teardown of a stale/unhealthy worktree — `worktree add` below
   // still throws if the path genuinely can't be reused, so a failure here
   // isn't fatal, but it must be visible: it's the first sign something about
   // this worktree is in a state the rest of this function doesn't expect.
-  await git(["worktree", "remove", "--force", wt]).catch((e) => slog("warn", "provision", `remove of stale worktree ${wt} failed: ${e?.message || e}`, { branch }));
+  await git(["worktree", "remove", "--force", wt], repoRoot).catch((e) => slog("warn", "provision", `remove of stale worktree ${wt} failed: ${e?.message || e}`, { branch }));
   await fs.rm(wt, { recursive: true, force: true }).catch((e) => slog("error", "provision", `cleanup of stale worktree dir ${wt} failed: ${e?.message || e}`, { branch }));
   await fs.mkdir(path.dirname(wt), { recursive: true });
   // Clear any stale worktree registration (e.g. a worktree dir removed by
@@ -438,9 +502,9 @@ export async function addWorktreeForBranch(branch) {
   // registered"/"already checked out" — the failure that would otherwise
   // push the caller into editing the live checkout in place
   // (specs/017-central-logging diagnosis).
-  await git(["worktree", "prune"]).catch((e) => slog("warn", "provision", `worktree prune before adding ${wt} failed: ${e?.message || e}`, { branch })); // best-effort; the `worktree add` below still throws if it genuinely can't proceed
-  await git(["worktree", "add", wt, branch]);
-  await hydrateWorktree(wt);
+  await git(["worktree", "prune"], repoRoot).catch((e) => slog("warn", "provision", `worktree prune before adding ${wt} failed: ${e?.message || e}`, { branch })); // best-effort; the `worktree add` below still throws if it genuinely can't proceed
+  await git(["worktree", "add", wt, branch], repoRoot);
+  if (hydrate) await hydrateWorktree(wt);
   return wt;
 }
 
@@ -673,6 +737,17 @@ export async function reconcileWorktreeDirs() {
  *      by restorePreviews, never materialized) does NOT count — every leaked
  *      branch has one, so treating registration as "in use" would reclaim
  *      nothing.
+ *   4. **Not scoped to a registered project** (053 FR-002e). Before the `prj/`
+ *      prefix existed, work on a user's repository was done on a `bos/*` branch
+ *      scoped to it — and such a branch has no BrowserOS commits BY
+ *      CONSTRUCTION, since all its work is in the project's own repo, so it is
+ *      permanently "fully merged into base" and permanently eligible here. In
+ *      the observed run one was deleted twice MID-SESSION, taking its preview
+ *      record with it each time, while the conversation went on naming it.
+ *      Nothing is renamed — renaming a branch under a user's work is not BOS's
+ *      call — so the guard consults the scope the branch already carries.
+ *      New `prj/*` branches never reach this pass at all: `isFeatureBranch`
+ *      cannot name them, which is the point of the prefix.
  *
  * Runs at boot AFTER reconcileWorktrees(), which safety-commits any dirty
  * worktree before removing it. That ordering is load-bearing: work in flight
@@ -706,6 +781,20 @@ export async function reconcileFeatureBranches() {
     if (branch === base || !isFeatureBranch(branch, base)) continue;
     if (checkedOut.has(branch)) continue;
     if (previews.get(branch)?.provisioned) continue;
+    // A branch whose work lives outside BOS's source is never BOS's to reclaim,
+    // whatever its prefix says — being "merged into base" is permanently true
+    // for it and means nothing. `externalWorkScope` is where that judgement is
+    // made for every scope kind; it used to be a `kind === "repository"` test
+    // right here, which protected project branches and deleted marketplace-item
+    // ones. An unreadable scope file is reported by `branchScope` itself and
+    // yields `undefined`, which falls through to the ordinary rules — the
+    // pre-053 behaviour, and the safe direction here only because conditions
+    // 1-3 are themselves conservative.
+    const external = externalWorkScope(await branchScope(CANONICAL_DATA, branch));
+    if (external) {
+      slog("info", "reconcile", `keeping ${branch}: it is scoped to ${external}`, { branch });
+      continue;
+    }
     try {
       await git(["branch", "-d", branch]);
       previews.delete(branch); // a dormant record for a branch that no longer exists would still be listed

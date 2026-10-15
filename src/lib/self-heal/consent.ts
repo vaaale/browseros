@@ -33,7 +33,10 @@ function isWorkflowPath(target: string): boolean {
 
 async function applySkillEdit(edit: ProposedEdit): Promise<{ ok: true } | { ok: false; error: string }> {
   const { patchSkill } = await import("@/lib/agent/skills/store");
-  const result = await patchSkill(edit.target, edit.before, edit.after);
+  // `edit.file` names a bundled sub-file (`references/design.md`) when the
+  // anchor does not live in the SKILL.md body; undefined lets patchSkill
+  // resolve it across the whole skill (031 FR-010).
+  const result = await patchSkill(edit.target, edit.before, edit.after, edit.file);
   if ("error" in result) return { ok: false, error: result.error };
   return { ok: true };
 }

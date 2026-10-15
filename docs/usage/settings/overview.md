@@ -15,20 +15,23 @@ Two things make BOS Settings special:
 
 ## The tabs
 
+The tab list is sorted **alphabetically by name**, so a tab added by a new feature
+or app slots straight into the list. Some of the most-used ones:
+
 | Tab | Purpose |
 |---|---|
-| **[Assistant](../assistant/agents-and-personalities.md)** | Create and edit agents (each conversation picks its own). |
-| **[Skills](../self-improvement/skills.md)** | Browse and edit the skill library. |
-| **[Apps](../apps/settings.md#apps)** | Uninstall / restore / purge installed apps. |
-| **[Appearance](appearance.md)** | Wallpaper, fit, accent color. |
+| **[Agents](../assistant/agents-and-personalities.md)** | Create and edit agents (each conversation picks its own). |
 | **[AI Provider](ai-provider.md)** | Provider, model, API key, token limits. |
-| **[Tools](tools.md)** | Tool groups, the descriptions the model sees, and discovery limits. |
-| **[Data Isolation](data-isolation.md)** | How previewed versions isolate data. |
-| **[Versions](../versions/live-version-control.md)** | Preview / promote / stop BOS versions. |
-| **[Dev Harness](dev-harness.md)** | How Claude Code runs for development. |
+| **[Appearance](appearance.md)** | Wallpaper, fit, accent color. |
+| **[Apps](../apps/settings.md#apps)** | Uninstall / restore / purge installed apps. |
 | **[Browser Automation](browser-automation.md)** | Let the assistant drive a real browser. |
 | **[Command Execution](command-execution.md)** | Let the assistant run shell/Python/Node in a sandbox. |
+| **[Data Isolation](data-isolation.md)** | How previewed versions isolate data. |
+| **[Dev Harness](dev-harness.md)** | How Claude Code runs for development. |
 | **Integrations** | Connect third-party services (e.g. [GSuite](../integrations/gsuite.md)) via OAuth. |
+| **[Skills](../self-improvement/skills.md)** | Browse and edit the skill library. |
+| **[Tools](tools.md)** | Tool groups, the descriptions the model sees, and discovery limits. |
+| **[Versions](../versions/live-version-control.md)** | Preview / promote / stop BOS versions. |
 
 ---
 

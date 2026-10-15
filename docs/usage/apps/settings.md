@@ -17,6 +17,7 @@ Select a tab from the left sidebar; the panel on the right shows its options.
 | **Skills** | Browse and edit the assistant's skill library. | [Skills](../self-improvement/skills.md) |
 | **Apps** | Uninstall or purge installed apps. | [below](#apps) |
 | **Plugins** | Assistant run-hook pipeline, and background services (start/stop/configure/logs). | [Plugins](../settings/plugins.md) |
+| **Logs** | The one time-ordered timeline of everything BOS did, plus what gets recorded. | [Logs](../settings/logs.md) |
 | **Appearance** | Wallpaper, fit, and accent color. | [Appearance](../settings/appearance.md) |
 | **AI Provider** | Provider, model, API key, token limits. | [AI Provider](../settings/ai-provider.md) |
 | **Data Isolation** | How a previewed BOS version's data is isolated. | [Data isolation](../settings/data-isolation.md) |

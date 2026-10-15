@@ -46,6 +46,9 @@ function parseProposedEdit(raw: unknown): ProposedEdit | { error: string } | und
     target,
     before,
     after,
+    // Carried through, not dropped: a skill edit anchored in a bundled file
+    // (`references/design.md`) is unapprovable if the path is lost here.
+    ...(artifactType === "skill" && typeof e.file === "string" && e.file.trim() ? { file: e.file.trim() } : {}),
     ...(typeof e.rationale === "string" && e.rationale.trim() ? { rationale: e.rationale.trim() } : {}),
   };
 }
@@ -69,7 +72,7 @@ export function diagnosticsTools(): Record<string, AssistantTool> {
           ),
           appId: p.str("For scope class d / d-bis only: the marketplace item id the failure points at."),
           proposedEdit: p.obj(
-            'For scope class b / c only: { artifactType: "skill" | "workflow", target, before, after, rationale? } — ONE concrete edit, exact text.',
+            'For scope class b / c only: { artifactType: "skill" | "workflow", target, before, after, file?, rationale? } — ONE concrete edit, exact text. For a skill edit whose text lives in a bundled file rather than the SKILL.md body, set `file` to that file\'s path inside the skill (e.g. "references/design.md").',
           ),
         },
         ["caseId", "scopeClass", "ownership", "proposedSurface", "reportMarkdown"],

@@ -21,6 +21,7 @@ import {
 import { promote } from "./promote.mjs";
 import { startJob, getJob } from "./promote-jobs.mjs";
 import { pushNow } from "./push.mjs";
+import { provisionWorkspace, commitWorkspace, mergeWorkspace, discardWorkspace } from "./workspace.mjs";
 
 async function publicState() {
   const pick = async (v) =>
@@ -385,6 +386,49 @@ export async function handleControl(req, res, sub) {
       return sendJson(res, { ok: true, ...(warnings.length ? { warnings } : {}) }, 200, clearPin);
     }
     if (sub === "push" && req.method === "POST") return sendJson(res, { ok: true, ...(await pushNow()) });
+
+    // --- project workspaces (053) ------------------------------------------
+    //
+    // A SEPARATE entry point, not a flag on the routes above, and that is the
+    // whole mechanism: `requireFeatureBranch` refuses `prj/*` everywhere above,
+    // `requireProjectBranch` refuses `bos/*` everywhere here, and neither can
+    // be loosened to admit the other's branches. A project branch is therefore
+    // excluded from preview provisioning, build, promote, pin, restoration and
+    // reclamation by INABILITY rather than by an allow-list at four call sites
+    // — the shape that let a branch correctly scoped to a project still get a
+    // BrowserOS worktree, a data clone and two `next build` runs.
+    if (sub === "workspace/begin" && req.method === "POST") {
+      const branch = String(body.branch || "");
+      const repoId = String(body.repoId || "");
+      if (!branch) return sendJson(res, { ok: false, error: "branch required" }, 400);
+      if (!repoId) return sendJson(res, { ok: false, error: "repoId required — a project branch names the repository it belongs to" }, 400);
+      const w = await provisionWorkspace(branch, repoId);
+      // `worktree` and nothing else. There is no dataDir, no port and no build
+      // state to report, because a workspace has none: a project is driven, not
+      // hosted (FR-002d).
+      return sendJson(res, { ok: true, branch: w.branch, repoId: w.repoId, worktree: w.worktree });
+    }
+    if (sub === "workspace/commit" && req.method === "POST") {
+      const branch = String(body.branch || "");
+      if (!branch) return sendJson(res, { ok: false, error: "branch required" }, 400);
+      const result = await commitWorkspace(branch, body.repoId ? String(body.repoId) : undefined);
+      return sendJson(res, { ok: true, branch, ...result });
+    }
+    if (sub === "workspace/merge" && req.method === "POST") {
+      const branch = String(body.branch || "");
+      if (!branch) return sendJson(res, { ok: false, error: "branch required" }, 400);
+      const result = await mergeWorkspace(branch, body.repoId ? String(body.repoId) : undefined);
+      // `ok` tracks "the request was handled"; `merged` tracks "the work
+      // landed". A refused merge (a conflict, an absent ref) is a complete,
+      // successful answer to the question asked — and must not read as a merge.
+      return sendJson(res, { ok: true, branch, ...result });
+    }
+    if (sub === "workspace/discard" && req.method === "POST") {
+      const branch = String(body.branch || "");
+      if (!branch) return sendJson(res, { ok: false, error: "branch required" }, 400);
+      const { warnings } = await discardWorkspace(branch, body.repoId ? String(body.repoId) : undefined);
+      return sendJson(res, { ok: true, ...(warnings.length ? { warnings } : {}) });
+    }
   } catch (e) {
     const msg = String(e.message || e);
     slog("error", `control:${sub}`, `${sub} failed: ${msg}`, { ...(sessionId ? { sessionId } : {}), err: { message: msg } });

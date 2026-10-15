@@ -15,7 +15,7 @@
 import { getMethod, methodPackRoot, registerMethod } from "./registry";
 // Not circular: workflows.ts reads the registry, never this module.
 import { resolveWorkflow } from "./workflows";
-import { builtinPackRoot, loadBuiltinDescriptor } from "./builtin-pack";
+import { builtinPackRoot, loadBuiltinDescriptor, registerBuiltinPackAgents } from "./builtin-pack";
 import type { MethodDescriptor } from "./types";
 
 export const DEFAULT_METHOD_ID = "spec-kit";
@@ -36,11 +36,19 @@ export function ensureBuiltinMethod(): void {
   // Anything may register spec-kit — a test, a fixture, a future caller — and
   // only this function knows where the built-in pack lives. Repairing a rootless
   // registration is therefore its job, and it is idempotent either way.
-  if (getMethod(DEFAULT_METHOD_ID) && methodPackRoot(DEFAULT_METHOD_ID)) return;
-  // Registered with its pack root, so `templates`/`agentsDir` resolve against
-  // the pack rather than against BOS's source tree — the same way an installed
-  // pack's do. There is no separate built-in path any more (SC-005).
-  registerMethod(loadBuiltinDescriptor(), builtinPackRoot());
+  if (!(getMethod(DEFAULT_METHOD_ID) && methodPackRoot(DEFAULT_METHOD_ID))) {
+    // Registered with its pack root, so `templates`/`agentsDir` resolve against
+    // the pack rather than against BOS's source tree — the same way an installed
+    // pack's do. There is no separate built-in path any more (SC-005).
+    registerMethod(loadBuiltinDescriptor(), builtinPackRoot());
+  }
+  // OUTSIDE the guard, and not optional. This function existed to repair a
+  // module instance that never ran instrumentation, and it repaired half of it:
+  // the method resolved while the pack's AGENTS — architect, architect-reviewer,
+  // ui-designer, devil-s-advocate — stayed unregistered, so Settings → Agents
+  // listed none of them. Whatever registers the built-in pack registers all of
+  // it; the early return above covers only the half that is already done.
+  registerBuiltinPackAgents();
 }
 
 /** Thrown when a store names a method that is not installed. NEVER silently

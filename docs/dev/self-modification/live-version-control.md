@@ -81,6 +81,65 @@ checked-out default branch, falling back to plumbing (`merge-tree` write-tree +
 `commit-tree` + `update-ref`) only for the one genuine case left, a detached
 HEAD.
 
+#### A coupled repo's canonical checkout is live — promote COMMITS it, never resets it
+
+Unlike the BOS code checkout (where nothing legitimate lives, so the safety gate
+`reset --hard`s it), `data/user-apps` is written into by the running system:
+installing an item symlinks `data/system/<id>` → `data/user-apps/items/<id>`
+(035), so every agent edit and e2e run against an **installed** item lands in the
+canonical checkout, uncommitted. Two consequences, both enforced in
+`commitCoupledPrimary` (`tools/supervisor/lib/coupled-repos.mjs`):
+
+- **Promote commits that tree before it pre-checks or merges.** `git merge`
+  refuses outright when it would overwrite a dirty file, and a refused merge
+  leaves no `MERGE_HEAD` — so the failure surfaces as a bewildering
+  `git merge --abort` error, not as "your merge didn't run". And the
+  `merge-tree` pre-check reads the object store only: uncommitted edits are
+  invisible to it, so without the commit it clears a merge that then fails on
+  the far side of the point of no return. The commit happens in promote's
+  pre-flight (`promote.mjs`), where a conflict can still stop everything safely.
+- **It commits; it must not reset.** That dirt is the user's item work.
+- **Tracked edits only (`add -u`).** What else lands in these trees is build and
+  report output — `.test-results/` in an item, an untracked `dist/` with a
+  `.wasm` and a `.glb` in one real spec store — and `pushCoupledBase` would push
+  it to the user's own remote. An untracked file that genuinely blocks the merge
+  fails loudly and by name instead, which is where a human decides whether it is
+  junk. Those paths are reported, never committed.
+- On a detached HEAD the plumbing path never touches the working tree, so
+  nothing is committed there — a commit made on a detached HEAD would belong to
+  no branch.
+
+#### A promote reports per repo, in three states
+
+`promoteCoupled` returns `{ merged: true, target, push }`, `{ merged: false,
+nothingToMerge: true }` (this branch never touched this repo — the ordinary
+case, not a failure), or `{ merged: false, target, reason }`. It reaches the
+promote response as `coupled[]`, a structured field beside `dataLossWarnings`
+for the same reason: a line in `warnings: string[]` cannot tell the UI "the code
+promoted but user-apps did not" apart from "a worktree cleanup printed
+something".
+
+That is what `promoteAlert` (`src/lib/supervisor/client.ts`, used by **both**
+promote call sites) reads to decide its headline. A promote where a coupled repo
+did not merge says **PARTLY PROMOTED**, names the repo, and states that its
+branch is intact — it does not say "Promoted" with a footnote. The feature branch
+is deleted only once `merge-base --is-ancestor` says the work actually landed:
+"no conflict found" after a failed merge means the merge never ran, not that it
+succeeded.
+
+#### One function deletes a merged branch, another discards one
+
+Every "delete after merging" site in the Supervisor goes through
+`deleteMergedBranch` (`tools/supervisor/lib/gitutil.mjs`): it asks git before
+deleting and records a refusal rather than going quiet, because a caller that
+hears nothing concludes the cleanup worked. Discard keeps its own, deliberately
+unconditional `deleteBranchForDiscard` — destroying unmerged work is the whole
+point there — and the two have different names so a reader can tell at the call
+site which was meant. The rule used to live in the reviewer's head at each of
+the four call sites, which is how two branches were deleted after merges that
+had not happened: each was fixed at the door it was found at, and the house had
+no lock.
+
 ### Per-session routing (pin cookie)
 
 `pinnedVersion(req)` reads the `bos_pin` cookie — `preview` or a **branch name**. A
@@ -110,12 +169,25 @@ everyone else stays on `base`.
   serving base.
 - `stopPreview(branch)` — **Stop**: kill its server (awaiting exit) but keep the
   worktree, data clone, and feature branch so the work can be resumed.
+
+  **"Awaiting exit" means the whole process group** (`stopProc`). A version is
+  `npx next start` — npm → sh → next-server in one group — and the Supervisor
+  holds only the leader, npm, which dies within milliseconds of SIGTERM.
+  next-server shuts down gracefully and waits for open requests, so a browser's
+  event stream through the proxy keeps it alive. `stopProc` therefore waits
+  until the leader has exited **and** the group is empty, and SIGKILLs the
+  whole group after a 5 s grace. Waiting on the leader alone orphaned the old
+  base and the old preview on every promote; the orphaned base kept the
+  scheduler's daemon lock, so scheduled jobs ran pre-promote code.
 - `discardPreview(branch)` — **Discard**: kill the server, remove worktree + data
   clone, and delete the feature branch — in the BOS repo **and** every spec store.
   Promote also destroys the preview after the branch is merged.
 - `promote()` — **safe ordering**: do every fallible step while base still serves,
   advance the base ref **last**:
-  1. Require a clean main checkout; commit + `merge-tree`-pre-check the spec-store
+  1. Put the main checkout through the **shared** safety gate
+     (`assertRepoIntegrity("promote")` — the same one startup and every build
+     use: it restores a dirty base and reports what it cleaned), then verify the
+     post-condition and refuse if anything survived the restore; commit + `merge-tree`-pre-check the spec-store
      branches (a spec conflict fails the promote here); make the preview a clean descendant of base in
      its own worktree (FF: nothing to do; non‑FF: `mergeTreeConflicts` pre‑check →
      rebase → rebuild + re‑health‑gate, else surface the conflicting files).
@@ -133,15 +205,42 @@ everyone else stays on `base`.
 - Boot runs four reclamation passes in this order, and each depends on the one
   before it:
 
+> **Why the gate, not a second check.** Step 1 used to be its own dirty-check
+> that hard-FAILED with a porcelain dump, while `assertRepoIntegrity` — used at
+> startup and before every build — RESTORES. Two implementations of one policy,
+> sharing only `meaningfulDirtyLines`: promote refused over dirt the build one
+> step later would have cleaned. In production an agent's `run_command` left a
+> scratch Playwright config in `/app`, and the promote hours later failed naming
+> a file nobody remembered creating. Nothing legitimate lives in the base
+> checkout — that is what worktrees are for — so promote now cleans it, **says
+> what it cleaned** (silently discarding would be the workaround), and still
+> refuses if the restore did not work.
+
   | pass | driven by | reclaims |
   |---|---|---|
   | `reconcileWorktrees()` | `git worktree list` | registered worktrees, **safety-committing** a dirty one first |
-  | `reconcileFeatureBranches()` | `git branch --merged` | `bos/*` branches with nothing base lacks, not checked out, not a live preview |
+  | `reconcileFeatureBranches()` | `git branch --merged` | `bos/*` branches with nothing base lacks, not checked out, not a live preview, **and whose work is in BOS's source** |
   | `reconcileWorktreeDirs()` | the directory | worktree dirs git has disowned, whose branch is gone |
   | `reconcileDataClones()` | the directory | clones whose branch is gone, and `*.provisioning` debris |
 
   The safety commit in the first pass is what makes in-flight work *unmerged*,
-  and therefore untouchable by the second. The two **directory-driven** sweeps
+  and therefore untouchable by the second.
+
+> **"Merged" is only evidence for a branch that commits to BOS's source.** A
+> `repository`-scoped branch (a registered project) and a `marketplace-item`-scoped
+> one both put their work somewhere else — the project's own repo, and
+> `user-apps` — so they carry no BOS commits *by construction* and are
+> permanently, meaninglessly "fully merged into base". `reconcileFeatureBranches`
+> asks `externalWorkScope()` (coupled-repos.mjs) and keeps them; that function is
+> the single place the judgement is made, and **a new scope kind must go there
+> and decide**. It used to be a `kind === "repository"` test inlined in the
+> reclaimer, which is why, from one `branch-scopes.json` holding both,
+> `bos/playable-core` survived every boot while `bos/okf-summary-path-fix` was
+> deleted mid-session — with its 1.2 GB data clone two seconds later — during a
+> routine source update. Re-created on next use, it was eligible again
+> immediately: the loss repeated on every restart rather than being a one-off.
+
+  The two **directory-driven** sweeps
   run last so a branch reclaimed above loses its worktree and its clone in the
   same boot rather than leaving debris for the next one.
 

@@ -3,6 +3,8 @@ import { wrapLanguageModel, type LanguageModel } from "ai";
 import type { LanguageModelV3, LanguageModelV3Middleware } from "@ai-sdk/provider";
 import { listCapabilities, deferredCapabilityIds } from "@/lib/agent/capabilities-registry";
 import { idsFromFindToolsPayload } from "@/lib/assistant/messages";
+import { isToolOffered } from "@/lib/assistant/tools";
+import { assistantTools } from "@/lib/assistant/registry";
 
 // Server-side tool gate for the main agent (025-deferred-tool-discovery +
 // 016-unified-agents). This is the SINGLE choke point that decides which tools
@@ -24,7 +26,6 @@ import { idsFromFindToolsPayload } from "@/lib/assistant/messages";
 // Description overrides (Settings → Tools) are applied here too, so the model
 // sees the user's edited description without any client involvement.
 
-const DISCOVERY_TOOLS = new Set(["find_tools", "find_agent"]);
 
 export interface ToolGateOptions {
   /** The agent's `tools` allowlist. Empty ⇒ zero registry tools. */
@@ -101,17 +102,16 @@ export function withToolGate(model: LanguageModel, opts: ToolGateOptions): Langu
       // middleware was constructed — is still gated on every subsequent step.
       const registryIds = new Set(listCapabilities().map((c) => c.id));
 
+      // The ONE offer rule (isToolOffered): discovery always; an unregistered
+      // SERVER tool never; an unregistered client action (consent,
+      // elicitation, AGUI state) as before; a registry tool by allowlist +
+      // deferred. The model-facing spec carries no execution kind, so it is
+      // looked up in the assistant registry.
+      const serverTools = assistantTools();
       const filtered = tools.filter((t) => {
         const name = (t as { name?: string }).name;
         if (!name) return true;
-        // Always-available: discovery + anything not in the capability registry
-        // (consent, elicitation, AGUI state tools, …).
-        if (DISCOVERY_TOOLS.has(name) || !registryIds.has(name)) return true;
-        // Allowlist gate (016).
-        if (!allowSet.has(name)) return false;
-        // Deferred gate (025).
-        if (deferred.has(name) && !revealed.has(name)) return false;
-        return true;
+        return isToolOffered(name, serverTools[name]?.execution, { allow: allowSet, deferred, registryIds }, revealed);
       });
 
       // Apply description overrides (Settings → Tools) to the surviving tools.

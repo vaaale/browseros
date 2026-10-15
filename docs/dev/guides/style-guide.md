@@ -27,6 +27,10 @@ match the existing inline style. If you find yourself repeating a complex class
 string 3+ times *within one file*, extract a small local component (see
 `FieldRow` in `ConfigForm.tsx`), not a shared design-system package.
 
+The one exception is `src/components/ui/`, for a control whose *geometry* — not
+just its classes — has to be identical everywhere. It holds exactly one component
+today, the [switch](#switch--toggle); reach for it, don't grow it casually.
+
 ---
 
 ## 2. Dark theme + the opacity palette
@@ -231,6 +235,37 @@ state — there is no variant abstraction.
   <span className="flex-1">No API key set.</span>
 </div>
 ```
+
+### Switch / toggle
+
+**Do not hand-roll a knob on a track.** BOS has exactly one switch,
+`src/components/ui/Switch.tsx`, and every toggle renders it:
+
+```tsx
+import { Switch } from "@/components/ui/Switch";
+
+<Switch checked={enabled} onChange={setEnabled} label="Frosted glass" />
+```
+
+Two sizes — `md` (36x20, the default; Settings panes) and `sm` (28x16; dense app
+toolbars and per-row controls). Colour the on-state track with `onClassName`
+(`"bg-white/40"`, `"bg-emerald-400/70"`, ...) or, for a runtime colour such as the
+user's accent, `onStyle={{ background: settings.accent }}`. `disabled` renders the
+muted locked look and ignores clicks; the button carries `role="switch"` and
+`aria-checked` for you, so pass `label` unless visible text already names it.
+
+When the row *is* the control — the whole row is already a `role="switch"`
+button — render `<SwitchTrack>` instead, so the geometry is still shared without
+nesting a button inside a button.
+
+The pixel geometry lives in `src/components/ui/switch-geometry.ts` and is applied
+as inline styles, which is the one deliberate exception to "everything is a
+Tailwind utility": Tailwind's JIT only emits classes it can see as literal
+strings, so a size-parameterised knob offset cannot be a class. Never reintroduce
+a per-call-site `translate-x-*` — the copies this replaced each picked their own,
+and three of them painted the knob past the end of its track because an
+`absolute` knob with no `left` starts from the static position a `<button>`
+centres, not from the track's left edge.
 
 ### Card / list grid
 

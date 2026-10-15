@@ -14,6 +14,16 @@ import { isWritableVfsPath, writeFetched } from "./web-search";
 // already live there, and the converted output never needs KnowledgeBase/ (or
 // any other app's storage) to be mounted into the sandbox at all.
 
+// The executor is a seam so the dispatched command can be asserted without a
+// sandbox: whether markitdown runs with plugins enabled is load-bearing and
+// fails silently (see tests/assistant/file-to-markdown-plugins.test.ts).
+type RunCommand = typeof runCommand;
+let execCommand: RunCommand = runCommand;
+
+export function _setRunCommandForTests(fn: RunCommand | null): void {
+  execCommand = fn ?? runCommand;
+}
+
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -57,8 +67,11 @@ export function fileToMarkdownTools(): Record<string, AssistantTool> {
         }
 
         const outPath = `/workspace/.file-to-markdown-${Date.now()}-${Math.random().toString(36).slice(2)}.md`;
-        const command = `markitdown ${shellQuote(safePath)} -o ${shellQuote(outPath)}`;
-        const result = await runCommand({ command, sessionKey: `${ctx.conversationId}:${ctx.agentId}` });
+        // -p enables markitdown plugins, which are opt-in on its CLI. The
+        // sandbox image installs markitdown-pdf-page-routing, without which a
+        // PDF containing any table comes back with its prose words fused.
+        const command = `markitdown -p ${shellQuote(safePath)} -o ${shellQuote(outPath)}`;
+        const result = await execCommand({ command, sessionKey: `${ctx.conversationId}:${ctx.agentId}` });
         if (!result.ok) {
           return `Error: file_to_markdown: conversion failed (exit ${result.exitCode ?? "?"}): ${result.output}`;
         }

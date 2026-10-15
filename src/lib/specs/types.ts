@@ -107,6 +107,13 @@ export interface SpecTreeNode {
    *  picker was previously rendered in stores that never honour one. */
   bindingScope?: "none" | "store" | "project";
   projectUnit?: "none" | "folders" | "items";
+  /** 053 — set on a "group" node: what this store IS. The tree already carries
+   *  derived policy (`bindingScope`, `projectUnit`); the KIND itself is needed
+   *  because a registered PROJECT is the one store where "start a feature
+   *  branch here" means something — it is a repository BOS drives, with its own
+   *  `prj/*` branches — and the UI cannot infer that from the derived fields,
+   *  which a project shares with `user-specs`. */
+  storeKind?: "system" | "user-specs" | "marketplace" | "item" | "arbitrary";
   /** 047 US4/FR-006 — set on a node that IS a declared section root. Three
    *  sections with different meanings render in one tree, and `specs/` (current
    *  truth) is not a peer of `changes/` (a proposal): without a visible

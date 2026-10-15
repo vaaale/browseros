@@ -74,11 +74,13 @@ base.describe("opening a mid-run conversation is inert", () => {
     await page.getByTestId("dock-chat").click();
     await expect(page.getByTestId("window-chat")).toBeVisible();
 
-    // The sanitized conversation is inert: no "Working…", no app candidate. The
+    // The sanitized conversation is inert: no running pill, no app candidate. The
     // history is preserved (not trimmed to the user message), and the only message
     // that may be appended is the settled "interrupted" note — never an agent run.
     await page.waitForTimeout(8000);
-    await expect(page.getByText("Working…")).toHaveCount(0);
+    // (049-chat-steering renamed the toolbar's "Working…" label to the mockup's
+    // "running" pill; the testid is a stricter match for the same assertion.)
+    await expect(page.getByTestId("chat-running-pill")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Promote app" })).toHaveCount(0);
 
     const after = await (await request.get(`/api/fs?op=read&path=${encodeURIComponent(path)}`)).json();

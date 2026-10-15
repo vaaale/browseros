@@ -32,13 +32,18 @@ Don't manufacture findings to look thorough. A conversation that behaved correct
 ## Method
 
 1. `conversation_overview` first, always — it tells you the true page count. Guessing at conversation length, or stopping once you've found "enough" issues, is exactly the failure mode this method exists to prevent.
-2. `conversation_page` for every page, in order. Skim for the obvious signals (an error message, a user correction, a surprising tool result) but don't stop reading once you've spotted one finding — the SAME session can have several independent issues, and a later one is not less real because an earlier one already justified the review.
-3. For each candidate finding, verify before you write it down:
+2. **`conversation_query` before any page.** It indexes every tool call in the conversation — including those made INSIDE a delegated sub-agent's trace, which a page can only give you as prose — and returns small addressed rows rather than content. Most behavioural questions are queries, not reading: which tools an agent reached for, how often, with what arguments. Start unfiltered to see the shape, then filter by `tool` or `agent`, and pull any single call in full with `conversation_event`.
+   - **Repetition is a signal in itself.** A tool called with identical arguments over and over means the agent could not reach something and had no other move. That pattern is invisible when you read pages in order and obvious in one query.
+   - **Compare against the baseline.** A tool the agent used wrongly, or never used at all, is only a finding once you have read what it was SUPPOSED to do (`agent_definition_get`). A prompt that names no tool for a job the agent was given is the single most common root cause you will find.
+3. `conversation_page` for the NARRATIVE the query view cannot give you: what was asked, what the agent believed it was doing, where it went wrong. Read the pages your findings depend on — a full sweep is no longer required, and requiring it is what used to force a page too large to fit a context window. Don't stop at the first finding though: the SAME session can have several independent issues.
+   - If a page's content does not arrive (an `output elided` placeholder, or plainly nothing), it is too large to fit a context window and **every re-fetch will fail identically**. Do not retry it — report it as a finding and take your evidence from `conversation_query` instead.
+4. For each candidate finding, verify before you write it down:
    - Read the CURRENT agent definition (`agent_definition_get`) and any skill it used (`skill_read_file`/`skill_load`) — don't assume the transcript's account of "what the rules say" is accurate; go look.
    - If the finding involves a claim about BOS itself (a mechanism, an API route, a file's existence), verify it with `bos_source_read`/`bos_source_search` — the same discipline `architect-reviewer` uses. A finding that turns out to be based on a misreading of the transcript is worse than no finding.
    - Note whether the current agent/skill definition ALREADY fixes this (a previous review may have already proposed and the user may have already applied a fix) — if so, don't re-propose it; note in your summary that it looks already addressed.
-4. Draft each proposed change as a concrete edit, not a vague recommendation — quote the exact `before` text (or state "new file" for a creation) and the exact `after` text, so whoever reviews the report can approve it without having to write the fix themselves.
-5. `submit_review_report` — only once every page is covered (it will refuse otherwise, and tell you exactly which pages are missing).
+5. Draft each proposed change as a concrete edit, not a vague recommendation — quote the exact `before` text (or state "new file" for a creation) and the exact `after` text, so whoever reviews the report can approve it without having to write the fix themselves.
+6. `submit_review_report` — pass `eventsIndexed` (the `totalEvents` from your unfiltered `conversation_query`) and give every finding `citations: [{path}]`. It recomputes the event count and resolves every path, refusing with the specific reason if either fails. Coverage is proven by evidence here, not by how much you fetched: the old gate counted pages fetched, which a review holding no page content at all could satisfy.
+7. **`self_heal_request` for any finding that is a genuine BOS defect.** The report is a human artifact; nothing in BOS reads it. A real defect that stops at the report is one nobody acts on. Escalate when the cause is in BOS itself — an agent prompt, a skill, a tool contract, a missing capability — and you can state it concretely. One request per distinct defect, not per occurrence. Do NOT escalate a usage error or a one-off model slip: a case costs a diagnosis run and a human decision, and spending those on non-defects is how the mechanism gets turned off.
 
 ## Where proposed changes target
 
@@ -162,7 +167,9 @@ What should change, at the level of "which file, which symbol, what behavior". N
 The plausible-looking causes you ruled out, and how. This is what stops the next reader re-investigating them.
 ```
 
-For class `b` or `c`, also pass `proposedEdit`: `{artifactType, target, before, after, rationale}` with the **exact** existing text and the **exact** replacement. A human approves that literal diff — they cannot approve a description of one.
+For class `b` or `c`, also pass `proposedEdit`: `{artifactType, target, file?, before, after, rationale}` with the **exact** existing text and the **exact** replacement. A human approves that literal diff — they cannot approve a description of one.
+
+A skill is a directory, not a file. If the text you are anchoring on lives in a bundled file rather than the SKILL.md body — a `references/` doc, a `scripts/` file, a template — set `proposedEdit.file` to its path inside the skill (e.g. `references/design.md`). Leave `file` unset only when you are editing SKILL.md itself.
 
 ### Hard rules for Mode 2
 

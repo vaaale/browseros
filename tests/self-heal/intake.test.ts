@@ -499,6 +499,39 @@ test.describe("suspend and resume", () => {
     }
   });
 
+  // One answer reaches resumeCase up to THREE times in production: the answer
+  // route emits `decision_resolved` (which the spine handles by resuming), then
+  // calls resumeCase itself, and resumeCase emits `decision_resolved` AGAIN —
+  // which the spine, registered in the same process, also handles. resumeCase
+  // checked `suspended`, emitted, and only THEN wrote `bs-pipeline`, so every
+  // caller that read before the first write landed launched its own Build
+  // Studio pipeline on the same case and conversation. Found because the echoed
+  // run outlived tests/self-heal/spine-handler.test.ts and seeded agents into
+  // whichever test's data root came next (bundled-assets.test.ts, stopped-state).
+  test("an answer delivered several times at once resumes — and launches the pipeline — exactly once", async () => {
+    const root = useSelfHealTestRoot("resume-once");
+    try {
+      root.writeConfig(ALL_TRIGGERS_ON);
+      const runs = stubHooks({ diagnosis: { scopeClass: "e", ownership: "bos-core", proposedSurface: "src/a.ts" } });
+      const created = await intake.selfHealIntake(HARD, { awaitDiagnosis: true });
+      if (created.action !== "created") throw new Error("expected a case");
+      await intake.suspendCase(created.caseId, "tool A or tool B?");
+      runs.length = 0; // count only what the answer launches
+
+      await Promise.all([
+        intake.resumeCase(created.caseId, "tool A"),
+        intake.resumeCase(created.caseId, "tool A"),
+        intake.resumeCase(created.caseId, "tool A"),
+      ]);
+
+      expect(runs, "one answer, one resumed pipeline").toEqual([created.caseId]);
+      const after = await getCase(created.caseId);
+      expect(after?.timeline.filter((t) => t.note === "decision answered — pipeline resumed")).toHaveLength(1);
+    } finally {
+      await root.cleanup();
+    }
+  });
+
   test("resuming a case that is not suspended changes nothing", async () => {
     const root = useSelfHealTestRoot("resume-not-suspended");
     try {

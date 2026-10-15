@@ -623,7 +623,7 @@ async function deriveAnswerContent(
 export async function relaunchAgent(session: ConflictSession, message: string): Promise<void> {
   try {
     const { startAssistantRun } = await import("@/lib/assistant/start-run");
-    const run = await startAssistantRun({
+    const { run } = await startAssistantRun({
       conversationId: session.conversationId,
       agentId: session.agentId,
       message,

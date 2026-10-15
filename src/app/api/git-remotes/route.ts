@@ -19,7 +19,7 @@ import {
   unshallowRepo,
   type GitError,
 } from "@/lib/gitops/git-ops";
-import { resolveAuth, type AuthType } from "@/lib/gitops/auth";
+import { resolveAuth, authTypeFor, type AuthType } from "@/lib/gitops/auth";
 import {
   setRemoteToken,
   setRemoteSshKey,
@@ -608,11 +608,6 @@ export async function POST(req: NextRequest) {
 // The credential a remote uses. Persisted on the config since 018; legacy
 // remotes without it fall back to the provider default (github/gitlab connect
 // via provider-wide OAuth, everything else via a per-remote token).
-function authTypeFor(config: { authType?: string; provider?: string }): AuthType {
-  if (config.authType) return config.authType as AuthType;
-  return config.provider === "github" || config.provider === "gitlab" ? "oauth" : "token";
-}
-
 function detectProvider(url: string): "github" | "gitlab" | "generic" {
   if (/github\.com/i.test(url)) return "github";
   if (/gitlab\.com/i.test(url)) return "gitlab";

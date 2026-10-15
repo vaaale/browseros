@@ -40,7 +40,7 @@ async function openBuildStudio(page: Page) {
 async function stubFeatureBranchList(page: Page, branch: string): Promise<void> {
   await page.route("**/api/assistant/feature-branches", (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ featureBranches: [branch] }) });
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ groups: [{ repoId: "bos-src", label: "BrowserOS", branches: [branch] }] }) });
   });
 }
 

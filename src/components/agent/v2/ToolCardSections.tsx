@@ -2,12 +2,13 @@
 
 import { memo, useMemo, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, Loader2 } from "lucide-react";
-import { parseMcpUi } from "@/lib/mcp/ui";
 import {
   argRows,
   childrenFromLive,
   detectOutputMode,
+  mcpAppPayload,
   nestedFromTerminal,
+  outputBodyMode,
   type ChildCardData,
 } from "./ToolCardSummary";
 import {
@@ -207,16 +208,17 @@ export const OutputSection = memo(function OutputSection({
       );
     }
   } else if (result) {
-    const m = detectOutputMode(result);
-    if (m === "mcp-ui") {
-      const ui = parseMcpUi(result);
-      body = (
-        <iframe
-          {...(ui?.html ? { srcDoc: ui.html } : { src: ui?.url })}
-          sandbox="allow-scripts allow-forms allow-popups"
-          className="mt-1 h-72 w-full rounded-md border border-white/10 bg-white"
-          title="MCP app"
-        />
+    const m = outputBodyMode(result);
+    if (m === "app-summary") {
+      // The app itself is rendered by the CARD, above this section and outside
+      // its collapse — rendering it here too would put two live App instances on
+      // one window. What belongs here is the prose the MODEL was given, so a
+      // user can see what the agent actually read.
+      const text = mcpAppPayload(result)?.text;
+      body = text ? (
+        <ChatMarkdown content={text} />
+      ) : (
+        <div className="text-[11px] italic text-white/30">This tool returned an app and no text.</div>
       );
     } else if (m === "nested") {
       const nested = nestedFromTerminal(result, callId)!;

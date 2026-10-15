@@ -717,9 +717,9 @@ export async function reconcile(opts: ReconcileOptions): Promise<ReconcileOutcom
       mergeTreeOutput: raw,
     });
 
-    let run: Awaited<ReturnType<typeof startAssistantRun>>;
+    let run: Awaited<ReturnType<typeof startAssistantRun>>["run"];
     try {
-      run = await startAssistantRun({ conversationId, agentId, message: task });
+      ({ run } = await startAssistantRun({ conversationId, agentId, message: task }));
       await setSessionRun(session.id, run.id);
     } catch (e) {
       await releaseLock();

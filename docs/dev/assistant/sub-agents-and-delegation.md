@@ -241,9 +241,28 @@ an `opencode.json` the Supervisor would commit" concern above:
 - `.config/opencode/opencode.json` — OpenCode's `provider`/`model` fields plus its
   `mcp` block, from the same server list. If a **Context window** was set for the
   OpenCode model, it's also written as that provider's
-  `models.<modelId>.limit.context` — OpenCode has no way to know BOS's model
+  `models.<modelId>.limit` — OpenCode has no way to know BOS's model
   catalog on its own, so without this it silently falls back to its own built-in
   default context size for the model, which can be wrong and let a run overflow.
+
+  **That `limit` block always carries BOTH `context` and `output`.** OpenCode's
+  schema requires the pair and rejects the whole config if either is missing —
+  and a rejected config is not a degraded run, it is no run: the CLI exits in
+  under a second, having done nothing. BOS emitted only `context` until
+  2026‑09‑30, so filling in the single field labelled "Context window" was
+  enough on its own to brick the Developer agent, with every `dev_delegate`
+  dying on `Missing key provider.<id>.models.<model>.limit.output`.
+
+  **Max response tokens** (`opencodeOutputSize`) is the matching setting, but
+  the generated `output` key is deliberately *not* conditional on it being
+  filled in — a blank field writes `DEFAULT_OPENCODE_OUTPUT_TOKENS`
+  (`src/lib/devharness/limits.ts`, shared with the Settings tab so the
+  placeholder can never promise a number the generator doesn't write).
+  Requiring a second field to avoid a hard failure would just move the trap.
+  One function, `modelLimit()`, builds every `limit` BOS generates, so the
+  both-keys-or-neither invariant holds for all provider modes at once; an
+  output size with no context size is the same bug with the fields swapped and
+  emits nothing. See `tests/agent/devharness-opencode-limits.test.ts`.
 
 A file is deleted (not left empty) when it has nothing to say — e.g. provider left
 `default` and no servers flagged — which is also how
@@ -285,6 +304,42 @@ provider- or MCP-only setup (no pasted credentials) still gets redirected correc
   runner refuses source-shaped tasks submitted through that bypass.
 
 See [Live version control](../self-modification/live-version-control.md).
+
+### A failed run reads as a failure — the `[candidate]` note never overrides it
+
+Two pure functions decide what the delegating agent is told, and both exist as
+separate, tested functions because getting them wrong is silent:
+
+| function | where | rule |
+|---|---|---|
+| `candidateNote({state, branch, failed, built})` | `subagents/claude-runner.ts` | only a run with `endedReason: "completed"` earns the **Promote** wording |
+| `renderDelegationResult(toolName, result)` | `tools/server/delegate-common.ts` | `result.error` is surfaced whenever the run did not end `cancelled`, regardless of any output |
+
+This is a repaired incident, not a style preference. OpenCode failed to start
+(invalid config, 819 ms, zero files written) and the runner recorded it exactly
+right — `endedReason: "error"`, the full error, `steps: 0`, `output: ""`. Then:
+
+1. the candidate note was appended on the strength of the **build's** state
+   alone, so the empty output became `"\n\n[candidate] Your changes are built as
+   preview … then **Promote** to make it the base"`; and
+2. the delegate surfaced `result.error` only `if (!result.output)` — which step 1
+   had just made impossible.
+
+A delegation that did nothing was reported as a promotable preview. The Build
+Studio agent disbelieved the banner (it ran `dev_git_status` and saw zero files),
+but with the real error gone it invented a plausible, wrong cause — "`dev_delegate`
+is hardwired to BOS source, so the developer had no worktree" — and re-ran the
+same failing delegation. AGENTS.md §1.2 names this the worst case: a swallowed
+error that yields a plausible value.
+
+Partial output is still reported *after* the error, never instead of it, and
+`cancelled` (a user pressing Stop) keeps the normal shape so partial work reads
+as partial work.
+
+`TranscriptionWriter.finalize()` takes the same `endedReason` and closes the
+transcript with `runEndLine()` — a failed run's record now says `— failed`
+rather than `— completed` two lines under its own `↳ <agent> → error:` entry.
+See `tests/assistant/delegation-error-surfacing.test.ts`.
 
 ---
 

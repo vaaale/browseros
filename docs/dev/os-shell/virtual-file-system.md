@@ -16,6 +16,13 @@ Seeds `Documents`, `Pictures`, `Desktop` on first use. Paths are POSIX‑style a
 absolute within the root (e.g. `/Documents/a.txt`). A `VfsEntry` is
 `{ name, path, type: "file"|"dir", size, modified }`.
 
+`list` is a snapshot taken while other writes run. Every write is atomic — a temp
+file in the target's own directory, renamed into place — so a listing can see a
+name that is gone a moment later. Such an entry is **left out** (it is no longer
+in the directory); any other failure to stat an entry fails the listing. Both
+listings — the plain VFS path and a mounted `LocalFS` — share
+`src/os/fs/dir-entries.ts` for exactly this.
+
 `readStream`/`writeStream` exist so large files never have to be buffered whole
 in memory (e.g. serving/accepting a multi-hundred-MB file). `writeStream`
 returns `{ stream, done }` — always await `done`, not the stream's own

@@ -15,7 +15,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
-import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
 import { installFakeNpx, writeFakeServerScript } from "./_server-helpers.mjs";
@@ -93,15 +93,55 @@ test.beforeEach(async () => {
   await new Promise((r) => setTimeout(r, 1100));
 });
 
-test("promote: a dirty base checkout (beyond package-lock.json) aborts before anything else", async () => {
+// CONTRACT CHANGE. This used to assert that a dirty base checkout aborts the
+// promote with /uncommitted changes/. It no longer does, deliberately: that was
+// a SECOND implementation of "the live base checkout must be clean", diverging
+// from `assertRepoIntegrity` — which startup and every build already use, and
+// which RESTORES rather than refusing. Promote refused over dirt the build one
+// step later would have cleaned, and in production that meant an agent's
+// leftover scratch file blocked a promote with an error naming a file nobody
+// remembered creating.
+//
+// The safety property survives intact and is asserted below: promote never
+// proceeds over base dirt it could not clean (the post-condition after the
+// restore), and it never cleans SILENTLY — what it discarded is reported.
+test("promote: a dirty base checkout is restored and reported, not a wall", async () => {
   const branch = "bos/testfixture-promote-dirty";
   await makeCandidate(branch);
   const commit = git(env.repo, ["rev-parse", "HEAD"]);
   state.base = { role: "base", branch: state.baseBranch, reused: true, port: reservedBasePort, state: "ready", proc: null, commit };
   writeFileSync(join(env.repo, "unstaged-drift.txt"), "someone edited REPO directly\n");
   try {
-    await assert.rejects(promote(branch), /uncommitted changes/);
+    const result = await promote(branch);
+    assert.equal(existsSync(join(env.repo, "unstaged-drift.txt")), false, "the gate must have cleaned it");
+    assert.match((result?.warnings ?? []).join(" | "), /unstaged-drift\.txt/, "and must say what it cleaned");
+    if (result?.tag) git(env.repo, ["tag", "-d", result.tag]);
   } finally {
+    git(env.repo, ["clean", "-fd"]);
+    previews.delete(branch);
+    state.base = null;
+  }
+});
+
+test("promote: base dirt the gate CANNOT clean still aborts, loudly", async () => {
+  // `git clean -fd` deliberately leaves a directory that contains its own
+  // `.git` (it needs -ff). So this is dirt the restore genuinely cannot remove
+  // — deterministic and portable, unlike relying on file permissions — and the
+  // post-condition after the restore is what must catch it.
+  const branch = "bos/testfixture-promote-unclean";
+  await makeCandidate(branch);
+  const commit = git(env.repo, ["rev-parse", "HEAD"]);
+  state.base = { role: "base", branch: state.baseBranch, reused: true, port: reservedBasePort, state: "ready", proc: null, commit };
+  const nested = join(env.repo, "stuck-nested-repo");
+  mkdirSync(nested, { recursive: true });
+  // A REAL repo — git only refuses to clean a directory it recognises as one
+  // (an empty `.git` folder is not enough; it just gets removed).
+  git(nested, ["init", "-q"]);
+  writeFileSync(join(nested, "file.txt"), "inside a nested repo\n");
+  try {
+    await assert.rejects(promote(branch), /still dirty after the safety gate/i);
+  } finally {
+    rmSync(nested, { recursive: true, force: true });
     git(env.repo, ["clean", "-fd"]);
     previews.delete(branch);
     state.base = null;

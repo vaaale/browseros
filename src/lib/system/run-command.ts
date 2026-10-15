@@ -6,6 +6,9 @@ import { promises as fs } from "node:fs";
 import { hostPath } from "@/os/vfs";
 import { readNamespace } from "@/lib/config/store";
 import { stageSkillFiles } from "@/lib/agent/skills/store";
+import { logger } from "@/lib/logging";
+import { newlyDirtyPaths, type DirtyTree } from "./repo-dirt";
+import { watchedTrees, type WatchedTree } from "./watched-trees";
 
 const CONTAINER_LABEL = "bos.run-command=1";
 
@@ -30,6 +33,8 @@ const CONTAINER_TTL_MS = 15 * 60_000; // reap idle containers after 15 min
 
 const execFileP = promisify(execFile);
 
+const LOG_COMPONENT = "run-command";
+
 export interface RunResult {
   ok: boolean;
   exitCode: number | null;
@@ -38,6 +43,9 @@ export interface RunResult {
   backend: string;
   timedOut?: boolean;
   idleTimedOut?: boolean;
+  /** Porcelain lines this command added to BOS's own checkout (local backend
+   *  only). Present only when it actually dirtied the repo. */
+  repoDirtied?: DirtyTree[];
 }
 
 export interface VfsMount {
@@ -439,13 +447,48 @@ export async function runCommand(opts: {
 
   // Local backend: sync VFS symlinks so absolute paths like /Documents resolve.
   await syncLocalSymlinks(cfg.vfsMounts);
-  return runChild(prog, args, {
+  // The local backend has BOS's own git checkout writable (in bastion mode the
+  // user container IS the sandbox), so a command can edit the live source by
+  // accident — `cd /app && …` is all it takes, and one agent did exactly that.
+  // Bracket the run with a status read and attribute the DELTA, so the agent
+  // learns it on its next step instead of a human learning it at promote.
+  const trees = await watchedTrees();
+  const before = await treePorcelain(trees);
+  const result = await runChild(prog, args, {
     cwd: workspaceHost,
     idleMs: cfg.idleTimeoutMs,
     maxMs,
     backend: "local",
     env: await googleWorkspaceCliEnv(),
   });
+  const after = await treePorcelain(trees);
+  const dirtied: DirtyTree[] = [];
+  for (const tree of trees) {
+    // Only a tree read BOTH times can produce an attributable delta.
+    if (!before.has(tree.root) || !after.has(tree.root)) continue;
+    const lines = newlyDirtyPaths(before.get(tree.root) ?? "", after.get(tree.root) ?? "");
+    if (lines.length) dirtied.push({ ...tree, lines });
+  }
+  return dirtied.length > 0 ? { ...result, repoDirtied: dirtied } : result;
+}
+
+/** `git status` for every watched tree, keyed by root. A tree that cannot be
+ *  read is reported and OMITTED — never recorded as clean, which would silently
+ *  attribute nothing to a command that may well have dirtied it. */
+async function treePorcelain(trees: WatchedTree[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const tree of trees) {
+    try {
+      const { stdout } = await execFileP("git", ["status", "--porcelain"], { cwd: tree.root });
+      out.set(tree.root, stdout);
+    } catch (err) {
+      logger().warn(LOG_COMPONENT, "status check failed — a command's effect on this tree cannot be attributed", {
+        tree: tree.root,
+        error: (err as Error).message,
+      });
+    }
+  }
+  return out;
 }
 
 /** Tear down all sandbox containers (call on shutdown). */

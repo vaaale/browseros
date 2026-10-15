@@ -26,6 +26,7 @@ import {
   type FrontendToolHandler,
 } from "./surface-tools";
 import { getActiveSurfaceAgents, onSurfaceAgentsChanged, type SurfaceAgentEntry } from "./surface-agents";
+import { noteRunFinished, noteRunStarted } from "./active-runs";
 
 export type { FrontendToolHandler };
 
@@ -230,6 +231,9 @@ export async function attachToRun(conversationId: string, runId: string): Promis
             }
             if (event.type === "run_finished") {
               finished = true;
+              // 049 FR-012: clear this conversation's running dot now rather
+              // than up to one poll later.
+              noteRunFinished(conversationId, runId);
               for (const [callId, p] of unclaimedCalls) {
                 if (p.runId === runId) unclaimedCalls.delete(callId);
               }
@@ -277,6 +281,7 @@ export async function openConversation(conversationId: string): Promise<void> {
     .catch(() => undefined);
   if (probe?.runId) {
     markRunStarting(conversationId, probe.runId);
+    noteRunStarted(conversationId, probe.runId, probe.agentId);
     void attachToRun(conversationId, probe.runId);
   }
 }
@@ -285,16 +290,23 @@ export interface SendOptions {
   editOfMessageId?: string;
   surfaceTools?: ToolDeclaration[];
   attachments?: Attachment[];
+  /** 049-chat-steering FR-002 — `"steer"` folds the message into the
+   *  conversation's run if one is in flight instead of failing with 409, and
+   *  behaves exactly like a normal send when the conversation is idle (FR-006).
+   *  Omitting it keeps the historical behaviour, 409 and all (FR-007). */
+  mode?: "steer";
 }
 
-/** Start a run for a user message (or an edit-resubmit). Resolves once the
- *  run is started and this page is attached; the run itself is server-owned. */
+/** Start a run for a user message (or an edit-resubmit) — or, with
+ *  `mode: "steer"`, fold the message into the run already going. Resolves once
+ *  the server has accepted it and this page is attached; the run itself is
+ *  server-owned. */
 export async function sendMessage(
   conversationId: string,
   agentId: string,
   message: string,
   opts?: SendOptions,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true; steered: boolean } | { ok: false; error: string }> {
   // Every currently-open app window contributes its surface tools automatically
   // (013-build-studio-agentic V2); `opts.surfaceTools` remains for a caller that
   // wants to add ad-hoc declarations without registering a window.
@@ -317,15 +329,27 @@ export async function sendMessage(
       surfaceTools: surfaceTools.length ? surfaceTools : undefined,
       surfaceAgents: surfaceAgents.length ? surfaceAgents : undefined,
       attachments: opts?.attachments,
+      mode: opts?.mode,
     }),
   }).catch((e) => ({ ok: false, status: 0, json: async () => ({ error: (e as Error).message }) }) as unknown as Response);
-  const data = (await res.json().catch(() => ({}))) as { runId?: string; error?: string };
+  const data = (await res.json().catch(() => ({}))) as { runId?: string; steered?: boolean; error?: string };
   if (!res.ok || !data.runId) {
     return { ok: false, error: data.error ?? `HTTP ${res.status}` };
   }
+  if (data.steered) {
+    // The message joined a run that is ALREADY streaming into this store.
+    // markRunStarting would reset the live projection (stream buffers, tool
+    // cards, lastSeq) and the open stream would never replay what it wiped —
+    // so for a steer we touch nothing: the server's `injected_message` event,
+    // already on its way down the attached stream, is what renders it.
+    // (Re-attach anyway for the window that did NOT start the run — FR-014.)
+    void attachToRun(conversationId, data.runId);
+    return { ok: true, steered: true };
+  }
   markRunStarting(conversationId, data.runId);
+  noteRunStarted(conversationId, data.runId, agentId);
   void attachToRun(conversationId, data.runId);
-  return { ok: true };
+  return { ok: true, steered: false };
 }
 
 /** Server-side stop for the conversation's active run. */

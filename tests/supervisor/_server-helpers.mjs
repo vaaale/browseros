@@ -59,3 +59,47 @@ export function installFakeNpx() {
   process.env.PATH = `${bin}${delimiter}${original}`;
   return { bin, restore: () => { process.env.PATH = original; } };
 }
+
+// The REAL shape of a version's process group: `npx next start` is
+// npm -> sh -> next-server, and the Supervisor tracks only the leader.
+// npm dies at once on SIGTERM; next-server handles it GRACEFULLY — it stops
+// accepting, then waits for every open request to finish before exiting, and
+// a long-lived stream (the desktop's event feed, through the Supervisor's
+// proxy) never finishes. This fixture reproduces exactly that: a shell leader
+// (default SIGTERM action: die) and a node server child in the same group that
+// closes gracefully on SIGTERM and writes its pid to $FAKE_SERVER_PID_FILE.
+const GRACEFUL_SERVER_BODY = `
+import http from "node:http";
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const port = Number(args[args.indexOf("-p") + 1]);
+if (process.env.FAKE_SERVER_PID_FILE) writeFileSync(process.env.FAKE_SERVER_PID_FILE, String(process.pid));
+const server = http.createServer((req, res) => {
+  if (req.url === "/api/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (req.url === "/stream") {
+    res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+    const t = setInterval(() => res.write("{}\\n"), 200); // never ends, like a ping-kept feed
+    req.on("close", () => clearInterval(t));
+    return;
+  }
+  res.end("ok");
+});
+server.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`;
+
+/** Prepends a fake `npx` that is a SHELL running the server as its child —
+ *  npm's real leader/child split. Returns { bin, restore }. */
+export function installFakeNpxChain() {
+  const bin = mkdtempSync(join(tmpdir(), "fake-npx-chain-"));
+  writeFileSync(join(bin, "server.mjs"), GRACEFUL_SERVER_BODY);
+  writeFileSync(join(bin, "npx"), `#!/bin/sh\nnode "${join(bin, "server.mjs")}" "$@" &\nwait\n`);
+  chmodSync(join(bin, "npx"), 0o755);
+  const original = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${original}`;
+  return { bin, restore: () => { process.env.PATH = original; } };
+}

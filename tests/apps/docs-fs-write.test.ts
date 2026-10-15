@@ -7,6 +7,7 @@
 //   npm run test:unit -- tests/apps/docs-fs-write.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
+import { __resetBeginMemoForTest } from "../../src/lib/devharness/supervisor";
 import { join } from "path";
 import { mkdirSync, writeFileSync, existsSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
@@ -18,6 +19,7 @@ import { withFeatureScope } from "../../src/lib/specs/feature-context";
  *  real Supervisor process. Mirrors tests/specs/branch-mount-split-brain.test.ts. */
 function stubSupervisor(worktree: string, opts?: { fail?: boolean }): () => void {
   process.env.BOS_SUPERVISOR_URL = "http://fake-supervisor.invalid";
+  __resetBeginMemoForTest();
   const realFetch = global.fetch;
   global.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
@@ -30,6 +32,7 @@ function stubSupervisor(worktree: string, opts?: { fail?: boolean }): () => void
   return () => {
     delete process.env.BOS_SUPERVISOR_URL;
     global.fetch = realFetch;
+    __resetBeginMemoForTest();
   };
 }
 

@@ -16,6 +16,7 @@
 //   npm run test:unit -- tests/apps/branch-data-root.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
+import { __resetBeginMemoForTest } from "../../src/lib/devharness/supervisor";
 import { join } from "path";
 import { existsSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
@@ -126,11 +127,13 @@ async function withStubSupervisor(clone: string, fn: () => Promise<void>): Promi
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as { port: number }).port;
     process.env.BOS_SUPERVISOR_URL = `http://127.0.0.1:${port}`;
+    __resetBeginMemoForTest();
     await fn();
   } finally {
     if (prev === undefined) delete process.env.BOS_SUPERVISOR_URL;
     else process.env.BOS_SUPERVISOR_URL = prev;
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    __resetBeginMemoForTest();
   }
 }
 

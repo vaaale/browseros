@@ -33,7 +33,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  let body: { op?: string; url?: string; id?: string; itemId?: string; modules?: string[] };
+  let body: { op?: string; url?: string; id?: string; itemId?: string; modules?: string[]; branch?: string };
   try {
     body = await req.json();
   } catch {
@@ -56,7 +56,11 @@ export async function POST(req: NextRequest) {
         if (!body.id || !body.itemId) {
           return NextResponse.json({ error: "id and itemId are required" }, { status: 400 });
         }
-        return NextResponse.json({ adopted: await adoptSpec(body.id, body.itemId) });
+        // The fork is a new user-apps item, written on the caller's active
+        // feature branch like any other spec write (adoptSpec refuses without one).
+        return NextResponse.json({
+          adopted: await adoptSpec(body.id, body.itemId, { branch: typeof body.branch === "string" ? body.branch : undefined }),
+        });
       case "install-item":
         if (!body.id || !body.itemId) {
           return NextResponse.json({ error: "id and itemId are required" }, { status: 400 });

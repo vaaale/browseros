@@ -80,6 +80,12 @@ export interface OpenCodeProviderConfig {
   // BOS's own model catalog, so this must be supplied explicitly to stop it
   // from exceeding the model's real context window.
   contextSize?: number;
+  // Max response tokens, written alongside it as `limit.output`. OpenCode's
+  // schema requires BOTH keys whenever a `limit` block exists, so this is not
+  // optional in the generated file even when the user leaves the field blank —
+  // see DEFAULT_OPENCODE_OUTPUT_TOKENS in generate-config.ts. Emitting only
+  // `context` made OpenCode refuse to start at all.
+  outputSize?: number;
 }
 
 function str(v: unknown): string | undefined {
@@ -154,6 +160,7 @@ export function normalizeOpenCodeProvider(raw: Record<string, unknown>): OpenCod
     customNpmPackage: str(raw.opencodeCustomNpmPackage),
     customModelId: str(raw.opencodeCustomModelId),
     contextSize: num(raw.opencodeContextSize),
+    outputSize: num(raw.opencodeOutputSize),
   };
 }
 

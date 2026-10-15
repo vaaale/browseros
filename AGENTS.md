@@ -210,7 +210,8 @@ writing your first test. The essentials:
 | `npm run test:coverage` | Both of the above, merged into one c8 report over **all** of BOS (`src/**`, `bastion/src/**`, `tools/supervisor/**`) → `coverage/index.html` |
 | `npm run test:bench` | Performance benchmarks (`tests/benchmarks/`), serial, `workers: 1` |
 | `npm run test:e2e` | Browser e2e (`e2e/**`, real BOS via `playwright.config.ts`) |
-| `node --test tests/compaction/` | Compaction tests — `node:test`, not Playwright |
+| `npm run test:compaction` | Compaction tests (`tests/compaction/*.test.ts`) — `node:test` + a TS loader, not Playwright |
+| `npm run test:python` | The sandbox's markitdown PDF plugin (`docker/run-command/markitdown-pdf-plugin/tests`) — **pytest**, needs its own deps installed |
 | `npm run validate:methods` | Spec‑method layer smoke test against a **running** BOS |
 
 Run a single file: `npm run test:unit -- tests/specs/<file>.test.ts`.
@@ -252,7 +253,7 @@ the fix for either class.
 
 - Unit tests mirror the subsystem: `tests/<area>/<name>.test.ts` (`agent`, `apps`,
   `assistant`, `bastion`, `build-studio`, `datafs`, `events`, `gitops`, `logging`,
-  `scheduler`, `self-heal`, `services`, `specs`, `supervisor`).
+  `mcp`, `scheduler`, `self-heal`, `services`, `specs`, `supervisor`).
 - **A fixture branch is named `bos/testfixture-<name>`** and nothing else —
   enforced by `tests/specs/test-branch-naming.test.ts`. Fixtures named after real
   feature branches became indistinguishable from real work once a test run
@@ -339,6 +340,41 @@ Delegation has two mutually exclusive mechanisms — `dev_delegate` (hardcodes
 `agent_delegate` with `contentOnly: true` (no worktree) for marketplace‑item work. The
 distinction is the **worktree type**, not the branch.
 
+`dev_delegate`'s worktree is chosen by the active branch's **scope**: a `bos/*` branch
+gets BOS's source worktree, a `prj/*` branch gets a worktree of that registered
+project's own repository (053). No new argument — the branch carries the answer.
+
+### Registered projects (053)
+
+A **project** is a repository the user registered (Settings → Repositories) that BOS
+**drives but does not host**. It is the fourth implementation shape, beside `bos-core`,
+`builtin-app` and `marketplace-item` — and the only one that does not run inside BOS.
+
+| | |
+|---|---|
+| Branch | `prj/<kebab-slug>`, **only** in that project's repository |
+| Worktree | `BOS_WORKTREES/projects/<repoId>/<slug>` — no data clone, no port, no build |
+| VFS | `/Projects/<id>`, rooted at the **repository**; `/Specs/<id>` is retired and refuses by name |
+| Supervisor | `/__supervisor/workspace/{begin,commit,merge,discard}` |
+| Finished by | commit → merge into the project's own default branch → push |
+
+**The prefix is the mechanism, not a label.** `isFeatureBranch` matches `bos/` only, so
+a `prj/*` branch is invisible to preview restoration, the toolbar list, feature‑branch
+reclamation and `requireFeatureBranch` without a single exception being written.
+`requireProjectBranch` is its mirror image and refuses `bos/*`. Neither guard may be
+loosened to admit the other's branches.
+
+**BOS builds, runs and serves nothing here.** There is no build command, health gate,
+preview or promote — and therefore no green light: a claim that a project works must
+come from the project's own commands, run by the agent. The one step that is NOT
+BrowserOS‑specific and must never be dropped with the build is the **commit**
+(`/workspace/commit`): for a `bos/*` branch the build is what commits an agent's edits,
+and without a replacement a project delegation's work is destroyed by the next worktree
+teardown.
+
+Read [`seed/skills/bos-domain/references/target-project.md`](seed/skills/bos-domain/references/target-project.md)
+before working on one.
+
 ### Specs, spec stores, and method packs
 
 Specifications live in **external spec stores** (018), not the source tree: independent
@@ -408,9 +444,10 @@ The code is the source of truth; these pages explain it. `docs/usage/` is for en
 [VFS](docs/dev/os-shell/virtual-file-system.md) ·
 [settings & wallpaper](docs/dev/os-shell/settings-and-wallpaper.md)
 
-**Apps & items** — [Apps guide](docs/dev/guides/apps.md) ·
+ **Apps & items** — [Apps guide](docs/dev/guides/apps.md) ·
 [built‑in](docs/dev/apps/built-in-apps.md) · [installed](docs/dev/apps/installed-apps.md) ·
 [marketplace app](docs/dev/apps/marketplace-app.md) ·
+[Files app: multi-select & DnD](docs/dev/apps/files.md) ·
 [file handlers](docs/dev/apps/file-handlers.md) ·
 [service daemons](docs/dev/apps/services.md) ·
 [plugin pipeline](docs/dev/plugins/plugin-pipeline.md)
@@ -434,9 +471,11 @@ The code is the source of truth; these pages explain it. `docs/usage/` is for en
 [scheduler concurrency](docs/dev/automation/scheduler-concurrency.md) ·
 [run‑command](docs/dev/run-command/run-command.md) ·
 [web proxy](docs/dev/web-proxy/web-proxy.md) ·
-[integrations](docs/dev/integrations.md)
+[integrations](docs/dev/integrations.md) ·
+[GitLab webhook → triage](docs/dev/integrations/gitlab-triage.md)
 
 **Self‑modification** — [live version control](docs/dev/self-modification/live-version-control.md) ·
+[project development](docs/dev/self-modification/project-development.md) ·
 [DataFS data isolation](docs/dev/self-modification/data-isolation-datafs.md) ·
 [self‑modification testing](docs/dev/self-modification/testing.md)
 
@@ -476,9 +515,10 @@ The code is the source of truth; these pages explain it. `docs/usage/` is for en
 | Spec filesystems | `src/lib/dev/spec-fs.ts` (Build Studio) **and** `src/os/fs/spec-fs.ts` (VFS `/Specs/`) — keep in sync |
 | Spec API / store config | `src/app/api/specs/route.ts` · `src/os/specs-dir.ts` |
 | Build Studio agent | seeded from `seed/agents/` |
-| Driver skill + 4 process agents | pack content under `seed/method-packs/spec-kit/` — agents discovered from the pack root in place, skills copied into `data/skills/` by `skills/store.ts` (installed ITEMS' skills are instead symlinked read-only through `data/system/<id>` — see `bundledAssets.ts`) |
+| Driver skill + 4 process agents | pack content under `seed/method-packs/spec-kit/` — agents discovered from the pack root in place. A pack's skills follow the ITEM rule: an INSTALLED pack's are symlinked through `data/system/<id>` (035 — install copies nothing), and only the BUILT-IN pack's are copied into `data/skills/`, because it lives in the checkout and `data/` is shared across versions. See `bundledAssets.ts` |
 | Item install | `src/system/items/installed.ts`, `src/system/marketplace/install/symlinkManager.ts` |
 | Dev harness | `src/lib/devharness/`, `src/lib/dev/repo-fs.ts` |
+| Project workspaces | `tools/supervisor/lib/workspace.mjs` · `src/lib/specs/project-fs.ts` |
 | Events | `src/lib/events/` + `src/apps/event-viewer/` |
 
 ---

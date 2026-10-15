@@ -3,8 +3,16 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { SPECS_ROOT, APPS_REPO, CANONICAL_DATA } from "./config.mjs";
-import { git, refExists, mutate, GIT_IDENTITY } from "./gitutil.mjs";
+import { git, refExists, mutate, GIT_IDENTITY, deleteMergedBranch, deleteBranchForDiscard } from "./gitutil.mjs";
 import { reconcileViaApi } from "./reconcile-client.mjs";
+
+/** The reconcile pipeline call, behind a seam so the escalation/merge outcomes
+ *  can be driven in a test without a live BOS. Same `_set…ForTests` convention
+ *  as the rest of the supervisor. */
+let reconcileImpl = reconcileViaApi;
+export function _setReconcileForTests(fn) {
+  reconcileImpl = fn || reconcileViaApi;
+}
 import { runAutoPush } from "./push.mjs";
 import { slog } from "./log.mjs";
 
@@ -58,7 +66,7 @@ async function symbolicRefOrNull(root) {
  *  `main` — so a detached HEAD there made both callers fail with
  *  `fatal: invalid reference: master`, one of them (mountCoupled) while cutting
  *  the branch a marketplace change lives on. */
-async function defaultBranchOf(root) {
+export async function defaultBranchOf(root) {
   const head = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], root).catch(() => null);
   if (head) {
     const name = head.replace(/^origin\//, "");
@@ -249,7 +257,7 @@ function scopesFile() {
  *  Absent is a real and ordinary state — a branch created before scoping
  *  existed, or by a path that does not record one — so it is REPORTED rather
  *  than guessed at. See `coupledReposFor` for what absence then means. */
-async function branchScope(dataDir, branch) {
+export async function branchScope(dataDir, branch) {
   if (!branch) return undefined;
   try {
     const all = JSON.parse(await fs.readFile(scopesFile(), "utf8"));
@@ -260,6 +268,35 @@ async function branchScope(dataDir, branch) {
     }
     return undefined;
   }
+}
+
+/**
+ * Where this branch's work lives, when that is somewhere OTHER than BOS's own
+ * source — as a phrase for a log line, or `null` when BOS's source is the
+ * answer.
+ *
+ * `repository` and `marketplace-item` branches both carry no BOS commits BY
+ * CONSTRUCTION: their work is in the registered repository and in `user-apps`
+ * respectively. So "fully merged into base" is permanently TRUE for them and
+ * says nothing whatever about whether the work is finished — anything that
+ * reclaims merged branches has to skip them. `bos-core` and unscoped branches
+ * do commit to BOS's source and are judged normally.
+ *
+ * ONE predicate instead of a `kind === "repository"` test at each call site.
+ * `reconcileFeatureBranches` tested exactly that, so out of a single
+ * branch-scopes.json holding both kinds, `bos/playable-core` (repository)
+ * survived every boot and `bos/okf-summary-path-fix` (marketplace-item) was
+ * deleted mid-session, along with its 1.2 GB data clone, during a routine
+ * source update. A fourth scope kind has to come here and decide.
+ */
+export function externalWorkScope(scope) {
+  if (scope?.kind === "repository") {
+    return `the "${scope.repoId}" project, whose work lives in that repository`;
+  }
+  if (scope?.kind === "marketplace-item") {
+    return `the "${scope.itemId}" marketplace item, whose work lives in user-apps`;
+  }
+  return null;
 }
 
 /** Every coupled repo a promote/discard for `branch` must touch. `dst` is where
@@ -376,13 +413,59 @@ export async function commitCoupled(repo, dst, branch) {
   await git([...GIT_IDENTITY, "commit", "-m", `${repo.kind} candidate (${branch})`], dst);
 }
 
+/**
+ * Commit uncommitted edits in the repo's CANONICAL checkout, so a merge into
+ * it can run at all.
+ *
+ * Unlike the BOS code checkout — where nothing legitimate lives and the safety
+ * gate resets it (worktree.mjs `assertRepoIntegrity`) — a coupled repo's
+ * canonical checkout is live content the running system writes into: installing
+ * an item symlinks `data/system/<id>` → `data/user-apps/items/<id>`, so every
+ * agent edit and e2e run against an INSTALLED item lands here, uncommitted. So
+ * this commits; it must never reset.
+ *
+ * Without it `git merge` refuses before starting — "Your local changes to the
+ * following files would be overwritten by merge" — which is how the promote of
+ * `bos/okf-auto-ingest-e2e` failed while reporting only a baffling
+ * `git merge --abort` error (a refused merge leaves no MERGE_HEAD to abort).
+ *
+ * TRACKED edits only (`add -u`). What lands in these trees beside the edits is
+ * build and report output — `.test-results/` in an item, and in one real spec
+ * store an untracked `dist/` holding a `.wasm` and a `.glb`. `add -A` would
+ * commit those and `pushCoupledBase` would push them to the user's own remote,
+ * which is a worse outcome than the problem being solved. None of them is
+ * content, and none of them has a `.gitignore` saying so yet. An untracked file
+ * that genuinely blocks the merge now fails loudly and by name instead (the
+ * merge's own error reaches the caller), which is the right place for a human
+ * to decide whether it is junk.
+ *
+ * Returns `{ committed, untracked }` — what went into the commit (empty when
+ * there was nothing tracked to commit) and what was deliberately left behind.
+ */
+export async function commitCoupledPrimary(repo, branch) {
+  const dirty = await git(["status", "--porcelain"], repo.root);
+  if (!dirty) return { committed: "", untracked: [] };
+  const lines = dirty.split("\n").map((l) => l.trimEnd()).filter(Boolean);
+  const untracked = lines.filter((l) => l.startsWith("??")).map((l) => l.slice(2).trim());
+  const tracked = lines.filter((l) => !l.startsWith("??"));
+  if (!tracked.length) return { committed: "", untracked };
+  await git(["add", "-u"], repo.root);
+  await git([...GIT_IDENTITY, "commit", "-m", `${repo.kind}: commit live edits before merging ${branch}`], repo.root);
+  return { committed: tracked.map((l) => l.trim()).join("; "), untracked };
+}
+
 /** Pre-check: can `branch` merge cleanly into `repo`'s current primary
  *  branch? Returns null when clean, else a description. Run BEFORE the code
  *  promote's point of no return so a coupled-repo conflict never strands a
  *  half-promoted feature. */
-export async function coupledConflicts(repo, branch) {
+export async function coupledConflicts(repo, branch, baseOverride) {
   if (!(await refExists(repo.root, `refs/heads/${branch}`))) return null;
-  const { base } = await coupledMergeTarget(repo);
+  // `baseOverride` is for a caller that already knows where it will merge and
+  // must be pre-checked against THAT. A project merge targets the repository's
+  // DEFAULT branch, not whatever its checkout happens to be on (053 FR-005c),
+  // so pre-checking against `coupledMergeTarget` would clear a conflict the
+  // real merge then hits.
+  const base = baseOverride ?? (await coupledMergeTarget(repo)).base;
   let mb;
   try {
     mb = await git(["merge-base", base, branch], repo.root);
@@ -418,9 +501,14 @@ export async function coupledConflicts(repo, branch) {
  *  through the same `conflict_*` tools regardless of which repo it is. */
 function workContextFor(repo, base, busy) {
   return {
-    repoKind: repo.kind === "user-apps" ? "user-apps" : "user-specs",
+    // A PROJECT is neither of BOS's own repos (053). Labelling one "user-specs"
+    // hands the conflict agent a working context that says it is resolving a
+    // spec store when it is resolving a user's own source tree — which is the
+    // same misdirection that made a developer sub-agent write a game into the
+    // VFS because its workspace note said "spec stores".
+    repoKind: repo.kind === "project" ? "project" : repo.kind === "user-apps" ? "user-apps" : "user-specs",
     repoRoot: repo.root,
-    repoLabel: repo.kind === "user-apps" ? "user-apps" : `${repo.id} store`,
+    repoLabel: repo.kind === "project" ? `the ${repo.id} project` : repo.kind === "user-apps" ? "user-apps" : `${repo.id} store`,
     // A busy (detached-HEAD) primary checkout means there is no tree to
     // merge in — resolutions are landed with commit-tree/update-ref.
     mode: busy ? "plumbing" : "working-tree",
@@ -437,6 +525,17 @@ function workContextFor(repo, base, busy) {
  * promote, exactly as the old throw did, but now with a session to look at and
  * a rollback tag. `main`/base is never left conflicted either way (FR-017).
  */
+/** Has `ref` actually been merged into `base`? A failed check is NOT "yes" —
+ *  the caller destroys a branch on the strength of this answer. */
+async function isAncestor(root, ref, base) {
+  try {
+    await git(["merge-base", "--is-ancestor", ref, base], root);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveCoupledConflicts(repo, branch, onEscalate) {
   const conflict = await coupledConflicts(repo, branch);
   if (!conflict) return { ok: true };
@@ -446,7 +545,7 @@ export async function resolveCoupledConflicts(repo, branch, onEscalate) {
 
   let outcome;
   try {
-    outcome = await reconcileViaApi(
+    outcome = await reconcileImpl(
       {
         repoPath: repo.root,
         sourceRef: branch,
@@ -470,8 +569,32 @@ export async function resolveCoupledConflicts(repo, branch, onEscalate) {
   }
 
   if (outcome.status === "success" || outcome.status === "escalated") {
-    slog("info", "promote", `${repo.id}: conflict with ${base} resolved (${outcome.status})`, { branch });
-    return { ok: true, sessionId: outcome.sessionId, conversationId: outcome.devopsConversationId };
+    // VERIFY, don't trust the status. "escalated" means the conflict was handed
+    // to the resolution agent — not that anything landed — and the caller
+    // responds to `ok: true` by force-DELETING this branch, which is the only
+    // copy of the work. A real promote reported "merged … via conflict
+    // resolution" one second after escalating, deleted the branch, and lost an
+    // entire item redesign; it survived only as a dangling commit.
+    //
+    // The sibling code path (`requireReconciled`) has always verified an
+    // escalation before accepting it. This is the same discipline, asked of git
+    // rather than of a string: did `branch` actually become an ancestor of
+    // `base`?
+    const landed = await isAncestor(repo.root, branch, base);
+    if (landed) {
+      slog("info", "promote", `${repo.id}: conflict with ${base} resolved and verified merged (${outcome.status})`, { branch });
+      return { ok: true, sessionId: outcome.sessionId, conversationId: outcome.devopsConversationId };
+    }
+    return {
+      ok: false,
+      sessionId: outcome.sessionId,
+      conversationId: outcome.devopsConversationId,
+      message:
+        `${repo.id}: the conflict pipeline reported "${outcome.status}" but ${branch} is NOT merged into ${base}. ` +
+        `The branch is intact and nothing was deleted — resolve it` +
+        (outcome.devopsConversationId ? ` (conversation ${outcome.devopsConversationId})` : "") +
+        ` and re-promote.`,
+    };
   }
   return {
     ok: false,
@@ -505,11 +628,22 @@ async function removeCoupledWorktree(repo, dst, warnings) {
  * never touched.
  *
  * A merge failure here is a REAL, user-visible partial-promote outcome — the
- * code already landed on base, but this repo's content didn't. It is
- * recorded into `warnings` (which flows all the way to the promote HTTP
- * response, see lib/promote.mjs), never just logged and silently dropped —
- * this is the exact bug class (silent spec-store/user-apps merge failure)
- * this refactor exists to eliminate.
+ * code already landed on base, but this repo's content didn't.
+ *
+ * Returns ONE of three distinguishable states, never collapsing two of them —
+ * the weakness 053's design review named when it declined to reuse this
+ * function ("it returns void and reports through a warnings[] array, so a
+ * caller cannot tell 'merged' from 'there was nothing to merge'"), and the
+ * reason the promote dialog could say "Promoted" over a repo that merged
+ * nothing:
+ *
+ *   { merged: true,  target, push }            it is on `target`, verified
+ *   { merged: false, nothingToMerge: true }    this branch never touched this repo
+ *   { merged: false, target, reason }          it did NOT merge; the branch is intact
+ *
+ * `warnings` still receives the failure too — it is how every other partial
+ * failure in a promote is reported — but no caller has to parse a string to
+ * learn which of the three happened.
  */
 // Push repo's `base` branch to every autoPush-enabled remote configured for
 // it (git-remotes.json, scoped by repo.id — see push.mjs's runAutoPush).
@@ -521,14 +655,30 @@ async function pushCoupledBase(repo, base, warnings) {
   for (const r of results) {
     if (r.status === "failed") warnings.push(`${repo.id}: auto-push to ${r.remoteName} failed: ${r.error}`);
   }
+  return results;
 }
 
 export async function promoteCoupled(repo, branch, dst, warnings, onEscalate) {
-  if (!(await refExists(repo.root, `refs/heads/${branch}`))) return;
+  if (!(await refExists(repo.root, `refs/heads/${branch}`))) {
+    // Not a failure, and it must not read like one: most promotes couple repos
+    // the branch never wrote to, and a caller that cannot tell this apart from
+    // a failed merge either cries wolf every time or (what happened) reports
+    // every outcome as success.
+    return { id: repo.id, merged: false, nothingToMerge: true, reason: `no "${branch}" branch in ${repo.id}` };
+  }
   await removeCoupledWorktree(repo, dst, warnings);
   const { busy, base } = await coupledMergeTarget(repo);
+  let untracked = [];
   try {
     if (!busy) {
+      // A merge cannot run over a dirty tree (see commitCoupledPrimary). Only
+      // on a real branch: on a detached HEAD the plumbing path below never
+      // touches the working tree, and a commit made there would belong to no
+      // branch — losing exactly what this is meant to preserve.
+      const live = await mutate(`${repo.id}: commit live edits in ${repo.root}`, () => commitCoupledPrimary(repo, branch), warnings);
+      untracked = live?.untracked ?? [];
+      if (live?.committed) slog("info", "promote", `${repo.id}: committed live edits in the canonical checkout before merging: ${live.committed}`, { branch });
+      if (untracked.length) slog("info", "promote", `${repo.id}: left ${untracked.length} untracked path(s) in the canonical checkout uncommitted: ${untracked.join(", ")}`, { branch });
       await git([...GIT_IDENTITY, "merge", "--no-edit", branch], repo.root);
       slog("info", "promote", `${repo.id}: merged ${branch} onto ${base}`, { branch });
     } else {
@@ -541,29 +691,60 @@ export async function promoteCoupled(repo, branch, dst, warnings, onEscalate) {
       await git(["update-ref", `refs/heads/${base}`, mergeCommit], repo.root);
       slog("info", "promote", `${repo.id}: merged ${branch} into ${base} via plumbing (primary checkout busy)`, { branch });
     }
-    await mutate(`${repo.id}: delete merged branch ${branch}`, () => git(["branch", "-D", branch], repo.root), warnings);
-    await pushCoupledBase(repo, base, warnings);
+    await deleteMergedBranch(repo, branch, base, warnings);
+    const push = await pushCoupledBase(repo, base, warnings);
+    return { id: repo.id, merged: true, target: base, push, untracked };
   } catch (e) {
     // 035 (FR-012a (2)): this used to end here — `merge --abort` plus a
     // "merge manually in <root>" warning, and nothing else. It now routes
     // through the pipeline, which escalates to the conflict-resolution agent
     // with this repo's working context. Only if THAT doesn't land it does the
     // warning survive to the promote response.
-    await mutate(`${repo.id}: abort failed merge`, () => git(["merge", "--abort"], repo.root), warnings);
-    slog("warn", "promote", `${repo.id}: merge of ${branch} conflicted after code promote — escalating`, { branch });
+    //
+    // Abort only a merge that actually STARTED. `git merge` also fails
+    // *before* starting — a dirty file it would overwrite, a held index.lock —
+    // and leaves no MERGE_HEAD, so a blind `merge --abort` reports
+    // "There is no merge to abort (MERGE_HEAD missing)". That warning was the
+    // ONLY thing the okf-auto-ingest-e2e promote told its user; `e`, the real
+    // reason, was dropped here and never reached the response at all.
+    if (await refExists(repo.root, "MERGE_HEAD")) {
+      await mutate(`${repo.id}: abort failed merge`, () => git(["merge", "--abort"], repo.root), warnings);
+    }
+    slog("warn", "promote", `${repo.id}: merge of ${branch} failed after code promote (${e?.message || e}) — escalating`, { branch });
     const resolved = await resolveCoupledConflicts(repo, branch, onEscalate).catch((err) => ({
       ok: false,
       message: `${repo.id}: escalation failed: ${err?.message || err}`,
     }));
-    if (resolved.ok) {
+    // VERIFY, exactly as resolveCoupledConflicts does after an escalation —
+    // because its OTHER `ok: true` arrives here unverified: it answers that
+    // when the pre-check finds no conflict, which is true and useless once the
+    // merge has already failed for some other reason. The real promote took it
+    // as "resolved", logged "merged … via conflict resolution" 132 ms after
+    // escalating, and ran `git branch -D` on the only copy of the work.
+    if (resolved.ok && (await isAncestor(repo.root, branch, base))) {
       slog("info", "promote", `${repo.id}: merged ${branch} onto ${base} via conflict resolution`, { branch });
-      await mutate(`${repo.id}: delete merged branch ${branch}`, () => git(["branch", "-D", branch], repo.root), warnings);
-      await pushCoupledBase(repo, base, warnings);
-      return;
+      await deleteMergedBranch(repo, branch, base, warnings);
+      const push = await pushCoupledBase(repo, base, warnings);
+      return { id: repo.id, merged: true, target: base, via: "conflict-resolution", push, untracked };
     }
-    const msg = `${repo.id}: merge of ${branch} FAILED after code promote — ${resolved.message || e?.message || e}`;
+    const why = resolved.ok
+      ? `the merge did not run and there was no conflict to resolve: ${e?.message || e} The branch is intact and nothing was deleted.`
+      : resolved.message || e?.message || e;
+    const msg = `${repo.id}: merge of ${branch} FAILED after code promote — ${why}`;
     slog("error", "promote", msg, { branch });
+    // Still a warning as well as a result: `warnings` is what every other
+    // partial-failure in this operation speaks through, and dropping it here
+    // would make this the one failure a caller has to opt in to seeing.
     warnings.push(msg);
+    return {
+      id: repo.id,
+      merged: false,
+      target: base,
+      reason: why,
+      untracked,
+      ...(resolved.sessionId ? { sessionId: resolved.sessionId } : {}),
+      ...(resolved.conversationId ? { conversationId: resolved.conversationId } : {}),
+    };
   }
 }
 
@@ -573,7 +754,7 @@ export async function promoteCoupled(repo, branch, dst, warnings, onEscalate) {
 export async function discardCoupled(repo, branch, dst, warnings) {
   if (dst) await removeCoupledWorktree(repo, dst, warnings);
   else await mutate(`${repo.id}: prune worktrees`, () => git(["worktree", "prune"], repo.root), warnings);
-  await mutate(`${repo.id}: delete branch ${branch}`, () => git(["branch", "-D", branch], repo.root), warnings);
+  await deleteBranchForDiscard(repo, branch, warnings);
 }
 
 /** On startup: drop stale worktree registrations for every coupled repo

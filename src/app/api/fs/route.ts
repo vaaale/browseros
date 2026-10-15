@@ -47,6 +47,12 @@ export async function POST(req: NextRequest) {
         case "rename":
           await vfs.rename(String(body.path), String(body.to));
           return NextResponse.json({ ok: true });
+        case "copy":
+          // `to` is the destination folder; the server resolves a
+          // collision-safe sibling name and returns the created path.
+          return NextResponse.json({ ok: true, to: await vfs.copy(String(body.from), String(body.to)) });
+        case "move":
+          return NextResponse.json({ ok: true, to: await vfs.move(String(body.from), String(body.to)) });
         default:
           return NextResponse.json({ error: `Unknown op: ${op}` }, { status: 400 });
       }

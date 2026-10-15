@@ -41,24 +41,28 @@ function declaredServerTools(): string[] {
   return [...names].sort();
 }
 
-/** Server tools with no capability entry TODAY. They are undiscoverable —
- *  `find_tools` cannot return them and they belong to no group — so this list is
- *  a defect inventory, not a permitted set. The test's job is that it only ever
- *  SHRINKS: a new tool may not join it.
+/** Server tools with no capability entry TODAY. Under the deny-by-default gate
+ *  (`isToolOffered`, src/lib/assistant/tools.ts) they are offered to NO agent —
+ *  they used to be offered to EVERY agent, granted by no allowlist, which is how
+ *  the okf-ingest agent came to call skill_patch and Build Studio git_push. So
+ *  this list is a defect inventory, not a permitted set, and it only ever
+ *  SHRINKS: registering one (with a group and a real description) is how a tool
+ *  becomes grantable; a new tool may not join it. git_* and skill_patch stay
+ *  here on purpose — no agent is to hold them.
  *
  *  Not fixed here because each entry needs a group and a description written by
  *  someone who knows what the tool is for, and a wrong description is worse than
  *  none — it is what made `find_tools` answer "order me a pizza" with three
  *  method tools. */
+  // get_event / query_events were here until the Diagnostician was found holding
+  // both — granted by backfillSelfHealTools and named in its Mode-2 prompt —
+  // while filterAllowed silently dropped them for want of a registry entry.
 const KNOWN_UNDISCOVERABLE = [
   "a2ui_render",
   "ack_event",
-  "create_project",
-  "delete_project",
   "emit_event",
   "find_agent",
   "find_tools",
-  "get_event",
   "git_add_remote",
   "git_fetch",
   "git_list_branches",
@@ -73,8 +77,6 @@ const KNOWN_UNDISCOVERABLE = [
   "git_unmount",
   "list_event_handlers",
   "mark_events_read",
-  "query_events",
-  "rename_project",
   "set_event_preference",
   "skill_patch",
 ].sort();
@@ -104,3 +106,48 @@ test("every capability names a group that exists", () => {
 // exist only when that item is installed — so a static check flags 470 names
 // that are fine. Validating it needs a live registry with a known set of
 // installed items, which is an e2e concern, not this file's.
+//
+// What IS static is the narrower case below, and it is the one that bit: a
+// seeded agent granting a tool BOS itself DECLARES as a server tool. Build
+// Studio's allowlist named create_project / rename_project / delete_project
+// from the day they shipped, its gate dropped all three for want of a registry
+// entry (`filterAllowed`, src/lib/agent/capabilities.ts), and production logged
+//
+//   agent references unresolved tool ids  { agentId: "build-studio",
+//     unresolvedIds: ["create_project", "rename_project", "delete_project"] }
+//
+// on every run — while the three sat in KNOWN_UNDISCOVERABLE above, recorded as
+// a gap and connected to nothing that was actually granted them.
+
+/** `tools:` and `deferredTools:` of one AGENT.md — inline `[a, b]` or a YAML list. */
+function grantedIds(agentMd: string): string[] {
+  const fm = agentMd.split(/^---$/m)[1] ?? "";
+  const ids: string[] = [];
+  for (const key of ["tools", "deferredTools"]) {
+    const inline = fm.match(new RegExp(`^${key}:\\s*\\[([^\\]]*)\\]`, "m"));
+    if (inline) {
+      ids.push(...inline[1].split(",").map((s) => s.trim()).filter(Boolean));
+      continue;
+    }
+    const block = fm.match(new RegExp(`^${key}:\\s*\\n((?:\\s+-\\s+.+\\n?)+)`, "m"));
+    if (block) ids.push(...[...block[1].matchAll(/-\s+(\S+)/g)].map((m) => m[1]));
+  }
+  return ids;
+}
+
+test("every server tool a seeded agent is granted has a capability entry", () => {
+  const known = new Set(CAPABILITIES.map((c) => c.id));
+  const declared = new Set(declaredServerTools());
+  const agentFiles = execFileSync("git", ["ls-files", "seed/agents", "seed/method-packs"], { encoding: "utf8" })
+    .split("\n")
+    .filter((f) => f.endsWith("/AGENT.md"));
+  expect(agentFiles.length, "found no seeded agents — the scan is broken").toBeGreaterThan(0);
+
+  const dropped: string[] = [];
+  for (const file of agentFiles) {
+    for (const id of grantedIds(readFileSync(file, "utf8"))) {
+      if (declared.has(id) && !known.has(id)) dropped.push(`${file} → ${id}`);
+    }
+  }
+  expect(dropped, "granted, declared, but unregistered ⇒ filterAllowed drops it and the agent never has it").toEqual([]);
+});

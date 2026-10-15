@@ -61,7 +61,7 @@ Press **Enter** or click **Add**. BOS clones the repository and reads its manife
 ![BOS Marketplace added — items visible](../../assets/marketplace/03-bos-marketplace-added.png)
 
 Each item shows one or more type badges:
-- `spec` — an adoptable spec template (opens in Build Studio)
+- `spec` — an adoptable spec template. Adopting it makes your own copy as a new app under **User Apps** in Build Studio
 - `app` — a pre-built sandboxed app
 - `skill` — an assistant skill
 
@@ -181,6 +181,6 @@ Click **Remove** on any marketplace header to unregister it. BOS deletes the loc
 | Browse items | Scroll, or use the filter field to search by name / tag |
 | Install a skill | Click **Install skill** on any `skill` item |
 | Install an app | Click **Install app** on any `app` item |
-| Adopt a spec template | Click **Adopt spec** on any `spec` item |
+| Adopt a spec template | Click **Adopt spec** on any `spec` item. Build Studio opens and asks you to name a feature branch (if none is active); the copy then appears under **User Apps** |
 | Update a marketplace | Click **Sync** in its section header |
 | Remove a marketplace | Click **Remove** in its section header |

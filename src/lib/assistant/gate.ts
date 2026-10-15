@@ -1,5 +1,5 @@
 import "server-only";
-import type { ToolGateConfig } from "./tools";
+import { ALWAYS_VISIBLE_TOOLS, type ToolGateConfig } from "./tools";
 import { listCapabilities } from "@/lib/agent/capabilities-registry";
 import { readMetadataOverrides } from "@/lib/agent/tool-metadata-overrides";
 import { getAgent } from "@/lib/agent/subagents/store";
@@ -12,16 +12,15 @@ import { logger } from "@/lib/logging";
 // Deferred is a purely per-agent decision (`agent.deferredTools`, edited in
 // Settings → Agents → [agent] → Tools) — there is no registry-wide default.
 
-// Never flagged as "unresolved" — these are always-available discovery tools
-// (tools.ts's DISCOVERY_TOOLS), not registry-gated, so an agent naming them
-// explicitly (redundant but harmless) is not a real configuration error.
-const ALWAYS_AVAILABLE = new Set(["find_tools", "find_agent"]);
+// Never flagged as "unresolved" — the always-visible discovery tools
+// (tools.ts's ALWAYS_VISIBLE_TOOLS) are not registry-gated, so an agent naming
+// them explicitly (redundant but harmless) is not a real configuration error.
 
 /** Tool ids in `ids` that do not resolve against the capability registry
  *  (025-agent-delegation-v2, FR-023) — never silently dropped, per the
  *  standing no-silent-failures policy. */
 export function unresolvedToolIds(ids: string[] | undefined, registryIds: Set<string>): string[] {
-  return (ids ?? []).filter((id) => !registryIds.has(id) && !ALWAYS_AVAILABLE.has(id));
+  return (ids ?? []).filter((id) => !registryIds.has(id) && !ALWAYS_VISIBLE_TOOLS.has(id));
 }
 
 /** Build a gate directly from an already-in-hand Agent object — no `getAgent`

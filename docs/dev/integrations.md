@@ -22,6 +22,25 @@ Phase 1 ships one integration (GSuite) with one service (Gmail) and 12 adapter
 methods. This document is the smoke-test walkthrough and the recipe for adding
 a new adapter method or service.
 
+> **Receive-only integrations** — an integration that only *accepts* a webhook
+> has no OAuth flow, no adapter methods and no credential, which the shape above
+> does not anticipate. `gitlab` is the worked example (the `authless` manifest
+> flag, the `mintSecret` opt-out on enable, a zero-method adapter that exists
+> only to declare `capabilities.webhook`): see
+> [GitLab webhook → triage](integrations/gitlab-triage.md).
+>
+> **A webhook handler must also make its deliveries ROUTABLE.** A delivery is
+> an unauthenticated inbound POST, so on a Bastion-fronted deployment the
+> gateway can only route it by `sha256(<provider secret header>)` against the
+> credentials index. Any handler whose provider **echoes** its secret registers
+> that hash through `syncRoutingSecrets`
+> (`src/lib/integrations/webhooks/routing-index.ts`) on enable **and on
+> `onSecretsRotated`** — the latter is not optional for a manually registered
+> webhook, whose first token is minted by the rotate action, after `onEnable`
+> has run — and revokes it on disable/delete. Skipping this produces a 401 the
+> handler's own `verify()` never sees. Handlers whose provider *signs* instead
+> (Gmail) must not register anything.
+
 ## Directory layout
 
 ```
@@ -99,6 +118,29 @@ URIs, and its `client_secrets.json` downloaded.
 8. Disconnect from Settings → Integrations → GSuite → **Disconnect**. State
    flips to *Not connected*, tokens are wiped from the SecretsStore, per-
    service config is preserved.
+
+## Polling (the scheduler daemon)
+
+Adapter polling is driven by `src/lib/integrations/scheduler/daemon.ts`: one
+15s tick, and on each tick every enabled + connected `(integrationId, serviceId)`
+pair whose interval/backoff window has elapsed gets one `runJobOnce()`.
+
+Two things about its lifecycle are easy to get wrong, so they are stated here:
+
+1. **It is started at boot**, from `register()` in `src/instrumentation.ts` — not
+   by the settings page. It used to be lazy-started by the first
+   `GET /api/integrations`, which meant a restart delivered no email events at
+   all until somebody opened Settings → Integrations (GitLab #56).
+2. **Exactly one process ticks.** `ensureSchedulerStarted()` is an *election* for
+   the container-wide `integrations-poll` lock; only the winner runs the
+   interval. Every server process runs the boot hook, and this daemon's
+   eligibility map is per-process while its `lastSync` update is a non-atomic
+   read-then-write — two tickers would emit every email event twice.
+
+The `/api/integrations*` routes still call `ensureSchedulerStarted()`; on a
+non-owner it is a no-op, and it remains the fallback that starts the daemon if
+the owner died. See
+[scheduler concurrency](automation/scheduler-concurrency.md#a-second-elected-daemon-integrations-polling-003-poll-daemon-boot).
 
 ## Error contract
 
@@ -223,7 +265,8 @@ services in one integration works without any framework changes.
   (`messages_send`, `chats_pin_message`, `bot_answer_callback`, `agent_route_message`, …).
 - `adapters/bot-webhook.ts` — Telegram-specific `WebhookHandler`. Verifies the
   `X-Telegram-Bot-Api-Secret-Token` header, translates the raw Update into an
-  `IntegrationEvent`, and calls `setWebhook`/`deleteWebhook` on enable/disable.
+  `IntegrationEvent`, calls `setWebhook`/`deleteWebhook` on enable/disable, and
+  keeps the Bastion routing index in step via `syncRoutingSecrets`.
 - `agent-router.ts` + `context-cache.ts` — auto-reply pipeline (see §Telegram agent routing).
 
 ### User service — module map (MTProto via gramjs)

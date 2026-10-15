@@ -197,6 +197,57 @@ export async function createRunObserver(input: RunObserverInput): Promise<RunObs
   return { onEvent, runId: () => runId, settle: () => queue, finish };
 }
 
+/** A run with no case to annotate. */
+export interface DetachedStuckWatcher {
+  /** Pass straight into `runSubAgent`'s `opts.onEvent`. */
+  onEvent: (event: SubAgentEvent) => void;
+  /** The verdict once the run is over. `undefined` when it looked fine. */
+  finish: (result: { endedReason?: AgentRunEndedReason }) => string | undefined;
+}
+
+/**
+ * The stuck detector WITHOUT the case bookkeeping — for a run that legitimately
+ * has no case: the scheduled Mode-1 behavioral review.
+ *
+ * `createRunObserver` above is case-bound by design (it appends the run to a
+ * case, stamps the transcript with the case id, and announces `run_stuck` as a
+ * lifecycle event on that case). Mode 1 has nothing to append to, which is why
+ * it passed no observer at all and therefore ran unwatched — the one scheduled
+ * path over ordinary conversations was the one that could not notice itself
+ * looping, while `stuckDetector.repeatCalls` sat configured.
+ *
+ * So this is deliberately the smaller thing: feed the detector, and hand the
+ * caller a sentence to report. It writes nothing, emits nothing, and triggers
+ * nothing — FR-035/FR-025 hold here for the same reason they hold above.
+ */
+export async function createDetachedStuckWatcher(): Promise<DetachedStuckWatcher> {
+  const cfg = await readSelfHealConfig().catch(() => SELF_HEAL_DEFAULTS);
+  const detection = cfg.stuckDetector.enabled;
+  const detector = new StuckDetector({ repeatCalls: cfg.stuckDetector.repeatCalls });
+
+  const describe = (verdict: StuckVerdict): string =>
+    verdict.reason === "max-steps"
+      ? "the run looks stuck — it used its whole step budget (max-steps) without finishing"
+      : `the run looks stuck — repeated ${verdict.repeatedCall ?? verdict.tool ?? "the same call"} ×${verdict.count ?? 0} with no progress in between`;
+
+  return {
+    onEvent: (event) => {
+      if ("tool" in event) {
+        detector.onToolCall(event.tool, event.input);
+        return;
+      }
+      if (event.type === "final_text") detector.onProgress();
+    },
+    finish: ({ endedReason }) => {
+      if (!detection) return undefined;
+      const mid = detector.isStuck();
+      const end = detector.onRunEnd(endedReason);
+      const verdict = mid.stuck ? mid : end;
+      return verdict.stuck ? describe(verdict) : undefined;
+    },
+  };
+}
+
 /** The case's current in-flight run, if it has one. The Stop handler's "is
  *  there actually anything to kill?" question (R14). */
 export async function inFlightRunFor(caseId: string): Promise<{ runId: string; role: CaseRunRole } | undefined> {

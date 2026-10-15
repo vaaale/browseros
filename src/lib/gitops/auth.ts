@@ -9,6 +9,11 @@ import { gitLogger } from "./logging";
 import { testConnection, type GitError } from "./git-ops";
 import { getProviderOAuthToken, setProviderOAuthToken, getRemoteToken, getRemoteSshKey, type StoredOAuthToken } from "./git-credential-helper";
 import { readRemoteConfigs, updateRemoteConfig } from "./remote-config";
+import { remoteHost } from "./remote-url";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 // Auth resolution for git operations. Reads credentials from SecretsStore
 // and configures git auth env / URL-embedded tokens.
@@ -90,6 +95,138 @@ export async function resolveAuth(
     gitLogger().error({ op, remote: remoteName, error: { code: "AUTH_RESOLVE_FAILED", message } });
     return null;
   }
+}
+
+/** How a stored remote config authenticates — the one derivation, so every
+ *  caller of `resolveAuth` asks the same question of a config. `authType` is
+ *  absent on legacy configs, where the provider implied it. */
+export function authTypeFor(config: { authType?: string; provider?: string }): AuthType {
+  if (config.authType) return config.authType as AuthType;
+  return config.provider === "github" || config.provider === "gitlab" ? "oauth" : "token";
+}
+
+/**
+ * Resolve credentials for a URL that has NO remote config yet — the clone that
+ * happens *before* the remote is recorded (Settings → Repositories → "Clone
+ * existing", `git_mount` of a fresh cache, a setup-wizard clone).
+ *
+ * `resolveAuth` keys credentials by remote NAME, which does not exist yet at
+ * that moment; this answers the same question from the URL instead, and does it
+ * by calling `resolveAuth` — there is still exactly one reader of stored
+ * credentials.
+ *
+ * Two sources, in order, and no per-host special cases:
+ *   1. The provider-wide OAuth token — "connect once in Settings → Integrations
+ *      → Git Providers", which is what the UI promises for a github/gitlab URL.
+ *   2. A remote the user already configured on the SAME host: a credential for
+ *      that host is a credential for this URL. This is what makes a generic
+ *      (self-hosted, non-OAuth) host work.
+ *
+ * `null` means "nothing is configured for this host" — a distinct answer from a
+ * credential that the host then rejects, and callers should say so.
+ */
+export async function resolveAuthForUrl(
+  url: string,
+  provider?: "github" | "gitlab" | "generic",
+): Promise<GitAuth | null> {
+  // A local path or file:// URL is not authenticated at all.
+  const host = remoteHost(url);
+  if (!host) return null;
+
+  if (provider && provider !== "generic") {
+    const auth = await resolveAuth(url, "oauth", provider);
+    if (auth) return auth;
+  }
+
+  for (const config of readRemoteConfigs()) {
+    if (remoteHost(config.url) !== host) continue;
+    const auth = await resolveAuth(config.name, authTypeFor(config), config.provider);
+    if (auth) return auth;
+  }
+
+  gitLogger().debug({ op: "auth.resolveForUrl", remote: host, success: false });
+  return null;
+}
+
+/**
+ * Resolve credentials for a repository's remote — the question every git TOOL
+ * actually has, since a tool is handed a `repoPath` and a remote NAME.
+ *
+ * THE BUG THIS EXISTS FOR (053 FR-008). Four tool modules each carried their own
+ * `buildAuth`, and all four asked `resolveAuth(remoteName, authType)` with no
+ * `provider`. `resolveAuth`'s OAuth arm opens with `if (!provider) return null`,
+ * and OAuth is provider-wide — connected once in Settings → Git Providers, keyed
+ * by provider rather than by remote name — so the branch holding the credential
+ * that `050` records at registration was unreachable BY CONSTRUCTION. In the
+ * observed run the agent could not push to a repository BOS had registered
+ * itself, and worked around it by pasting a live GitLab PAT into a tool-call
+ * argument, where it is now persisted in the conversation file.
+ *
+ * `origin` is also not a scope: every filesystem BOS knows names its remote
+ * `origin`, so a name alone cannot say WHICH repository is meant. The URL can,
+ * and `resolveAuthForUrl` already matches on it correctly — by host, which is
+ * what a credential is keyed to.
+ *
+ * `null` means "nothing is configured for this host", which is a different
+ * answer from "a credential exists and the host rejected it". Callers should
+ * say so.
+ */
+export async function resolveAuthForRepo(repoPath: string, remoteName: string): Promise<GitAuth | null> {
+  let url: string;
+  try {
+    const { stdout } = await execFileAsync("git", ["remote", "get-url", remoteName], { cwd: repoPath });
+    url = stdout.trim();
+  } catch (err) {
+    // A remote that is not configured is an ordinary state — a local-only
+    // repository, or a tool asked about the wrong name — and means "no
+    // credential", not "the lookup broke". Logged rather than thrown because
+    // the caller's next step (attempt the operation unauthenticated, and let
+    // git report what really happened) is the same either way.
+    gitLogger().debug({ op: "auth.resolveForRepo", remote: remoteName, error: { code: "NO_SUCH_REMOTE", message: (err as Error).message } });
+    return null;
+  }
+  if (!url) return null;
+  return resolveAuthForUrl(url, providerForUrl(url));
+}
+
+/** Which provider a URL belongs to, so `resolveAuthForUrl` can try the
+ *  provider-wide OAuth token first. Mirrors `detectProvider` in
+ *  lib/specs/repositories.ts — the registration path's own rule — rather than
+ *  inventing a second one. */
+function providerForUrl(url: string): "github" | "gitlab" | "generic" {
+  const u = url.toLowerCase();
+  if (u.includes("github.com")) return "github";
+  if (u.includes("gitlab.com") || u.includes("gitlab.")) return "gitlab";
+  return "generic";
+}
+
+/**
+ * The credential a git TOOL should use: an inline override when the caller
+ * supplied one, otherwise whatever BOS has recorded for that repository's
+ * remote.
+ *
+ * ONE implementation of a policy that was hand-copied into four tool modules
+ * (`git_push`, `git_fetch`, `git_merge`, `git_mount`), each of which also
+ * duplicated the SAME defect — see `resolveAuthForRepo`. Copying a policy is
+ * never acceptable at any count; copying a broken one four times is how a user
+ * ends up pasting a PAT into a chat message to get around it.
+ *
+ * The inline override is retained for the genuine case — a credential BOS does
+ * not hold — but it is no longer the only path that works.
+ */
+export async function buildRepoAuth(
+  repoPath: string,
+  remoteName: string,
+  authType?: string,
+  token?: string,
+): Promise<GitAuth | null> {
+  if (authType && token) {
+    const at = authType as AuthType;
+    if (at === "ssh") return { type: at, sshKeyData: token };
+    if (at === "oauth") return { type: at, accessToken: token };
+    return { type: at, pat: token };
+  }
+  return resolveAuthForRepo(repoPath, remoteName);
 }
 
 // ── configureSshAuth ─────────────────────────────────────────────────────────

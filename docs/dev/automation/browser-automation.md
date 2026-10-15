@@ -36,7 +36,7 @@ redesign):
 3. **First‑class registry tools** — `src/lib/assistant/tools/server/browser.ts`:
    curated `browser_*` server tools (navigate, snapshot, click, type, fill_form,
    press_key, hover, select_option, handle_dialog, wait_for, evaluate,
-   take_screenshot, console_messages, resize, tabs, close) in the ONE tool
+   save_page, take_screenshot, console_messages, resize, tabs, close) in the ONE tool
    registry, keyed on `${conversationId}:${agentId}` — so they reach the chat,
    sub‑agents, and headless runs. Capability entries live in
    `capabilities-registry.ts` (group `web`); the seed assistant allowlists them
@@ -75,6 +75,32 @@ vision attachment (`ToolExecuteResult.attachments`, ≤ 5 MB), so it can see wha
 it captured. Named screenshots (`filename: "docs/shot.png"`) give deterministic
 paths for documentation work.
 
+### Saving a page to a file (`browser_save_page`)
+
+Every proxied tool returns the page *into the model's context* (a snapshot, an
+evaluated value). That is enough to read a page and not enough to store one: an
+agent that had to save a page it reached in the browser — a Medium article
+behind Cloudflare's bot check, which no plain `web_fetch` passes, or a page that
+needs the browser's login — could only retype it with `file_write`, and the
+okf-ingest agent, which deliberately holds no file‑writing tool, could not save
+it at all (prod, 2026‑10‑13, job run‑1022).
+
+`browser_save_page({output_path})` is BOS's own tool, not a proxy. It
+`browser_evaluate`s the page in the agent's **own** session (so its login state
+applies), takes the `<article>` (else `<main>`, else `<body>`), converts it
+with the same `htmlToMarkdown` `web_fetch` uses, writes it with `writeFetched`
+and returns only the receipt. It refuses rather than saving the wrong thing:
+no page open (`about:blank`) → "browser_navigate first"; a page still titled
+"Just a moment..." (Cloudflare's challenge) → "wait, then save again".
+
+`web_fetch` is deliberately untouched — it stays a plain fetch. Choosing the
+browser when a fetch is refused is the agent's decision (for okf-ingest, the
+service writes it into the task's Step 0).
+
+The value comes back from `@playwright/mcp` 0.0.76 JSON‑encoded under a
+`### Result` heading (`parseEvaluateResult`); re‑check that if the dependency is
+upgraded.
+
 ## Availability probe (`src/lib/playwright/probe.ts`)
 
 Shared probe: is a Chromium available? Knows both install layouts — pre‑CfT
@@ -101,7 +127,9 @@ Generic config namespace (`data/config/browser-automation.json`), fields:
 | `blockedOrigins` | textarea | — | always‑blocked origins |
 | `headless` | boolean | true | run without a window |
 | `isolated` | boolean | true | fresh in‑memory profile (no real cookies/sessions) |
-| `allowDownloads` | boolean | false | permit downloads |
+| `storageState` | text | — | path to a Playwright storage state JSON loaded into every session (`--storage-state`); relative paths resolve against `dataDir()`. Requires `isolated` |
+| `userAgent` | text | — | overrides the browser's User-Agent (`--user-agent`); empty uses Chromium's own, which is `HeadlessChrome/<v>` when headless |
+| `downloads` | boolean | false | permit downloads |
 | `consent` | select | `none` | `none` \| `session` \| `always` |
 | `mcpCommand` | text | `npx @playwright/mcp` | launcher |
 
@@ -117,7 +145,17 @@ Resolved per call — policy changes apply to the **next session** with no resta
   (e.g. Docker with restricted egress).
 - **Origin lists are advisory.** Per Playwright MCP docs they are **not** a security
   boundary; an empty allowlist inherits the upstream allow‑all default.
-- **Isolated profile by default** — no access to real sessions.
+- **Isolated profile by default** — no access to real sessions. The one way in is
+  `storageState`, and it is deliberately narrow: a file the user captured and
+  placed by hand, not a live profile. It applies to **every** session — chat,
+  sub‑agents, headless runs — so the account it carries is available to anything
+  with the `browser_*` tools. Document it to users as a credential, and note that
+  the file must live outside `data/vfs` or the `file_*` tools can read it back out.
+- **A storage state that cannot take effect REFUSES** (`server: null` + `reason`)
+  rather than launching: `isolated` off (the server ignores the flag for a
+  persistent profile) or the file missing. Both would otherwise browse signed out
+  and return a logged‑out page the agent reports as the content — a plausible
+  wrong answer (§1.2), and the hardest kind to notice.
 - **Screenshot paths are contained**: user/model‑supplied filenames are validated
   (no absolute, no `..`) and pinned under `/Screenshots`.
 - **Untrusted content = data, not instructions** — the agent is told not to obey
@@ -138,5 +176,14 @@ and the isolated profile. Tracked in `specs/discrepancies.md`.
 - `tests/assistant/browser-tools.test.ts` — registry exposure, snapshot
   composition, VFS path rewriting, filename containment, vision attachments.
 - `tests/assistant/playwright-probe.test.ts` — both Chromium install layouts.
+- `tests/assistant/browser-automation-storage-state.test.ts` — the `--storage-state`
+  argv, data-dir-relative path resolution, and both refusal paths.
+- `tests/assistant/browser-automation-user-agent.test.ts` — the `--user-agent`
+  argv, blank-is-unset, and that a UA survives as ONE argv entry despite its
+  spaces. Both share `tests/assistant/_browser-automation-env.ts`, whose single
+  `finally` restores the env vars a sandboxed status call writes.
+- `tests/assistant/browser-save-page.test.ts` — `browser_save_page`: the file
+  and receipt, the same session as navigate, and each refusal (bot check, no
+  page, bad path, evaluate failure, automation off).
 - `tests/agent/browser-tools-backfill.test.ts` — seed + one‑time allowlist
   backfill semantics.

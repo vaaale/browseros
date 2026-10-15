@@ -217,6 +217,22 @@ export function applyRunEvent(conversationId: string, e: RunEvent) {
       if (tc) next.toolCalls = { ...next.toolCalls, [e.callId]: { ...tc, status: "cancelled" } };
       break;
     }
+    case "injected_message": {
+      // 049-chat-steering FR-008/FR-009. The server emits this the moment it
+      // ACCEPTS a steering message — before the run's next step folds it into
+      // the transcript — so every attached viewer (including a second window,
+      // FR-014) renders it immediately. The `injected` marker rides on the
+      // message itself, so the "Steering" tag comes from one place whether the
+      // message arrived live here or was read back off disk on reload.
+      //
+      // Appended by the same id-guard the `message` case uses: the loop later
+      // persists this exact message, and a replay from ?since=0 re-delivers
+      // this event, so both must be idempotent.
+      if (!next.messages.some((m) => m.id === e.message.id)) {
+        next.messages = [...next.messages, e.message];
+      }
+      break;
+    }
     case "message": {
       // Finalized + persisted server-side; append unless replay already did.
       if (!next.messages.some((m) => m.id === e.message.id)) {
