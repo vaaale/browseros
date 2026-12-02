@@ -7,6 +7,22 @@ import { gitLogger } from "@/lib/gitops/logging";
 
 export const dynamic = "force-dynamic";
 
+/** The status of a mount whose sync state could not be determined: the counts
+ *  are unknown, and `error` says why — never zeros that read as "in sync". */
+function unknownStatus(m: { remoteName: string; branch: string; lastSynced?: string | null }, e: unknown) {
+  return {
+    remoteName: m.remoteName,
+    branch: m.branch,
+    localAhead: 0,
+    localBehind: 0,
+    hasUncommittedChanges: false,
+    conflict: false,
+    lastFetched: null,
+    lastSynced: m.lastSynced ?? null,
+    error: (e as Error).message,
+  };
+}
+
 function err(code: string, message: string) {
   return NextResponse.json({ error: { code, message } }, { status: 400 });
 }
@@ -20,17 +36,10 @@ export async function GET() {
           const status = await getSyncStatus(m.remoteName);
           const conflict = status.localAhead > 0 && status.localBehind > 0;
           return { ...status, conflict };
-        } catch {
-          return {
-            remoteName: m.remoteName,
-            branch: m.branch,
-            localAhead: 0,
-            localBehind: 0,
-            hasUncommittedChanges: false,
-            conflict: false,
-            lastFetched: null,
-            lastSynced: m.lastSynced ?? null,
-          };
+        } catch (e) {
+          // One mount failing must not fail the others — but its zeros are NOT
+          // "in sync": the status carries the error.
+          return unknownStatus(m, e);
         }
       }),
     );
@@ -56,17 +65,8 @@ export async function POST(req: NextRequest) {
                 try {
                   const status = await getSyncStatus(m.remoteName);
                   return { ...status, conflict: status.localAhead > 0 && status.localBehind > 0 };
-                } catch {
-                  return {
-                    remoteName: m.remoteName,
-                    branch: m.branch,
-                    localAhead: 0,
-                    localBehind: 0,
-                    hasUncommittedChanges: false,
-                    conflict: false,
-                    lastFetched: null,
-                    lastSynced: m.lastSynced ?? null,
-                  };
+                } catch (e) {
+                  return unknownStatus(m, e);
                 }
               }),
             );

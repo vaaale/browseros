@@ -1,7 +1,10 @@
 import "server-only";
-import { getWebhookHandler } from "./registry";
+import { getWebhookHandler, listWebhookHandlers } from "./registry";
+import { logger } from "@/lib/logging";
+import { previousSecretAccepted } from "./accepted-secrets";
 import {
   deleteWebhookSecrets,
+  dropPreviousWebhookSecret,
   ensureWebhookSecret,
   readWebhookConfig,
   readWebhookSecrets,
@@ -133,6 +136,7 @@ export async function rotateSecret(input: {
       serviceId: input.serviceId,
       config,
       secrets,
+      reason: "rotated",
     });
   }
   const snapshot = await getSnapshot(input.integrationId, input.serviceId);
@@ -145,4 +149,46 @@ export async function deleteWebhook(input: {
 }): Promise<void> {
   await disableWebhook(input);
   await deleteWebhookSecrets(input.integrationId, input.serviceId);
+}
+
+/**
+ * Retire every `previous` webhook secret whose grace window is over: the
+ * handler first makes exactly the primary routable (`onSecretsRotated`,
+ * reason `"previous-expired"` — GitLab drops the replaced token's hash from
+ * the Bastion's credentials index), THEN the store forgets it. In that order,
+ * so a handler that fails leaves `previous` in place and the next sweep tries
+ * again; `verify` refuses the expired secret from the first second regardless
+ * (it reads the same rule), so the sweep is about the routing index and the
+ * store, not about acceptance.
+ *
+ * A SWEEP, run by the integrations daemon's tick (one elected process, every
+ * 15 s), rather than "at the next write": a webhook that is rotated once and
+ * then left alone is never written again, and its replaced token would route
+ * to this container for as long as the deployment lives.
+ *
+ * One webhook's failure does not stop the others; each is logged with its
+ * cause and returned to the caller.
+ */
+export async function retireExpiredPreviousSecrets(
+  now: number = Date.now(),
+): Promise<Array<{ integrationId: string; serviceId: string; error: Error }>> {
+  const failures: Array<{ integrationId: string; serviceId: string; error: Error }> = [];
+  for (const { integrationId, serviceId } of listWebhookHandlers()) {
+    try {
+      const secrets = await readWebhookSecrets(integrationId, serviceId);
+      if (!secrets?.previous || previousSecretAccepted(secrets, now)) continue;
+      const retired: WebhookSecrets = { primary: secrets.primary, rotatedAt: secrets.rotatedAt };
+      const handler = getWebhookHandler(integrationId, serviceId);
+      if (handler?.onSecretsRotated) {
+        const config = await readWebhookConfig(integrationId, serviceId);
+        await handler.onSecretsRotated({ integrationId, serviceId, config, secrets: retired, reason: "previous-expired" });
+      }
+      await dropPreviousWebhookSecret(integrationId, serviceId, secrets);
+      logger().info("integrations.webhooks", "retired the replaced webhook secret — its grace window is over", { integrationId, serviceId });
+    } catch (err) {
+      logger().error("integrations.webhooks", "could not retire an expired webhook secret; the next sweep retries", err, { integrationId, serviceId });
+      failures.push({ integrationId, serviceId, error: err as Error });
+    }
+  }
+  return failures;
 }

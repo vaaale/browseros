@@ -8,6 +8,7 @@ import {
   readWebhookSecrets,
 } from "@/lib/integrations/webhooks/store";
 import { hashPayload, markDelivery } from "@/lib/integrations/webhooks/verify";
+import { logger } from "@/lib/logging";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -18,7 +19,8 @@ export const runtime = "nodejs";
 //   1. Look up handler + config + secrets. 404 if no handler registered.
 //   2. Reject if config.enabled === false (404 rather than 401 — no leak).
 //   3. Read raw body ONCE (all downstream steps get it as a string).
-//   4. Delegate verification to the handler. 401 on failure.
+//   4. Delegate verification to the handler. 401 when it answers false; 503
+//      (logged) when it throws — it could not decide, and the provider retries.
 //   5. Idempotency: hash provider-messageId + body; drop dup deliveries.
 //   6. Delegate parsing to the handler; emit each returned event.
 //   7. Update state.services[svcId].lastSync so the UI shows "last received".
@@ -62,11 +64,24 @@ export async function POST(
   const body = await req.text();
   const secrets = await readWebhookSecrets(integrationId, serviceId);
 
-  let verified = false;
+  // A verify that THROWS could not decide (Google's tokeninfo unreachable, a
+  // store error) — that is not a forged request. A 401 would tell the
+  // provider its credentials are wrong and leave nothing in the logs; a 503
+  // makes it retry. Only a verify that answers false is a 401
+  // (tests/integrations/webhook-verify-failure.test.ts).
+  let verified: boolean;
   try {
     verified = await handler.verify({ req, body, secrets, config });
-  } catch {
-    verified = false;
+  } catch (err) {
+    logger().error(
+      "integrations.webhooks",
+      `${integrationId}/${serviceId}: webhook verification failed — answering 503 so the provider retries`,
+      err,
+    );
+    return NextResponse.json(
+      { error: { code: "verify_failed", message: "Signature verification could not be completed" } },
+      { status: 503 },
+    );
   }
   if (!verified) {
     return NextResponse.json(
@@ -110,7 +125,10 @@ export async function POST(
     emitted++;
   }
 
-  // Reflect delivery on the service state — mirrors the poll path.
+  // Reflect delivery on the service state — mirrors the poll path. Contained,
+  // deliberately: the events above were emitted, so failing the request would
+  // only make the provider redeliver what dedup then drops. Logged with its
+  // cause, since "last received" in the UI is now stale.
   await mutateState(integrationId, (prev) => ({
     ...prev,
     services: {
@@ -121,7 +139,9 @@ export async function POST(
         error: undefined,
       },
     },
-  })).catch(() => {});
+  })).catch((err: unknown) => {
+    logger().error("integrations.webhooks", `${integrationId}/${serviceId}: delivery received, but its lastSync could not be recorded`, err);
+  });
 
   if (result.ack) {
     return NextResponse.json(result.ack);

@@ -9,27 +9,18 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Overlay as SharedOverlay } from "@/components/ui/Overlay";
+import { ChoiceList } from "@/components/ui/ChoiceList";
 
-// Windows are positioned with a CSS `transform` (Window.tsx), which makes
-// them the containing block for any `position: fixed` descendant — so a
-// naive `fixed inset-0`/`fixed left/top` here would resolve against the
-// window's own bounds instead of the real viewport (the menu/dialog appears
-// offset by the window's position, not at the click point). Portal to
-// document.body, same fix already used for exactly this in scheduler/index.tsx.
+// The modal shell is the shared Overlay (src/components/ui/Overlay.tsx), with
+// Build Studio's narrower panel.
+const PANEL = "w-80 rounded-lg border border-white/10 bg-[#161821] p-4 shadow-xl";
 
 function Overlay({ children, onDismiss }: { children: React.ReactNode; onDismiss: () => void }) {
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onDismiss();
-      }}
-    >
-      <div className="w-80 rounded-lg border border-white/10 bg-[#161821] p-4 shadow-xl" onClick={(e) => e.stopPropagation()}>
-        {children}
-      </div>
-    </div>,
-    document.body,
+  return (
+    <SharedOverlay onDismiss={onDismiss} panelClassName={PANEL}>
+      {children}
+    </SharedOverlay>
   );
 }
 
@@ -140,23 +131,7 @@ export function PromptDialog({
       {message && <p className="mb-2 text-xs text-white/60">{message}</p>}
       {!!choices?.length && (
         <div className="mb-3">
-          {choiceLabel && <div className="mb-1 text-[11px] uppercase tracking-wide text-white/40">{choiceLabel}</div>}
-          <div className="max-h-52 space-y-0.5 overflow-auto">
-            {choices.map((c) => (
-              <label
-                key={c.id}
-                className={`flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-xs ${
-                  choice === c.id ? "bg-white/10 text-white/85" : "text-white/60 hover:bg-white/5"
-                }`}
-              >
-                <input type="radio" className="mt-0.5" checked={choice === c.id} disabled={busy} onChange={() => setChoice(c.id)} />
-                <span className="min-w-0">
-                  <span className="block">{c.label}</span>
-                  {c.hint && <span className="block text-[10px] leading-snug text-white/35">{c.hint}</span>}
-                </span>
-              </label>
-            ))}
-          </div>
+          <ChoiceList label={choiceLabel} choices={choices} value={choice} onChange={setChoice} disabled={busy} scroll />
         </div>
       )}
       <div className="mb-1 flex items-center rounded border border-white/10 bg-black/30 px-2 py-1.5 focus-within:border-white/25">
@@ -168,7 +143,6 @@ export function PromptDialog({
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") submit();
-            if (e.key === "Escape") onCancel();
           }}
           disabled={busy}
           spellCheck={false}

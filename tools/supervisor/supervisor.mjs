@@ -22,10 +22,10 @@
 //   reconcile-client.mjs, push.mjs, promote.mjs    — orchestration
 //   control.mjs                                    — the HTTP control surface
 
-import http from "node:http";
 import { promises as fs } from "node:fs";
+import { once } from "node:events";
 import path from "node:path";
-import { PUBLIC_PORT, BASE_PORT, POOL_SIZE, CANONICAL_DATA, BASE_DEV, REUSE_BASE_PORT } from "./lib/config.mjs";
+import { PUBLIC_PORT, BASE_PORT, POOL_SIZE, CANONICAL_DATA, BASE_DEV, REUSE_BASE_PORT, BEHIND_BASTION, BASTION_PROOF } from "./lib/config.mjs";
 import { git } from "./lib/gitutil.mjs";
 import { initLogStore, getLogStore, startPruneInterval, log, slog } from "./lib/log.mjs";
 import { probeOnce, reapOrphanedPreviewServers, stopProc } from "./lib/proc.mjs";
@@ -34,13 +34,20 @@ import { pruneAllCoupledWorktrees } from "./lib/coupled-repos.mjs";
 import { reconcileWorkspaces } from "./lib/workspace.mjs";
 import { buildAndStartBase, buildAndStartBaseDev } from "./lib/base.mjs";
 import { restorePreviews } from "./lib/preview.mjs";
+import { runDataMigrations } from "./lib/data-migrations.mjs";
 import { state, previews } from "./lib/state.mjs";
-import { handleControl, pinnedVersion, proxyTo, forwardUpgrade, proxyServiceHttp, proxyServiceUpgrade } from "./lib/control.mjs";
+import { createPublicServer } from "./lib/public-server.mjs";
+import { createFrontDoor, isLoopbackAddress } from "./lib/front-door.mjs";
 
 initLogStore(CANONICAL_DATA);
 
 async function main() {
   if (!state.baseBranch) state.baseBranch = await git(["rev-parse", "--abbrev-ref", "HEAD"]);
+  // Data migrations FIRST: every step below reads data they move (071 moved
+  // the one local marketplace into `data/user-marketplaces/`). A failure stops the
+  // Supervisor, naming the step — running on a half-migrated layout would
+  // treat the user's own apps as third-party.
+  await runDataMigrations();
   // Order matters, and each step depends on the one before it.
   //
   //   worktrees      registration-driven; safety-COMMITS a dirty worktree
@@ -83,6 +90,23 @@ async function main() {
   }
   startPruneInterval();
 
+  await restorePreviews();
+  // The base checks the restored preview registry during instrumentation,
+  // before it can serve health. Open those two local reads first, but don't
+  // route app traffic or allow control mutations while startup is in flight.
+  let startupFinished = false;
+  const admit = createFrontDoor({ behindBastion: BEHIND_BASTION, proof: BASTION_PROOF });
+  const server = createPublicServer((req) => {
+    const refusal = admit(req);
+    if (refusal || startupFinished) return refusal;
+    const { pathname } = new URL(req.url, "http://localhost");
+    if (req.method === "GET" && !req.headers.upgrade && isLoopbackAddress(req.socket.remoteAddress) &&
+        (pathname === "/__supervisor/state" || pathname === "/__supervisor/branches")) return null;
+    return { status: 503, error: "BrowserOS is starting." };
+  });
+  server.listen(PUBLIC_PORT);
+  await once(server, "listening");
+
   if (BASE_DEV) {
     await buildAndStartBaseDev();
   } else if (REUSE_BASE_PORT) {
@@ -100,46 +124,8 @@ async function main() {
     await buildAndStartBase(await git(["rev-parse", "HEAD"]));
   }
 
-  // Restore previews from git branches. Runtime state is reconstructed, not persisted.
-  await restorePreviews();
-
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url, "http://localhost");
-    // A service's own plain-HTTP traffic, at /__supervisor/services/<id>(/...)
-    // — checked before the generic /__supervisor/* control-route branch
-    // below, since this shares the same prefix.
-    const svcMatch = url.pathname.match(/^\/__supervisor\/services\/([a-zA-Z0-9._-]+)(\/.*)?$/);
-    if (svcMatch) {
-      const subPath = (svcMatch[2] || "/") + url.search;
-      void proxyServiceHttp(svcMatch[1], subPath, req, res);
-      return;
-    }
-    if (url.pathname === "/__supervisor" || url.pathname.startsWith("/__supervisor/")) {
-      const sub = url.pathname === "/__supervisor" ? "" : url.pathname.slice("/__supervisor/".length);
-      void handleControl(req, res, sub);
-      return;
-    }
-    const port = pinnedVersion(req)?.port;
-    if (!port) { res.writeHead(502, { "Content-Type": "text/plain" }); res.end("No base version"); return; }
-    proxyTo(port, req, res);
-  });
-
-  // Proxy WebSocket upgrades: a service's own socket (e.g. Terminal's shell
-  // socket, at /__supervisor/services/<id>/ws) takes priority; everything
-  // else (e.g. next dev's HMR socket) forwards to the pinned version as before.
-  server.on("upgrade", (req, clientSocket, head) => {
-    const url = new URL(req.url, "http://localhost");
-    const svcMatch = url.pathname.match(/^\/__supervisor\/services\/([a-zA-Z0-9._-]+)\/ws$/);
-    if (svcMatch) {
-      void proxyServiceUpgrade(svcMatch[1], req, clientSocket, head);
-      return;
-    }
-    const port = pinnedVersion(req)?.port;
-    if (!port) return clientSocket.destroy();
-    forwardUpgrade(port, req, clientSocket, head);
-  });
-
-  server.listen(PUBLIC_PORT, () => log(`listening on :${PUBLIC_PORT} (base branch: ${state.baseBranch}, base port: ${BASE_PORT}, preview pool: ${BASE_PORT + 1}-${BASE_PORT + POOL_SIZE}); control at /__supervisor`));
+  startupFinished = true;
+  log(`listening on :${PUBLIC_PORT} (base branch: ${state.baseBranch}, base port: ${BASE_PORT}, preview pool: ${BASE_PORT + 1}-${BASE_PORT + POOL_SIZE}); control at /__supervisor`);
 }
 
 // Kill the Supervisor's OWNED servers (base + all previews) when it exits.

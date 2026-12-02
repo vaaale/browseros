@@ -18,11 +18,26 @@ make any value user‑editable.
   `getRegistration(ns)`, `getConfigValue(ns, key)`. `listConfigSchemas()` is the
   single point where built‑ins and plugin panels are merged **and ordered**: it
   returns them sorted **A→Z by `title`** (case‑insensitive, tie‑broken by
-  `namespace`), so the sidebar stays alphabetical as modules are added.
+  `namespace`), so the sidebar stays alphabetical as modules are added. A schema
+  with **`drawnIn`** is listed but is not a tab: another tab draws it. An item's
+  voice-engine panel is `drawnIn: "voice"` when none of the item's engines is an
+  audio sink (066 FR-020, `voiceDrawsPanel`) — the sidebar leaves it out,
+  `checkSettingsLink` answers a link to it with the tab that draws it, and
+  `/api/config` and the assistant's config tools reach it as before.
 - **`src/lib/config/store.ts`** — generic per‑namespace JSON at
   `data/config/<ns>.json` (`readNamespace` / `patchNamespace`). Some namespaces
   delegate to their own stores instead (provider → `provider.ts`, appearance →
-  `settings.ts`).
+  `settings.ts`). A namespace with no file yet reads as `{}`; a file that exists
+  but cannot be read or parsed **throws**, because read as `{}` the next
+  `patchNamespace` would write one field back and wipe the rest. `GET /api/config`
+  contains such a failure per namespace — the schema carries `loadError`, its tab
+  shows it, and every other tab still loads
+  (`tests/config/config-store-damaged.test.ts`). Writes to one namespace run one at a time, in order —
+  a patch reads and writes inside its own turn — so two changes at once both
+  land (`tests/config/config-patch-race.test.ts`). A caller that reads, edits
+  and then calls `writeNamespace` is outside that turn: use `patchNamespace`.
+  Every write says so to the log's redaction of declared secrets
+  (`secretValuesChanged()`), so a changed secret is redacted at once.
 
 ---
 
@@ -31,7 +46,10 @@ make any value user‑editable.
 `/api/config`:
 
 - **GET** → `{ schemas: ConfigSchemaView[] }` — all schemas with current `values`
-  (secret fields blanked) and `secretsSet`.
+  (secret fields blanked) and `secretsSet`. The masking is one policy,
+  `src/lib/config/mask.ts` (`maskConfigValues`, `maskSecrets`, `isBlankSecret`),
+  used by this route, the assistant's `config_list`/`config_set` and a service's
+  config (`/api/services/<id>/config`, its manifest's `secretFields`) alike.
 - **PATCH** `{ namespace, values }` → calls that registration's `save`.
 
 The same schema is **auto‑exposed to the assistant** as the
@@ -90,4 +108,9 @@ title and `order` is retained only as inert schema data.
 2. For a custom UI, add `src/components/apps/settings/MyTab.tsx` and map it in
    `CUSTOM_TABS` in `src/apps/settings/index.tsx` by the `customComponent` key.
 3. The fields are auto‑exposed to the assistant via `updateSetting` — no extra work.
-4. Mark sensitive fields `secret: true` so they're masked in `/api/config`.
+4. Mark sensitive fields `secret: true` so they're masked in `/api/config` and
+   the assistant's config tools, and their value is redacted from the log
+   wherever it appears (`src/lib/config/secret-values.ts`, central logging
+   FR-005a). A namespace that keeps its values somewhere other than the config
+   store or `provider.json` calls `secretValuesChanged()` after it writes, so
+   a changed secret is redacted from the next record on.

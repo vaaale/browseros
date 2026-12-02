@@ -17,7 +17,7 @@ test("readBuffer/writeBuffer round-trip binary data", async () => {
     await fs.writeBuffer("blob.bin", bytes);
     expect(await fs.readBuffer("blob.bin")).toEqual(bytes);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -30,7 +30,7 @@ test("stat('') names the root itself '/'", async () => {
     expect(stat.path).toBe("/");
     expect(stat.type).toBe("dir");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -42,7 +42,7 @@ test("mkdir creates nested directories, list()/stat() see the result", async () 
     expect((await fs.stat("a/b/c")).type).toBe("dir");
     expect((await fs.list("a/b")).map((e) => e.name)).toEqual(["c"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -56,7 +56,7 @@ test("remove deletes a file or directory recursively", async () => {
     await fs.remove("sub");
     expect(existsSync(join(dir, "sub"))).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -67,7 +67,7 @@ test("remove refuses to delete the filesystem root itself", async () => {
     await expect(fs.remove("")).rejects.toThrow("Refusing to remove the filesystem root");
     expect(existsSync(dir)).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -81,6 +81,6 @@ test("rename moves a file, creating the destination's parent directory", async (
     expect(await fs.exists("from.txt")).toBe(false);
     expect(await fs.readText("new-dir/to.txt")).toBe("content");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

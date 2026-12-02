@@ -1,11 +1,9 @@
 import "server-only";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as execFileAsync } from "@/lib/process";
 import { BRANCH_PREFIXES, isValidFeatureBranch, type FeatureBranchGroup } from "./feature-branch";
 import { listDeclaredFeatureBranches } from "./conversations-server";
 import { logger } from "@/lib/logging/server-logger";
 
-const execFileAsync = promisify(execFile);
 const COMPONENT = "agent.feature-branch-groups";
 
 // 053 FR-007 — which feature branches EXIST, and which repository each belongs

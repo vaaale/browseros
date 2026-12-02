@@ -7,9 +7,10 @@
 // delegation's nested work into child-card data from BOTH the terminal payload
 // (parseNested, B1) and the live progress[] (US2).
 
-import { parseMcpUi, type McpUiPayload } from "@/lib/mcp/ui";
+import type { McpUiPayload } from "@/lib/mcp/ui";
 import type { Attachment } from "@/lib/assistant/messages";
 import { parseNested, type NestedEvent } from "@/lib/agent/nested-events";
+import { parseJsonOrUndefined, stringifyOrString } from "@/lib/safe-parse";
 
 export type CardStatus = "running" | "done" | "cancelled";
 
@@ -29,23 +30,16 @@ export interface ChildCardData {
 
 export function parseArgs(args: string): Record<string, unknown> {
   if (!args) return {};
-  try {
-    const v: unknown = JSON.parse(args);
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+  // Arguments that are not JSON (a model that sent a bare string) have no fields.
+  const v = parseJsonOrUndefined(args);
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
 
 /** Serialize a (possibly already-parsed) input value to the card's args string. */
 export function inputToString(input: unknown): string {
   if (input == null) return "";
   if (typeof input === "string") return input;
-  try {
-    return JSON.stringify(input);
-  } catch {
-    return String(input);
-  }
+  return stringifyOrString(input);
 }
 
 function truncate(s: string, max = 80): string {
@@ -148,26 +142,17 @@ export type OutputMode = "mcp-ui" | "nested" | "json" | "markdown";
 function isJsonObjectOrArray(text: string): boolean {
   const t = text.trim();
   if (!(t.startsWith("{") || t.startsWith("["))) return false;
-  try {
-    const v: unknown = JSON.parse(t);
-    return v !== null && typeof v === "object";
-  } catch {
-    return false;
-  }
+  const v = parseJsonOrUndefined(t);
+  return v !== null && typeof v === "object";
 }
 
-/** Fixed precedence (FR-014 / design N3): MCP-UI marker → nested-delegation
+/** Fixed precedence (FR-014 / design N3): MCP UI metadata → nested-delegation
  *  marker → strict JSON object/array → markdown. */
-export function detectOutputMode(result: string): OutputMode {
-  if (parseMcpUi(result)) return "mcp-ui";
+export function detectOutputMode(result: string, mcpUi?: McpUiPayload): OutputMode {
+  if (mcpUi) return "mcp-ui";
   if (parseNested(result)) return "nested";
   if (isJsonObjectOrArray(result)) return "json";
   return "markdown";
-}
-
-/** The app a result carries, if it carries one. */
-export function mcpAppPayload(result: string): McpUiPayload | null {
-  return parseMcpUi(result);
 }
 
 export interface MessageMcpApp {
@@ -189,13 +174,11 @@ export interface MessageMcpApp {
  *  level it mounted but still read as a footnote to a collapsed trace. The card
  *  keeps the trace and shows the tool's summary text — see `outputBodyMode`.
  *
- *  Only the turn's own calls are considered. An app produced inside a delegation
- *  stays with that delegation's nested card, where its provenance is visible. */
-export function mcpAppsFor(cards: { callId: string; result?: string }[]): MessageMcpApp[] {
+ *  Only the turn's own tool messages carry app metadata. */
+export function mcpAppsFor(cards: { callId: string; mcpUi?: McpUiPayload }[]): MessageMcpApp[] {
   const apps: MessageMcpApp[] = [];
   for (const c of cards) {
-    const ui = c.result ? parseMcpUi(c.result) : null;
-    if (ui) apps.push({ callId: c.callId, ui });
+    if (c.mcpUi) apps.push({ callId: c.callId, ui: c.mcpUi });
   }
   return apps;
 }
@@ -229,8 +212,8 @@ export function toolImagesFor(cards: { callId: string; attachments?: Attachment[
  *  a second frame would be a second live App instance on the same window. */
 export type OutputBodyMode = "app-summary" | "nested" | "json" | "markdown";
 
-export function outputBodyMode(result: string): OutputBodyMode {
-  const mode = detectOutputMode(result);
+export function outputBodyMode(result: string, mcpUi?: McpUiPayload): OutputBodyMode {
+  const mode = detectOutputMode(result, mcpUi);
   return mode === "mcp-ui" ? "app-summary" : mode;
 }
 

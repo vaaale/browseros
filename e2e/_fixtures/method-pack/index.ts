@@ -20,6 +20,7 @@
 // — ONE symlink, copying nothing.
 import { mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync, existsSync } from "fs";
 import { join } from "path";
+import { e2eMarketplace } from "../marketplace";
 
 export interface MethodPackModule {
   id: string;
@@ -27,6 +28,8 @@ export interface MethodPackModule {
   /** Selected by default at install. */
   default?: boolean;
   requiresConfig?: boolean;
+  /** Cannot be deselected (075). */
+  required?: boolean;
   /** Agent ids this module contributes. */
   agents?: string[];
   visibility?: "picker" | "delegate-only";
@@ -46,9 +49,19 @@ export interface MethodPackOptions {
   withPlugin?: boolean;
   /** Agent ids contributed by the pack root itself (non-modular packs). */
   agents?: string[];
-  /** Skill ids bundled under `method/skills/` (COPIED at seed time, unlike
-   *  agents — see docs/dev/method-packs.md on the asymmetry). */
+  /** Skill ids bundled under `method/skills/` — read in place from the pack,
+   *  never copied into data/skills/ (073). */
   skills?: string[];
+  /** The descriptor's `driverSkill` — the method's entry skill. */
+  driverSkill?: string;
+  /** Skill ids the `specify` phase declares (`phases[0].skills`). */
+  phaseSkills?: string[];
+  /** The `specify` phase declares its prompt file (`templates/commands/specify.md`, 051). */
+  phaseInstructions?: boolean;
+  /** Declare a project runtime `_fx/` from `method/runtime/` (preserving `custom/`). */
+  projectRuntime?: boolean;
+  /** Write `method/upstream.json` with this module → skills map (074's release shape). */
+  moduleSkills?: Record<string, string[]>;
   /** BMAD-shaped modular layout. When present, `agents` is ignored. */
   modules?: MethodPackModule[];
   /** Where the pack's agents appear. */
@@ -82,7 +95,6 @@ export function methodPackDescriptor(opts: MethodPackOptions = {}): Record<strin
     sections: [{ rel: "", kind: "active", leafMarker: opts.leafMarker ?? "spec.md", numbering: "nnn-slug" }],
     constitution: "memory/constitution.md",
     constitutionRoot: "own",
-    discrepancies: { rel: "discrepancies.md", roots: ["own"] },
     artifacts: [{ id: opts.leafMarker ?? "spec.md", generates: "specify" }],
     artifactOrder: [opts.leafMarker ?? "spec.md"],
     phases: [
@@ -92,8 +104,12 @@ export function methodPackDescriptor(opts: MethodPackOptions = {}): Record<strin
         requires: [],
         rules: [{ when: { kind: "exists", file: { rel: opts.leafMarker ?? "spec.md" } }, then: "done" }],
         else: "pending",
+        ...(opts.phaseSkills ? { skills: opts.phaseSkills } : {}),
+        ...(opts.phaseInstructions ? { instructions: "templates/commands/specify.md" } : {}),
       },
     ],
+    ...(opts.driverSkill ? { driverSkill: opts.driverSkill } : {}),
+    ...(opts.projectRuntime ? { projectRuntime: { dir: "_fx", from: "runtime", preserve: ["custom"] } } : {}),
     stateLabels: { done: "Done", pending: "Pending", blocked: "Blocked", na: "N/A" },
     templates: "templates",
     // Every registrable descriptor must say where its specs live inside a
@@ -114,20 +130,23 @@ export function methodPackDescriptor(opts: MethodPackOptions = {}): Record<strin
             id: m.id,
             ...(m.default !== undefined ? { default: m.default } : {}),
             ...(m.requiresConfig !== undefined ? { requiresConfig: m.requiresConfig } : {}),
+            ...(m.required !== undefined ? { required: m.required } : {}),
             ...(m.visibility ? { visibility: m.visibility } : {}),
-            agentsDir: `modules/${m.id}/agents`,
+            ...(m.agents?.length ? { agentsDir: `modules/${m.id}/agents` } : {}),
           })),
         }
       : {}),
   };
 }
 
-/** Lay the pack out as a marketplace item under `<dataDir>/user-apps/items/`.
+/** Lay the pack out as an item of the user's own marketplace
+ *  (`<dataDir>/user-marketplaces/<m>/items/`, see ../marketplace.ts).
  *  Does NOT install it — call `installPack` for that, so a test can assert the
  *  uninstalled state first. */
 export function writeMethodPack(dataDir: string, opts: MethodPackOptions = {}): WrittenPack {
   const packId = opts.packId ?? "fixture-method";
-  const itemPath = join(dataDir, "user-apps", "items", packId);
+  const marketplace = e2eMarketplace(dataDir);
+  const itemPath = join(marketplace.root, "items", packId);
   const descriptor = methodPackDescriptor(opts);
 
   mkdirSync(join(itemPath, "method", "templates", "commands"), { recursive: true });
@@ -159,6 +178,15 @@ export function writeMethodPack(dataDir: string, opts: MethodPackOptions = {}): 
     writeFileSync(join(itemPath, "method", "skills", s, "SKILL.md"), `---\nname: ${s}\n---\n\nFixture skill ${s}.\n`);
   }
 
+  if (opts.projectRuntime) {
+    mkdirSync(join(itemPath, "method", "runtime", "scripts"), { recursive: true });
+    writeFileSync(join(itemPath, "method", "runtime", "scripts", "tool.py"), "print('fixture')\n");
+  }
+  if (opts.moduleSkills) {
+    const modules = Object.fromEntries(Object.entries(opts.moduleSkills).map(([code, skills]) => [code, { skills }]));
+    writeFileSync(join(itemPath, "method", "upstream.json"), JSON.stringify({ package: "fixture", version: "1", modules }, null, 2) + "\n");
+  }
+
   if (opts.withPlugin) {
     mkdirSync(join(itemPath, "plugin"), { recursive: true });
     writeFileSync(
@@ -169,10 +197,10 @@ export function writeMethodPack(dataDir: string, opts: MethodPackOptions = {}): 
 
   // The manifest entry, so the item is installable through the normal catalog
   // path rather than a bespoke one.
-  const manifestPath = join(dataDir, "user-apps", "marketplace.json");
+  const manifestPath = join(marketplace.root, "marketplace.json");
   const manifest = existsSync(manifestPath)
     ? (JSON.parse(readFileSync(manifestPath, "utf8")) as { items?: unknown[] })
-    : { id: "user-apps", name: "My Apps", version: "1.0.0", items: [] as unknown[] };
+    : { id: marketplace.id, name: marketplace.id, version: "1.0.0", items: [] as unknown[] };
   manifest.items = [
     ...(manifest.items ?? []).filter((i) => (i as { id?: string }).id !== packId),
     {
@@ -183,7 +211,6 @@ export function writeMethodPack(dataDir: string, opts: MethodPackOptions = {}): 
       ...(opts.withPlugin ? { integration: { version: opts.version ?? "1.0.0" } } : {}),
     },
   ];
-  mkdirSync(join(dataDir, "user-apps"), { recursive: true });
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
 
   return { packId, itemPath, descriptor };
@@ -195,7 +222,7 @@ export function installPack(dataDir: string, packId: string): void {
   const link = join(dataDir, "system", packId);
   mkdirSync(join(dataDir, "system"), { recursive: true });
   rmSync(link, { force: true, recursive: false });
-  symlinkSync(join(dataDir, "user-apps", "items", packId), link);
+  symlinkSync(join(e2eMarketplace(dataDir).root, "items", packId), link);
 }
 
 /** Remove the install link, leaving the item itself in place — exactly what
@@ -208,7 +235,7 @@ export function uninstallPack(dataDir: string, packId: string): void {
  *  exercise FR-010c, where nobody CHOSE the change that orphans content. */
 export function upgradePack(dataDir: string, packId: string, opts: MethodPackOptions): void {
   writeFileSync(
-    join(dataDir, "user-apps", "items", packId, "method", "method.json"),
+    join(e2eMarketplace(dataDir).root, "items", packId, "method", "method.json"),
     JSON.stringify(methodPackDescriptor({ ...opts, packId }), null, 2) + "\n",
   );
 }

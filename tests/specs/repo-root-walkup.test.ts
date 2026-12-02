@@ -43,7 +43,7 @@ test("a project repo's specs subdirectory is discovered, with the REPO as repoRo
     expect(store!.repoRoot, "git runs in the REPO, not the subdirectory").toBe(repo);
     expect(store!.repoRoot).not.toBe(store!.root);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -55,7 +55,7 @@ test("a store that IS its own repo is unchanged — one rule, three shapes", asy
     const user = (await listStores()).find((s) => s.id === "user-specs")!;
     expect(user.repoRoot, "matches on the first step").toBe(user.root);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -72,6 +72,6 @@ test("an unversioned directory does NOT attach to whatever repo sits above it", 
     symlinkSync(loose, join(specsRoot(), "loose"), "dir");
     expect((await listStores()).some((s) => s.id === "loose"), "not a store, and not adopted by an ancestor repo").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -69,8 +69,12 @@ HANDING OFF
 
 You do not design UIs, write plans, break down tasks, or implement. When the requirements are confirmed:
 
-- **UI design** — delegate to `agent_delegate( agent: "ui-designer" )`, which owns the `ui-designer-craft` skill.
-- **Structural design** — delegate to `agent_delegate( agent: "architect" )`.
+- **UI design** — delegate to `agent_delegate( agent: "ui-designer" )`, which loads `bos-ui-design`.
+- **Structural design** — delegate to `agent_delegate( agent: "architect" )`, which loads `bos-architecture`.
+
+Both are method-neutral, so the task names their inputs and output: the files holding the requirements you just
+wrote, the design system (BOS work: `docs/dev/guides/style-guide.md`), and the exact path to write. Each replies with
+a short receipt; the file it wrote is the content.
 - **Everything downstream of that** — plan, tasks, implement, verify — belongs to the active framework's own driver skill. Hand back to it rather than improvising a pipeline here.
 
 ═══════════════════════════════

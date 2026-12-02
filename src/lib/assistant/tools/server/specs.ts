@@ -17,7 +17,7 @@ import type { ToolContext } from "../../tools";
 //
 // EVERY op — read AND write — runs against the conversation's active `bos/*`
 // feature branch, exactly like /Specs and like BOS's own source. An item's
-// content lives in `data/user-apps`, a branch-coupled repo, so its spec travels
+// content lives in its marketplace, a branch-coupled repo, so its spec travels
 // with the item's code and promotes or discards with it.
 //
 // Reads MUST use the same branch as writes. They briefly did not, and it
@@ -33,13 +33,17 @@ import type { ToolContext } from "../../tools";
 // as everything else.
 
 /** The branch every item-spec op runs against: the conversation's active
- *  feature branch. Absent on a WRITE → spec-fs's own gate (prepareWrite)
+ *  feature branch. Absent on a WRITE → spec-fs's own gate (branch-route.ts prepareStoreWrite)
  *  refuses it and the message tells the model to call dev_branch_request, so the
  *  elicitation is identical to the one BOS-core spec and source edits trigger.
  *  Absent on a READ → the live content, which is correct: with no branch active
  *  there is nothing else to read. */
 async function specCtx(ctx: ToolContext): Promise<specfs.SpecCtx | undefined> {
-  const branch = await getConversationActiveFeatureBranch(ctx.conversationId).catch(() => undefined);
+  // No `.catch`: a damaged conversation or an invalid stored branch THROWS
+  // (getConversationActiveFeatureBranch, on purpose). Read as "no branch" it
+  // answered about the base checkout and refused writes for want of a branch
+  // the user had chosen (tests/assistant/spec-tools-branch-read.test.ts).
+  const branch = await getConversationActiveFeatureBranch(ctx.conversationId);
   return branch ? { branch } : undefined;
 }
 
@@ -249,37 +253,107 @@ export function projectLifecycleTools(): Record<string, AssistantTool> {
      *  where. The default is the report. */
     methods_project_runtime: serverTool(
       "methods_project_runtime",
-      "Check whether a spec store's method needs supporting files inside the user's own git REPOSITORY (BMAD needs `_bmad/` for its scripts and team customisations), and optionally install them. Report first and tell the user which repository will be written to — this writes outside BOS's own data directory, into their source tree. Re-running is safe: it refreshes the pack's files and never touches paths the user owns.",
+      "Check whether a method needs its runtime installed where the work's code lives — `{project-root}`: a Project folder of user-specs, a registered repository's root, an item's folder (BMAD needs `_bmad/` for its scripts and team customisations) — and optionally install it. Binding a method installs it already; use this to check, or to repair. It writes on the active feature branch, through the store's own write gate, and never over paths the user owns. Defaults to the conversation's work context.",
       schema(
         {
-          store: p.str("Spec store id"),
+          store: p.str("Spec store id (default: the conversation's work context)"),
+          project: p.str("Project id, where the store keeps one runtime per Project (default: the work context's)"),
           install: p.bool("Write the files. Omit to only report what is needed."),
         },
-        ["store"],
+        [],
       ),
-      async ({ store, install }, ctx) => {
+      async ({ store, project, install }, ctx) => {
         const { projectRuntimeStatus, installProjectRuntime, describeProjectRuntime } =
           await import("@/lib/specs/method/project-runtime");
-        const storeId = String(store);
-        // The active branch, because an app created on one is not in any base
-        // listing — and this tool is most needed for exactly that app, the one
-        // just created under a pack that needs a runtime.
+        const { getConversationWorkContext } = await import("@/lib/agent/work-context");
+        const work = await getConversationWorkContext(ctx.conversationId);
+        const storeId = typeof store === "string" && store ? store : work?.store;
+        if (!storeId) return "Error: methods_project_runtime: name a store, or select where you work with workspace_select.";
+        const projectId = typeof project === "string" && project ? project : storeId === work?.store ? work?.project : undefined;
+        const home = { store: storeId, ...(projectId ? { project: projectId } : {}) };
+        // The active branch: installs go through the store's write gate, and an
+        // app created on a branch is in no base listing.
         const branch = (await specCtx(ctx))?.branch;
 
         if (install !== true) {
-          const st = await projectRuntimeStatus(storeId, branch);
-          if (!st.spec && !st.blocked) return `"${st.methodId}" needs nothing installed in the repository.`;
+          const st = await projectRuntimeStatus(home, branch);
+          if (!st.spec && !st.blocked) return `"${st.methodId}" needs nothing installed.`;
           return describeProjectRuntime(st);
         }
 
-        const r = await installProjectRuntime(storeId, branch);
+        const r = await installProjectRuntime(home, branch);
         if (r.blocked) return r.blocked;
-        const lines = [`Installed ${r.written.length} file(s) into ${r.target}.`];
+        const lines = [`Installed ${r.written.length} file(s) into ${r.target} on branch ${branch}.`];
         if (r.preserved.length) {
           lines.push(`Left ${r.preserved.length} path(s) untouched because they are yours: ${r.preserved.join(", ")}.`);
         }
-        lines.push(`That directory is inside the user's repository at ${r.projectRoot} — tell them it is there and that it is theirs to commit.`);
         return lines.join("\n");
+      },
+    ),
+
+    methods_update: serverTool(
+      "methods_update",
+      "Check for and stage an update of a spec method pack's UPSTREAM content (e.g. BMAD) from inside BOS — never by editing the pack. ops: `check` (latest upstream version), `stage` (fetch it into a staging area and report what changes — skills and skill files, runtime SCRIPTS, what was fetched, whether it validates). Activating, rolling back or discarding a release is the USER's trust decision — changed skills and scripts are what the method's agents follow and run — so it is not an op of this tool: tell the user to review and activate it in Build Studio → Workflows → <method> → Updates. A pack with no upstream source says so.",
+      schema(
+        {
+          pack: p.str("The method pack's id (e.g. 'bmad')"),
+          op: p.str("check | stage"),
+          version: p.str("Optional: the version to stage (default: the latest)"),
+        },
+        ["pack", "op"],
+      ),
+      async (input) => {
+        const { releaseOp, RELEASE_OPS, USER_RELEASE_OPS } = await import("@/lib/specs/method/releases");
+        const op = String(input.op ?? "");
+        // The trust decision stays with the user (S4 follow-up): the route the
+        // Updates panel calls keeps these ops; an agent never runs them.
+        if ((USER_RELEASE_OPS as readonly string[]).includes(op)) {
+          const { getMethod } = await import("@/lib/specs/method/registry");
+          const label = getMethod(String(input.pack ?? ""))?.label ?? String(input.pack ?? "the method");
+          return (
+            `Error: methods_update: ${op} is the user's decision, not an agent's — a release's skills and scripts are what the method's agents follow and run. ` +
+            `Ask the user to review it and ${op} it in Build Studio → Workflows → ${label} → Updates.`
+          );
+        }
+        if (!(RELEASE_OPS as readonly string[]).includes(op)) return `Error: methods_update: op must be one of check, stage.`;
+        try {
+          const out = await releaseOp(String(input.pack ?? ""), op as (typeof RELEASE_OPS)[number], typeof input.version === "string" && input.version ? input.version : undefined);
+          return JSON.stringify(out, null, 2);
+        } catch (err) {
+          return `Error: methods_update: ${(err as Error).message}`;
+        }
+      },
+    ),
+
+    workspace_select: serverTool(
+      "workspace_select",
+      "Say which spec STORE (and, optionally, which Project in it) this conversation is working in. The run then has the METHOD that governs that store or Project — its skills load with skill_load, and its entry skill says how to drive it. Build Studio sets this from the user's selection; call it yourself when you start working in a store the conversation was not already in, or when the user moves you to another one. An unknown store or Project is refused, naming the ones that exist.",
+      schema(
+        {
+          store: p.str("The spec store's id (e.g. 'user-specs')"),
+          project: p.str("Optional: a Project id inside that store"),
+        },
+        ["store"],
+      ),
+      async (input, ctx) => {
+        if (!ctx.conversationId) return "Error: workspace_select: this run has no conversation to record a work context on.";
+        const { validateWorkContext, setConversationWorkContext, InvalidWorkContextError } = await import("@/lib/agent/work-context");
+        const { getConversationActiveFeatureBranch } = await import("@/lib/agent/conversations-server");
+        const raw = { store: input.store, ...(typeof input.project === "string" && input.project ? { project: input.project } : {}) };
+        let wc;
+        try {
+          wc = await validateWorkContext(raw, await getConversationActiveFeatureBranch(ctx.conversationId));
+        } catch (err) {
+          if (err instanceof InvalidWorkContextError) return `Error: workspace_select: ${err.message}`;
+          throw err;
+        }
+        await setConversationWorkContext(ctx.conversationId, wc, { createWith: { agentId: ctx.agentId } });
+        const { selectRunSkills } = await import("@/lib/agent/skills/run-skills");
+        const governing = (await selectRunSkills({ agentId: ctx.agentId, conversationId: ctx.conversationId, runId: ctx.runId })).find((m) => m.why.kind === "governs");
+        const where = `${wc.store}${wc.project ? `/${wc.project}` : ""}`;
+        return governing
+          ? `Working in ${where}. It follows ${governing.label} ("${governing.id}"), ${governing.skills.length} skills${governing.entry ? ` — start with skill_load("${governing.entry}")` : ""}.`
+          : `Working in ${where}. No installed method governs it.`;
       },
     ),
 
@@ -346,7 +420,7 @@ export function projectLifecycleTools(): Record<string, AssistantTool> {
       "Create a project in a spec store. WHAT a project is depends on the store: in a marketplace store it is an ITEM (a new app/service/pack), in a BOS user-spec store or an arbitrary repo it is a folder/module that groups features. `workflow` names the spec framework's pipeline (e.g. 'bmad', 'bmad:enterprise', 'openspec') and is accepted ONLY for a marketplace store, where each project binds its own; elsewhere the whole store binds one. Use this instead of writing project.json by hand.",
       schema(
         {
-          store: p.str("Spec store id, e.g. 'user-specs' or 'user-apps'"),
+          store: p.str("Spec store id, e.g. 'user-specs', or one of your marketplaces' ids"),
           name: p.str("Human name, e.g. 'Network Filesystem support'"),
           workflow: p.str("Workflow to bind (marketplace stores only)"),
         },
@@ -387,14 +461,15 @@ export function projectLifecycleTools(): Record<string, AssistantTool> {
         const lc = await import("@/lib/specs/lifecycle");
         const store = String(input.store ?? "");
         const project = String(input.project ?? "");
-        const d = await lc.describeProjectDeletion(store, project);
+        const branch = (await specCtx(ctx))?.branch;
+        const d = await lc.describeProjectDeletion(store, project, { branch });
         // FR-006: a count is what separates "delete the empty folder I just
         // made" from "delete 30 specs". The elicitation is the tool's, not the
         // caller's, so an agent cannot skip it by not asking.
         if (input.confirm !== true) {
           return `NOT DELETED. Deleting "${d.label}" would remove ${d.units} unit(s). Show this to the user and call again with confirm: true only if they agree.`;
         }
-        await lc.deleteProjectIn(store, project, { branch: (await specCtx(ctx))?.branch });
+        await lc.deleteProjectIn(store, project, { branch });
         return `Deleted "${d.label}" (${d.units} unit(s)).`;
       },
     ),
@@ -405,28 +480,29 @@ export function itemSpecTools(): Record<string, AssistantTool> {
   return {
     app_spec_create: serverTool(
       "app_spec_create",
-      "Create a marketplace item's spec.md, bringing the item itself into existence (symlinked, git-committed) even before any app/service/plugin code exists — the SAME mechanism app_install/app_build use. Use this the moment you decide something is going to be a marketplace item, not a BOS-core feature. Omit `id` to derive a fresh one from `name`; pass an existing item's id to add a spec to it (fails if it already has one — use app_spec_write/app_spec_edit instead). PASS `workflow` whenever the user named a method (\"build an app using BMAD\") — it decides the primary artifact's NAME and is recorded as the item's binding, and an item created without it is permanently on the global default until someone rebinds it by hand. `methods_list` names the installed ones.",
+      "Create a marketplace item's spec.md, bringing the item itself into existence (symlinked, git-committed) even before any app/service/plugin code exists — the SAME mechanism app_install/app_build use. Use this the moment you decide something is going to be a marketplace item, not a BOS-core feature. Omit `id` to derive a fresh one from `name`. Under spec-kit · BOS an app is a project of numbered features: a new app gets its first feature (`item-<id>/001-<id>/spec.md`), and passing an EXISTING app's `id` with the new feature's `name` creates its next feature (`item-<id>/<NNN-slug>/spec.md`) — the folder `speckit-specify` fills. An app whose folder is one spec refuses that (edit it with app_spec_write/app_spec_edit instead). PASS `workflow` whenever the user named a method (\"build an app using BMAD\") — it decides the primary artifact's NAME and is recorded as the item's binding, and an item created without it is permanently on the global default until someone rebinds it by hand. `methods_list` names the installed ones. Under a method whose work is in named sections (OpenSpec: changes and specs), OMIT `specBody`: the app gets the method's own folder and starts its work with that method's own workflows (OpenSpec: propose).",
       schema(
         {
           name: p.str("Item/feature name"),
           id: p.str("Explicit item id (optional)"),
-          specBody: p.str("Full spec.md content"),
+          specBody: p.str("Full spec.md content (omit under a method whose work is in sections, e.g. OpenSpec)"),
           workflow: p.str("Method or workflow to create this item under, e.g. 'bmad' (optional; defaults to the global default method)"),
         },
-        ["name", "specBody"],
+        ["name"],
       ),
       async (input, ctx) => {
         const workflow = typeof input.workflow === "string" && input.workflow.trim() ? input.workflow.trim() : undefined;
-        const { id, path } = await createItemSpec({
+        const { id, path, created } = await createItemSpec({
           name: String(input.name ?? ""),
           id: input.id ? String(input.id) : undefined,
-          specBody: String(input.specBody ?? ""),
+          ...(typeof input.specBody === "string" ? { specBody: input.specBody } : {}),
           ...(workflow ? { workflow } : {}),
           branch: (await specCtx(ctx))?.branch,
         });
         // Named back, because the method decides which artifacts come next and
         // an agent that silently got the default would author the wrong ones.
-        return `Created item "${id}" with spec at ${path}${workflow ? `, bound to "${workflow}"` : ""}`;
+        if (created === "feature") return `Created a feature of item "${id}" at ${path}`;
+        return `Created item "${id}" with its specs at ${path}${workflow ? `, bound to "${workflow}"` : ""}`;
       },
     ),
     app_spec_list: parallel(
@@ -457,10 +533,6 @@ export function itemSpecTools(): Record<string, AssistantTool> {
       schema({ path: p.str("Store-prefixed artifact path"), content: p.str("Full file content") }, ["path", "content"]),
       async (input, ctx) => {
         await requireItemStore(String(input.path ?? ""), "app_spec_write", (await specCtx(ctx))?.branch);
-        // Same guard as the API route: an agent editing archived history is the
-        // more likely case, not the less, since it cannot see a greyed-out row.
-        const { assertEditablePath } = await import("@/lib/specs/pipeline");
-        await assertEditablePath(String(input.path ?? ""));
         return `Wrote ${await specfs.writeFile(String(input.path ?? ""), String(input.content ?? ""), await specCtx(ctx))}`;
       },
     ),

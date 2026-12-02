@@ -93,7 +93,7 @@ export function FeatureBranchSelector({ agentId = DEFAULT_AGENT_ID }: { agentId?
       // and this path exists to pick an EXISTING branch — the agent creates
       // scoped ones through dev_branch_request, and Build Studio's tree has the
       // dialog. Unscoped couples BOS's own repos and never one of the user's, so
-      // the failure mode is "user-apps was not branched", not "a stranger's
+      // the failure mode is "the user's marketplace was not branched", not "a stranger's
       // project was". Stating it beats a silent default.
       const name = window.prompt(
         "Feature branch name (kebab-case, up to 4 segments).\n\n" +

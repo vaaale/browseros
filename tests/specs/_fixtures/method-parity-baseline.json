@@ -1,5 +1,145 @@
 [
   {
+    "id": "001-board",
+    "store": "item-item-project",
+    "title": "Board",
+    "path": "item-item-project/001-board",
+    "branch": null,
+    "artifacts": [
+      {
+        "name": "spec.md",
+        "path": "item-item-project/001-board/spec.md"
+      },
+      {
+        "name": "plan.md",
+        "path": "item-item-project/001-board/plan.md"
+      }
+    ],
+    "taskProgress": null,
+    "phases": [
+      {
+        "id": "constitution",
+        "state": "done"
+      },
+      {
+        "id": "specify",
+        "state": "done"
+      },
+      {
+        "id": "clarify",
+        "state": "pending"
+      },
+      {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
+        "id": "ui-design",
+        "state": "na"
+      },
+      {
+        "id": "design",
+        "state": "na"
+      },
+      {
+        "id": "review",
+        "state": "na"
+      },
+      {
+        "id": "plan",
+        "state": "done"
+      },
+      {
+        "id": "tasks",
+        "state": "pending"
+      },
+      {
+        "id": "analyze",
+        "state": "na"
+      },
+      {
+        "id": "implement",
+        "state": "na"
+      },
+      {
+        "id": "test",
+        "state": "na"
+      },
+      {
+        "id": "converge",
+        "state": "na"
+      }
+    ]
+  },
+  {
+    "id": "002-scores",
+    "store": "item-item-project",
+    "title": "Scores",
+    "path": "item-item-project/002-scores",
+    "branch": null,
+    "artifacts": [
+      {
+        "name": "spec.md",
+        "path": "item-item-project/002-scores/spec.md"
+      }
+    ],
+    "taskProgress": null,
+    "phases": [
+      {
+        "id": "constitution",
+        "state": "done"
+      },
+      {
+        "id": "specify",
+        "state": "done"
+      },
+      {
+        "id": "clarify",
+        "state": "pending"
+      },
+      {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
+        "id": "ui-design",
+        "state": "na"
+      },
+      {
+        "id": "design",
+        "state": "na"
+      },
+      {
+        "id": "review",
+        "state": "na"
+      },
+      {
+        "id": "plan",
+        "state": "pending"
+      },
+      {
+        "id": "tasks",
+        "state": "na"
+      },
+      {
+        "id": "analyze",
+        "state": "na"
+      },
+      {
+        "id": "implement",
+        "state": "na"
+      },
+      {
+        "id": "test",
+        "state": "na"
+      },
+      {
+        "id": "converge",
+        "state": "na"
+      }
+    ]
+  },
+  {
     "id": "item-item-with-spec",
     "store": "item-item-with-spec",
     "title": "Item spec",
@@ -30,16 +170,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -58,75 +202,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
-        "state": "na"
-      },
-      {
         "id": "test",
-        "state": "na"
-      }
-    ]
-  },
-  {
-    "id": "item-item-without-spec",
-    "store": "item-item-without-spec",
-    "title": "Item Without Spec",
-    "path": "item-item-without-spec",
-    "branch": null,
-    "artifacts": [
-      {
-        "name": "notes.md",
-        "path": "item-item-without-spec/notes.md"
-      }
-    ],
-    "taskProgress": null,
-    "phases": [
-      {
-        "id": "constitution",
-        "state": "done"
-      },
-      {
-        "id": "specify",
-        "state": "pending"
-      },
-      {
-        "id": "clarify",
-        "state": "na"
-      },
-      {
-        "id": "ui-design",
-        "state": "na"
-      },
-      {
-        "id": "design",
-        "state": "na"
-      },
-      {
-        "id": "review",
-        "state": "na"
-      },
-      {
-        "id": "plan",
-        "state": "na"
-      },
-      {
-        "id": "tasks",
-        "state": "na"
-      },
-      {
-        "id": "analyze",
-        "state": "na"
-      },
-      {
-        "id": "implement",
         "state": "na"
       },
       {
         "id": "converge",
-        "state": "na"
-      },
-      {
-        "id": "test",
         "state": "na"
       }
     ]
@@ -158,16 +238,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -186,11 +270,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
+        "id": "test",
         "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -222,16 +306,20 @@
         "state": "done"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -250,11 +338,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
+        "id": "test",
         "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -290,16 +378,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -318,11 +410,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
+        "id": "test",
         "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -362,16 +454,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -387,14 +483,14 @@
       },
       {
         "id": "implement",
+        "state": "pending"
+      },
+      {
+        "id": "test",
         "state": "na"
       },
       {
         "id": "converge",
-        "state": "na"
-      },
-      {
-        "id": "test",
         "state": "na"
       }
     ]
@@ -437,16 +533,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -462,14 +562,14 @@
       },
       {
         "id": "implement",
+        "state": "pending"
+      },
+      {
+        "id": "test",
         "state": "na"
       },
       {
         "id": "converge",
-        "state": "na"
-      },
-      {
-        "id": "test",
         "state": "na"
       }
     ]
@@ -512,16 +612,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -540,11 +644,11 @@
         "state": "pending"
       },
       {
-        "id": "converge",
+        "id": "test",
         "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -587,16 +691,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -615,11 +723,11 @@
         "state": "done"
       },
       {
-        "id": "converge",
-        "state": "na"
+        "id": "test",
+        "state": "pending"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -655,16 +763,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -683,11 +795,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
+        "id": "test",
         "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -723,16 +835,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -751,12 +867,12 @@
         "state": "na"
       },
       {
-        "id": "converge",
-        "state": "na"
-      },
-      {
         "id": "test",
         "state": "pending"
+      },
+      {
+        "id": "converge",
+        "state": "na"
       }
     ]
   },
@@ -791,16 +907,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -819,12 +939,12 @@
         "state": "na"
       },
       {
-        "id": "converge",
-        "state": "na"
-      },
-      {
         "id": "test",
         "state": "done"
+      },
+      {
+        "id": "converge",
+        "state": "na"
       }
     ]
   },
@@ -890,6 +1010,10 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
@@ -918,12 +1042,12 @@
         "state": "pending"
       },
       {
-        "id": "converge",
-        "state": "na"
-      },
-      {
         "id": "test",
         "state": "done"
+      },
+      {
+        "id": "converge",
+        "state": "na"
       }
     ]
   },
@@ -954,16 +1078,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -982,11 +1110,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
-        "state": "done"
+        "id": "test",
+        "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -1025,16 +1153,20 @@
         "state": "done"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -1053,11 +1185,87 @@
         "state": "done"
       },
       {
+        "id": "test",
+        "state": "pending"
+      },
+      {
         "id": "converge",
+        "state": "na"
+      }
+    ]
+  },
+  {
+    "id": "parity/015-bos-steps",
+    "store": "user-specs",
+    "title": "T",
+    "path": "user-specs/parity/015-bos-steps",
+    "branch": null,
+    "artifacts": [
+      {
+        "name": "spec.md",
+        "path": "user-specs/parity/015-bos-steps/spec.md"
+      },
+      {
+        "name": "design.md",
+        "path": "user-specs/parity/015-bos-steps/design.md"
+      },
+      {
+        "name": "review.md",
+        "path": "user-specs/parity/015-bos-steps/review.md"
+      }
+    ],
+    "taskProgress": null,
+    "phases": [
+      {
+        "id": "constitution",
+        "state": "done"
+      },
+      {
+        "id": "specify",
+        "state": "done"
+      },
+      {
+        "id": "clarify",
+        "state": "pending"
+      },
+      {
+        "id": "checklist",
+        "state": "done"
+      },
+      {
+        "id": "ui-design",
+        "state": "done"
+      },
+      {
+        "id": "design",
+        "state": "done"
+      },
+      {
+        "id": "review",
+        "state": "done"
+      },
+      {
+        "id": "plan",
+        "state": "pending"
+      },
+      {
+        "id": "tasks",
+        "state": "na"
+      },
+      {
+        "id": "analyze",
+        "state": "na"
+      },
+      {
+        "id": "implement",
         "state": "na"
       },
       {
         "id": "test",
+        "state": "na"
+      },
+      {
+        "id": "converge",
         "state": "na"
       }
     ]
@@ -1089,16 +1297,20 @@
         "state": "pending"
       },
       {
+        "id": "checklist",
+        "state": "na"
+      },
+      {
         "id": "ui-design",
         "state": "na"
       },
       {
         "id": "design",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "review",
-        "state": "pending"
+        "state": "na"
       },
       {
         "id": "plan",
@@ -1117,11 +1329,11 @@
         "state": "na"
       },
       {
-        "id": "converge",
+        "id": "test",
         "state": "na"
       },
       {
-        "id": "test",
+        "id": "converge",
         "state": "na"
       }
     ]

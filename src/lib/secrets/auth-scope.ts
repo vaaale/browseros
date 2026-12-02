@@ -1,5 +1,7 @@
 import "server-only";
 import type { NextRequest } from "next/server";
+import { behindBastion } from "@/lib/system/bastion";
+import { AUTH_SCOPE_HEADER } from "../../../bastion/src/gateway-contract.cjs";
 
 // Trusted-claim consumption for the "generic secret" mechanism
 // (034-secrets-authentication). Bastion (bastion/src/proxy.ts) is the ONLY
@@ -12,21 +14,26 @@ import type { NextRequest } from "next/server";
 // an injected header" pattern any JWT-terminating reverse proxy uses.
 //
 // `x-bos-auth-scope` is exactly one of:
-//   "session"          — a verified browser session (Bastion's SessionPayload)
+//   "session"          — a verified browser session (Bastion's Session)
+//   "browser-proxy"    — a signed ticket restricted to proxy GET requests
 //   "secret:<service>" — a headless request routed by a per-service secret,
 //                        never validated as a session at all
 // absent entirely      — the request never crossed Bastion (a same-container
 //                        loopback call, or this instance isn't running behind
 //                        a Supervisor/Bastion at all)
+//
+// "Absent means loopback" holds because nothing else gets in: behind the
+// Bastion the container's front door (tools/supervisor/lib/front-door.mjs)
+// refuses any request that is neither from loopback nor carrying the
+// container's Bastion proof, and the Supervisor's Next servers listen on
+// loopback only (docs/dev/deployment.md § "The container's front door").
 
-const AUTH_SCOPE_HEADER = "x-bos-auth-scope";
-
-/** True when this BOS instance is running behind a Supervisor/Bastion
- *  (multi-user) — the only deployment mode where `x-bos-auth-scope` is ever
- *  set or meaningful. Matches the same env-var check used elsewhere for this
- *  distinction (e.g. `src/app/api/system/session/route.ts`). */
+/** True when this BOS instance is running behind Bastion (multi-user) — the
+ *  only deployment mode where `x-bos-auth-scope` is ever set or meaningful. A
+ *  locally supervised BOS is not: its Supervisor proxies without asserting any
+ *  scope (src/lib/system/bastion.ts). */
 export function multiUserMode(): boolean {
-  return !!process.env.BOS_PUBLIC_PORT;
+  return behindBastion();
 }
 
 /** Whether the incoming request is permitted to perform a session-only

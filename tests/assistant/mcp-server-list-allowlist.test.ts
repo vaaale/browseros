@@ -9,7 +9,7 @@
 // other entry point uses — so the advertised set and the callable set agree.
 //
 // This test drives the REAL tool handler (`mcpTools().mcp_server_list`) and the
-// REAL gate (`allowedServers` + `isAllowed`), mocking only the two LEAF data
+// REAL gate (`allowedServers` + `listPermits`), mocking only the two LEAF data
 // sources (`listMcpServers`, `getAgent`) so the gate runs for real against a
 // deterministic registry. The in-run (ephemeral) agent pattern from
 // discovery-modes.test.ts does NOT work here: `getAgent` resolves filesystem
@@ -125,16 +125,16 @@ test("scoped (name allowlist): the agent sees its servers, NOT the excluded one"
   expect(names.sort()).toEqual(["gitlab-mcp", "playwright"]);
 });
 
-test("unscoped (no mcp field): the agent sees every registered server", async () => {
+test("unscoped (no mcp field): the agent sees no server — the one allow-list rule (072)", async () => {
   setAgent("absent");
   const names = namesOf(await exec("mcp_server_list", {}, AGENT_ID));
-  expect(names.sort()).toEqual([...ALL_NAMES].sort());
+  expect(names).toEqual([]);
 });
 
-test("empty allowlist: treated as 'all' — every registered server", async () => {
+test("empty allowlist: no server (072 — it used to read as every server)", async () => {
   setAgent("empty");
   const names = namesOf(await exec("mcp_server_list", {}, AGENT_ID));
-  expect(names.sort()).toEqual([...ALL_NAMES].sort());
+  expect(names).toEqual([]);
 });
 
 test("zero permitted (allowlist matches nothing): empty list, not the registry", async () => {
@@ -152,7 +152,7 @@ test("endpoint-based allowlist: matched by endpoint, not just name", async () =>
 test("scoped result is set-equal to the gate's allowedServers(agentId)", async () => {
   setAgent(["playwright", "gitlab-mcp"]);
   const got = namesOf(await exec("mcp_server_list", {}, AGENT_ID)).sort();
-  const expected = (await allowedServers(AGENT_ID)).map((s) => s.name).sort();
+  const expected = (await allowedServers({ agentId: AGENT_ID, caller: "test" })).map((s) => s.name).sort();
   expect(got).toEqual(expected);
 });
 

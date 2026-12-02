@@ -1,5 +1,12 @@
 export type AgentType = "local" | "claude";
 
+/** Where an agent may appear (057 FR-016).
+ *  `picker`        — the agent picker, and delegatable.
+ *  `delegate-only` — delegatable, not in the picker (a pack's internal cast).
+ *  `item`          — neither: an item's own agent, which runs only in that
+ *                    item's conversations. */
+export type AgentVisibility = "picker" | "delegate-only" | "item";
+
 export interface Agent {
   /** Folder/slug name under data/agents. */
   id: string;
@@ -14,14 +21,13 @@ export interface Agent {
   skills?: string[];
   /** MCP server names/endpoints this agent may use. Unset/empty = all. */
   mcp?: string[];
-  /** Knowledge base ids this agent may query (038-knowledge-base). Unset/empty
-   *  = all KBs the Knowledge Base item knows about; a non-empty list scopes
-   *  the agent's kb_search/kb_retrieve to only these ids. */
-  kbs?: string[];
   /** Tool ids this agent should treat as deferred (hidden from its initial
    *  context, discoverable via find_tools). This is the ONLY source of
    *  deferred-ness — there is no registry-wide default. Unset/empty ⇒ nothing
    *  is deferred for this agent (every allowed tool is visible from the start). */
+  /** Spec methods this agent has in every run, with or without a work
+   *  context (073) — one entry per method, never its skills. */
+  methods?: string[];
   deferredTools?: string[];
   /** When true (default), prepend the shared default prompt (edited in Settings
    *  → Agents → Default Agent) to the agent's own system prompt. When false, only
@@ -42,6 +48,20 @@ export interface Agent {
    *  delegation NAMING the pack once it is uninstalled (FR-016), rather than
    *  reporting a bare "unknown agent". */
   packId?: string;
+  /** Its own frontmatter's `visibility`, else its root's (057). Resolved at
+   *  discovery; written to AGENT.md only when it is not `picker`. */
+  visibility?: AgentVisibility;
+  /** `false`: find_tools and find_agent are neither offered nor named (057
+   *  FR-017). Absent means on. */
+  discovery?: boolean;
+  /** The directory it was read from, for a directory root. Derived at
+   *  discovery, never stored. */
+  sourceDir?: string;
+  /** The installed item whose copy this is (068 C-5) — BOS's provenance
+   *  record, stamped by the agent store's composition on the copy that won.
+   *  An item's agent reads an empty MCP list as NO server; BOS's own, as all.
+   *  Derived, never stored. */
+  itemId?: string;
 }
 
 /** Token usage for a whole sub-agent RUN, summed across its model turns
@@ -65,6 +85,9 @@ export interface AgentRunUsage {
  *  different facts, and a consumer (self-heal's stuck detection, FR-033(b))
  *  cannot tell them apart from `error` alone. */
 export type AgentRunEndedReason = "completed" | "cancelled" | "error" | "max_steps";
+
+/** What a caller lets one run do — see `@/lib/assistant/tool-policy`. */
+export type { RunToolPolicy } from "@/lib/assistant/tool-policy";
 
 export interface AgentRunResult {
   agent: string;
@@ -105,4 +128,7 @@ export type SubAgentEvent =
   | { type: "run_started"; runId: string; agentId: string; startedAt: string; parentRunId?: string }
   | { type: "tool_result"; name: string; result: string; ok: boolean }
   | { type: "reasoning_delta"; delta: string }
+  /** The model's text as it streams (FR-072): passage boundaries are the
+   *  events around it, so no end-of-message event is needed. */
+  | { type: "text_delta"; delta: string }
   | { type: "final_text"; text: string };

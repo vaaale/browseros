@@ -55,7 +55,7 @@ export function resolveTestTarget(
     // An item's spec is FLAT (`item-<id>/spec.md`), so there is no trailing
     // feature segment to take a unit id from — the id is the item's own.
     const itemId = store.id.startsWith(ITEM_STORE_PREFIX) ? store.id.slice(ITEM_STORE_PREFIX.length) : store.id;
-    // The store root is `<itemPath>/spec`; the item itself is its parent.
+    // The store root is the item's spec folder (`spec/`, or its method's own, 087); the item is its parent.
     const itemDir = path.dirname(storeRoot);
     return {
       kind: "item",

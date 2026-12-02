@@ -188,6 +188,8 @@ export function VoiceMicButton({ conversationId, agentId, onTranscript, ensureCo
           config={config}
           onConfigChange={(patch) => void handleConfigChange(patch)}
           onClose={() => setShowPopover(false)}
+          conversationId={conversationId}
+          ensureConversation={ensureConversation}
         />
       )}
     </div>

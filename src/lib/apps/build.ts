@@ -2,6 +2,10 @@ import "server-only";
 import * as esbuild from "esbuild";
 import { promises as fs } from "fs";
 import path from "path";
+import { classifyFileBytes, itemSizeBudget, type ItemFiles } from "./item-files";
+import { pathExists } from "@/os/path-exists";
+import { writeFileAtomic } from "@/os/atomic-write";
+import { resolveInContentWorkspace } from "@/lib/agent/subagents/content-workspace";
 
 // Per-app build step. An app project (TS/TSX/CSS, multiple files, may import
 // React) is bundled with esbuild into a static `dist/` that runs in the sandbox
@@ -11,23 +15,28 @@ import path from "path";
 
 const REPO = process.cwd();
 
-// Caps so reading an agent-authored project directory can't blow up memory.
-const MAX_FILES = 300;
-const MAX_FILE_BYTES = 512 * 1024;
-const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+// Build and dependency folders are not part of an item (and dot-folders are
+// tooling state): deliberately left out of what readProjectDir reads.
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", ".next"]);
 
 /**
- * Read an agent-authored project directory into a flat { relPath: content } map
- * of text files (used by the buildApp flow: the developer writes the project to
- * a staging dir, the server reads it and installs it). Skips build/dep dirs and
- * binary/oversized files. Capped to avoid runaway reads.
+ * Read an agent-authored project directory into a flat item-relative files map
+ * (used by the buildApp flow: the developer writes the project to a staging
+ * dir, the server reads it and installs it). Every file is returned — text as
+ * text, anything else as bytes (classifyFileBytes) — and nothing is skipped
+ * silently: a project over ITEM_LIMITS, or holding a symlink or other
+ * non-regular entry, fails naming it (055 D-3). Each file's size is checked
+ * BEFORE it is read, so an oversized file is never loaded into memory.
+ *
+ * `dir` must lie inside a developer run's workspace (content-workspace.ts) —
+ * judged by where it really leads, links and `..` included. This is the read
+ * half of the contract that run is held to: what it wrote, and nothing else of
+ * the server's, can become an item.
  */
-export async function readProjectDir(dir: string): Promise<Record<string, string>> {
-  const root = path.resolve(dir);
-  const files: Record<string, string> = {};
-  let count = 0;
-  let total = 0;
+export async function readProjectDir(dir: string): Promise<ItemFiles> {
+  const root = await resolveInContentWorkspace(dir);
+  const files: ItemFiles = {};
+  const budget = itemSizeBudget();
   async function walk(abs: string, rel: string): Promise<void> {
     const entries = await fs.readdir(abs, { withFileTypes: true });
     for (const e of entries) {
@@ -37,15 +46,13 @@ export async function readProjectDir(dir: string): Promise<Record<string, string
         if (SKIP_DIRS.has(e.name) || e.name.startsWith(".")) continue;
         await walk(childAbs, childRel);
       } else if (e.isFile()) {
-        if (count >= MAX_FILES) throw new Error(`project has too many files (>${MAX_FILES})`);
         const stat = await fs.stat(childAbs);
-        if (stat.size > MAX_FILE_BYTES) continue; // skip oversized/binary blobs
-        total += stat.size;
-        if (total > MAX_TOTAL_BYTES) throw new Error("project exceeds total size cap");
-        const buf = await fs.readFile(childAbs);
-        if (buf.includes(0)) continue; // skip binary files
-        files[childRel] = buf.toString("utf8");
-        count++;
+        budget.add(childRel, stat.size);
+        files[childRel] = classifyFileBytes(await fs.readFile(childAbs));
+      } else {
+        throw new Error(
+          `${childRel} is not a regular file (a symlink, socket or device) — an item can only contain files and folders`,
+        );
       }
     }
   }
@@ -69,14 +76,19 @@ const ASSET_LOADERS: Record<string, esbuild.Loader> = {
  * generated index.html shell that mounts into <div id="root">). Throws with the
  * esbuild diagnostics if the build fails, so a bad app never silently "installs".
  */
-export async function buildAppDir(appDir: string, entry: string, name: string): Promise<void> {
+export async function buildAppDir(given: string, entry: string, name: string): Promise<void> {
+  // Resolved once, so the containment check below compares like with like: the
+  // entry is resolved, and an unresolved directory (`…/x/../app`) failed the
+  // check against its own entry, as "outside the app directory".
+  const appDir = path.resolve(given);
   const entryAbs = path.resolve(appDir, entry);
   // Keep the entry inside the app dir (no escaping the project).
   if (entryAbs !== appDir && !entryAbs.startsWith(appDir + path.sep)) {
     throw new Error(`entry "${entry}" is outside the app directory`);
   }
   const outdir = path.join(appDir, "dist");
-  await fs.rm(outdir, { recursive: true, force: true }).catch(() => {});
+  // `force` already makes an absent dist/ a no-op; any other failure is real.
+  await fs.rm(outdir, { recursive: true, force: true });
 
   const result = await esbuild.build({
     entryPoints: { bundle: entryAbs },
@@ -95,10 +107,7 @@ export async function buildAppDir(appDir: string, entry: string, name: string): 
     throw new Error(`App build failed: ${result.errors.map((e) => e.text).join("; ")}`);
   }
 
-  const hasCss = await fs
-    .access(path.join(outdir, "bundle.css"))
-    .then(() => true)
-    .catch(() => false);
+  const hasCss = await pathExists(path.join(outdir, "bundle.css"));
   const safeTitle = name.replace(/[<>&"]/g, "");
   const cssLink = hasCss ? '<link rel="stylesheet" href="bundle.css"/>' : "";
   const html =
@@ -106,5 +115,7 @@ export async function buildAppDir(appDir: string, entry: string, name: string): 
     `<meta name="viewport" content="width=device-width, initial-scale=1"/>` +
     `<title>${safeTitle}</title>${cssLink}</head>` +
     `<body><div id="root"></div><script src="bundle.js"></script></body></html>`;
-  await fs.writeFile(path.join(outdir, "index.html"), html);
+  // Atomic like every write under data/ (esbuild's own outputs are fresh inodes
+  // after the rm above, so they cannot write through a DataFS hardlink).
+  await writeFileAtomic(path.join(outdir, "index.html"), html);
 }

@@ -8,7 +8,7 @@ import { mkdirSync, rmSync } from "fs";
 // so a reset here silently missed the singleton state a test file's own
 // relative import was mutating. Every test file in tests/events/ must import
 // these same modules the same way (relative) for a shared identity.
-import { setStoreRoot, shutdownStore } from "../../src/lib/events/store";
+import { _forgetStoreForTests, setStoreRoot, shutdownStore } from "../../src/lib/events/store";
 import { _resetStreamForTests } from "../../src/lib/events/stream";
 import { _resetDispatchForTests } from "../../src/lib/events/dispatch";
 import { _resetKernelForTests } from "../../src/lib/events/kernel";
@@ -30,8 +30,11 @@ export function useEventTestRoot(label: string): { dir: string; cleanup: () => P
   _resetStreamForTests();
   return {
     dir,
+    /** Flushes and lets go of the store — a store left pointing at the removed
+     *  root is recreated there by the next caller — then removes the root. */
     cleanup: async () => {
-      await shutdownStore().catch(() => {});
+      await shutdownStore();
+      _forgetStoreForTests();
       _resetKernelForTests();
       _resetDispatchForTests();
       _resetStreamForTests();

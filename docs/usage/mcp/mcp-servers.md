@@ -41,7 +41,24 @@ Click **Test connection** to verify a server and list the tools it exposes
 JSON**.
 
 Per‑agent access (which agents may use which servers) is set under
-**Settings → Assistant**.
+**Settings → Agents → *agent* → MCP**. An agent may use exactly the servers ticked
+there — with nothing ticked it may use **none**, whether it is your own agent or one
+that came with an installed app.
+
+### A stdio server keeps running between calls
+
+A **stdio** server is started at its first call and then **kept running** — one
+process, shared by the assistant, by your apps and by every chat — until it has
+had no call for **5 minutes**. So a server that is slow to start (a `uvx` or
+`docker` command) pays that cost once, not on every call, and a server that keeps
+state between requests (a working directory, a login) keeps it while it runs.
+Editing the server's command, arguments, directory or environment restarts it at
+its next call (a description change does not); removing it stops it once the
+call it is running ends. If it crashes, the call it was running fails saying so,
+and the next call starts it again.
+
+A long call can be **stopped**: Stop on the reply tells the server to cancel it.
+A call that reports progress is not cut off by the tool timeout while it does.
 
 Each server also has an **"Include in Dev Harness"** checkbox. Checking it hands
 that same server to the headless Claude/OpenCode CLI (the coding agent used for
@@ -61,6 +78,20 @@ projects"*). Behind the scenes the assistant:
 It can also **add / remove / list** servers on request (e.g. *"Add an MCP server
 at `https://my-tools.example.com/mcp`"*). Connections are **resilient**: an
 unreachable server reports an error for that server rather than failing the chat.
+A server an agent may not use is refused naming the server and the agent, and
+where to allow it.
+
+When a tool returns an interactive MCP app, it opens inline in the assistant's
+reply. Run the tool again to reopen an app saved in a conversation by an older
+BOS version that stored the app as text.
+
+## Apps that use your MCP servers
+
+An installed app may call your MCP servers — an image app reaching your ComfyUI
+server, say. It says so when you install it ("It also **calls MCP servers** you
+configured …") and in **Settings → Apps**. It calls them **as one of its own
+agents**, and that agent may reach only the servers you tick for it in
+**Settings → Agents** — none until you do. Uninstall the app to stop it.
 
 ---
 

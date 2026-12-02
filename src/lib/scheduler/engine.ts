@@ -5,6 +5,7 @@ import { currentVersionLabel, logger } from "@/lib/logging";
 import * as vfs from "@/os/vfs";
 import { hostPath } from "@/os/vfs";
 import { calculateNextRun, validateScheduleConfig } from "./schedule";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 import { validateUpdate, assertDeletable } from "./acl";
 import {
   DAEMON_LOCK_NAME,
@@ -80,10 +81,32 @@ const handlerRegistry = new Map<JobHandler["kind"], JobHandlerFn>();
  * Register (or replace) a handler for one `handler.kind`. Idempotent —
  * subsystems call this at boot to install their executor. Missing handlers do
  * NOT crash the engine; jobs with an unknown kind are logged and paused.
+ *
+ * Answers the restore of what it replaced: the registry is process-wide, so a
+ * caller that installs a handler for a while (a test) puts the previous one
+ * back. The restore does nothing once someone else has replaced `fn`.
  */
-export function registerHandler(kind: JobHandler["kind"], fn: JobHandlerFn): void {
+export function registerHandler(kind: JobHandler["kind"], fn: JobHandlerFn): () => void {
+  const previous = handlerRegistry.get(kind);
   handlerRegistry.set(kind, fn);
   logger().info(LOG, `handler registered: ${kind}`);
+  return () => {
+    if (handlerRegistry.get(kind) !== fn) return;
+    if (previous) handlerRegistry.set(kind, previous);
+    else handlerRegistry.delete(kind);
+  };
+}
+
+/** Tests: no handler for `kind` until the answered restore puts the previous
+ *  one back. The registry is process-wide, so a test whose contract is "no
+ *  handler" must set that rather than assume it — a file that booted the
+ *  scheduler earlier in the worker leaves the internal dispatcher installed. */
+export function _withoutHandlerForTests(kind: JobHandler["kind"]): () => void {
+  const previous = handlerRegistry.get(kind);
+  handlerRegistry.delete(kind);
+  return () => {
+    if (previous && !handlerRegistry.has(kind)) handlerRegistry.set(kind, previous);
+  };
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────
@@ -118,10 +141,11 @@ async function readStoreFresh(): Promise<StoreShape> {
 
 async function currentMtime(): Promise<number> {
   try {
-    const st = await fs.stat(hostPath(JOBS_VFS_PATH));
+    const st = await fs.stat(await hostPath(JOBS_VFS_PATH));
     return st.mtimeMs;
-  } catch {
-    return 0;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw err;
   }
 }
 
@@ -233,10 +257,13 @@ export async function deleteJob(jobId: string, opts: { force?: boolean } = {}): 
   const job = store.jobs.find((j) => j.id === jobId);
   if (!job) return false;
   if (!opts.force) assertDeletable(job);
+  // History first, so a history that cannot be removed fails the delete with
+  // the job still there to retry — removed after the job, it was left behind
+  // and a job re-created with this id inherited it. (A missing history is not
+  // a failure: vfs.remove is a forced rm.)
+  await vfs.remove(historyPath(jobId));
   const jobs = store.jobs.filter((j) => j.id !== jobId);
   await writeStore({ ...store, jobs });
-  // Delete history file too. Best-effort — a stray history file is harmless.
-  await vfs.remove(historyPath(jobId)).catch(() => {});
   // And its dispatch lock, so a deleted-then-recreated id never inherits one.
   await discardLock(jobLockName(jobId));
   logger().info(LOG, `job deleted: ${job.name}`, { id: job.id, category: job.category });
@@ -324,7 +351,7 @@ function historyPath(jobId: string): string {
 
 async function appendHistory(exec: JobExecution): Promise<void> {
   await vfs.mkdir(HISTORY_VFS_DIR);
-  const file = hostPath(historyPath(exec.jobId));
+  const file = await hostPath(historyPath(exec.jobId));
   await fs.appendFile(file, JSON.stringify(exec) + "\n", "utf8");
 }
 
@@ -339,11 +366,13 @@ export async function listHistory(jobId: string, limit = 500): Promise<JobExecut
     const start = Math.max(0, lines.length - limit);
     const out: JobExecution[] = [];
     for (let i = start; i < lines.length; i++) {
-      try {
-        out.push(JSON.parse(lines[i]));
-      } catch {
-        // Tolerate one bad line (e.g. a partial write from a hard crash).
+      // Tolerate a bad line (e.g. a partial write from a hard crash), and say so.
+      const execution = parseJsonOrUndefined(lines[i]) as JobExecution | undefined;
+      if (execution === undefined) {
+        logger().warn(LOG, `history line ${i + 1} of job ${jobId} is not JSON — skipped`, { jobId, line: lines[i].slice(0, 200) });
+        continue;
       }
+      out.push(execution);
     }
     return out;
   } catch (err) {
@@ -354,12 +383,14 @@ export async function listHistory(jobId: string, limit = 500): Promise<JobExecut
 
 /**
  * Commit an execution result: append to history, advance nextRunAt for
- * recurring jobs, mark one-time jobs completed (or remove if opted-in).
- * Never throws — errors are logged and the job simply doesn't advance.
+ * recurring jobs, mark one-time jobs completed (or remove if opted-in), and —
+ * with `pause` — pause the job in the same store write. A failure propagates;
+ * runOne logs it with its cause.
  */
 async function recordExecution(
   jobId: string,
   outcome: Omit<JobExecution, "id" | "jobId">,
+  opts: { pause?: boolean } = {},
 ): Promise<JobDefinition | null> {
   const store = await loadStore();
   const idx = store.jobs.findIndex((j) => j.id === jobId);
@@ -382,6 +413,10 @@ async function recordExecution(
   };
   if (prev.scheduleType === "one-time" && outcome.status === "success") {
     next.status = "completed";
+  }
+  if (opts.pause) {
+    next.status = "paused";
+    next.nextRunAt = null;
   }
 
   if (next.status === "completed" && prev.deleteAfterExecution) {
@@ -410,14 +445,13 @@ async function runJob(job: JobDefinition): Promise<JobExecution> {
   if (!handler) {
     const error = `No handler registered for kind "${job.handler.kind}"`;
     logger().error(LOG, error, undefined, { jobId: job.id });
-    await recordExecution(job.id, {
-      executedAt,
-      status: "error",
-      duration: Date.now() - startedAt,
-      error,
-    });
-    // Auto-pause so we don't burn CPU re-trying a broken handler every tick.
-    await pauseJob(job.id).catch(() => {});
+    // Recorded AND auto-paused in one write, so we don't burn CPU re-trying a
+    // broken handler every tick — and there is no second write to fail alone.
+    await recordExecution(
+      job.id,
+      { executedAt, status: "error", duration: Date.now() - startedAt, error },
+      { pause: true },
+    );
     return { id: "", jobId: job.id, executedAt, status: "error", duration: Date.now() - startedAt, error };
   }
   try {

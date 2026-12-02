@@ -45,9 +45,17 @@
 //
 // See docs/dev/assistant/assistant-broker.md.
 
+import type { RunSpeechSource } from "@/lib/voice/client/speech-controller";
+import { parseJsonOrUndefined, stringifyOrString } from "@/lib/safe-parse";
+import { desktopSpeech } from "@/lib/voice/client/desktop-speech";
+import { checkVoiceShape } from "@/lib/voice/voice-check";
+import type { ConversationVoice } from "@/lib/voice/types";
+
+/** The run answer's voice (066) — the server's, relayed as a plain object. */
+const isConversationVoice = (v: unknown): v is ConversationVoice => v !== null && v !== undefined && checkVoiceShape(v) === null;
+import { runSnapshotReducer } from "@/lib/voice/client/run-snapshot";
 import type { RunEvent } from "@/lib/assistant/run-events";
 import type { ToolDeclaration } from "@/lib/assistant/tools";
-import type { Attachment } from "@/lib/assistant/messages";
 
 /** The unsolicited parent→child message carrying one run event. */
 export interface BrokerEventEnvelope {
@@ -133,18 +141,23 @@ const enc = encodeURIComponent;
 
 /** Cheap size estimate for the byte cap. */
 function approxSize(event: RunEvent): number {
-  try {
-    return JSON.stringify(event).length;
-  } catch {
-    return 256;
-  }
+  return stringifyOrString(event).length;
 }
 
 /** Relay an API response verbatim (FR-006): the body on success; the body plus
  *  the API's error message and HTTP status on failure. Structured error detail
  *  survives — e.g. the 409 from POST /runs carries `activeRunId`. */
 async function relay(res: Response): Promise<BrokerReply> {
-  const parsed = (await res.json().catch(() => null)) as unknown;
+  // Only "this is not JSON" is an expected answer (a proxy's error page). A
+  // body that could not be READ is a failure, and propagates to the caller's
+  // networkReply — it used to become `{}`, an empty success.
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    parsed = undefined;
+  }
   const body: BrokerReply =
     parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as BrokerReply) : {};
   if (res.ok) return body;
@@ -167,6 +180,10 @@ export class AppBroker {
   windowCount = 0;
   /** Pending grace-period teardown, cancelled if a window re-registers. */
   disposeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Speech subscribers (061): the desktop's speaker following a run this app
+   *  asked to be spoken. Each holds the broker like a window does, so closing
+   *  the app's last window does not silence a reply mid-sentence (FR-003). */
+  holds = 0;
 
   private readonly runs = new Map<string, RunSession>();
   /** Runs this app started. The isolation boundary (ADR-3). */
@@ -174,6 +191,17 @@ export class AppBroker {
   private disposed = false;
 
   constructor(readonly appId: string) {}
+
+  /** Who this broker speaks for, sent on every assistant call it relays.
+   *
+   *  The identity comes from the registry key — the PARENT frame's own
+   *  knowledge of which app it is serving — and never from the child iframe,
+   *  which could otherwise name any owner it liked (059 FR-007). The child
+   *  cannot set it itself: at an opaque origin it cannot reach these routes at
+   *  all, which is the whole reason this broker exists. */
+  private get callerHeaders(): Record<string, string> {
+    return { "x-bos-app": this.appId };
+  }
 
   // ---------------------------------------------------------------- dispatch
 
@@ -204,7 +232,7 @@ export class AppBroker {
    *  the `catalog` rides along even though most apps only read `agents`). */
   private async listAgents(): Promise<BrokerReply> {
     try {
-      return await relay(await fetch("/api/assistant/agent"));
+      return await relay(await fetch("/api/assistant/agent", { headers: this.callerHeaders }));
     } catch (err) {
       return networkReply(err);
     }
@@ -223,27 +251,37 @@ export class AppBroker {
   private async startRun(params: Record<string, unknown>): Promise<BrokerReply> {
     const conversationId = String(params.conversationId ?? "").trim();
     const agentId = String(params.agentId ?? "").trim();
-    const message = typeof params.message === "string" ? params.message : "";
     const surfaceTools = Array.isArray(params.surfaceTools)
       ? (params.surfaceTools as ToolDeclaration[])
       : undefined;
-    const attachments = Array.isArray(params.attachments) ? (params.attachments as Attachment[]) : undefined;
-    if (!conversationId || !agentId || (!message.trim() && !attachments?.length)) {
-      return { error: "conversationId, agentId and message (or attachments) are required", status: 400 };
+    // The broker requires only what it needs to own the run: whose
+    // conversation, which agent. Whether the request needs a MESSAGE is
+    // startAssistantRun's decision (a Regenerate, a Continue and a draft need
+    // none — 059 FR-022 – FR-024), and the route answers it. The broker used to
+    // decide it again, more strictly, and so refused all three.
+    if (!conversationId || !agentId) {
+      return { error: "conversationId and agentId are required", status: 400 };
     }
-
     let body: BrokerReply;
     try {
       body = await relay(
         await fetch("/api/assistant/runs", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...this.callerHeaders },
+          // The run options are passed as the app gave them: the route checks
+          // their shape and refuses a wrong one by name, so a second check
+          // here could only disagree with it.
           body: JSON.stringify({
             conversationId,
             agentId,
-            message,
+            message: params.message,
+            editOfMessageId: params.editOfMessageId,
+            generation: params.generation,
+            instruction: params.instruction,
+            keepPartialOnStop: params.keepPartialOnStop,
+            speak: params.speak,
             surfaceTools: surfaceTools?.length ? surfaceTools : undefined,
-            attachments,
+            attachments: params.attachments,
           }),
         }),
       );
@@ -256,8 +294,43 @@ export class AppBroker {
       this.owned.add(runId);
       const session = this.session(runId, conversationId);
       this.ensureTail(session, session.highWater);
+      // Spoken only when CLAIMED: `speak` with no claim back means the
+      // server found voice output off (061 FR-009).
+      if (typeof body.claimId === "string") {
+        desktopSpeech().speak({ runId, claimId: body.claimId, caller: { item: this.appId }, source: this.speechSource(runId), voice: isConversationVoice(body.voice) ? body.voice : null });
+      }
     }
     return body;
+  }
+
+  /** A run this app owns, as the desktop's speaker reads it: one more
+   *  subscriber of the run's session — no second event stream (design D-2). */
+  speechSource(runId: string): RunSpeechSource {
+    return {
+      subscribe: (cb) => {
+        const session = this.runs.get(runId);
+        if (!session || this.disposed) {
+          cb({ messages: [], ended: true });
+          return () => undefined;
+        }
+        const windowId = `speech:${runId}:${++speechSubscribers}`;
+        const reducer = runSnapshotReducer();
+        const sub: Subscriber = { push: (m) => cb(reducer.apply(m.event)), cursor: 0 };
+        this.holds += 1;
+        if (this.disposeTimer) {
+          clearTimeout(this.disposeTimer);
+          this.disposeTimer = null;
+        }
+        session.subscribers.set(windowId, sub);
+        cb(reducer.snapshot());
+        replayTo(session, windowId, sub);
+        return () => {
+          if (session.subscribers.delete(windowId)) trim(session);
+          this.holds = Math.max(0, this.holds - 1);
+          scheduleDispose(this);
+        };
+      },
+    };
   }
 
   /**
@@ -311,7 +384,7 @@ export class AppBroker {
       return await relay(
         await fetch(`/api/assistant/runs/${enc(runId)}/tool-results`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...this.callerHeaders },
           body: JSON.stringify({ callId, result }),
         }),
       );
@@ -327,11 +400,30 @@ export class AppBroker {
   private async activeRun(params: Record<string, unknown>): Promise<BrokerReply> {
     const conversationId = String(params.conversationId ?? "").trim();
     if (!conversationId) return { error: "conversationId is required", status: 400 };
+    let body: BrokerReply;
     try {
-      return await relay(await fetch(`/api/assistant/runs?conversationId=${enc(conversationId)}`));
+      body = await relay(await fetch(`/api/assistant/runs?conversationId=${enc(conversationId)}`, { headers: this.callerHeaders }));
     } catch (err) {
       return networkReply(err);
     }
+
+    // ADOPT the live run (059 FR-013). The in-browser `owned` set is a fast
+    // path, not the authority: it is discarded when the app's last window
+    // closes (`dispose`) and a second desktop never had it, so a window
+    // reopened mid-reply used to get "unknown run" and lose a stream the
+    // server was still writing. The server has just answered, owner-checked,
+    // that this run belongs to this conversation — which is the authority the
+    // set was standing in for.
+    //
+    // Adoption resolves an EXISTING run id, so it cannot start a second run:
+    // FR-014 holds by the shape of this, not by a guard.
+    const runId = typeof body.runId === "string" ? body.runId : undefined;
+    if (runId && !this.disposed && !this.owned.has(runId)) {
+      this.owned.add(runId);
+      const session = this.session(runId, conversationId);
+      this.ensureTail(session, session.highWater);
+    }
+    return body;
   }
 
   /** POST /api/assistant/runs/[runId]/cancel — server-side stop, idempotent. */
@@ -339,7 +431,7 @@ export class AppBroker {
     const runId = String(params.runId ?? "");
     if (!this.ownedSession(runId)) return unknownRun();
     try {
-      return await relay(await fetch(`/api/assistant/runs/${enc(runId)}/cancel`, { method: "POST" }));
+      return await relay(await fetch(`/api/assistant/runs/${enc(runId)}/cancel`, { method: "POST", headers: this.callerHeaders }));
     } catch (err) {
       return networkReply(err);
     }
@@ -417,7 +509,11 @@ export class AppBroker {
   private ensureTail(session: RunSession, since: number): void {
     if (this.disposed || session.tailing) return;
     session.tailing = true;
-    void this.tailLoop(session, session.generation, since);
+    // A failure that is not a dropped connection ends the tail; it is said
+    // here, with its cause, rather than left as an unhandled rejection.
+    this.tailLoop(session, session.generation, since).then(undefined, (err: Error) =>
+      console.error(`[assistant-broker] the event tail of run ${session.runId} failed and stopped`, err),
+    );
   }
 
   /** Re-open the stream at an EARLIER cursor (the authoritative path). The
@@ -454,7 +550,10 @@ export class AppBroker {
         let sawEvent = false;
         try {
           const res = await fetch(`/api/assistant/runs/${enc(session.runId)}/events?since=${cursor}`, {
+            headers: this.callerHeaders,
             signal: abort.signal,
+          }).then(undefined, (err: Error) => {
+            throw new StreamDropped(err.message);
           });
           if (gen !== session.generation) return;
           if (res.status === 404) {
@@ -465,14 +564,16 @@ export class AppBroker {
             session.expired = true;
             return;
           }
-          if (!res.ok || !res.body) throw new Error(`events stream: HTTP ${res.status}`);
+          if (!res.ok || !res.body) throw new StreamDropped(`events stream: HTTP ${res.status}`);
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
           for (;;) {
-            const { done, value } = await reader.read();
+            const { done, value } = await reader.read().then(undefined, (err: Error) => {
+              throw new StreamDropped(err.message);
+            });
             if (gen !== session.generation || this.disposed) {
-              void reader.cancel().catch(() => undefined);
+              reader.cancel().then(undefined, (err: Error) => console.warn(`[assistant-broker] run ${session.runId}: could not cancel a stale stream`, err));
               return;
             }
             if (done) break;
@@ -482,10 +583,11 @@ export class AppBroker {
               const line = buf.slice(0, nl).trim();
               buf = buf.slice(nl + 1);
               if (!line) continue;
-              let event: RunEvent;
-              try {
-                event = JSON.parse(line) as RunEvent;
-              } catch {
+              const event = parseJsonOrUndefined(line) as RunEvent | undefined;
+              if (!event) {
+                // The server only ever writes JSON lines: one that is not is a
+                // protocol fault, and whatever it carried is lost — say so.
+                console.error(`[assistant-broker] run ${session.runId}: an event could not be read`, line.slice(0, 200));
                 continue;
               }
               // Keepalive lines carry no seq — never buffered, never pushed.
@@ -497,9 +599,12 @@ export class AppBroker {
               if (event.type === "run_finished") finished = true;
             }
           }
-        } catch {
+        } catch (err) {
+          // Only the CONNECTION is retried — a dropped stream, a server
+          // restarting. An error in handling an event is a bug: retrying it
+          // would loop forever and show nothing, so it propagates.
+          if (!(err instanceof StreamDropped)) throw err;
           if (gen !== session.generation || this.disposed) return;
-          /* transient drop — retried below */
         }
         if (gen !== session.generation || this.disposed) return;
         if (finished) {
@@ -509,10 +614,27 @@ export class AppBroker {
         // Ended without run_finished: a proxy hiccup or a server restart.
         await sleep(sawEvent ? RETRY_AFTER_EVENTS_MS : RETRY_COLD_MS);
         if (gen !== session.generation || this.disposed) return;
-        const probe = (await fetch(`/api/assistant/runs?conversationId=${enc(session.conversationId)}`)
-          .then((r) => r.json())
-          .catch(() => undefined)) as { runId?: string | null } | undefined;
-        if (!probe || probe.runId !== session.runId) {
+        // "Is this still the conversation's live run?" Only a real ANSWER ends
+        // the tail. This used to be `.catch(() => undefined)`, which reported a
+        // network blip, a restarting server or a 403 as "no live run" — so a
+        // reply that was still being written silently stopped streaming, and
+        // the user saw a half-finished message with no error (AGENTS.md §1.2:
+        // a swallowed error that yields a plausible value).
+        let probe: { runId?: string | null } | undefined;
+        try {
+          probe = (await (await fetch(`/api/assistant/runs?conversationId=${enc(session.conversationId)}`, { headers: this.callerHeaders })).json()) as {
+            runId?: string | null;
+          };
+        } catch (err) {
+          // Could not ask. Keep tailing and ask again on the next pass rather
+          // than concluding the run is over — but SAY so, because a probe that
+          // keeps failing is a real fault and silence is what made the old
+          // behaviour undiagnosable. (This file is in eslint's BASELINE, so
+          // nothing would have caught a bare catch here but review.)
+          console.warn(`[assistant-broker] run ${session.runId}: could not probe its conversation, retrying`, err);
+          continue;
+        }
+        if (probe.runId !== session.runId) {
           // The run is no longer the conversation's live run — nothing to tail.
           session.finished = true;
           return;
@@ -527,6 +649,10 @@ export class AppBroker {
   }
 }
 
+/** The server or the network did not deliver — worth reconnecting for. Marked
+ *  AT THE CALL, so an error from anywhere else is never mistaken for one. */
+class StreamDropped extends Error {}
+
 // ------------------------------------------------------------ buffer + fan-out
 
 /** Push one buffered/live event to one child, advancing that child's cursor.
@@ -536,9 +662,12 @@ function pushOne(session: RunSession, windowId: string, sub: Subscriber, event: 
   sub.cursor = event.seq;
   try {
     sub.push({ __bos_event: true, runId: session.runId, event });
-  } catch {
-    // The iframe went away mid-push; stop tracking it (its cursor would
-    // otherwise pin the buffer floor forever).
+  } catch (err) {
+    // Containment, deliberately: one subscriber that cannot take an event (a
+    // window gone mid-push, a speaker that threw) must not stop delivery to
+    // the others. It is dropped — its cursor would otherwise pin the buffer
+    // floor forever — and the failure is logged with its cause.
+    console.error(`[assistant-broker] run ${session.runId}: subscriber ${windowId} could not take an event and was dropped`, err);
     session.subscribers.delete(windowId);
   }
 }
@@ -637,12 +766,18 @@ export function releaseBroker(appId: string, windowId: string): void {
   if (!broker) return;
   broker.detachWindow(windowId);
   broker.windowCount = Math.max(0, broker.windowCount - 1);
-  if (broker.windowCount > 0 || broker.disposeTimer) return;
+  scheduleDispose(broker);
+}
+
+/** Tear the broker down after the grace period — once nothing holds it: no
+ *  window, and no speech the desktop is still following (061). */
+function scheduleDispose(broker: AppBroker): void {
+  if (broker.windowCount > 0 || broker.holds > 0 || broker.disposeTimer) return;
   broker.disposeTimer = setTimeout(() => {
     broker.disposeTimer = null;
-    if (broker.windowCount > 0) return;
+    if (broker.windowCount > 0 || broker.holds > 0) return;
     broker.dispose();
-    if (brokers.get(appId) === broker) brokers.delete(appId);
+    if (brokers.get(broker.appId) === broker) brokers.delete(broker.appId);
   }, DISPOSE_GRACE_MS);
 }
 
@@ -650,3 +785,7 @@ export function releaseBroker(appId: string, windowId: string): void {
 export function isAssistantBrokerMethod(method: string): boolean {
   return method.startsWith("assistant:");
 }
+
+// ── speech (061) ────────────────────────────────────────────────────────────
+
+let speechSubscribers = 0;

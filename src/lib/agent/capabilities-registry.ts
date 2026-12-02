@@ -32,6 +32,10 @@ export interface Capability {
   /** Curated extra search vocabulary for find_tools ranking (041 FR-020) —
    *  words a user would plausibly use that the description doesn't contain. */
   aliases?: string[];
+  /** The item whose plugin registered this tool (062 ADR-5) — read by the run
+   *  gate (an item's tools are its own agents', in its own conversations) and
+   *  by Settings → Agents. Absent: not an item's. */
+  item?: string;
 }
 
 // Integration capabilities are GENERATED from each service's adapter method
@@ -90,6 +94,7 @@ const TELEGRAM_BOT_CAPABILITIES = integrationCapabilities("telegram", "bot", "te
 export const CAPABILITIES: Capability[] = [
   // OS
   { id: "bos_app_launch", group: "os", aliases: ["open app", "start application", "launch window", "open file in app"], context: "action", description: "Open an application window, optionally with launch parameters the app reads (e.g. a file path for the Editor, a url for the browser)." },
+  { id: "bos_file_open", group: "os", aliases: ["open file", "open document", "open with", "view file", "default app for file"], context: "action", description: "Open a file in the app the user chose for that kind of file (or the Files app's viewer), or in a named app once." },
   { id: "bos_window_close", group: "os", context: "action", description: "Close an open window." },
   { id: "bos_app_list", group: "os", context: "action", description: "List installed applications." },
   { id: "bos_wallpaper_set", group: "os", aliases: ["background", "desktop picture", "theme"], context: "action", description: "Change the desktop wallpaper." },
@@ -131,6 +136,7 @@ export const CAPABILITIES: Capability[] = [
   { id: "file_list", group: "files", aliases: ["folder contents", "directory listing", "what files", "pictures", "documents"], context: "both", description: "List a virtual file system directory." },
   { id: "file_read", group: "files", aliases: ["open file", "show file", "contents of"], context: "both", description: "Read a text file." },
   { id: "file_write", group: "files", context: "both", description: "Create or overwrite a text file." },
+  { id: "file_handlers", group: "files", aliases: ["which app opens", "what opens this file", "default app", "file type", "mime type", "open with"], context: "both", description: "For a file: its MIME type, every app that can open it, and which one a double-click uses. Nothing is opened." },
   { id: "file_mkdir", group: "files", context: "both", description: "Create a directory." },
   // "both", not "action": these are server tools now, like every other file_*
   // entry here. (No behaviour rides on the distinction today — the only reader,
@@ -193,6 +199,8 @@ export const CAPABILITIES: Capability[] = [
   { id: "skill_load", group: "skills", context: "both", description: "Load a skill's full instructions." },
   { id: "skill_read_file", group: "skills", context: "both", description: "Read a bundled reference/script file from a skill." },
   { id: "skill_save", group: "skills", context: "action", description: "Save a reusable skill." },
+  { id: "skill_write_file", group: "skills", context: "both", description: "Write one bundled file inside a skill by relative path (reference doc or script) — created if absent, replaced if present." },
+  { id: "skill_patch", group: "skills", context: "both", description: "Replace an exact substring inside a skill's instructions, or inside one of its bundled files." },
   { id: "self_improve", group: "skills", context: "action", description: "Background self-improvement from an honest reflection on approach criticism." },
   { id: "skill_improve", group: "skills", context: "action", description: "Improve a skill from feedback (GEPA)." },
   { id: "skill_curate", group: "skills", context: "action", description: "Archive stale agent-created skills (recoverable)." },
@@ -215,7 +223,8 @@ export const CAPABILITIES: Capability[] = [
   // Apps (runtime-installed apps)
   { id: "app_install", group: "apps", aliases: ["add app"], context: "action", description: "Install an app from generated HTML." },
   { id: "app_build", group: "apps", context: "action", description: "Build & install a multi-file TS/TSX app project." },
-  { id: "app_list", group: "apps", context: "action", description: "List runtime-installed apps." },
+  { id: "app_list", group: "apps", context: "action", description: "List runtime-installed apps, and the user's own marketplaces." },
+  { id: "app_move", group: "apps", aliases: ["move app to another marketplace"], context: "action", description: "Move one of the user's items to another of their marketplaces (asks the user to confirm)." },
   { id: "app_uninstall", group: "apps", aliases: ["remove app", "get rid of application", "delete app"], context: "action", description: "Uninstall an app." },
 
   // Specs (marketplace-item specs only — BOS-core/user specs use file_* on /Specs/)
@@ -226,6 +235,8 @@ export const CAPABILITIES: Capability[] = [
   // ran two find_tools queries aimed squarely at `methods_list`, got zero
   // matches both times, and went reading BOS source instead.
   { id: "methods_list", group: "methods", context: "tool", description: "List every installed spec method: the phases it declares and their sequence, its driver skill, and what each store is bound to." },
+  { id: "methods_update", group: "methods", context: "tool", description: "Check for and stage an update of a method pack's upstream content (e.g. BMAD) and report it; activating, rolling back or discarding a release is the user's, in Build Studio → Updates." },
+  { id: "workspace_select", group: "methods", context: "tool", description: "Say which spec store (and Project) this conversation works in, so the run gets the method that governs it — its skills and its entry skill." },
   { id: "methods_fork", group: "methods", context: "tool", description: "Fork a pack's method so its structure becomes the user's to edit." },
   { id: "methods_fork_status", group: "methods", context: "tool", description: "Report how a fork has drifted from the pack it came from." },
   { id: "methods_edit", group: "methods", context: "tool", description: "Change a forked method's STRUCTURE: add, remove, rename, reorder, gate or re-skill a phase." },
@@ -244,6 +255,7 @@ export const CAPABILITIES: Capability[] = [
   { id: "app_spec_write", group: "specs", context: "both", description: "Replace a marketplace item's spec artifact's entire content." },
   { id: "app_spec_edit", group: "specs", context: "both", description: "Find-and-replace a unique snippet in a marketplace item's spec artifact." },
   { id: "app_spec_patch", group: "specs", context: "both", description: "Apply several find/replace edits to a marketplace item's spec artifact atomically." },
+  { id: "speckit_script", group: "specs", context: "tool", description: "Run one of spec-kit's scripts (check-prerequisites, setup-plan, setup-tasks, resolve-template) for a spec-kit · BOS feature, as a speckit-* skill says; answers the script's JSON with paths the file and app_spec tools read.", aliases: ["spec-kit script", "check-prerequisites", "setup-plan"] },
 
   // Dev (repo + harness)
   { id: "dev_git_status", group: "dev", aliases: ["what changed", "uncommitted", "working tree", "branch status", "diff"], context: "both", description: "Show git branch and changes (read-only)." },

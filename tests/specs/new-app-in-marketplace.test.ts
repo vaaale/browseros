@@ -13,7 +13,11 @@
 //     if (!store) return 400 `Unknown spec store "${storeId}"`;
 //
 // One rule, two implementations, only one of them synthesising — so the door is
-// shut on the one op the synthesis exists for. Build Studio's own comment
+// shut on the one op the synthesis exists for.
+//
+// 071: there is no one `user-apps` any more — each of the user's marketplaces
+// (`user-marketplaces/<id>`) is such a synthesised store, addressed by its own
+// id (here `own`), and "New app" names the marketplace it creates in. Build Studio's own comment
 // ("it mirrors the single place lifecycle.ts synthesises the same store
 // server-side") describes a mirror that was never actually there.
 //
@@ -32,8 +36,20 @@ import { execFileSync } from "child_process";
 import { NextRequest } from "next/server";
 import { useTestDataDir } from "../services/_test-env";
 import { POST } from "../../src/app/api/specs/route";
+import { stubConversationBranch } from "./_conversation-branch";
 import { readFileSync } from "fs";
 import { listSpecifications, specTree } from "../../src/lib/specs/pipeline";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
+
+/** The user's marketplace the new app is created in (071). */
+const MARKETPLACE = "own";
+
+/** 071: an item write on a branch lands in the marketplace the branch is tied
+ *  to — what dev_branch_request records for a "New app in <m>" branch. */
+async function branchForNewApp(branch: string): Promise<string> {
+  await setBranchScope(branch, { kind: "marketplace-item", marketplaceId: MARKETPLACE });
+  return branch;
+}
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
@@ -42,12 +58,12 @@ function git(cwd: string, args: string[]): string {
 /** A marketplace with one installed item whose spec H1 is NOT its name — the
  *  bmad case, and the only reason the mismatch is visible at all. */
 function layOutMarketplace(dataDir: string): void {
-  const apps = join(dataDir, "user-apps");
+  const apps = join(dataDir, "user-marketplaces", MARKETPLACE);
   mkdirSync(join(apps, "items", "bmad", "spec"), { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
   writeFileSync(
     join(apps, "marketplace.json"),
-    JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [{ id: "bmad", name: "BMAD Method", app: { entrypoint: "app/index.html", runtime: "iframe" } }] }, null, 2),
+    JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [{ id: "bmad", name: "BMAD Method", app: { entrypoint: "app/index.html", runtime: "iframe" } }] }, null, 2),
   );
   writeFileSync(
     join(apps, "items", "bmad", "spec", "spec.md"),
@@ -59,11 +75,19 @@ function layOutMarketplace(dataDir: string): void {
   git(apps, ["commit", "-q", "-m", "items"]);
 }
 
-async function specsPost(body: Record<string, unknown>) {
-  const res = await POST(
-    new NextRequest("http://localhost/api/specs", { method: "POST", body: JSON.stringify(body) }),
-  );
-  return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+/** `branch` is the CONVERSATION's branch: the route resolves it from the
+ *  conversation id Build Studio sends (005 FR-012), never from the request. */
+async function specsPost({ branch, ...body }: Record<string, unknown>) {
+  const conv = stubConversationBranch();
+  try {
+    conv.set(typeof branch === "string" ? branch : undefined);
+    const res = await POST(
+      new NextRequest("http://localhost/api/specs", { method: "POST", body: JSON.stringify({ ...body, conversationId: conv.id }) }),
+    );
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  } finally {
+    conv.restore();
+  }
 }
 
 test("New app in the marketplace is not refused as an unknown store", async () => {
@@ -72,12 +96,13 @@ test("New app in the marketplace is not refused as an unknown store", async () =
     layOutMarketplace(dataDir);
 
     // Exactly what Build Studio's "New app…" sends: the synthetic marketplace
-    // row's own id (index.tsx's `marketplaceRow`, path "user-apps").
+    // row's own id (index.tsx's `marketplaceRow`). 071: that is the
+    // marketplace's id, no longer the fixed "user-apps".
     const { status, json } = await specsPost({
       op: "create-project",
-      store: "user-apps",
+      store: MARKETPLACE,
       name: "Follow the Money",
-      branch: "bos/testfixture-follow-the-money",
+      branch: await branchForNewApp("bos/testfixture-follow-the-money"),
     });
 
     expect(status, `the marketplace store must be reachable: ${JSON.stringify(json)}`).toBe(200);
@@ -85,7 +110,7 @@ test("New app in the marketplace is not refused as an unknown store", async () =
     expect(project?.unit, "a marketplace's projects ARE its items").toBe("item");
     expect(project?.id).toBeTruthy();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -110,7 +135,7 @@ test("the sidebar labels an item by the APP's name, not its spec's H1", async ()
       "The BMAD pack — a framework that brings its own cast and its own runtime",
     );
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -138,20 +163,20 @@ test("the method chosen in the dialog is BOUND to the app at birth", async () =>
     // one does not discover it — so this has to land as part of creation.
     const { status, json } = await specsPost({
       op: "create-project",
-      store: "user-apps",
+      store: MARKETPLACE,
       name: "Follow the Money",
       workflow: "spec-kit",
-      branch: "bos/testfixture-follow-money",
+      branch: await branchForNewApp("bos/testfixture-follow-money"),
     });
     expect(status, `create with a method must be accepted: ${JSON.stringify(json)}`).toBe(200);
 
     const id = (json.project as { id: string }).id;
     const manifest = JSON.parse(
-      readFileSync(join(dataDir, "user-apps", "items", id, "spec", "spec-store.json"), "utf8"),
+      readFileSync(join(dataDir, "user-marketplaces", MARKETPLACE, "items", id, "specs", "spec-store.json"), "utf8"),
     ) as { workflow?: string };
     expect(manifest.workflow, "the app records the method it was created with").toBeTruthy();
     expect(String(manifest.workflow)).toContain("spec-kit");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

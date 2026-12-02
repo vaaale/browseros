@@ -1,7 +1,7 @@
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
-import { addUsage, runAgentLoop, type StreamTurn, type TokenUsage } from "../../src/lib/assistant/agent-loop";
-import { _usageInternals } from "../../src/lib/assistant/model-turn";
+import { runAgentLoop, type StreamTurn } from "../../src/lib/assistant/agent-loop";
+import { addUsage, _usageInternals, type TokenUsage } from "../../src/lib/agent/model-call/usage";
 import { _harnessUsageInternals } from "../../src/lib/agent/subagents/claude-runner";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 

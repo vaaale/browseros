@@ -2,8 +2,8 @@ import "server-only";
 import * as store from "./store";
 import * as dispatch from "./dispatch";
 import { publish } from "./stream";
-import { deriveSummary, typeMatches, EventApiError } from "./types";
-import type { EventRecord, EventFullView, HandlerRegistration, HandlerPreference } from "./types";
+import { deriveSummary, EventApiError } from "./types";
+import type { EventRecord, EventFullView, HandlerRegistration } from "./types";
 
 // The event kernel — a globalThis singleton daemon (design.md §3.3, ADR-1),
 // sibling to the scheduler daemon (src/lib/scheduler/daemon.ts). Owns the
@@ -161,7 +161,7 @@ export async function register(reg: HandlerRegistration): Promise<HandlerRegistr
   await store.initStore(); // see comment in emit() — handler_declare can race boot
   await store.putHandler(reg);
   publish({ kind: "handlers", handlerId: reg.handlerId, eventType: reg.eventType });
-  if (reg.mode === "headless") dispatch.catchUpHandler(reg);
+  dispatch.catchUpHandler(reg);
   return reg;
 }
 
@@ -174,7 +174,7 @@ export async function unregister(handlerId: string, ownerId: string): Promise<vo
   }
   await store.removeHandler(handlerId);
   publish({ kind: "handlers", handlerId, eventType: existing.eventType });
-  if (existing.mode === "headless") dispatch.reevaluateAllPending();
+  dispatch.reevaluateAllPending();
 }
 
 // ── handler enable/disable (FR-018/019) ─────────────────────────────────
@@ -183,9 +183,6 @@ export async function setEnabled(handlerId: string, ownerId: string, enabled: bo
   await store.initStore();
   const reg = store.getHandler(handlerId);
   if (!reg) throw new EventApiError("not-found", `unknown handler "${handlerId}"`);
-  if (reg.mode !== "headless") {
-    throw new EventApiError("invalid-type", `"${handlerId}" is a UI handler — only headless handlers can be enabled/disabled`);
-  }
   if (reg.ownerId !== ownerId) {
     throw new EventApiError("ack-forbidden", `"${ownerId}" does not own handler "${handlerId}"`);
   }
@@ -210,25 +207,8 @@ export function reevaluateAfterOwnerStopped(): void {
  *  registration already existed in handlers.json from a prior boot). */
 export function reevaluateAfterOwnerStarted(ownerId: string): void {
   for (const reg of store.listHandlers()) {
-    if (reg.ownerId === ownerId && reg.mode === "headless") dispatch.catchUpHandler(reg);
+    if (reg.ownerId === ownerId) dispatch.catchUpHandler(reg);
   }
-}
-
-// ── preferences (FR-010/016/027) ────────────────────────────────────────
-
-export async function setPreference(eventType: string, preferredHandlerId: string | null): Promise<HandlerPreference | null> {
-  if (preferredHandlerId) {
-    const reg = store.getHandler(preferredHandlerId);
-    if (!reg || reg.mode !== "ui" || !typeMatches(reg.eventType, eventType)) {
-      throw new EventApiError("invalid-preference", `"${preferredHandlerId}" is not a UI handler registered for "${eventType}"`);
-    }
-  }
-  await store.setPreference(eventType, preferredHandlerId);
-  return preferredHandlerId ? (store.getPreference(eventType) ?? null) : null;
-}
-
-export function getPreference(eventType: string): HandlerPreference | undefined {
-  return store.getPreference(eventType);
 }
 
 // ── count (bell, FR-009/ADR-6) ───────────────────────────────────────────
@@ -248,47 +228,27 @@ export interface HeadlessHandlerView {
   recentFailures: number;
   ownerId: string;
 }
-export interface UiHandlerView {
-  handlerId: string;
-  displayName: string;
-  icon?: string;
-  description?: string;
-  isDefault: boolean;
-  ownerId: string;
-  launch?: HandlerRegistration["launch"];
-}
+/** The headless handlers, by the event type they process (086: a UI handler is no
+ *  registration — an app declares which events it handles, and what opens an event
+ *  is an association; see src/lib/associations). */
 export interface HandlerGroup {
   headless: HeadlessHandlerView[];
-  ui: UiHandlerView[];
 }
 
 export function listHandlersGrouped(): Record<string, HandlerGroup> {
   const month = store.currentMonthKey();
   const out: Record<string, HandlerGroup> = {};
   for (const reg of store.listHandlers()) {
-    if (!out[reg.eventType]) out[reg.eventType] = { headless: [], ui: [] };
-    if (reg.mode === "headless") {
-      out[reg.eventType].headless.push({
-        handlerId: reg.handlerId,
-        displayName: reg.displayName,
-        icon: reg.icon,
-        enabled: reg.enabled,
-        timeoutMs: reg.timeoutMs,
-        recentFailures: store.countHandlerFailuresInMonth(reg.handlerId, month),
-        ownerId: reg.ownerId,
-      });
-    } else {
-      const pref = store.getPreference(reg.eventType);
-      out[reg.eventType].ui.push({
-        handlerId: reg.handlerId,
-        displayName: reg.displayName,
-        icon: reg.icon,
-        description: reg.description,
-        isDefault: pref?.preferredHandlerId === reg.handlerId,
-        ownerId: reg.ownerId,
-        launch: reg.launch,
-      });
-    }
+    if (!out[reg.eventType]) out[reg.eventType] = { headless: [] };
+    out[reg.eventType].headless.push({
+      handlerId: reg.handlerId,
+      displayName: reg.displayName,
+      icon: reg.icon,
+      enabled: reg.enabled,
+      timeoutMs: reg.timeoutMs,
+      recentFailures: store.countHandlerFailuresInMonth(reg.handlerId, month),
+      ownerId: reg.ownerId,
+    });
   }
   return out;
 }

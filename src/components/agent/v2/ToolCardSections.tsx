@@ -6,7 +6,6 @@ import {
   argRows,
   childrenFromLive,
   detectOutputMode,
-  mcpAppPayload,
   nestedFromTerminal,
   outputBodyMode,
   type ChildCardData,
@@ -19,6 +18,8 @@ import {
   type ToolCardSection,
 } from "./ToolCardSectionState";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { parseJsonOrUndefined, stringifyOrString } from "@/lib/safe-parse";
+import type { McpUiPayload } from "@/lib/mcp/ui";
 
 // 045 US3 — the two independently-collapsible sections inside a tool-call card:
 //   Input  — structured key–value rows (primary emphasized) with a raw-JSON toggle (FR-013)
@@ -99,23 +100,13 @@ function Section({
 function renderValue(value: unknown): string {
   if (value == null) return "";
   if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  return stringifyOrString(value);
 }
 
 export const InputSection = memo(function InputSection({ callId, name, args }: { callId: string; name: string; args: string }) {
   const rows = useMemo(() => argRows(name, args), [name, args]);
   const raw = useInputRaw(callId);
-  const rawJson = useMemo(() => {
-    try {
-      return JSON.stringify(JSON.parse(args), null, 2);
-    } catch {
-      return args;
-    }
-  }, [args]);
+  const rawJson = useMemo(() => safePrettyJson(args), [args]);
   if (rows.length === 0 && !args) return null;
   return (
     <Section
@@ -155,12 +146,14 @@ export const OutputSection = memo(function OutputSection({
   callId,
   status,
   result,
+  mcpUi,
   progress,
   renderChild,
 }: {
   callId: string;
   status: "running" | "done" | "cancelled";
   result: string;
+  mcpUi?: McpUiPayload;
   progress: unknown[];
   renderChild: (child: ChildCardData) => ReactNode;
 }) {
@@ -169,10 +162,10 @@ export const OutputSection = memo(function OutputSection({
     () => (running ? childrenFromLive(progress, callId) : []),
     [running, progress, callId],
   );
-  const isDelegation = running ? liveChildren.length > 0 : result ? detectOutputMode(result) === "nested" : false;
+  const mode = !running && (result || mcpUi) ? detectOutputMode(result, mcpUi) : undefined;
+  const isDelegation = running ? liveChildren.length > 0 : mode === "nested";
 
   // Header right side: content-type label + (json) copy.
-  const mode = !running && result ? detectOutputMode(result) : undefined;
   const right =
     running && isDelegation ? (
       <span className="flex items-center gap-1 text-[10px] text-amber-400/70">
@@ -207,14 +200,10 @@ export const OutputSection = memo(function OutputSection({
         </div>
       );
     }
-  } else if (result) {
-    const m = outputBodyMode(result);
+  } else if (result || mcpUi) {
+    const m = outputBodyMode(result, mcpUi);
     if (m === "app-summary") {
-      // The app itself is rendered by the CARD, above this section and outside
-      // its collapse — rendering it here too would put two live App instances on
-      // one window. What belongs here is the prose the MODEL was given, so a
-      // user can see what the agent actually read.
-      const text = mcpAppPayload(result)?.text;
+      const text = mcpUi?.text;
       body = text ? (
         <ChatMarkdown content={text} />
       ) : (
@@ -251,10 +240,8 @@ function Child({ child, renderChild }: { child: ChildCardData; renderChild: (c: 
   return <>{renderChild(child)}</>;
 }
 
+/** Pretty-printed when the text is JSON; the text itself when it is not. */
 function safePrettyJson(result: string): string {
-  try {
-    return JSON.stringify(JSON.parse(result), null, 2);
-  } catch {
-    return result;
-  }
+  const parsed = parseJsonOrUndefined(result);
+  return parsed === undefined ? result : stringifyOrString(parsed, 2);
 }

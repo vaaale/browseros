@@ -43,6 +43,52 @@ rendering:
 A **running / Ready** indicator in the header tells you whether the assistant is
 busy or finished.
 
+**The message box** grows as you write, up to half the chat's height, after
+which it scrolls. Drag the small bar on its top edge to make it taller (or
+shorter); it keeps that height from then on, and still grows when a message
+needs more. While you read the end of the conversation, it stays in view above
+the box as the box grows.
+
+**Attaching files** — the paperclip attaches images and PDFs to your next
+message. Each file is saved under **Attachments** in Files first; if one cannot
+be saved, the box says which file and why, and that file is not attached.
+
+**Preparing…** — before a reply starts, an installed item may need a moment to
+get ready (re-indexing a long chat, for example). The chat then shows a spinning
+**Preparing…** row with what is being prepared ("Preparing… re-indexing 340 of 912
+messages") until the reply begins. It is working, not stuck; **Stop** ends it at
+once.
+
+The **thumbs up / thumbs down** buttons under a reply rate it. You can rate a reply
+once the assistant has finished — while a reply is still running the thumbs are
+greyed out ("A reply is running — rate it when it finishes"), because a rating
+given mid‑run could not be saved safely.
+
+### Other versions of a reply
+
+**Regenerate** (the circular arrow under the latest reply) asks for a new
+answer to the same message — and **keeps** the one you had. Once a reply has
+more than one version, **‹ 2 / 3 ›** appears under it and stays visible:
+
+- **‹ ›** switch between the versions in place. The one shown is the one the
+  assistant sees from then on; switching never starts a reply or speaks.
+  While a reply is being written the new version counts as the newest
+  (**4 / 4**) and the arrows wait until it has finished.
+- **Delete this version** (the bin beside Regenerate) removes the version
+  shown and shows the next one. The last version cannot be deleted — use
+  *Delete last turn* on your message for that.
+- A rating belongs to the version you gave it on.
+- Only the **latest** reply can be switched. When you send the next message,
+  the earlier reply keeps its versions, frozen: hovering it shows **2 / 3**,
+  without arrows. *Delete last turn* makes it the latest reply again, and its
+  arrows come back.
+- If a regenerate fails, the error card shows **‹ – / 3 ›** beside **Retry**:
+  the arrows bring one of your kept versions back (and the error goes), and
+  Retry asks again — keeping every version. A reply whose error had nothing
+  kept behind it is retried as before.
+- Editing and resending your message replaces the message — its replies,
+  every version included, go with it.
+
 ### Steering a reply while it is being written
 
 You don't have to wait for the assistant to finish. The message box stays usable
@@ -83,11 +129,30 @@ The buttons to the left of the message box control voice:
   word, or holding a key) is set in **Settings → Voice**.
 - **Speaker** — turn spoken replies on or off. When it's on (green), the assistant
   reads its answers aloud, whether you typed them or spoke them; click it again to
-  mute, which also silences whatever is playing right now.
+  mute, which also silences whatever is playing right now. Speech starts while the
+  answer is still being written, a sentence at a time — with an engine that streams
+  (Higgs Audio on sglang-omni), each sentence starts as soon as its first sound is
+  ready.
+  The voice it speaks with is chosen in **Settings → Voice → Provider**, and what
+  it reads in **Speak**: everything, only "quoted" speech, or everything except
+  \*asterisk\* text (asterisks themselves are never read aloud). Picking an
+  installed voice (such as Higgs Audio) shows its own settings right there —
+  where its server is, which voice to use — with a **Save** button.
 - **Video** — only shown if you have an avatar installed (such as Live Avatar).
   Turning it on opens a small window in the upper left with the assistant's face,
   already connected, and speaks replies through it. Turning it off keeps spoken
   replies and just closes the face.
+
+**A voice for this conversation.** The small arrow beside the speaker opens **Voice
+options**; its first part, **This conversation**, gives the chat you are in a voice
+of its own — any voice of any installed engine that lists its voices, grouped by
+engine — and, where the engine allows it, its **Speed**. That chat is then spoken
+by that engine, in that voice, even when Settings → Voice uses another engine; other
+chats are unchanged. The first entry, *Settings → Voice (…)*, goes back to the
+global voice. If the voice's engine is later uninstalled, the chat's replies are
+**not spoken** rather than spoken in some other voice, and the microphone's bubble
+says why: *Not spoken: this conversation's voice “Mira (cloned)” is a Higgs Audio v3
+voice, and Higgs Audio v3 is not installed. Pick another voice in Voice options.*
 
 Spoken replies start off, and stay off until you ask for them. These buttons are
 the only switches for output — Settings covers the voice, engine and microphone

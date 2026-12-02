@@ -32,6 +32,8 @@ import { webSearchTools } from "../../src/lib/assistant/tools/server/web-search"
 import { viewImageTools } from "../../src/lib/assistant/tools/server/view-image";
 import type { AssistantTool, ToolContext, ToolExecuteResult } from "../../src/lib/assistant/tools";
 import { readBuffer, writeBuffer } from "../../src/os/vfs";
+import { _setNetworkForTests } from "../../src/lib/ssrf/fetch-public";
+import { startServer, testNetwork } from "../net/_servers";
 
 /** Drive the real registered tool, the way the agent loop does. Index access
  *  is `| undefined` under noUncheckedIndexedAccess, and `execute` is optional
@@ -61,25 +63,31 @@ const PNG_BYTES = Buffer.from(
   "base64",
 );
 
-function stubFetch(body: Buffer, contentType: string): () => void {
-  const original = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response(new Uint8Array(body), {
-      status: 200,
-      headers: { "content-type": contentType },
-    })) as typeof fetch;
-  return () => {
-    globalThis.fetch = original;
+/** Serve `body` as the public web: every name resolves to one public test
+ *  address, which the network seam dials to a loopback server. web_fetch's
+ *  local path fetches through the SSRF guard (src/lib/ssrf/fetch-public.ts),
+ *  not `globalThis.fetch`, so this is where its answer is stubbed. */
+async function stubFetch(body: Buffer, contentType: string): Promise<() => Promise<void>> {
+  const server = await startServer("127.0.0.1", (_req, res) => {
+    res.writeHead(200, contentType ? { "content-type": contentType } : {});
+    res.end(body);
+  });
+  const restoreNetwork = _setNetworkForTests(
+    testNetwork({ "img.example.com": ["198.51.100.40"], "example.com": ["198.51.100.40"] }, { "198.51.100.40": server }),
+  );
+  return async () => {
+    restoreNetwork();
+    await server.close();
   };
 }
 
 test.describe("web_fetch — binary bodies", () => {
   test("stores an image/png body byte-for-byte, not UTF-8-decoded", async () => {
     const env = useTestDataDir("binary-asset-fetch");
-    const restore = stubFetch(PNG_BYTES, "image/png");
+    const restore = await stubFetch(PNG_BYTES, "image/png");
     try {
       const receipt = await run(webSearchTools(), "web_fetch", {
-        url: "https://img.example.com/hero.png",
+        url: "http://img.example.com/hero.png",
         output_path: "/workspace/hero.png",
       });
       expect(String(receipt)).not.toContain("Error:");
@@ -90,20 +98,20 @@ test.describe("web_fetch — binary bodies", () => {
       expect(stored.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
       expect(stored.includes(Buffer.from([0xef, 0xbf, 0xbd]))).toBe(false);
     } finally {
-      restore();
-      env.cleanup();
+      await restore();
+      await env.cleanup();
     }
   });
 
   test("a text/html body still arrives as markdown text", async () => {
     const env = useTestDataDir("binary-asset-fetch-html");
-    const restore = stubFetch(Buffer.from("<html><body><p>Hello</p></body></html>", "utf8"), "text/html; charset=utf-8");
+    const restore = await stubFetch(Buffer.from("<html><body><p>Hello</p></body></html>", "utf8"), "text/html; charset=utf-8");
     try {
-      const out = await run(webSearchTools(), "web_fetch", { url: "https://example.com/a" });
+      const out = await run(webSearchTools(), "web_fetch", { url: "http://example.com/a" });
       expect(String(out)).toContain("Hello");
     } finally {
-      restore();
-      env.cleanup();
+      await restore();
+      await env.cleanup();
     }
   });
 
@@ -113,43 +121,43 @@ test.describe("web_fetch — binary bodies", () => {
   // nor a mislabelled document is wrecked by the guess.
   test("an application/octet-stream text body is still text", async () => {
     const env = useTestDataDir("binary-asset-fetch-opaque-text");
-    const restore = stubFetch(Buffer.from("# Title\n\nbody text\n", "utf8"), "application/octet-stream");
+    const restore = await stubFetch(Buffer.from("# Title\n\nbody text\n", "utf8"), "application/octet-stream");
     try {
-      const out = String(await run(webSearchTools(), "web_fetch", { url: "https://example.com/raw.md" }));
+      const out = String(await run(webSearchTools(), "web_fetch", { url: "http://example.com/raw.md" }));
       expect(out).toContain("# Title");
       expect(out).not.toContain("Error:");
     } finally {
-      restore();
-      env.cleanup();
+      await restore();
+      await env.cleanup();
     }
   });
 
   test("an unlabelled image body is still binary", async () => {
     const env = useTestDataDir("binary-asset-fetch-unlabelled");
-    const restore = stubFetch(PNG_BYTES, "");
+    const restore = await stubFetch(PNG_BYTES, "");
     try {
       const receipt = String(
-        await run(webSearchTools(), "web_fetch", { url: "https://img.example.com/x", output_path: "/workspace/x.png" }),
+        await run(webSearchTools(), "web_fetch", { url: "http://img.example.com/x", output_path: "/workspace/x.png" }),
       );
       expect(receipt).not.toContain("Error:");
       expect((await readBuffer("/workspace/x.png")).equals(PNG_BYTES)).toBe(true);
     } finally {
-      restore();
-      env.cleanup();
+      await restore();
+      await env.cleanup();
     }
   });
 
   test("without output_path, a binary body is an in-band error, never mojibake", async () => {
     const env = useTestDataDir("binary-asset-fetch-inline");
-    const restore = stubFetch(PNG_BYTES, "image/png");
+    const restore = await stubFetch(PNG_BYTES, "image/png");
     try {
-      const out = String(await run(webSearchTools(), "web_fetch", { url: "https://img.example.com/hero.png" }));
+      const out = String(await run(webSearchTools(), "web_fetch", { url: "http://img.example.com/hero.png" }));
       expect(out).toContain("Error: web_fetch:");
       expect(out).toContain("output_path");
       expect(out).not.toContain("�");
     } finally {
-      restore();
-      env.cleanup();
+      await restore();
+      await env.cleanup();
     }
   });
 });
@@ -168,7 +176,7 @@ test.describe("view_image — bytes must be the image they claim to be", () => {
       expect(String(out)).toContain("Error: view_image:");
       expect(String(out)).toContain("/workspace/hero.png");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -182,7 +190,7 @@ test.describe("view_image — bytes must be the image they claim to be", () => {
       expect(result.attachments?.[0]?.mimeType).toBe("image/png");
       expect(result.attachments?.[0]?.data).toBe(PNG_BYTES.toString("base64"));
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 });

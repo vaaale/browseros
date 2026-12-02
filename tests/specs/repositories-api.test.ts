@@ -6,6 +6,7 @@ import { join } from "path";
 import { mkdirSync, writeFileSync, symlinkSync } from "fs";
 import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 import { specsRoot } from "../../src/os/specs-dir";
 import { ensureStores } from "../../src/lib/specs/seed";
 import { GET } from "../../src/app/api/repositories/route";
@@ -30,7 +31,7 @@ test("every row carries the two things the old layout needed a click for", async
     expect(sys.removable, "BOS's own stores are not removable").toBe(false);
     expect(user.removable).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -53,7 +54,7 @@ test("uncommitted and unpushed work is counted, including on a never-pushed bran
     expect(user.uncommitted, "an uncommitted file is counted").toBeGreaterThan(0);
     expect(user.unpushed, "and so is a commit no remote has").toBeGreaterThan(0);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -75,7 +76,7 @@ test("a repository with no remote is reported LOCAL-ONLY, not as N unpushed comm
     expect(withRemote.localOnly ?? false, "a remote exists, even if nothing was pushed yet").toBe(false);
     expect(withRemote.unpushed, "and its never-pushed commits are counted").toBeGreaterThan(0);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -93,7 +94,7 @@ test("FR-010b — a registered repository whose link is dead shows as BROKEN, no
     expect(ghost!.problem, "and says what is wrong").toContain("no longer exists");
     expect(ghost!.removable, "so it can be cleaned up").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -101,12 +102,13 @@ test("item stores are projects inside their marketplace, not repositories", asyn
   const { dir, cleanup } = useTestDataDir("repos-api-items");
   try {
     await ensureStores();
-    mkdirSync(join(dir, "user-apps", "items", "my-app", "spec"), { recursive: true });
-    writeFileSync(join(dir, "user-apps", "items", "my-app", "spec", "spec.md"), "# App\n");
+    const own = makeMarketplace(dir, "own");
+    mkdirSync(join(own, "items", "my-app", "spec"), { recursive: true });
+    writeFileSync(join(own, "items", "my-app", "spec", "spec.md"), "# App\n");
     const all = await rows();
     expect(all.some((r) => r.id.startsWith("item-")), "one repo listed a dozen times is not a repository list").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -128,20 +130,21 @@ test("a workflow that is not installed is flagged as such, not just described", 
     expect(row.workflowMissing).toBe(true);
     expect(row.problem, "and still says which one, so it can be installed").toContain("no-such-pack");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 // "32 items · each item binds its own workflow" — the count is what makes the
 // per-item binding rule concrete rather than abstract.
 test("a marketplace repo reports how many items it holds", async () => {
-  const { cleanup } = useTestDataDir("repos-api-item-count");
+  // 071: a marketplace is one of the user's own under user-marketplaces/, not a
+  // registered spec store — so the repos are laid out there.
+  const { dir, cleanup } = useTestDataDir("repos-api-item-count");
   try {
     await ensureStores();
-    const { registerRepository } = await import("../../src/lib/specs/repositories");
-    const repo = await registerRepository({ id: "shop", kind: "marketplace" });
+    const shop = makeMarketplace(dir, "shop");
     writeFileSync(
-      join(repo.repoRoot, "marketplace.json"),
+      join(shop, "marketplace.json"),
       JSON.stringify({ items: [{ id: "a" }, { id: "b" }, { id: "c" }] }),
     );
 
@@ -150,31 +153,32 @@ test("a marketplace repo reports how many items it holds", async () => {
 
     // A repo with no manifest yet is a real state, not a failure: it reports no
     // count rather than 0, which would claim the marketplace is empty.
-    const bare = await registerRepository({ id: "bare", kind: "marketplace" });
-    expect(bare.id).toBe("bare");
+    makeMarketplace(dir, "bare");
     expect((await rows()).find((r) => r.id === "bare")!.itemCount).toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-// `user-apps` (the local marketplace) and `bos-src` (BrowserOS's own checkout)
+// A marketplace of the user's (071: any id under user-marketplaces/) and `bos-src` (BrowserOS's own checkout)
 // are real repositories with real remotes, and NEITHER has a spec store — a
 // marketplace's stores are its items, and BOS's source is code. So a page built
 // from `listStores()` alone showed neither, which is how they disappeared once
 // remotes moved out of one flat list and into the repository rows: their
 // Pull/Push went with them.
 test("the marketplace and BOS's own source are listed, though neither is a spec store", async () => {
-  const { cleanup } = useTestDataDir("repos-api-non-store");
+  const { dir, cleanup } = useTestDataDir("repos-api-non-store");
   try {
     await ensureStores();
+    makeMarketplace(dir, "own");
     const all = await rows();
 
-    const apps = all.find((r) => r.id === "user-apps");
-    expect(apps, "the local marketplace is a repository").toBeTruthy();
+    const apps = all.find((r) => r.id === "own");
+    expect(apps, "the user's marketplace is a repository").toBeTruthy();
     expect(apps!.kind).toBe("marketplace");
     expect(apps!.bindingScope, "its projects are its items, each binding its own").toBe("project");
-    expect(apps!.removable, "BOS's own — removing it would break the running system").toBe(false);
+    // 071: a marketplace is the user's own, not BOS's — it can be deleted (Remove refuses while items/branches use it).
+    expect(apps!.removable, "the user's own marketplace can be removed").toBe(true);
 
     const src = all.find((r) => r.id === "bos-src");
     expect(src, "BrowserOS's own checkout is a repository too").toBeTruthy();
@@ -190,6 +194,6 @@ test("the marketplace and BOS's own source are listed, though neither is a spec 
     expect(all.filter((r) => r.id === "bos-system-specs")).toHaveLength(1);
     expect(new Set(all.map((r) => r.id)).size, "no duplicates at all").toBe(all.length);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

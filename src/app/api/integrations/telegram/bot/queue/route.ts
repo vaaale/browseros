@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations"; // side-effect: register manifests
 import { clearAll, listQueue, remove } from "@/lib/integrations/services/telegram/queue";
 import { flushQueueOnce } from "@/lib/integrations/services/telegram/poller";
@@ -24,12 +25,9 @@ interface PostBody {
 }
 
 export async function POST(req: NextRequest) {
-  let body: PostBody;
-  try {
-    body = (await req.json()) as PostBody;
-  } catch {
-    return NextResponse.json({ error: { code: "bad_request", message: "invalid JSON body" } }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<PostBody>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: { code: "bad_request", message: bodyResult.error } }, { status: 400 });
+  const body: PostBody = bodyResult.body;
   switch (body.action) {
     case "flush": {
       const result = await flushQueueOnce();

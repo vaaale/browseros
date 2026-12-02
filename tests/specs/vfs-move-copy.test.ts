@@ -46,7 +46,7 @@ test("move() into a MOUNTED folder picks a unique sibling instead of clobbering 
     expect((await vfs.list("/VfsMoveMount/src")).map((e) => e.name)).toEqual([]);
   } finally {
     vfs.unregisterMount("/VfsMoveMount");
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -63,7 +63,7 @@ test("move() into a MOUNTED folder keeps the plain name when it is free", async 
     expect(await vfs.readText("/VfsMoveFreeMount/dest/notes.txt")).toBe("body");
   } finally {
     vfs.unregisterMount("/VfsMoveFreeMount");
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -79,7 +79,7 @@ test("move() into a MOUNTED folder that does not exist yet still lands (no sibli
     expect(await vfs.readText("/VfsMoveNewMount/fresh/a.txt")).toBe("body");
   } finally {
     vfs.unregisterMount("/VfsMoveNewMount");
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -102,7 +102,7 @@ test("move() still refuses to cross a mount boundary (R5)", async () => {
   } finally {
     vfs.unregisterMount("/VfsMoveCrossA");
     vfs.unregisterMount("/VfsMoveCrossB");
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -118,7 +118,7 @@ test("move() on plain paths picks a unique sibling and never overwrites (FR-010)
     expect(await vfs.readText("/Documents/dest/notes.txt")).toBe("already there");
     expect(await vfs.readText("/Documents/dest/notes (1).txt")).toBe("moved");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -132,7 +132,7 @@ test("copy() on plain paths picks a unique sibling and never overwrites (FR-010)
     expect(await vfs.readText("/Documents/dup/a.txt")).toBe("original");
     expect(await vfs.readText("/Documents/dup/a (2).txt")).toBe("original");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -150,6 +150,6 @@ test("copy() refuses a mount on either side rather than copying lossily (R5)", a
     );
   } finally {
     vfs.unregisterMount("/VfsCopyMount");
-    cleanup();
+    await cleanup();
   }
 });

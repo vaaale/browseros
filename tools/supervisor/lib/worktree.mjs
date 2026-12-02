@@ -7,6 +7,8 @@ import { git, meaningfulDirtyLines, GIT_IDENTITY, isFeatureBranch } from "./gitu
 import { state, previews } from "./state.mjs";
 import { slog } from "./log.mjs";
 import { mountedSpecStoresIn, commitCoupled, branchScope, externalWorkScope } from "./coupled-repos.mjs";
+import { WRITABLE_DIR } from "./marketplaces.mjs";
+import { relinkItems } from "../../migrate/071-user-marketplaces.mjs";
 
 const exec = promisify(execFile);
 
@@ -208,45 +210,89 @@ async function isolationMethod() {
 // on base BEFORE a preview's clone ever existed, that absolute target points
 // into CANONICAL_DATA — and `cp -a` preserves a symlink's target string
 // byte-for-byte, so the clone's own copy of that same symlink still points
-// back into CANONICAL_DATA's user-apps, never into the clone's OWN
-// branch-coupled user-apps mount (coupled-repos.mjs's mountCoupled). Any edit
-// an agent makes to that item inside the preview's mounted user-apps worktree
-// is then invisible when the SAME preview serves the app — the serving path
-// (src/app/apps/[...slug]/route.ts's itemLinkPath) reads straight through the
-// stale symlink to base's unedited copy. Retargeting every user-apps-sourced
-// item symlink to the clone's own user-apps closes that gap. Symlinks whose
-// provenance is something else (e.g. a marketplace clone) are left untouched
-// — only user-apps is branch-coupled/mounted per preview, so there is no
-// clone-local equivalent to redirect a marketplace item's symlink to.
-async function retargetUserAppsItemSymlinks(cloneDir, finalTarget) {
-  const systemDir = path.join(cloneDir, "system");
-  const canonicalUserApps = path.join(CANONICAL_DATA, "user-apps");
-  const cloneUserApps = path.join(finalTarget, "user-apps");
-  let entries;
-  try {
-    entries = await fs.readdir(systemDir, { withFileTypes: true });
-  } catch (e) {
-    if (e?.code !== "ENOENT") slog("warn", "provision", `reading ${systemDir} for item-symlink retargeting failed: ${e?.message || e}`);
-    return;
-  }
-  for (const entry of entries) {
-    if (!entry.isSymbolicLink()) continue;
-    const linkPath = path.join(systemDir, entry.name);
-    let resolvedTarget;
+// back into CANONICAL_DATA's marketplace, never into the clone's OWN copy of
+// it. Two consequences, both wrong:
+//   - the branch's marketplace is MOUNTED over its copy in the clone
+//     (coupled-repos.mjs's mountCoupled), and an edit an agent makes there is
+//     invisible when the SAME preview serves the app — the serving path
+//     (src/app/apps/[...slug]/route.ts's itemLinkPath) reads straight through
+//     the stale symlink to base's unedited copy;
+//   - for every OTHER marketplace of the user's, a preview writing through the
+//     link (an app's own storage, a plugin's files) would write into BASE's
+//     live repository — the opposite of the isolation a data clone exists for.
+// Retargeting every link into the user's marketplaces (071: all of
+// `user-marketplaces/`) to the clone's own copy closes both. A registered
+// read-only marketplace's links are left untouched: those clones are not
+// copied per preview and never written. Same helper as the 071 migration's
+// relinking, so the two cannot disagree about what "into" means.
+async function retargetMarketplaceItemLinks(cloneDir, finalTarget) {
+  await relinkItems({
+    dataDirs: [cloneDir],
+    moves: [{ from: path.join(CANONICAL_DATA, WRITABLE_DIR), to: path.join(finalTarget, WRITABLE_DIR) }],
+  }).catch((e) => slog("warn", "provision", `retargeting item symlinks into this clone's marketplaces failed: ${e?.message || e}`));
+}
+
+/**
+ * Keep a clone FAITHFUL to its source's symlinks that leave it.
+ *
+ * `cp -a` copies a symlink's target text byte for byte. An absolute link
+ * therefore resolves in the clone exactly as in the source; a RELATIVE one
+ * only does while it stays inside the data dir (then it points at the clone's
+ * own copy — which is the isolation the clone is for). A relative link that
+ * LEAVES the data dir — `specs/bos-system-specs -> ../../../bos-system-specs/`,
+ * the external spec stores beside a developer checkout — means something else
+ * one level deeper: in `bos-data-clones/bos/<branch>/specs/` it pointed at
+ * `bos-data-clones/bos-system-specs`, which does not exist. Nothing in the
+ * preview reads that path, but `next build` walks the whole project root
+ * (next.config.ts) and an unresolvable link under it is a FATAL panic: every
+ * preview branch with a clone broke the production build (2026-10-29).
+ *
+ * So each such link is rewritten to the ABSOLUTE target it had in the source —
+ * what `cp -a` already does for an absolute one. The SOURCE is walked (a
+ * handful of links) and a clone link is rewritten only while it still holds
+ * the source's text, so a link the preview made itself is never second-guessed.
+ * Run on every provision, existing clones included: a clone made before this
+ * is repaired the next time it is used. Symlinked directories are not entered.
+ */
+async function keepEscapingLinksFaithful(cloneDir, source) {
+  const root = path.resolve(source);
+  const escaping = [];
+  const walk = async (rel) => {
+    let entries;
     try {
-      resolvedTarget = path.resolve(systemDir, await fs.readlink(linkPath));
+      entries = await fs.readdir(path.join(root, rel), { withFileTypes: true });
     } catch (e) {
-      slog("warn", "provision", `reading item symlink ${linkPath} failed — leaving it untouched: ${e?.message || e}`);
-      continue;
+      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return;
+      throw e;
     }
-    const rel = path.relative(canonicalUserApps, resolvedTarget);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    for (const entry of entries) {
+      const childRel = path.join(rel, entry.name);
+      if (entry.isSymbolicLink()) {
+        const text = await fs.readlink(path.join(root, childRel));
+        if (path.isAbsolute(text)) continue;
+        const resolved = path.resolve(root, rel, text);
+        const inside = path.relative(root, resolved);
+        if (inside.startsWith("..") || path.isAbsolute(inside)) escaping.push({ rel: childRel, text, resolved });
+      } else if (entry.isDirectory()) {
+        await walk(childRel);
+      }
+    }
+  };
+  await walk("");
+  for (const link of escaping) {
+    const at = path.join(cloneDir, link.rel);
+    let current;
     try {
-      await fs.rm(linkPath, { force: true });
-      await fs.symlink(path.join(cloneUserApps, rel), linkPath, "dir");
+      current = await fs.readlink(at);
     } catch (e) {
-      slog("warn", "provision", `retargeting item symlink ${linkPath} into this clone's user-apps failed: ${e?.message || e}`);
+      // Not in the clone, or not a link there any more (the preview replaced
+      // it — `mountCoupled` does, for the branch's marketplace): not ours to touch.
+      if (e?.code === "ENOENT" || e?.code === "EINVAL") continue;
+      throw e;
     }
+    if (current !== link.text) continue;
+    await fs.rm(at, { force: true });
+    await fs.symlink(link.resolved, at);
   }
 }
 
@@ -273,7 +319,7 @@ export const CLONE_COMPLETE_MARKER = ".bos-clone-complete";
  * The staging-and-rename dance keeps a half-finished COPY from ever appearing
  * at `target`, but it cannot stop something else from creating that path.
  * Found in production: `/data-clones/bos/<branch>` holding only `events/`,
- * `user-apps/` and `vfs/` — what `mountCoupled` and a running preview write —
+ * `user-marketplaces/` and `vfs/` — what `mountCoupled` and a running preview write —
  * after the real clone was deleted from under the in-memory preview record.
  * The old existence check called that "already provisioned", so the preview
  * ran against a data dir with no config, no agents and no installed items,
@@ -315,7 +361,11 @@ export async function provisionClone(target) {
   // restarted; only a missing or incomplete clone gets (re-)provisioned.
   const parent = path.dirname(target);
   const state = await cloneState(target, cloneSource());
-  if (state === "complete") return { method: "existing", target };
+  if (state === "complete") {
+    // A clone made before its escaping links were kept faithful is repaired here.
+    await keepEscapingLinksFaithful(target, cloneSource());
+    return { method: "existing", target };
+  }
   if (state === "incomplete") {
     await fs.rm(target, { recursive: true, force: true });
   }
@@ -383,7 +433,8 @@ export async function provisionClone(target) {
     );
     await run(["-a", source, staging]);
   }
-  await retargetUserAppsItemSymlinks(staging, target);
+  await retargetMarketplaceItemLinks(staging, target);
+  await keepEscapingLinksFaithful(staging, source);
   // Last write before the rename, so the marker can only ever be seen on a
   // clone that is genuinely finished.
   await fs.writeFile(path.join(staging, CLONE_COMPLETE_MARKER), `${method}\n`);
@@ -572,7 +623,7 @@ export async function assertRepoIntegrity(context = "") {
 // WORKTREES) from a previous run (their processes died with the old
 // supervisor). The BRANCHES survive, so an orphaned preview stays selectable
 // from the dropdown — this just prevents `git worktree add` collisions and
-// stale-port confusion. Coupled-repo (spec-store/user-apps) worktree
+// stale-port confusion. Coupled-repo (spec-store/marketplace) worktree
 // registrations are handled separately by coupled-repos.mjs's
 // pruneAllCoupledWorktrees — their worktrees lived inside these code
 // worktrees, so both must run at boot, in either order.

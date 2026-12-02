@@ -35,7 +35,7 @@ async function openAssistantOnFreshConversation(page: Page): Promise<void> {
   if (await skip.isVisible().catch(() => false)) await skip.click().catch(() => {});
   await page.getByTestId("dock-chat").click();
   await expect(page.getByTestId("window-chat")).toBeVisible({ timeout: 20000 });
-  await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+  await expect(page.getByTestId("window-chat").getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
   // Start from a clean conversation so assertions don't collide with leftovers.
   // In allGroups mode the per-agent button is titled "New <Agent> conversation".
   await page.getByTitle(/New .*conversation/i).first().click();
@@ -48,10 +48,10 @@ async function activeAssistantConversationId(page: Page): Promise<string> {
 
 /** Persist a scripted assistant turn so the conversation has real content. */
 async function seedContent(page: Page, marker: string): Promise<void> {
-  await page.getByTestId("chat-textarea").fill(script([{ text: marker }]));
-  await page.getByTestId("chat-send-button").click();
+  await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(script([{ text: marker }]));
+  await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
   await expect(page.getByTestId("assistant-message").last()).toContainText(marker, { timeout: 60000 });
-  await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 30000 });
+  await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 30000 });
 }
 
 function rowIn(scope: Page | ReturnType<Page["getByTestId"]>, convId: string) {
@@ -310,9 +310,10 @@ test.describe("038 conversation archive", () => {
 
   test("promote auto-archives the conversations on that feature branch (US4 / FR-010 / T026)", async ({ page }) => {
     const branch = "bos/testfixture-e2e-archive-promote";
-    // The Supervisor is not running in e2e — mock its control surface (same
-    // pattern as 037-item-store-activation) so the topbar VersionControls
-    // renders with `branch` previewing and Promote enabled. The promote job
+    // Mock the Supervisor's control surface (page.route on /__supervisor/*) —
+    // the rig runs a real one, and a real promote rebuilds base — so the
+    // topbar VersionControls renders with `branch` previewing and Promote
+    // enabled. The promote job
     // itself "succeeds" instantly; everything after it — the settle notice,
     // the auto-archive, the reload — is the real client code under test.
     await page.route("**/__supervisor/state", (route) =>

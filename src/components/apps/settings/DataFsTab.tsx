@@ -1,6 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { responseError } from "@/lib/http/response-error";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
+import { SettingsLoadFailure } from "./SettingsLoadFailure";
 
 interface Caps {
   dir: string;
@@ -41,35 +44,47 @@ export function DataFsTab() {
   const [caps, setCaps] = useState<Caps | null>(null);
   const [method, setMethod] = useState("auto");
   const [status, setStatus] = useState<string | null>(null);
+  // Why the settings or the probe could not be read: said, rather than an
+  // endless "Probing filesystem…" or defaults the next choice would save.
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = useCallback(async (reprobe = false) => {
     const [c, cfg] = await Promise.all([
-      fetch(`/api/datafs${reprobe ? "?reprobe=1" : ""}`).then((r) => r.json()),
-      fetch("/api/config").then((r) => r.json()),
+      (async () => {
+        const r = await fetch(`/api/datafs${reprobe ? "?reprobe=1" : ""}`);
+        if (!r.ok) throw new Error(`the filesystem probe failed: ${await responseError(r)}`);
+        return (await r.json()) as Caps;
+      })(),
+      readConfigNamespace("datafs"),
     ]);
     setCaps(c);
-    const ns = (cfg.schemas ?? []).find((s: { namespace: string }) => s.namespace === "datafs");
-    setMethod((ns?.values?.method as string) || "auto");
+    setMethod((cfg.values.method as string) || "auto");
+    setLoadError(null);
   }, []);
 
   useEffect(() => {
     // Async load (fetch then setState) — the repo's standard data-loading pattern.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
+    load().catch((err: Error) => setLoadError(err.message));
   }, [load]);
 
   const choose = async (m: string) => {
+    const before = method;
     setMethod(m);
     setStatus(null);
-    await fetch("/api/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ namespace: "datafs", values: { method: m } }),
-    });
-    setStatus("Saved.");
+    try {
+      await writeConfigNamespace("datafs", { method: m });
+      setStatus("Saved.");
+    } catch (err) {
+      // Drawn before it was saved: put the stored choice back.
+      setMethod(before);
+      setStatus(`Not saved: ${(err as Error).message}`);
+    }
   };
 
-  if (!caps) return <p className="text-xs text-white/40">Probing filesystem…</p>;
+  if (!caps) {
+    return loadError ? <SettingsLoadFailure title="Data Isolation" error={loadError} /> : <p className="text-xs text-white/40">Probing filesystem…</p>;
+  }
 
   const available = (id: string) => id === "auto" || caps.methods.includes(id);
 
@@ -90,7 +105,7 @@ export function DataFsTab() {
           <span>Atomic rename</span><span>{caps.renameAtomic ? "yes" : "no"}</span>
           <span>ZFS / btrfs</span><span>{caps.zfs ? "ZFS" : caps.btrfs ? "btrfs" : "no"}</span>
         </div>
-        <button onClick={() => load(true)} className="mt-2 rounded bg-white/10 px-2 py-1 hover:bg-white/20">Re-probe</button>
+        <button onClick={() => load(true).catch((err: Error) => setStatus(`Re-probe failed: ${err.message}`))} className="mt-2 rounded bg-white/10 px-2 py-1 hover:bg-white/20">Re-probe</button>
       </div>
 
       <div className="space-y-1.5">

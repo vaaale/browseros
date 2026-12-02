@@ -88,6 +88,17 @@ export function SkillsTab() {
   );
 }
 
+/** Item skills grouped by their item (sorted by item id), then the user's own
+ *  (key undefined) — the same grouping as an agent's skill grid (073). */
+function groupBySource(skills: Skill[]): [string | undefined, Skill[]][] {
+  const groups = new Map<string | undefined, Skill[]>();
+  for (const s of skills) {
+    const key = s.sourceItemId;
+    groups.set(key, [...(groups.get(key) ?? []), s]);
+  }
+  return [...groups.entries()].sort(([a], [b]) => (a === undefined ? 1 : b === undefined ? -1 : a.localeCompare(b)));
+}
+
 function SkillsList({ skills, onSelect, onNew }: { skills: Skill[]; onSelect: (id: string) => void; onNew: () => void }) {
   return (
     <div className="space-y-3 text-sm">
@@ -105,31 +116,40 @@ function SkillsList({ skills, onSelect, onNew }: { skills: Skill[]; onSelect: (i
         </button>
       </div>
 
-      <div className="space-y-1">
-        {skills.map((s) => (
-          <button
-            key={s.id}
-            onClick={() => onSelect(s.id)}
-            className="group flex w-full items-start gap-2 rounded-lg border border-white/10 bg-white/[0.03] p-2.5 text-left transition-colors hover:bg-white/[0.06]"
-          >
-            <div className="flex-1 overflow-hidden">
-              <div className="flex items-center gap-2">
-                <span className="truncate font-medium text-white/85">{s.name}</span>
-                {s.readOnly && (
-                  <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300/90">
-                    read-only{s.sourceItemId ? ` · ${s.sourceItemId}` : ""}
-                  </span>
-                )}
-                {typeof s.score === "number" && (
-                  <span className="text-[10px] text-emerald-300/80">score {s.score.toFixed(1)}</span>
-                )}
+      {/* 073 — an installed item's skills are one group, under the item; the
+          user's own skills follow. A method's skills are not here at all. */}
+      {groupBySource(skills).map(([source, members], _i, all) => (
+        <div key={source ?? "own"} className="space-y-1">
+          {(source || all.length > 1) && (
+            <h3 className="pt-1 text-xs font-semibold uppercase tracking-wide text-white/50">{source ?? "Your skills"}</h3>
+          )}
+          {members.map((s) => (
+            <button
+              key={s.id}
+              onClick={() => onSelect(s.id)}
+              className="group flex w-full items-start gap-2 rounded-lg border border-white/10 bg-white/[0.03] p-2.5 text-left transition-colors hover:bg-white/[0.06]"
+            >
+              <div className="flex-1 overflow-hidden">
+                <div className="flex items-center gap-2">
+                  <span className="truncate font-medium text-white/85">{s.name}</span>
+                  {s.readOnly && (
+                    <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300/90">
+                      read-only{s.sourceItemId ? ` · ${s.sourceItemId}` : ""}
+                    </span>
+                  )}
+                  {typeof s.score === "number" && (
+                    <span className="text-[10px] text-emerald-300/80">score {s.score.toFixed(1)}</span>
+                  )}
+                </div>
+                {s.description && <div className="mt-0.5 truncate text-xs text-white/50">{s.description}</div>}
+                {s.whenToUse && <div className="mt-0.5 truncate text-[11px] text-white/40">When: {s.whenToUse}</div>}
               </div>
-              {s.description && <div className="mt-0.5 truncate text-xs text-white/50">{s.description}</div>}
-              {s.whenToUse && <div className="mt-0.5 truncate text-[11px] text-white/40">When: {s.whenToUse}</div>}
-            </div>
-            <ChevronRight size={14} className="mt-1 shrink-0 text-white/30 group-hover:text-white/60" />
-          </button>
-        ))}
+              <ChevronRight size={14} className="mt-1 shrink-0 text-white/30 group-hover:text-white/60" />
+            </button>
+          ))}
+        </div>
+      ))}
+      <div className="space-y-1">
         {skills.length === 0 && (
           <p className="text-xs text-white/40">No skills yet. The assistant creates these as it learns, or add one above.</p>
         )}
@@ -248,7 +268,7 @@ function SkillEditor({ skillId, onBack, onSaved, onDeleted }: EditorProps) {
 
       {readOnly && (
         <p className="rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-xs text-sky-200/90">
-          This skill is installed {sourceItemId ? `from item “${sourceItemId}”` : "from a marketplace item"} and is
+          This skill is installed {sourceItemId ? `from item “${sourceItemId}”` : "from a marketplace item"}{" "}and is
           read-only — its content lives in the item&apos;s source and updates with it. Update or uninstall the item in the
           Marketplace, or duplicate the skill under a new name to edit it.
         </p>

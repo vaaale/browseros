@@ -4,16 +4,19 @@ import { promises as fs } from "fs";
 import path from "path";
 import { logger } from "@/lib/logging";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { orAbsent } from "@/os/path-exists";
 import { serviceRegistry } from "./ServiceRegistry";
-import { itemLinkPath } from "@/system/items/installed";
+import { itemLinkPath, getInstalledItem } from "@/system/items/installed";
+import { assertMayRunItemCode, ItemOriginRefusedError } from "@/system/items/origin-opt-in";
+import { readJsonFile } from "@/os/json-file";
 import { checkPortAvailable, checkPortReservedByBos } from "./PortChecker";
 import { validateManifestAtStart } from "./manifestValidator";
 import { checkDependenciesRunning, resolveOrder } from "./DependencyResolver";
 import { cancelPendingRestart, handleCrash } from "./CrashRecovery";
 import { postMessage, waitForMessage, sendToolCall, waitForToolResult, sendEventDispatch } from "./workerIpc";
-import { DEFAULT_SERVICE_TIMEOUTS } from "./types";
+import { DEFAULT_SERVICE_TIMEOUTS, RUNTIME_STATE_FILE } from "./types";
 import type { ServiceState, WorkerToMainMessage } from "./types";
-import { serviceToolBridge } from "@/lib/agent/service-tool-bridge";
+import { toolBridge, ToolRegistrationRefusedError } from "@/lib/agent/tool-bridge";
 import { LOG as TOOL_LOG } from "./serviceToolTypes";
 import * as eventsApi from "@/lib/events/api";
 import { setOwnerRunningCheck, setServiceInvoker, reevaluateAllPending } from "@/lib/events/dispatch";
@@ -52,17 +55,26 @@ export interface StopOptions {
   shutdownTimeout?: number;
 }
 
+/** The `port`/`host` the service's own config file declares, or null when
+ *  there is no config file yet or it declares no port — nothing to pre-check.
+ *  A config file that is not JSON throws, naming it: it is not "no port". */
 async function readConfiguredPort(configDirPath: string, serviceId: string): Promise<{ port: number; host: string } | null> {
-  try {
-    const raw = await fs.readFile(path.join(configDirPath, `${serviceId}.json`), "utf8");
-    const config = JSON.parse(raw) as Record<string, unknown>;
-    if (typeof config.port === "number") {
-      return { port: config.port, host: typeof config.host === "string" ? config.host : "localhost" };
-    }
-  } catch {
-    // No config file yet, or it doesn't declare a port — nothing to pre-check.
+  const file = path.join(configDirPath, `${serviceId}.json`);
+  const config = (await readJsonFile(file, `service config ${file}`)) as Record<string, unknown> | undefined;
+  if (config && typeof config === "object" && typeof config.port === "number") {
+    return { port: config.port, host: typeof config.host === "string" ? config.host : "localhost" };
   }
   return null;
+}
+
+/** Terminate a worker; a failure is logged with its cause. The caller is
+ *  already tearing the worker down and has nothing better to do with it. */
+async function terminateWorker(worker: { terminate(): Promise<number> }, serviceId: string): Promise<void> {
+  try {
+    await worker.terminate();
+  } catch (err) {
+    logger().warn(COMPONENT, `could not terminate the worker of "${serviceId}"`, { serviceId, error: (err as Error).message });
+  }
 }
 
 async function appendServiceLog(logsPath: string, text: string): Promise<void> {
@@ -79,7 +91,7 @@ async function appendServiceLog(logsPath: string, text: string): Promise<void> {
  *  separate from its user config file. Atomic write prevents a dependent
  *  service from reading a half-written file. */
 async function writeRuntimeState(configDirPath: string, port: number, host: string): Promise<void> {
-  await writeFileAtomic(path.join(configDirPath, "runtime.json"), JSON.stringify({ port, host }, null, 2));
+  await writeFileAtomic(path.join(configDirPath, RUNTIME_STATE_FILE), JSON.stringify({ port, host }, null, 2));
 }
 
 /**
@@ -97,6 +109,8 @@ export class ServiceManager {
   private expectingExit = new Set<string>();
   /** start() calls in flight, by service — see start(). */
   private starting = new Map<string, Promise<void>>();
+  /** The latest unbind of each service — see unbind(). */
+  private unbinding = new Map<string, Promise<void>>();
 
   /** Per-service start-attempt counter, tracked ONLY during startAll() (boot).
    *  Cleared at the start and end of every startAll() run — manual start()/
@@ -110,7 +124,7 @@ export class ServiceManager {
     // just replaces the closure, which always resolves the Worker via
     // serviceRegistry() at CALL time, not at wiring time, so it's correct
     // regardless of which ServiceManager instance ends up starting a service.
-    serviceToolBridge().setDispatcher(async (serviceId, invocation, signal) => {
+    toolBridge().setDispatcher(async (serviceId, invocation, signal) => {
       const worker = serviceRegistry().getService(serviceId)?.worker;
       if (!worker) {
         return {
@@ -143,9 +157,10 @@ export class ServiceManager {
    *  crash (unexpected worker exit). The bridge itself logs `tool:unregistered`
    *  per removed tool; this adds the `worker:exit-cleanup` summary. */
   private cleanupServiceTools(serviceId: string): void {
-    const toolCount = serviceToolBridge().serviceToolsFor(serviceId).length;
+    const owner = { kind: "service" as const, id: serviceId };
+    const toolCount = toolBridge().toolsOf(owner).length;
     if (toolCount === 0) return;
-    serviceToolBridge().unregisterServiceTools(serviceId);
+    toolBridge().unregisterOwner(owner);
     logger().info(TOOL_LOG, "worker:exit-cleanup", { serviceId, toolCount });
   }
 
@@ -183,12 +198,34 @@ export class ServiceManager {
       logger().warn(COMPONENT, `start: service "${serviceId}" is already running`, { serviceId });
       return;
     }
+
+    // Nothing is bound until this worker says so. A runtime.json left by a
+    // previous BOS process — or seeded by an older install — would otherwise
+    // keep routing the service's socket to a dead port through every refusal
+    // below and every start whose worker never binds.
+    await this.unbind(serviceId, def.configDirPath);
     if (def.state === "corrupted") {
       logger().error(COMPONENT, `start: service "${serviceId}" is corrupted — refusing to start`, undefined, {
         serviceId,
         reason: def.corruptedReason,
       });
       return;
+    }
+
+    // A marketplace item's service is third-party server code: it runs only with
+    // the user's consent for the item (057 FR-005a, Q-2). Checked here, so a
+    // boot (startAll), a manual start and a crash restart are gated alike; a
+    // refusal is shown the way a reserved port is — stopped, with the reason.
+    const item = await getInstalledItem(serviceId);
+    if (item) {
+      try {
+        await assertMayRunItemCode(item);
+      } catch (err) {
+        if (!(err instanceof ItemOriginRefusedError)) throw err;
+        logger().error(COMPONENT, err.message, undefined, { serviceId });
+        registry.setState(serviceId, "stopped", err.message);
+        return;
+      }
     }
 
     cancelPendingRestart(serviceId);
@@ -212,7 +249,13 @@ export class ServiceManager {
 
     // 3. Config directory presence (warn, not error, if empty/missing).
     const configDirPath = def.configDirPath;
-    const configEntries = await fs.readdir(configDirPath).catch(() => null);
+    let configEntries: string[] | null;
+    try {
+      configEntries = await fs.readdir(configDirPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      configEntries = null;
+    }
     if (configEntries === null) {
       logger().warn(COMPONENT, `start: config directory for "${serviceId}" does not exist`, { serviceId, configDirPath });
     } else if (configEntries.length === 0) {
@@ -223,7 +266,15 @@ export class ServiceManager {
     // service's own <id>.json config file for a `port`/`host` field (the
     // same convention the worker itself reads, per the IPC protocol doc).
     // port: 0 means "OS assigns" — never pre-checked, always allowed.
-    const configuredPort = await readConfiguredPort(configDirPath, serviceId);
+    let configuredPort: { port: number; host: string } | null;
+    try {
+      configuredPort = await readConfiguredPort(configDirPath, serviceId);
+    } catch (err) {
+      const message = (err as Error).message;
+      logger().error(COMPONENT, `start: ${message}`, err, { serviceId });
+      registry.setState(serviceId, "stopped", message);
+      return;
+    }
     if (configuredPort && configuredPort.port !== 0) {
       const reservedReason = checkPortReservedByBos(configuredPort.port);
       if (reservedReason) {
@@ -262,7 +313,7 @@ export class ServiceManager {
     }
 
     registry.setWorker(serviceId, worker);
-    this.wireWorkerEvents(serviceId, worker, def.logsPath);
+    this.wireWorkerEvents(serviceId, worker, def.logsPath, configDirPath);
 
     // 5/6. Send initialize, wait for initialized (CH-015 configurable timeout;
     // 0 means "proceed without waiting", not "wait forever").
@@ -278,7 +329,7 @@ export class ServiceManager {
           error: (err as Error).message,
         });
         this.expectingExit.add(serviceId);
-        await worker.terminate().catch(() => {});
+        await terminateWorker(worker, serviceId);
         registry.setWorker(serviceId, null);
         registry.setState(serviceId, "stopped", `Did not report ready within ${startupTimeoutMs}ms — check its logs.`);
         return;
@@ -296,7 +347,29 @@ export class ServiceManager {
     logger().info(COMPONENT, `service "${serviceId}" started`, { serviceId, entryPath, port: configuredPort?.port });
   }
 
-  private wireWorkerEvents(serviceId: string, worker: Worker, logsPath: string): void {
+  /**
+   * The service is bound to nothing: its runtime.json goes, and so does the
+   * registry's port. runtime.json is what the Supervisor forwards the service's
+   * socket by (tools/supervisor/lib/control.mjs, resolveServicePort), so it may
+   * exist only while a worker is bound.
+   *
+   * Serialised per service: the unbind a worker's exit starts must land before
+   * the next start's worker can bind, or it would delete the new port.
+   */
+  private unbind(serviceId: string, configDirPath: string): Promise<void> {
+    serviceRegistry().clearBound(serviceId);
+    const remove = async () => {
+      await orAbsent(fs.unlink(path.join(configDirPath, RUNTIME_STATE_FILE)));
+    };
+    // The previous unbind's own caller reports its failure; this one only waits
+    // for it to finish before removing the file again.
+    const previous = this.unbinding.get(serviceId) ?? Promise.resolve();
+    const next = previous.then(remove, remove);
+    this.unbinding.set(serviceId, next);
+    return next;
+  }
+
+  private wireWorkerEvents(serviceId: string, worker: Worker, logsPath: string, configDirPath: string): void {
     const registry = serviceRegistry();
 
     // ONE crash per worker, whichever signal reports it first. An uncaught
@@ -313,6 +386,12 @@ export class ServiceManager {
 
     worker.on("exit", (code) => {
       registry.setWorker(serviceId, null);
+      // Whatever ended it — a stop, a startup timeout, a crash — its port died
+      // with it. A failure is contained: the worker is already gone, and the
+      // next start removes the file again, failing loudly there.
+      this.unbind(serviceId, configDirPath).then(undefined, (err: Error) => {
+        logger().error(COMPONENT, `could not remove the runtime state of "${serviceId}" after its worker exited`, err, { serviceId });
+      });
       if (this.expectingExit.has(serviceId)) {
         this.expectingExit.delete(serviceId);
         return;
@@ -389,16 +468,20 @@ export class ServiceManager {
         // rejected outright — there is no fallback group (FR-041) — and the
         // failure is written to the service's `lastError` so it surfaces in
         // Settings → Services rather than living only in the log (FR-040).
-        const ok = serviceToolBridge().registerTool(serviceId, declaration, def.manifest.toolGroups ?? []);
-        if (!ok) {
-          const declared = (def.manifest.toolGroups ?? []).map((g) => g.id);
-          const reason = declared.length === 0
-            ? `Tool "${declaration.name}" was rejected: this service declares no toolGroups in service.json. Add a toolGroups entry naming the group its tools belong to.`
-            : `Tool "${declaration.name}" was rejected: it does not resolve to one of this service's declared tool groups (${declared.join(", ")}).`;
-          // Keep the state (the service itself is fine) but surface the reason —
-          // setState is what writes lastError AND emits service:status:changed,
-          // which is how Settings → Services learns about it.
-          registry.setState(serviceId, def.state, reason);
+        try {
+          await toolBridge().register({ kind: "service", id: serviceId }, declaration, def.manifest.toolGroups ?? []);
+        } catch (err) {
+          // A refusal names the tool and why; anything else is a BOS fault,
+          // logged with its cause. Either way the service keeps its state (it
+          // is fine) and the reason is surfaced — setState is what writes
+          // lastError AND emits service:status:changed, which is how Settings →
+          // Services learns about it. Never thrown on: this handler runs
+          // detached from the worker's message event.
+          const reason = err instanceof ToolRegistrationRefusedError
+            ? err.message
+            : `Tool "${declaration.name}" could not be registered: ${(err as Error).message}`;
+          if (!(err instanceof ToolRegistrationRefusedError)) logger().error(TOOL_LOG, "tool_declare:failed", err, { serviceId, name: declaration.name });
+          registry.setState(serviceId, registry.getService(serviceId)?.state ?? def.state, reason);
         }
         break;
       }
@@ -463,6 +546,7 @@ export class ServiceManager {
 
     const worker = def.worker;
     if (!worker) {
+      await this.unbind(serviceId, def.configDirPath);
       registry.setState(serviceId, "stopped");
       registry.resetRestart(serviceId);
       this.cleanupServiceTools(serviceId);
@@ -485,8 +569,11 @@ export class ServiceManager {
       }
     }
 
-    await worker.terminate().catch(() => {});
+    await terminateWorker(worker, serviceId);
     registry.setWorker(serviceId, null);
+    // The exit handler started this already; awaiting it here is what lets a
+    // caller of stop() rely on the port being gone when it returns.
+    await this.unbind(serviceId, def.configDirPath);
     registry.setState(serviceId, "stopped");
     registry.resetRestart(serviceId);
     this.cleanupServiceTools(serviceId);

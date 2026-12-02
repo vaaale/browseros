@@ -1,5 +1,6 @@
 import { join } from "path";
-import { mkdirSync, writeFileSync, symlinkSync, rmSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync, symlinkSync, rmSync } from "fs";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 
 // Real worker_threads fixtures rather than mocked Workers — `new Worker(entryPath,
 // ...)` in ServiceManager.start() takes a real file path, and validateManifestAtStart
@@ -81,12 +82,28 @@ if (parentPort) {
 }
 `;
 
+/** The user's own marketplace the fixtures install into (071: every own item
+ *  lives in one, under `user-marketplaces/<id>/`): the data dir's first, by id,
+ *  else a new `own`. Never a second one beside an existing marketplace — the
+ *  e2e suite installs through this into a real instance, where that would make
+ *  every "new app" flow ask which (e2e/_fixtures/marketplace.ts, same rule). */
+function ownMarketplace(dataDir: string): string {
+  const base = join(dataDir, "user-marketplaces");
+  const first = existsSync(base)
+    ? readdirSync(base, { withFileTypes: true })
+        .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && existsSync(join(base, e.name, ".git")))
+        .map((e) => e.name)
+        .sort()[0]
+    : undefined;
+  return first ? join(base, first) : makeMarketplace(dataDir, "own");
+}
+
 /** Lays out dataDir()/system/services/<id>/service.json + <entry> so
  *  ServiceManager.start() can resolve and load a real worker entrypoint. */
 export function installFixtureService(
   dataDir: string,
   id: string,
-  opts: { entrySource: string; dependencies?: string[]; entry?: string; deploymentMode?: "default" | "tools" } = {
+  opts: { entrySource: string; dependencies?: string[]; entry?: string; deploymentMode?: "default" | "tools"; manifest?: Record<string, unknown> } = {
     entrySource: RESPONSIVE_WORKER,
   },
 ): void {
@@ -95,7 +112,7 @@ export function installFixtureService(
   // pointing at the item. ServiceManager resolves the entrypoint through it, so a
   // fixture has to be a real item plus that link — not a `system/services/<id>`
   // directory, which is the pre-035 shape and no longer resolves.
-  const itemDir = join(dataDir, "user-apps", "items", id);
+  const itemDir = join(ownMarketplace(dataDir), "items", id);
   const servicesDir = join(itemDir, "services");
   mkdirSync(servicesDir, { recursive: true });
   writeFileSync(
@@ -121,6 +138,8 @@ export function installFixtureService(
             ],
           }
         : {}),
+      // Any further manifest fields a test needs (configSchema, secretFields).
+      ...(opts.manifest ?? {}),
     }),
   );
   writeFileSync(join(servicesDir, entry), opts.entrySource);
@@ -134,7 +153,7 @@ export function installFixtureService(
 /** An installed item whose service.json exists but whose entry file does NOT —
  *  for testing that manifest validation refuses to start it. */
 export function installBrokenFixtureService(dataDir: string, id: string, manifest: object): void {
-  const itemDir = join(dataDir, "user-apps", "items", id);
+  const itemDir = join(ownMarketplace(dataDir), "items", id);
   mkdirSync(join(itemDir, "services"), { recursive: true });
   writeFileSync(join(itemDir, "services", "service.json"), JSON.stringify(manifest));
   const link = join(dataDir, "system", id);

@@ -83,6 +83,8 @@ export function GitProvidersTab({ onRefresh: _onRefresh }: { onRefresh?: () => P
       );
 
       const handler = (event: MessageEvent) => {
+        // Only the callback page BOS itself served — it posts to this origin.
+        if (event.origin !== window.location.origin) return;
         const data = event.data;
         if (!data || typeof data !== "object" || data.type !== "bos-git-oauth") return;
         window.removeEventListener("message", handler);

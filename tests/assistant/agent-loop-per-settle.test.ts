@@ -23,12 +23,10 @@ import {
 } from "../../src/lib/assistant/agent-loop";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 import type { RunEventInput } from "../../src/lib/assistant/run-events";
-import type { AssistantTool, ToolGateConfig } from "../../src/lib/assistant/tools";
+import type { AssistantTool } from "../../src/lib/assistant/tools";
 import type { FrontendOutcome } from "../../src/lib/assistant/run-manager";
+import { gateGranting } from "./_gate";
 
-function openGate(): ToolGateConfig {
-  return { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} };
-}
 
 const call = (id: string, name: string): { id: string; name: string; arguments: string } => ({
   id,
@@ -80,7 +78,7 @@ function harness(opts: {
     streamTurn,
     composeSystem: async () => "system prompt",
     tools: opts.tools,
-    gate: openGate(),
+    gate: gateGranting(opts.tools),
     io: {
       loadMessages: async () => [...store.messages],
       saveMessages: async (m) => {

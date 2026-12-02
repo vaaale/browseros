@@ -8,7 +8,9 @@ import {
 import { METHOD_SCHEMA_VERSION, type MethodDescriptor } from "../../src/lib/specs/method/types";
 // 046 T006: the descriptor is the PACK's method.json now, not a TS module.
 import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
-const SPEC_KIT = loadBuiltinDescriptor();
+import { loadSpeckitBos } from "./_speckit-bos";
+// BOS's spec-kit pipeline: the flavor since 090 (vanilla is upstream's, below).
+const SPEC_KIT = loadSpeckitBos();
 
 function fixture(over: Partial<MethodDescriptor> = {}): MethodDescriptor {
   return {
@@ -79,11 +81,16 @@ test("the built-in spec-kit descriptor is a valid pack, with no privileged shape
   // SC-002: `builtin` is a display/uninstall flag, never a code path. If the
   // shipped descriptor could not survive the same registration every
   // marketplace pack goes through, the two would have diverged.
+  // `builtin` comes from WHO registers it (S2), never from the descriptor.
   __resetMethodsForTest();
-  registerMethod(SPEC_KIT);
+  registerMethod(SPEC_KIT, undefined, undefined, "builtin");
+  expect(getMethod("spec-kit-bos")?.builtin).toBe(true);
+  expect(SPEC_KIT.phases).toHaveLength(13); // upstream's nine and BOS's four (091)
+  // Vanilla (090) goes through the same registration: upstream's nine commands.
+  registerMethod(loadBuiltinDescriptor(), undefined, undefined, "builtin");
   expect(getMethod("spec-kit")?.builtin).toBe(true);
-  expect(SPEC_KIT.phases).toHaveLength(12);
-  // requires: [] on ALL TWELVE — gating lives in the clauses. Any edge makes
+  expect(getMethod("spec-kit")?.phases).toHaveLength(9);
+  // requires: [] on ALL of them — gating lives in the clauses. Any edge makes
   // `blocked` reachable, and under the linear edges PHASE_ORDER suggests that
   // flips 120 live features na -> blocked. 051 added ui-design, design and
   // review; the rule is unchanged and applies to them too.

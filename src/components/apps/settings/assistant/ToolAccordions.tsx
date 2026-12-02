@@ -2,7 +2,9 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { getDangerousToolNames } from "@/lib/agent/capabilities-registry";
+import { responseError } from "@/lib/http/response-error";
 import { ToolGroupList, type GroupMeta } from "../tools/ToolGroupList";
+import { YoursChip, type ItemAgentView } from "./ItemPermissions";
 import type { CatalogTool } from "./types";
 
 export interface ToolAccordionsProps {
@@ -17,6 +19,8 @@ export interface ToolAccordionsProps {
   deferred: string[];
   onChange: (nextAllowed: string[]) => void;
   onChangeDeferred: (nextDeferred: string[]) => void;
+  /** An installed item's agent (068): what the user changed carries "Yours". */
+  item?: ItemAgentView;
 }
 
 /**
@@ -36,19 +40,31 @@ export interface ToolAccordionsProps {
  * so an empty allowlist reaching this component means the user deliberately
  * cleared it and every checkbox renders unchecked (strict "no tools").
  */
-export function ToolAccordions({ all, allowed, deferred, onChange, onChangeDeferred }: ToolAccordionsProps) {
+export function ToolAccordions({ all, allowed, deferred, onChange, onChangeDeferred, item }: ToolAccordionsProps) {
   // 041-tool-groups: `CatalogTool.group` is a group ID now, so display names
   // come from the group catalog. Shares ToolGroupList with Settings → Tools —
   // this file used to carry its own copy of the grouping helper.
   const [groups, setGroups] = useState<GroupMeta[]>([]);
+  // A catalog that could not be loaded is said, with its cause (068 A-6): it
+  // used to be swallowed, and every tool then drew as an "unresolved group".
+  const [groupsError, setGroupsError] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void fetch("/api/tool-groups")
-      .then((r) => r.json())
-      .then((res: { groups?: GroupMeta[] }) => {
-        if (!cancelled) setGroups(res.groups ?? []);
-      })
-      .catch(() => { /* keep previous */ });
+    void (async () => {
+      const r = await fetch("/api/tool-groups");
+      if (!r.ok) throw new Error(await responseError(r));
+      return ((await r.json()) as { groups?: GroupMeta[] }).groups ?? [];
+    })().then(
+      (loaded) => {
+        if (!cancelled) {
+          setGroups(loaded);
+          setGroupsError(null);
+        }
+      },
+      (err: Error) => {
+        if (!cancelled) setGroupsError(err.message);
+      },
+    );
     return () => { cancelled = true; };
   }, []);
   const dangerous = useMemo(() => new Set(getDangerousToolNames()), []);
@@ -96,6 +112,12 @@ export function ToolAccordions({ all, allowed, deferred, onChange, onChangeDefer
   }
 
   return (
+    <>
+    {groupsError && (
+      <p data-testid="tool-groups-error" className="mb-3 rounded bg-red-500/10 px-3 py-2 text-xs text-red-400">
+        Tool groups could not be loaded: {groupsError}
+      </p>
+    )}
     <ToolGroupList
       items={all}
       groups={groups}
@@ -143,6 +165,8 @@ export function ToolAccordions({ all, allowed, deferred, onChange, onChangeDefer
                     title="Allow this agent to use this tool"
                   />
                   <span className="min-w-0 flex-1 break-words font-mono text-[11px] text-white">{tool.id}</span>
+                  <YoursChip field="tools" entry={tool.id} effective={allowed} item={item} />
+                  <YoursChip field="deferredTools" entry={tool.id} effective={deferred} item={item} />
                   <label
                     className="flex shrink-0 cursor-pointer items-center gap-1 text-[9px] uppercase tracking-wide text-white/50 hover:text-white/80"
                     title="Hide this tool from the agent's initial context (still discoverable via find_tools)"
@@ -166,5 +190,6 @@ export function ToolAccordions({ all, allowed, deferred, onChange, onChangeDefer
         </div>
       )}
     />
+    </>
   );
 }

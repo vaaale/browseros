@@ -1,4 +1,4 @@
-import { ALWAYS_VISIBLE_TOOLS } from "@/lib/assistant/tools";
+import { DISCOVERY_TOOLS } from "@/lib/assistant/tools";
 // Tool-state classification for the Assistant Info Panel's Tools tab
 // (042-tool-color-coding). Framework-free — no React, no `server-only`, no Node
 // APIs — so the client component, the server, and the hand-run test all import
@@ -15,23 +15,21 @@ import { ALWAYS_VISIBLE_TOOLS } from "@/lib/assistant/tools";
 //
 // The revealed set MUST come from `src/lib/assistant/messages.ts` — the
 // client-safe, zero-import version that reads the persisted `ChatMessage[]`
-// shape. There is a second function of the same name in
-// `src/lib/agent/tool-gate.ts`; that one is `import "server-only"` and reads
-// the in-memory model-prompt shape, so it is neither importable from the client
-// nor fed the right input here.
+// shape, and the one the agent loop itself uses.
 
 /** The four visual states a tool row can be in. `neutral` is the absence of a
  *  state (today's grey), not a fifth colour. */
 export type ToolState = "granted" | "deferredHidden" | "deferredRevealed" | "neutral";
 
-/** Always-available discovery tools — they bypass the allowlist entirely, so
- *  colouring them "granted" would misrepresent the gate. The ONE set, from the
- *  framework-free tool contract (src/lib/assistant/tools.ts). */
-export const DISCOVERY_TOOL_IDS: ReadonlySet<string> = ALWAYS_VISIBLE_TOOLS;
+/** The discovery tools — they bypass the allowlist entirely (and are off for
+ *  an agent whose discovery is off), so colouring them "granted" would
+ *  misrepresent the gate. The ONE set, from the framework-free tool contract
+ *  (src/lib/assistant/tools.ts). */
+export const DISCOVERY_TOOL_IDS: ReadonlySet<string> = DISCOVERY_TOOLS;
 
 export interface ToolStateContext {
-  /** The selected agent's allowlist. Empty ⇒ zero granted (strict membership —
-   *  NOT the lenient "empty means all" the Skills/MCP tabs use). */
+  /** The selected agent's allowlist. Empty ⇒ zero granted — the one
+   *  allow-list rule (072), the same reading every other list gets. */
   allow: ReadonlySet<string>;
   /** The selected agent's deferred set. Deferral is a sub-state of granted. */
   deferred: ReadonlySet<string>;

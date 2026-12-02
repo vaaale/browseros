@@ -3,6 +3,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { readJsonFile } from "@/os/json-file";
 
 // The Bastion routing companion index (034-secrets-authentication). A single
 // plaintext JSON file per user at data/system/credentials-index.json, mapping
@@ -66,19 +67,22 @@ class Mutex {
 
 const mutex = new Mutex();
 
-/** Read the current user's companion index. Missing, empty, or corrupted
- *  files are treated as an empty index rather than thrown. */
+/** Read the current user's companion index — empty when there is none yet.
+ *  A damaged index THROWS, and so does one written by a newer BOS (another
+ *  `version`): read as empty, the next writeIndexEntry would overwrite every
+ *  entry, and older code shares this data dir with newer (the Supervisor). */
 export async function readIndex(): Promise<CredentialsIndexFile> {
-  try {
-    const raw = await fs.readFile(indexFilePath(), "utf8");
-    const parsed = JSON.parse(raw) as CredentialsIndexFile;
-    if (parsed?.version !== 1 || typeof parsed.entries !== "object" || parsed.entries === null) {
-      return emptyIndex();
-    }
-    return parsed;
-  } catch {
-    return emptyIndex();
+  const parsed = (await readJsonFile(indexFilePath(), "credentials index credentials-index.json")) as
+    | Partial<CredentialsIndexFile>
+    | undefined;
+  if (parsed === undefined) return emptyIndex();
+  if (parsed.version !== 1) {
+    throw new Error(`credentials index has version ${String(parsed.version)}, which this BOS cannot read (it knows version 1)`);
   }
+  if (typeof parsed.entries !== "object" || parsed.entries === null) {
+    throw new Error("credentials index is damaged (no entries object)");
+  }
+  return parsed as CredentialsIndexFile;
 }
 
 /** Add (or overwrite) an entry, preserving every other entry already present.

@@ -44,7 +44,7 @@ test("DocsFS.list() surfaces an installed item's docs folder alongside BOS's own
     const workflowsEntries = await docsFs.list("usage/Workflows");
     expect(workflowsEntries.some((e) => e.name === "usage.md")).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -59,7 +59,7 @@ test("DocsFS.readText()/exists() read an installed item's page", async () => {
     expect(await docsFs.exists("usage/Workflows/usage.md")).toBe(true);
     expect(await docsFs.readText("usage/Workflows/usage.md")).toContain("How to build one.");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -79,7 +79,7 @@ test("DocsFS.stat() reports the correct name for a merged section entry", async 
     expect(fileStat.name).toBe("usage.md");
     expect(fileStat.type).toBe("file");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -92,6 +92,6 @@ test("an installed item with no docs facet contributes nothing to DocsFS", async
     const usageEntries = await docsFs.list("usage");
     expect(usageEntries.some((e) => e.name === "Widgets")).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

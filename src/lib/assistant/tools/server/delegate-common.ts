@@ -1,7 +1,7 @@
 import "server-only";
 import type { ToolContext } from "../../tools";
 import type { Agent, AgentRunResult } from "@/lib/agent/subagents/types";
-import { getAgent } from "@/lib/agent/subagents/store";
+import { getAgent, refuseItemAgent } from "@/lib/agent/subagents/store";
 import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-server";
 import { runSubAgent } from "@/lib/agent/subagents/runner";
 import { resolveStoreRoot, resolveAbsolutePath } from "@/lib/dev/spec-fs";
@@ -9,6 +9,7 @@ import { encodeNested } from "@/lib/agent/nested-events";
 import { gateFor } from "../../gate";
 import { runManager, type SurfaceAgentEntry } from "../../run-manager";
 import { getMaxAgentSteps } from "@/lib/config/registry";
+import { listMcpServers } from "@/lib/mcp/store";
 import {
   namedDelegationGate,
   ephemeralDelegationGate,
@@ -18,6 +19,7 @@ import {
   surfaceComposeSystem,
 } from "../../delegation-gate";
 import { runLocalDelegation } from "./delegate-local";
+import type { StoredDelegation } from "../../delegations";
 
 // Shared delegation branching (025-agent-delegation-v2), used by both
 // agent_delegate and dev_delegate so the fixed-target Developer tool doesn't
@@ -77,9 +79,30 @@ export async function delegateToAgent(
   contentOnly: boolean,
   toolName: string,
   specPath?: string,
+  /** A stored local delegation this call continues (080). */
+  continuing?: StoredDelegation,
 ): Promise<string> {
+  // An item's agent runs only in its item's own conversations (057 FR-016).
+  const refusal = await refuseItemAgent(def, toolName);
+  if (refusal) return refusal;
   if (def.type === "claude") {
-    const featureBranch = await getConversationActiveFeatureBranch(ctx.conversationId).catch(() => undefined);
+    // A run under its caller's limits (`ctx.toolPolicy` — GitLab triage) may
+    // delegate only where those limits still reach. A local delegation's inner
+    // loop enforces them itself (inner-loop.ts); Claude Code's tools are its
+    // own, and among them every MCP server marked "Include in dev harness" —
+    // calls BOS's veto never sees (an approved triage run's Developer could
+    // post `/approve` through a GitLab server there). So it is refused while
+    // the harness carries any, naming them.
+    if (ctx.toolPolicy) {
+      const carried = (await listMcpServers()).filter((s) => s.includeInDevHarness === true).map((s) => s.name);
+      if (carried.length > 0) {
+        return `Error: ${toolName}: refused — this run is limited by the caller that started it, and ${def.name} runs as Claude Code, which would hold the MCP server(s) ${carried.join(", ")} outside those limits. Turn off "Include in dev harness" for them (Settings → MCP Servers) to delegate from here.`;
+      }
+    }
+    // No catch: a conversation that cannot be read, or whose stored branch is
+    // invalid, fails the delegation with its cause — read as "no branch" it sent
+    // a Developer run off without the branch it was meant to work on.
+    const featureBranch = await getConversationActiveFeatureBranch(ctx.conversationId);
     if (!contentOnly && !featureBranch) {
       return `Error: ${toolName}: the Developer harness requires an active feature branch. Call dev_branch_request to set one up (it prompts the user for a name), then retry the delegation.`;
     }
@@ -135,19 +158,27 @@ export async function delegateToAgent(
     const parentAgent = await getAgent(ctx.agentId);
     const composeSystem = ephemeralComposeSystem(
       def.systemPrompt,
-      { skills: parentAgent?.skills, mcp: parentAgent?.mcp, kbs: parentAgent?.kbs },
+      { skills: parentAgent?.skills, mcp: parentAgent?.mcp },
       // 041-tool-groups: its OWN gate, not the parent's — a delegated agent must
       // be told about the tools it can actually call (FR-010/SC-011).
       { gate, tools: run.tools },
+      // 073: it works where its parent works — the same methods.
+      { conversationId: ctx.conversationId, agentId: ctx.agentId },
     );
     const maxSteps = await getMaxAgentSteps();
-    return runLocalDelegation(run, ctx, "ephemeral", def.name, { systemPrompt: composeSystem, gate }, maxSteps, task);
+    return runLocalDelegation(run, ctx, def.name, { systemPrompt: composeSystem, gate, kind: "ephemeral", hookAgentId: ctx.agentId }, maxSteps, task, {
+      identity: { ephemeral: def },
+      ...(continuing ? { continuing } : {}),
+    });
   }
 
   const gate = await namedDelegationGate(def.id);
-  const composeSystem = namedComposeSystem(def.id, { gate, tools: run.tools });
+  const composeSystem = namedComposeSystem(def.id, { gate, tools: run.tools }, ctx.conversationId);
   const maxSteps = await getMaxAgentSteps();
-  return runLocalDelegation(run, ctx, "named", def.name, { systemPrompt: composeSystem, gate, model: def.model }, maxSteps, task);
+  return runLocalDelegation(run, ctx, def.name, { systemPrompt: composeSystem, gate, model: def.model, kind: "named", hookAgentId: def.id }, maxSteps, task, {
+    identity: { named: def.id },
+    ...(continuing ? { continuing } : {}),
+  });
 }
 
 /** Delegate to a window-scoped surface agent (025-agent-delegation-v2, US-4).
@@ -160,6 +191,8 @@ export async function delegateToSurfaceAgent(
   task: string,
   ctx: ToolContext,
   toolName: string,
+  /** A stored local delegation this call continues (080). */
+  continuing?: StoredDelegation,
 ): Promise<string> {
   const run = runManager().get(ctx.runId);
   if (!run) return `Error: ${toolName}: the parent run is no longer active.`;
@@ -168,5 +201,8 @@ export async function delegateToSurfaceAgent(
   const gate = surfaceDelegationGate(surfaceAgent.toolNames, parentGate);
   const composeSystem = surfaceComposeSystem(surfaceAgent.systemPrompt, { gate, tools: run.tools });
   const maxSteps = await getMaxAgentSteps();
-  return runLocalDelegation(run, ctx, "surface", surfaceAgent.name, { systemPrompt: composeSystem, gate }, maxSteps, task);
+  return runLocalDelegation(run, ctx, surfaceAgent.name, { systemPrompt: composeSystem, gate, kind: "surface", hookAgentId: ctx.agentId }, maxSteps, task, {
+    identity: { surface: surfaceAgent.id },
+    ...(continuing ? { continuing } : {}),
+  });
 }

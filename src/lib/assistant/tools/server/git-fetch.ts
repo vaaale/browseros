@@ -1,11 +1,10 @@
 import "server-only";
-import { spawn } from "node:child_process";
 import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { gitLock } from "@/lib/gitops/lock";
 import { gitLogger } from "@/lib/gitops/logging";
 import { buildRepoAuth } from "@/lib/gitops/auth";
-import { fetchRepo, type GitError } from "@/lib/gitops/git-ops";
+import { fetchRepo, makeError, runGitCommand, type GitError } from "@/lib/gitops/git-ops";
 import { updateRemoteConfig } from "@/lib/gitops/remote-config";
 
 function err(code: string, message: string, suggestion?: string): string {
@@ -16,27 +15,23 @@ interface RefSnapshot {
   [ref: string]: string;
 }
 
-async function getRemoteRefs(repoPath: string, remote: string): Promise<RefSnapshot> {
-  const child = spawn("git", ["ls-remote", "--heads", remote], {
-    cwd: repoPath,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  let stdout = "";
-  child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-
-  return new Promise<RefSnapshot>((resolve) => {
-    child.on("close", () => {
-      const refs: RefSnapshot = {};
-      for (const line of stdout.split("\n")) {
-        const match = line.trim().match(/^(\S+)\s+(refs\/heads\/.+)/);
-        if (match) refs[match[2]] = match[1];
-      }
-      resolve(refs);
-    });
-    child.on("error", () => resolve({}));
-  });
+/** The LOCAL remote-tracking refs for `remote` (`refs/remotes/<remote>/*`),
+ *  keyed by branch — what a fetch changes. (The remote's own heads, read with
+ *  `ls-remote`, are what a fetch does NOT change, and reading them needs
+ *  credentials the snapshot did not have.) */
+async function trackingRefs(repoPath: string, remote: string): Promise<RefSnapshot> {
+  const prefix = remote === "*" ? "refs/remotes/" : `refs/remotes/${remote}/`;
+  const { stdout, stderr, exitCode } = await runGitCommand(["for-each-ref", "--format=%(objectname) %(refname)", prefix], { cwd: repoPath });
+  if (exitCode !== 0) throw makeError("GIT_REF_LIST_FAILED", stderr || stdout);
+  const refs: RefSnapshot = {};
+  for (const line of stdout.split("\n")) {
+    const match = line.trim().match(/^(\S+)\s+(\S+)$/);
+    if (!match) continue;
+    const branch = match[2].slice(prefix.length);
+    if (branch === "HEAD" || branch.endsWith("/HEAD")) continue; // the remote's default-branch pointer, not a branch
+    refs[branch] = match[1];
+  }
+  return refs;
 }
 
 function diffRefs(before: RefSnapshot, after: RefSnapshot): {
@@ -48,18 +43,17 @@ function diffRefs(before: RefSnapshot, after: RefSnapshot): {
   const updatedBranches: string[] = [];
   const deletedBranches: string[] = [];
 
-  for (const [ref, hash] of Object.entries(after)) {
-    const branch = ref.replace("refs/heads/", "");
-    if (!before[ref]) {
+  for (const [branch, hash] of Object.entries(after)) {
+    if (!before[branch]) {
       newBranches.push(branch);
-    } else if (before[ref] !== hash) {
+    } else if (before[branch] !== hash) {
       updatedBranches.push(branch);
     }
   }
 
-  for (const ref of Object.keys(before)) {
-    if (!after[ref]) {
-      deletedBranches.push(ref.replace("refs/heads/", ""));
+  for (const branch of Object.keys(before)) {
+    if (!after[branch]) {
+      deletedBranches.push(branch);
     }
   }
 
@@ -96,13 +90,10 @@ export function gitFetchTools(): Record<string, AssistantTool> {
           try {
             const auth = await buildRepoAuth(repoPath, remote, authType, token) ?? undefined;
 
-            // Snapshot refs before fetch for change detection.
-            const before = await getRemoteRefs(repoPath, remote);
-
+            // What the fetch changed, from the local tracking refs either side of it.
+            const before = await trackingRefs(repoPath, remote);
             const aheadBehind = await fetchRepo(repoPath, remote, undefined, auth);
-
-            // Snapshot refs after fetch.
-            const after = await getRemoteRefs(repoPath, remote);
+            const after = await trackingRefs(repoPath, remote);
 
             const updates = [diffRefs(before, after)];
 

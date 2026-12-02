@@ -24,22 +24,7 @@ import { execFileSync } from "child_process";
 import { readFileSync } from "fs";
 import { CAPABILITIES } from "../../src/lib/agent/capabilities-registry";
 import { listToolGroups } from "../../src/lib/agent/tool-groups";
-
-/** Tool names as the registry declares them — `serverTool("name", …)`. Read
- *  from source rather than by
- *  building the live registry, which needs a request context and would drag in
- *  every service tool the deployment happens to have installed. */
-function declaredServerTools(): string[] {
-  const files = execFileSync("git", ["ls-files", "src/lib/assistant/tools/server"], { encoding: "utf8" })
-    .split("\n")
-    .filter((f) => f.endsWith(".ts"));
-  const names = new Set<string>();
-  for (const f of files) {
-    const src = readFileSync(f, "utf8");
-    for (const m of src.matchAll(/serverTool\(\s*\n?\s*"([a-z0-9_]+)"/g)) names.add(m[1]);
-  }
-  return [...names].sort();
-}
+import { declaredServerTools } from "./_declared-tools";
 
 /** Server tools with no capability entry TODAY. Under the deny-by-default gate
  *  (`isToolOffered`, src/lib/assistant/tools.ts) they are offered to NO agent —
@@ -47,8 +32,14 @@ function declaredServerTools(): string[] {
  *  the okf-ingest agent came to call skill_patch and Build Studio git_push. So
  *  this list is a defect inventory, not a permitted set, and it only ever
  *  SHRINKS: registering one (with a group and a real description) is how a tool
- *  becomes grantable; a new tool may not join it. git_* and skill_patch stay
- *  here on purpose — no agent is to hold them.
+ *  becomes grantable; a new tool may not join it. git_* stay here on purpose —
+ *  no agent is to hold them.
+ *
+ *  skill_patch LEFT the list when skill_write_file landed beside it: the two are
+ *  the write half of the skill surface, and the gate that keeps an agent from
+ *  rewriting a skill is its allowlist (registering a tool grants it to nobody),
+ *  not an entry missing from the registry — which only ever made the tool
+ *  undiscoverable to the agents that were already granted it.
  *
  *  Not fixed here because each entry needs a group and a description written by
  *  someone who knows what the tool is for, and a wrong description is worse than
@@ -58,7 +49,6 @@ function declaredServerTools(): string[] {
   // both — granted by backfillSelfHealTools and named in its Mode-2 prompt —
   // while filterAllowed silently dropped them for want of a registry entry.
 const KNOWN_UNDISCOVERABLE = [
-  "a2ui_render",
   "ack_event",
   "emit_event",
   "find_agent",
@@ -77,8 +67,6 @@ const KNOWN_UNDISCOVERABLE = [
   "git_unmount",
   "list_event_handlers",
   "mark_events_read",
-  "set_event_preference",
-  "skill_patch",
 ].sort();
 
 test("no NEW server tool ships without a capability entry", () => {

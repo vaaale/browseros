@@ -27,6 +27,8 @@
 // canonical user-apps checkout, `git merge` then refused, and the branch was
 // deleted as if it had merged.
 //
+// (071: "user-apps" above is the pre-071 name of the user's marketplace.)
+//
 //   npm run test:unit -- tests/specs/run-tests-branch-scoped.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
@@ -41,23 +43,29 @@ import { _setPlaywrightForTests } from "../../src/lib/specs/run-tests";
 import { specsRoot } from "../../src/os/specs-dir";
 import { ensureStores } from "../../src/lib/specs/seed";
 import { ensureBuiltinMethod } from "../../src/lib/specs/method/resolve";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
+import { stubConversationBranch } from "./_conversation-branch";
 
 const ITEM = "okf-knowledge-base";
 const STORE = `item-${ITEM}`;
 const BRANCH = "bos/testfixture-okf-ingest";
+/** The user's marketplace the item lives in (071). */
+const MARKETPLACE = "own";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 }
 
-/** A user-apps repo holding the item, with its e2e and its own config —
- *  the layout AGENTS.md §3 specifies. `marker` distinguishes the two copies. */
+/** A marketplace repo holding the item, with its e2e and its own config —
+ *  the layout AGENTS.md §3 specifies. `marker` distinguishes the two copies.
+ *  071: the user's marketplace is `user-marketplaces/<id>` (was `user-apps`),
+ *  in base and in the branch's data clone alike. */
 function layOutUserApps(root: string, marker: string): string {
-  const apps = join(root, "user-apps");
+  const apps = join(root, "user-marketplaces", MARKETPLACE);
   mkdirSync(join(apps, "items", ITEM, "e2e"), { recursive: true });
   mkdirSync(join(apps, "items", ITEM, "spec"), { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
-  writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [] }, null, 2));
+  writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [] }, null, 2));
   writeFileSync(join(apps, "items", ITEM, "spec", "spec.md"), `# ${ITEM}\n`);
   writeFileSync(join(apps, "items", ITEM, "e2e", `${ITEM}.spec.ts`), `// ${marker}\n`);
   writeFileSync(join(apps, "items", ITEM, "playwright.config.ts"), `// ${marker}\nexport default {};\n`);
@@ -114,19 +122,31 @@ function recordingPlaywright(): { runs: Ran[] } {
   return { runs };
 }
 
-async function runTests(body: Record<string, unknown>) {
-  const res = await POST(new NextRequest("http://localhost/api/specs/run-tests", { method: "POST", body: JSON.stringify(body) }));
-  return (await res.json()) as { error?: string; summary?: string; ok?: boolean };
+/** `branch` is the CONVERSATION's branch: the route resolves it from the
+ *  conversation id (005 FR-012) and takes none from the request. */
+async function runTests({ branch, ...body }: Record<string, unknown>) {
+  const conv = stubConversationBranch();
+  try {
+    conv.set(typeof branch === "string" ? branch : undefined);
+    const res = await POST(new NextRequest("http://localhost/api/specs/run-tests", { method: "POST", body: JSON.stringify({ ...body, conversationId: conv.id }) }));
+    return (await res.json()) as { error?: string; summary?: string; ok?: boolean };
+  } finally {
+    conv.restore();
+  }
 }
 
-/** Base + a branch data clone, both holding the item. */
-function useTwoTrees(name: string) {
+/** Base + a branch data clone, both holding the item — and BRANCH tied to the
+ *  item's marketplace (071: a branch couples only the marketplace its scope
+ *  names, so the clone's copy is this branch's only when the scope says so). */
+async function useTwoTrees(name: string) {
+  // eslint-disable-next-line react-hooks/rules-of-hooks -- a test fixture, not a hook
   const { dir, cleanup } = useTestDataDir(name);
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: ITEM });
   const baseApps = layOutUserApps(dir, "BASE COPY");
   // INSIDE the test data dir, so cleanup() takes it with everything else — a
   // sibling directory survives the run and the next one finds a repo with
-  // nothing to commit. Base's item scan only ever reads <dataDir>/user-apps,
-  // so a nested clone is invisible to it.
+  // nothing to commit. Base's item scan only ever reads
+  // <dataDir>/user-marketplaces, so a nested clone is invisible to it.
   const clone = join(dir, "preview-data");
   mkdirSync(clone, { recursive: true });
   const branchApps = layOutUserApps(clone, "BRANCH COPY");
@@ -134,7 +154,7 @@ function useTwoTrees(name: string) {
 }
 
 test("an item store is addressable by its own id — no invented feature segment", async () => {
-  const { clone, cleanup } = useTwoTrees("run-tests-flat-id");
+  const { clone, cleanup } = await useTwoTrees("run-tests-flat-id");
   const restore = fakeSupervisor(clone, "ready");
   const { runs } = recordingPlaywright();
   try {
@@ -144,12 +164,12 @@ test("an item store is addressable by its own id — no invented feature segment
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
 test("without a feature branch the run is REFUSED — not run against base and refused afterwards", async () => {
-  const { baseApps, clone, cleanup } = useTwoTrees("run-tests-no-branch");
+  const { baseApps, clone, cleanup } = await useTwoTrees("run-tests-no-branch");
   const restore = fakeSupervisor(clone, "ready");
   const { runs } = recordingPlaywright();
   try {
@@ -162,12 +182,12 @@ test("without a feature branch the run is REFUSED — not run against base and r
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
 test("with a branch, the tests run from the BRANCH's copy of the item", async () => {
-  const { baseApps, clone, branchApps, cleanup } = useTwoTrees("run-tests-branch-tree");
+  const { baseApps, clone, branchApps, cleanup } = await useTwoTrees("run-tests-branch-tree");
   const restore = fakeSupervisor(clone, "ready");
   const { runs } = recordingPlaywright();
   try {
@@ -185,12 +205,12 @@ test("with a branch, the tests run from the BRANCH's copy of the item", async ()
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
 test("the results artifact lands at the item's spec root, on the branch", async () => {
-  const { baseApps, clone, branchApps, cleanup } = useTwoTrees("run-tests-artifact");
+  const { baseApps, clone, branchApps, cleanup } = await useTwoTrees("run-tests-artifact");
   const restore = fakeSupervisor(clone, "ready");
   recordingPlaywright();
   try {
@@ -206,7 +226,7 @@ test("the results artifact lands at the item's spec root, on the branch", async 
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -215,7 +235,7 @@ test("a preview that is not ready refuses the run — an unready pin falls back 
   // a building or stopped one resolves to base, deliberately and silently
   // (control.mjs: "never a 502"). Correct for a browser, catastrophic for a
   // test run, which would then report base's behaviour as the branch's.
-  const { clone, cleanup } = useTwoTrees("run-tests-preview-cold");
+  const { clone, cleanup } = await useTwoTrees("run-tests-preview-cold");
   const restore = fakeSupervisor(clone, "building");
   const { runs } = recordingPlaywright();
   try {
@@ -227,7 +247,7 @@ test("a preview that is not ready refuses the run — an unready pin falls back 
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -237,7 +257,7 @@ test("the run is pointed at the branch's preview, through the Supervisor's origi
   // not serve it. The Supervisor picks the version from the `bos_pin` cookie
   // (control.mjs resolveServicePort -> pinnedVersion), so the origin is the
   // Supervisor's and the branch is passed for the item's config to pin with.
-  const { clone, cleanup } = useTwoTrees("run-tests-preview-url");
+  const { clone, cleanup } = await useTwoTrees("run-tests-preview-url");
   const restore = fakeSupervisor(clone, "ready");
   const { runs } = recordingPlaywright();
   try {
@@ -248,7 +268,7 @@ test("the run is pointed at the branch's preview, through the Supervisor's origi
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -287,12 +307,16 @@ function layOutRepoStore(worktree: string): string {
 }
 
 test("a repo-rooted store runs from the BRANCH's worktree, against the preview", async () => {
-  const { dir, clone, cleanup } = useTwoTrees("run-tests-repo-store");
+  const { dir, clone, cleanup } = await useTwoTrees("run-tests-repo-store");
   const restore = fakeSupervisor(clone, "ready");
   const { runs } = recordingPlaywright();
   try {
     await ensureStores();
     await ensureBuiltinMethod();
+    // A user-specs feature is BrowserOS work: a branch for it couples
+    // user-specs (the results file lands there), where useTwoTrees' item
+    // scope would couple only the marketplace.
+    await setBranchScope(BRANCH, { kind: "bos-core" });
     const userSpecs = join(specsRoot(), "user-specs");
     const feature = layOutRepoStore(join(clone, "worktree"));
     mkdirSync(join(userSpecs, feature), { recursive: true });
@@ -309,17 +333,21 @@ test("a repo-rooted store runs from the BRANCH's worktree, against the preview",
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });
 
 test("a repo-rooted store is refused without a branch, in the same words", async () => {
-  const { clone, cleanup } = useTwoTrees("run-tests-repo-no-branch");
+  const { clone, cleanup } = await useTwoTrees("run-tests-repo-no-branch");
   const restore = fakeSupervisor(clone, "ready");
   const { runs } = recordingPlaywright();
   try {
     await ensureStores();
     await ensureBuiltinMethod();
+    // A user-specs feature is BrowserOS work: a branch for it couples
+    // user-specs (the results file lands there), where useTwoTrees' item
+    // scope would couple only the marketplace.
+    await setBranchScope(BRANCH, { kind: "bos-core" });
     const userSpecs = join(specsRoot(), "user-specs");
     const feature = layOutRepoStore(join(clone, "worktree"));
     mkdirSync(join(userSpecs, feature), { recursive: true });
@@ -332,6 +360,6 @@ test("a repo-rooted store is refused without a branch, in the same words", async
   } finally {
     restore();
     _setPlaywrightForTests(null);
-    cleanup();
+    await cleanup();
   }
 });

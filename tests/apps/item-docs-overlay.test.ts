@@ -48,7 +48,7 @@ test("an installed item's docs appear in BOTH audience trees, alongside BOS's ow
     // BOS's own pages are still there — this is a merge, not a replacement.
     expect(find(tree.usage, "introduction.md")).toBeTruthy();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -63,7 +63,7 @@ test("an item page reads back through getDoc", async () => {
     // Traversal out of the section root is refused for item roots too.
     expect(await getDoc("usage", "../dev/Widgets/architecture.md")).toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -76,7 +76,7 @@ test("BOS's own docs win a path collision — an item can extend the tree, never
     expect(doc?.content).not.toContain("Hijacked");
     expect(find((await docsTree()).usage, "introduction.md")?.title).not.toBe("Hijacked");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -89,7 +89,7 @@ test("a broken install contributes nothing and does not throw", async () => {
     const tree = await docsTree();
     expect(find(tree.usage, "introduction.md")).toBeTruthy();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -100,6 +100,6 @@ test("an installed item with no docs facet contributes nothing", async () => {
 
     expect(find((await docsTree()).usage, "Widgets")).toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

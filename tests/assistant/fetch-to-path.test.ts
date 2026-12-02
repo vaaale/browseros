@@ -42,7 +42,7 @@ test.describe("output_path — receipt", () => {
       expect(receipt).toContain(String(body.length));
       expect(receipt.length).toBeLessThan(400); // a receipt, not a document
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 });

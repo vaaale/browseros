@@ -66,6 +66,36 @@ export type WorkflowOp =
    *  skill is missing. */
   | { op: "setSkills"; id: string; skills: string[] };
 
+const strList = (v: unknown): boolean => Array.isArray(v) && v.every((x) => typeof x === "string");
+
+/** Is `raw` a well-formed op? Shape only — whether it applies is the editor's answer. */
+export function isWorkflowOp(raw: unknown): raw is WorkflowOp {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.id !== "string" || !o.id) return false;
+  const optStr = (v: unknown) => v === undefined || typeof v === "string";
+  switch (o.op) {
+    case "addPhase":
+      return optStr(o.label) && optStr(o.after) && (o.optional === undefined || typeof o.optional === "boolean");
+    case "removePhase":
+      return true;
+    case "renamePhase":
+      return optStr(o.to) && optStr(o.label) && (o.to !== undefined || o.label !== undefined);
+    case "movePhase":
+      return o.after === null || typeof o.after === "string";
+    case "setRequires":
+      return strList(o.requires);
+    case "setOptional":
+      return typeof o.optional === "boolean";
+    case "setArtifacts":
+      return strList(o.artifacts);
+    case "setSkills":
+      return strList(o.skills);
+    default:
+      return false;
+  }
+}
+
 export type RefusalCode =
   /** Not the user's to edit — it belongs to a pack. The answer is to fork. */
   | "not-yours"
@@ -311,11 +341,14 @@ function mutate(d: MethodDescriptor, op: WorkflowOp, warnings: string[], addedGa
   }
 }
 
-/** Is a skill present in `data/skills`? The copy the agent actually loads. */
-async function skillInstalled(id: string): Promise<boolean> {
+/** Is a skill present where a run of this workflow loads it — the method's
+ *  own root first (073: a method's skills live there), then the library? */
+async function skillInstalled(workflowId: string, id: string): Promise<boolean> {
   const { promises: fsp } = await import("fs");
   const nodePath = await import("path");
   const { dataDir } = await import("@/os/data-dir");
+  const { methodSkillDir } = await import("@/lib/agent/skills/method-skills");
+  if (await methodSkillDir(workflowId, id)) return true;
   try {
     await fsp.stat(nodePath.join(dataDir(), "skills", id, "SKILL.md"));
     return true;
@@ -374,7 +407,7 @@ export async function applyWorkflowEdit(
   // someone who opens that phase.
   if (op.op === "setSkills" && op.skills.length) {
     for (const skillId of op.skills) {
-      if (!(await skillInstalled(skillId))) {
+      if (!(await skillInstalled(id, skillId))) {
         warnings.push(
           `"${skillId}" is not installed, so "${op.id}" has nothing to run yet. ` +
             `Author it — this pack may ship a builder for exactly that — and it will resolve.`,
@@ -406,7 +439,9 @@ export async function applyWorkflowEdit(
   // pack goes through — a fork is not privileged for being local, and an edit
   // that validates here but fails registerMethod must surface now rather than at
   // the next boot.
-  registerMethod(updated.descriptor, methodPackRoot(updated.from));
+  // As the user's, and reading its source pack's releases — the same three
+  // facts `registerUserWorkflows` registers it with (S2).
+  registerMethod(updated.descriptor, methodPackRoot(updated.from), updated.from, "user");
   logger().info(COMPONENT, "workflow edited", { id, op: op.op, rev: updated.rev, warnings: warnings.length });
 
   return { workflow: updated, warnings, addedGates, gateImpact, preview: false };

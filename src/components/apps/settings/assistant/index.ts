@@ -9,6 +9,7 @@ export type { DetailsHeaderProps } from "./DetailsHeader";
 export { InstructionsSection } from "./InstructionsSection";
 export type { InstructionsSectionProps } from "./InstructionsSection";
 export { SkillsGrid } from "./SkillsGrid";
+export { MethodsGrid } from "./MethodsGrid";
 export type { SkillsGridProps } from "./SkillsGrid";
 export { McpGrid } from "./McpGrid";
 export type { McpGridProps } from "./McpGrid";
@@ -21,7 +22,6 @@ export type {
   Catalog,
   CatalogSkill,
   CatalogMcp,
-  CatalogKb,
   CatalogTool,
   CapabilitiesPatch,
 } from "./types";

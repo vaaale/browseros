@@ -1,20 +1,25 @@
 import "server-only";
+import { itemSpecFolder } from "@/system/items/spec-folder";
 import path from "path";
 import { promises as fs } from "fs";
-import { dataDir } from "@/os/data-dir";
+import { pathExists } from "@/os/path-exists";
+import { readJsonFile } from "@/os/json-file";
 import type { InstalledItem } from "@/system/items/installed";
 import { getItemDisplayName, getItemOriginLabel } from "@/lib/marketplace/item-manifest";
 import { supervisorEnabled, supervisorBeginOrThrow, forgetBranch } from "@/lib/devharness/supervisor";
 import { logger } from "@/lib/logging/server-logger";
 import { STORE_MANIFEST, type SpecStore } from "./stores";
+import { getBranchScope } from "./branch-scope";
+import { listWritableMarketplaces, writableRoot } from "@/lib/marketplace/writable";
 
 const COMPONENT = "specs.item-stores";
 
-// Item-owned spec stores: EVERY subfolder of user-apps/items/ is discoverable
-// as its own spec store, rooted at the item's `spec/` subfolder itself — NOT
-// the item's top-level folder — so its `app/`/`services/`/`plugin/` siblings
-// stay physically unreachable through spec-fs. This is a real filesystem
-// jail, not a listing filter.
+// Item-owned spec stores: EVERY item folder in EVERY one of the user's own
+// marketplaces (`user-marketplaces/<m>/items/<id>`, 071) is discoverable as its
+// own spec store, rooted at the item's `spec/` subfolder itself — NOT the
+// item's top-level folder — so its `app/`/`services/`/`plugin/` siblings stay
+// physically unreachable through spec-fs. This is a real filesystem jail, not a
+// listing filter.
 //
 // No facet check gates this: an item with no `app/` and no `spec/` yet (e.g.
 // a bare scaffold, or a marketplace clone with only a README so far) still
@@ -22,17 +27,16 @@ const COMPONENT = "specs.item-stores";
 // `spec/` folder on first save, so "nothing written yet" must not mean
 // "invisible in Build Studio".
 //
-// LOCAL items only, discovered by scanning `user-apps/items/` DIRECTLY —
+// The user's OWN items only, found by scanning their marketplaces DIRECTLY —
 // deliberately NOT gated on install state (data/system/<id> symlink). An item
-// already lives in the user's own git-tracked `user-apps` repo the moment it's
-// cloned/created there; requiring it to also be installed (registered as a
-// runnable app) before its spec becomes editable conflates two unrelated
-// concerns. A marketplace clone's items are excluded on the same "lives in MY
-// user-apps repo" basis as before — editing them here could never be
-// committed (there's no user-owned branch on that repo).
+// lives in the user's git-tracked marketplace the moment it is cloned or
+// created there; requiring it to also be installed before its spec becomes
+// editable conflates two unrelated concerns. A registered read-only
+// marketplace's items are excluded: editing them could never be committed
+// (there is no user-owned branch on that repo).
 //
-// An item store's root is a subdirectory of the ALREADY-INITIALIZED
-// `user-apps` repo, not a repo root of its own — store-git.ts's
+// An item store's root is a subdirectory of its ALREADY-INITIALIZED
+// marketplace repo, not a repo root of its own — store-git.ts's
 // commitOnSave() accounts for that (commitScoped vs commitAll).
 //
 // Deliberately imports item-manifest.ts, NOT marketplace/client.ts: client.ts
@@ -47,28 +51,31 @@ const COMPONENT = "specs.item-stores";
  *  silently mangle a `:` separator. */
 export const ITEM_STORE_PREFIX = "item-";
 
-const userAppsItemsDir = () => path.join(dataDir(), "user-apps", "items");
-
-/** The same `items/` folder inside the user-apps checkout COUPLED TO A BRANCH,
- *  or null when this branch has no such checkout.
+/** The marketplace a branch is scoped to, mounted in that branch's data clone
+ *  — or null when this branch has no such mount.
  *
  *  THE BUG THIS EXISTS FOR: an app being created is written to the branch's
- *  user-apps clone, because every `app_spec_*` write is refused without a
- *  branch. Discovery scanned only `data/user-apps/items`, so a brand-new app —
- *  which by construction exists nowhere else yet — never appeared in Build
- *  Studio at all. The branch was real, the files were real, the agent reported
- *  success, and the tree was empty. Nothing errored: content was read through
- *  the branch while the SET of items came from base.
+ *  marketplace mount, because every `app_spec_*` write is refused without a
+ *  branch. Discovery scanned only base, so a brand-new app — which by
+ *  construction exists nowhere else yet — never appeared in Build Studio at
+ *  all. The branch was real, the files were real, the agent reported success,
+ *  and the tree was empty. Nothing errored: content was read through the branch
+ *  while the SET of items came from base.
  *
  *  Null, not a throw, on every miss — item discovery is one part of a listing
  *  that must still serve the other stores. But never SILENTLY null: a branch
- *  that does not couple user-apps (a `bos-core` or `repository` scope) is the
+ *  that couples no marketplace (a `bos-core` or `repository` scope) is the
  *  normal case and logged at debug; anything else is a condition someone has to
  *  see, and carries its real cause. */
-async function branchItemsDir(branch: string): Promise<string | null> {
+async function branchMarketplace(branch: string): Promise<{ id: string; root: string } | null> {
   // With no Supervisor there is no separate clone: the branch IS the base
   // checkout's current HEAD, so the canonical scan already sees its items.
   if (!branch || !supervisorEnabled()) return null;
+  const scope = await getBranchScope(branch);
+  if (scope?.kind !== "marketplace-item") {
+    logger().debug(COMPONENT, "branch couples no marketplace; item discovery uses base only", { branch });
+    return null;
+  }
   // NO CACHE HERE. `supervisorBegin` memoises the branch's provisioning at the
   // seam every consumer shares, so this is one map lookup after the first call.
   // A second cache in this file was the first attempt and left the deployed
@@ -89,39 +96,16 @@ async function branchItemsDir(branch: string): Promise<string | null> {
     logger().warn(COMPONENT, "Supervisor returned no data clone; item discovery uses base only", { branch });
     return null;
   }
-  const dir = path.join(clone, "user-apps", "items");
-  try {
-    await fs.access(dir);
-    return dir;
-  } catch (err) {
-    // `items/` missing is the NORMAL state for a branch that does not couple
-    // user-apps at all (a `bos-core` or `repository` scope) — evicting on that
-    // would make every such branch re-ask the Supervisor on every listing,
-    // i.e. exactly the storm this cache exists to stop, for the branches most
-    // likely to be active. Only the CLONE ITSELF vanishing means the location
-    // we remember is wrong; that is a discarded branch, and then the next call
-    // should resolve afresh.
-    if (!(await pathExists(clone))) forgetBranch(branch);
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") {
-      logger().debug(COMPONENT, "branch does not couple user-apps; item discovery uses base only", { branch, dir });
-    } else {
-      logger().warn(COMPONENT, "branch's user-apps mount is unreadable", { branch, dir, code, err: String(err) });
-    }
-    return null;
-  }
+  const root = path.join(writableRoot(clone), scope.marketplaceId);
+  if (await pathExists(root)) return { id: scope.marketplaceId, root };
+  // Only the CLONE ITSELF vanishing means the location we remember is wrong;
+  // that is a discarded branch, and the next call should resolve afresh.
+  if (!(await pathExists(clone))) forgetBranch(branch);
+  logger().warn(COMPONENT, "branch's marketplace is not mounted in its data clone", { branch, root });
+  return null;
 }
 
-async function pathExists(p: string): Promise<boolean> {
-  try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** An item store's method binding, from `<item>/spec/spec-store.json`.
+/** An item store's method binding, from `<item>/<spec folder>/spec-store.json`.
  *
  *  An item store is SYNTHESISED — it has no manifest of its own — so until this
  *  existed `store.method` was permanently undefined for every item and the
@@ -143,22 +127,35 @@ async function pathExists(p: string): Promise<boolean> {
  *  dialog wrote a key nothing read, and reported the global default forever
  *  after. The binding chain already resolves `workflow ?? method`
  *  (pipeline.ts); an item store simply never populated either one honestly. */
-async function readItemBinding(itemPath: string): Promise<{ workflow?: string; method?: string }> {
+async function readItemBinding(itemPath: string, folder: string): Promise<{ workflow?: string; method?: string }> {
   const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  // An item that has never been bound has no manifest at all — the common case,
+  // and not an error (readJsonFile: absent → undefined).
+  const file = path.join(itemPath, folder, STORE_MANIFEST);
+  let m: { workflow?: unknown; method?: unknown } | undefined;
   try {
-    const raw = await fs.readFile(path.join(itemPath, "spec", STORE_MANIFEST), "utf8");
-    const m = JSON.parse(raw) as { workflow?: unknown; method?: unknown };
-    return { ...(str(m.workflow) ? { workflow: str(m.workflow) } : {}), ...(str(m.method) ? { method: str(m.method) } : {}) };
-  } catch {
-    // An item that has never been bound has no manifest at all — the common
-    // case, and not an error. A malformed one is indistinguishable here and
-    // resolves to the default, same as unbound.
+    m = (await readJsonFile(file, `item spec-store manifest ${file}`)) as typeof m;
+  } catch (err) {
+    // A damaged one must not remove the item from the sidebar — that reads as
+    // the item being deleted (tests/specs/method-binding.test.ts) — so the item
+    // stays listed, unbound, and the damage is logged with its cause: a
+    // deliberate containment, never a silent "unbound".
+    logger().warn(COMPONENT, "item spec-store manifest is unreadable; the item is listed unbound", { file, error: (err as Error).message });
     return {};
   }
+  if (!m) return {};
+  return { ...(str(m.workflow) ? { workflow: str(m.workflow) } : {}), ...(str(m.method) ? { method: str(m.method) } : {}) };
 }
 
 async function itemDirNames(root: string): Promise<string[]> {
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [] as import("fs").Dirent[]);
+  let entries: import("fs").Dirent[];
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch (err) {
+    // No items directory: no items. Anything else is not "no items".
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
   return entries.filter((e) => e.isDirectory()).map((e) => e.name);
 }
 
@@ -175,33 +172,38 @@ async function itemDirNames(root: string): Promise<string[]> {
  *  Without a branch the base scan is the whole answer — a branch-only item is
  *  correctly absent, because off that branch the app genuinely does not exist. */
 export async function listItemStores(branch?: string): Promise<SpecStore[]> {
-  const root = userAppsItemsDir();
-  const branchRoot = branch ? await branchItemsDir(branch) : null;
-  /** id -> the directory it was found in. Base first, so it wins a collision. */
-  const found = new Map<string, string>();
-  for (const name of await itemDirNames(root)) found.set(name, root);
-  if (branchRoot) {
-    for (const name of await itemDirNames(branchRoot)) if (!found.has(name)) found.set(name, branchRoot);
+  /** id -> the marketplace (base, or the branch's mount) it was found in.
+   *  Base first, so it wins a collision. */
+  const found = new Map<string, { marketplaceId: string; root: string }>();
+  for (const mk of await listWritableMarketplaces()) {
+    if (!mk.isRepo) continue;
+    for (const name of await itemDirNames(path.join(mk.root, "items"))) {
+      if (!found.has(name)) found.set(name, { marketplaceId: mk.id, root: mk.root });
+    }
+  }
+  const onBranch = branch ? await branchMarketplace(branch) : null;
+  if (onBranch) {
+    for (const name of await itemDirNames(path.join(onBranch.root, "items"))) {
+      if (!found.has(name)) found.set(name, { marketplaceId: onBranch.id, root: onBranch.root });
+    }
   }
   const stores: SpecStore[] = [];
 
-  for (const [name, foundIn] of found) {
-    const itemPath = path.join(foundIn, name);
-    // `<...>/user-apps/items` -> `<...>/user-apps`: the checkout this item was
-    // actually found in, base or branch clone. Derived rather than hardcoded to
-    // `dataDir()/user-apps`, so a branch-only item addresses the repo that
-    // really holds it instead of one where its path does not exist.
-    const userAppsRoot = path.dirname(foundIn);
+  for (const [name, { marketplaceId, root: marketplaceRoot }] of found) {
+    const itemPath = path.join(marketplaceRoot, "items", name);
+    // `spec/`, or the method's own folder (087: OpenSpec's `openspec/`).
+    const folder = await itemSpecFolder(itemPath);
     const [app, spec] = await Promise.all([
       pathExists(path.join(itemPath, "app")),
-      pathExists(path.join(itemPath, "spec")),
+      pathExists(path.join(itemPath, folder)),
     ]);
 
     const item: InstalledItem = {
       id: name,
       itemPath,
-      facets: { app, service: false, plugin: false, spec, hooks: false, docs: false, method: false },
+      facets: { app, service: false, plugin: false, spec, docs: false, method: false, tools: false },
       origin: "local",
+      marketplaceId,
       broken: false,
     };
     const [label, originLabel, binding] = await Promise.all([
@@ -209,26 +211,28 @@ export async function listItemStores(branch?: string): Promise<SpecStore[]> {
       // branch-only app, base's manifest has never heard of it, and reading it
       // there would silently title-case the id instead of using the name the
       // app was created under.
-      getItemDisplayName(item, userAppsRoot),
+      getItemDisplayName(item, marketplaceRoot),
       getItemOriginLabel(item),
-      readItemBinding(itemPath),
+      readItemBinding(itemPath, folder),
     ]);
     stores.push({
       id: `${ITEM_STORE_PREFIX}${item.id}`,
-      root: path.join(itemPath, "spec"),
-      // The shared `user-apps` repo, NOT the item's `spec/` folder — that
-      // folder has no `.git` of its own, so anything that addresses git by
-      // repo (history, `git show <ref>:<path>`) must start here.
-      repoRoot: userAppsRoot,
-      // `items/<id>/spec` within that repo. An item store is the ORIGINAL
+      root: path.join(itemPath, folder),
+      // The marketplace repo, NOT the item's `spec/` folder — that folder has
+      // no `.git` of its own, so anything that addresses git by repo (history,
+      // `git show <ref>:<path>`) must start here. Base's checkout or the
+      // branch's mount: whichever really holds the item.
+      repoRoot: marketplaceRoot,
+      // `items/<id>/<spec folder>` within that repo. An item store is the ORIGINAL
       // subdirectory store; its offset was always implicit in
       // branchItemStoreRoot, and stating it keeps one rule for every store.
-      repoOffset: path.join("items", item.id, "spec"),
+      repoOffset: path.join("items", item.id, folder),
       label,
       owner: "item",
-      writable: true, // always local — a marketplace-sourced item never reaches here
+      writable: true, // always the user's own — a registered marketplace's item never reaches here
       requiresPromote: false,
       originLabel,
+      marketplaceId,
       ...binding,
     });
   }

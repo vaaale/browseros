@@ -1,6 +1,6 @@
 "use client";
 
-// Settings → Plugins → [Services] section (002-service-daemons, Phase 4).
+// The service list on Settings → Services (002-service-daemons, Phase 4).
 // Lists installed services and keeps them live via the /api/services/events
 // NDJSON stream — same replay-then-tail pattern as run-client.ts's
 // attachToRun, but for ServiceRegistryEvent instead of RunEvent.
@@ -20,9 +20,12 @@ export interface ServicesTabProps {
   onOpenLogs: (serviceId: string) => void;
 }
 
+/** The installed services — or a throw carrying the server's own reason. A
+ *  failed load must never read as "No services installed". */
 async function loadServices(): Promise<ServiceStatusView[]> {
   const res = await fetch("/api/services");
-  const data = (await res.json()) as { services?: ServiceStatusView[] };
+  const data = (await res.json()) as { services?: ServiceStatusView[]; error?: string };
+  if (!res.ok) throw new Error(data.error ?? `Services could not be loaded (HTTP ${res.status})`);
   return (data.services ?? []).filter((s) => s.installed);
 }
 
@@ -30,13 +33,20 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
   const [services, setServices] = useState<ServiceStatusView[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  /** A failed load or action, with the server's reason. */
+  const [error, setError] = useState<string | null>(null);
+  /** Why the live-update stream is down, while it reconnects. */
+  const [liveError, setLiveError] = useState<string | null>(null);
   const lastSeq = useRef(0);
 
   const refresh = useCallback(async () => {
     try {
       setServices(await loadServices());
-    } catch {
-      /* keep showing the last known list */
+      setError(null);
+    } catch (e) {
+      // The last known list stays on screen, but it is no longer passed off as
+      // current: the reason is shown above it.
+      setError((e as Error).message);
     } finally {
       setLoading(false);
     }
@@ -61,6 +71,7 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
             signal: controller.signal,
           });
           if (!res.ok || !res.body) throw new Error(`events stream: HTTP ${res.status}`);
+          setLiveError(null);
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
@@ -76,7 +87,10 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
               let parsed: (ServiceRegistryEvent & { seq: number; ts: number }) | { type: "ping" };
               try {
                 parsed = JSON.parse(line);
-              } catch {
+              } catch (err) {
+                // One malformed line must not stop the stream, but it is a
+                // server bug and must be visible as one.
+                console.error("[services] unparseable event line from /api/services/events:", line, err);
                 continue;
               }
               if (parsed.type === "ping") continue;
@@ -84,8 +98,11 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
               applyEvent(parsed);
             }
           }
-        } catch {
+        } catch (err) {
           if (controller.signal.aborted) return;
+          // Reconnecting a dropped long-lived stream is fault tolerance at a
+          // boundary; doing it silently is not. Say why updates stopped.
+          setLiveError((err as Error).message);
         }
         if (controller.signal.aborted) return;
         await new Promise((r) => setTimeout(r, 1000));
@@ -103,6 +120,9 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
           setServices((prev) =>
             prev.map((s) => (s.id === event.id ? { ...s, boundPort: event.port, boundHost: event.host } : s)),
           );
+          break;
+        case "service:unbound":
+          setServices((prev) => prev.map((s) => (s.id === event.id ? { ...s, boundPort: null, boundHost: null } : s)));
           break;
         case "service:crash":
           setServices((prev) =>
@@ -123,11 +143,25 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
   const runAction = useCallback(async (id: string, action: ServiceAction) => {
     setBusy((prev) => ({ ...prev, [id]: true }));
     try {
-      await fetch(`/api/services/${encodeURIComponent(id)}`, {
+      const res = await fetch(`/api/services/${encodeURIComponent(id)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, reason: action === "restart" ? "Manual restart from Settings" : undefined }),
       });
+      if (!res.ok) {
+        let reason = `HTTP ${res.status}`;
+        try {
+          reason = ((await res.json()) as { error?: string }).error ?? reason;
+        } catch (err) {
+          // A non-JSON error body: the status is all there is to report.
+          console.error(`[services] ${action} ${id}: error response was not JSON`, err);
+        }
+        setError(`Could not ${action} ${id}: ${reason}`);
+      } else {
+        setError(null);
+      }
+    } catch (e) {
+      setError(`Could not ${action} ${id}: ${(e as Error).message}`);
     } finally {
       setBusy((prev) => ({ ...prev, [id]: false }));
     }
@@ -138,10 +172,22 @@ export function ServicesTab({ selected, onOpenConfig, onOpenLogs }: ServicesTabP
   return (
     <div>
       <h2 className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-white/40">Services</h2>
+      {error && (
+        <p data-testid="services-error" className="mx-2 mb-2 rounded bg-red-500/10 px-2 py-1.5 text-[11px] text-red-400">
+          {error}
+        </p>
+      )}
+      {liveError && (
+        <p data-testid="services-live-error" className="mx-2 mb-2 rounded bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-300">
+          Live updates interrupted — reconnecting ({liveError})
+        </p>
+      )}
       {services.length === 0 ? (
+        !error && (
         <div className="px-2 py-4 text-center">
           <p className="text-xs text-white/40">No services installed.</p>
         </div>
+        )
       ) : (
         <div className="p-2 pt-0">
           {services.map((service) => (

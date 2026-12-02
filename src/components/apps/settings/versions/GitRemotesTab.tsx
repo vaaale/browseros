@@ -1,5 +1,7 @@
 "use client";
 
+import { GitOutputDialog, type GitOutputState } from "./GitOutputDialog";
+import type { GitInvocation } from "@/lib/gitops/transcript-types";
 import { useCallback, useEffect, useState } from "react";
 import {
   GitBranch,
@@ -19,7 +21,9 @@ import {
 
 const BOS_DEFAULT_REMOTE = "bos-default";
 import { sessionHeader } from "@/lib/logging/client/session";
+import { redeployBaseAndWait } from "@/lib/supervisor/client";
 import { ConflictSessionBadge } from "@/components/gitops/ConflictSessionBadge";
+import type { RemoteConflictChoice } from "@/lib/gitops/remote-sync";
 
 type Provider = "github" | "gitlab" | "generic";
 type AuthType = "token" | "oauth" | "ssh";
@@ -101,17 +105,15 @@ function StatusIndicator({ status, error }: { status: string; error?: string }) 
 
 function formatTime(iso?: string): string {
   if (!iso) return "Never";
-  try {
-    const d = new Date(iso);
-    const now = Date.now();
-    const diff = now - d.getTime();
-    if (diff < 60_000) return "Just now";
-    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
-    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
-    return d.toLocaleDateString();
-  } catch {
-    return iso;
-  }
+  // `new Date` does not throw on a bad string — it yields an Invalid Date, which
+  // the old try/catch let through as "Invalid Date". Show the raw value instead.
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const diff = Date.now() - d.getTime();
+  if (diff < 60_000) return "Just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  return d.toLocaleDateString();
 }
 
 // ── Add remote modal ────────────────────────────────────────────────────────────
@@ -565,16 +567,7 @@ export function FilesystemCard({ fs, remotes, busyAction, msg, onAdd, onEdit, on
             ))}
           </div>
         )}
-        {msg && (
-          msg.startsWith("Error:") ? (
-            <div className="mt-3 flex items-start gap-2 rounded border border-red-400/30 bg-red-500/10 p-2.5 text-[11px] text-red-200">
-              <AlertCircle size={12} className="mt-0.5 shrink-0" />
-              <span>{msg}</span>
-            </div>
-          ) : (
-            <div className="mt-3 text-[11px] text-white/50">{msg}</div>
-          )
-        )}
+        <RemoteActionResult msg={msg} />
       </div>
     </div>
   );
@@ -587,6 +580,84 @@ export function FilesystemCard({ fs, remotes, busyAction, msg, onAdd, onEdit, on
 // confirmation) and a push can come back diverged-with-a-live-conflict-session
 // (needs the force-push dialog and the session badge). Re-deriving any of that
 // beside a second copy of the buttons is how the two would drift.
+/** What one POST /api/git-remotes answered. */
+interface RemoteActionResponse {
+  error?: { message?: string; suggestion?: string } | string;
+  /** The git commands Pull/Push ran, with git's own output. */
+  transcript?: GitInvocation[];
+  message?: string;
+  unrelatedHistory?: boolean;
+  merged?: boolean;
+  escalated?: boolean;
+  rebaseConflict?: boolean;
+  conflict?: Omit<RemoteConflictChoice, "choice">;
+  ahead?: number;
+  behind?: number;
+  sessionId?: string;
+  devopsConversationId?: string;
+  /** The Pull moved BrowserOS's own checkout, which base runs a build of:
+   *  base must be redeployed to run it (remote-sync.ts's movedSource). */
+  redeployBase?: boolean;
+  /** A Pull/Adopt of a repository hosting installed items (a marketplace) ran
+   *  THE item update: these plugins failed to load the new code. The server's
+   *  `message` names them; the line is drawn as the failure it is. */
+  reloadFailures?: { itemId: string; error: string }[];
+}
+
+/** POST one Pull/Push/… action and return the server's answer — or, when there
+ *  is no answer to read, an `error` that says why: the request never reached
+ *  BrowserOS, or what came back was not JSON (a proxy's 502 page) or was an
+ *  HTTP error with no message of its own. Never throws, so no caller has a
+ *  failure it could forget to show. */
+async function postRemoteAction(body: Record<string, unknown>): Promise<RemoteActionResponse> {
+  let res: Response;
+  try {
+    res = await fetch("/api/git-remotes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sessionHeader() },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return { error: `the request did not reach BrowserOS (${(e as Error).message})` };
+  }
+  const text = await res.text();
+  let data: RemoteActionResponse;
+  try {
+    data = JSON.parse(text) as RemoteActionResponse;
+  } catch (e) {
+    return { error: `BrowserOS answered HTTP ${res.status} ${res.statusText} with no readable result (${(e as Error).message})` };
+  }
+  if (!res.ok && !data.error) return { ...data, error: `BrowserOS answered HTTP ${res.status} ${res.statusText}` };
+  return data;
+}
+
+function errorOf(data: RemoteActionResponse): string | null {
+  if (!data.error) return null;
+  if (typeof data.error === "string") return data.error;
+  const message = data.error.message ?? "unknown error";
+  return data.error.suggestion ? `${message} ${data.error.suggestion}` : message;
+}
+
+/** The outcome line of an action that succeeded — red when what it moved
+ *  could not run: an installed item's new plugin code failed to load. */
+function outcomeOf(data: RemoteActionResponse): string {
+  const message = data.message ?? "Done.";
+  return data.reloadFailures?.length ? `Error: ${message}` : message;
+}
+
+/** The outcome line of a Pull/Push/Test/… — red when it is an error. */
+export function RemoteActionResult({ msg, testId }: { msg: string | null; testId?: string }) {
+  if (!msg) return null;
+  return msg.startsWith("Error:") ? (
+    <div data-testid={testId} className="mt-3 flex items-start gap-2 rounded border border-red-400/30 bg-red-500/10 p-2.5 text-[11px] text-red-200">
+      <AlertCircle size={12} className="mt-0.5 shrink-0" />
+      <span>{msg}</span>
+    </div>
+  ) : (
+    <div data-testid={testId} className="mt-3 text-[11px] text-white/50">{msg}</div>
+  );
+}
+
 export function useGitRemotes() {
   const [filesystems, setFilesystems] = useState<GitFsInstance[]>([]);
   const [remotesByFs, setRemotesByFs] = useState<Record<string, GitRemote[]>>({});
@@ -604,15 +675,13 @@ export function useGitRemotes() {
   const [addFor, setAddFor] = useState<GitFsInstance | null>(null);
   const [editState, setEditState] = useState<{ fs: GitFsInstance; remote: GitRemote } | null>(null);
   const [unrelatedState, setUnrelatedState] = useState<{ fs: GitFsInstance; remote: GitRemote; ahead: number; behind: number } | null>(null);
-  // A true divergence (local has unique commits AND the remote gained unique
-  // commits since we last fetched) can never be resolved by push or pull alone
-  // — only a merge (not offered here) or an explicit, confirmed force-push.
-  const [divergedState, setDivergedState] = useState<{ fs: GitFsInstance; remote: GitRemote; ahead: number; behind: number; sessionId?: string; devopsConversationId?: string; message?: string } | null>(null);
+  // One dialog for a fresh conflict choice or its subsequent live session.
+  const [divergedState, setDivergedState] = useState<{ fs: GitFsInstance; remote: GitRemote; kind: "pull" | "push"; ahead: number; behind: number; conflict?: RemoteActionResponse["conflict"]; sessionId?: string; devopsConversationId?: string; message?: string } | null>(null);
 
   const loadRemotes = useCallback(async (fsId: string) => {
     const res = await fetch(`/api/git-remotes?filesystem=${encodeURIComponent(fsId)}`);
-    if (!res.ok) throw new Error("Failed to load remotes");
-    const data = await res.json();
+    const data = (await res.json()) as RemoteActionResponse & { remotes?: GitRemote[] };
+    if (!res.ok) throw new Error(errorOf(data) ?? `HTTP ${res.status}`);
     setRemotesByFs((prev) => ({ ...prev, [fsId]: data.remotes ?? [] }));
   }, []);
 
@@ -625,38 +694,50 @@ export function useGitRemotes() {
       const data = await res.json();
       const fsList: GitFsInstance[] = data.filesystems ?? [];
       setFilesystems(fsList);
-      await Promise.all(fsList.map((fs) => loadRemotes(fs.id).catch(() => {})));
+      // One repository's remotes failing to load must not hide the others —
+      // but it must not read as "this repository has no remotes" either, which
+      // is what hid its Pull/Push buttons without a word.
+      await Promise.all(
+        fsList.map((fs) =>
+          loadRemotes(fs.id).catch((e: unknown) => setFsMsg(fs.id, `Error: could not load remotes: ${(e as Error).message}`)),
+        ),
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setLoading(false);
     }
-  }, [loadRemotes]);
+  }, [loadRemotes, setFsMsg]);
 
   useEffect(() => {
     const id = setTimeout(() => void load(), 0);
     return () => clearTimeout(id);
   }, [load]);
 
-  const api = useCallback(async (action: string, fsId: string, body: Record<string, unknown> = {}) => {
+  /** Run one action and put its outcome in front of the user (msgByFs). The
+   *  failure is also RETURNED, never thrown: a click handler has nothing more
+   *  to do with it, and a dialog that wants to keep itself open reads `error`. */
+  const api = useCallback(async (action: string, fsId: string, body: Record<string, unknown> = {}): Promise<{ ok: true } | { ok: false; error: string }> => {
     // Key the busy indicator by filesystem AND remote name — remote names collide
     // across filesystems (each may have an "origin"), so a name-only key would
     // spin the matching button in every card at once.
     setBusyAction(`${action}-${fsId}-${body.name ?? ""}`);
     setFsMsg(fsId, null);
     try {
-      const res = await fetch("/api/git-remotes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...sessionHeader() },
-        body: JSON.stringify({ action, filesystem: fsId, ...body }),
-      });
-      const data = await res.json();
-      if (data.error) {
-        setFsMsg(fsId, `Error: ${data.error.message ?? data.error}`);
-        throw new Error(data.error.message ?? data.error);
+      const data = await postRemoteAction({ action, filesystem: fsId, ...body });
+      const failure = errorOf(data);
+      if (failure) {
+        setFsMsg(fsId, `Error: ${failure}`);
+        return { ok: false, error: failure };
       }
-      setFsMsg(fsId, data.message ?? "Done.");
+      setFsMsg(fsId, outcomeOf(data));
       await loadRemotes(fsId);
+      return { ok: true };
+    } catch (e) {
+      // Only loadRemotes can still throw here: the action itself succeeded.
+      const failure = `the action succeeded, but the remotes list could not be reloaded: ${(e as Error).message}`;
+      setFsMsg(fsId, `Error: ${failure}`);
+      return { ok: false, error: failure };
     } finally {
       setBusyAction(null);
     }
@@ -666,123 +747,122 @@ export function useGitRemotes() {
     if (action === "remove") {
       if (!confirm(`Delete remote '${remote.name}'? This also removes stored credentials.`)) return;
     }
-    await api(action, fsId, { name: remote.name }).catch(() => {});
+    await api(action, fsId, { name: remote.name });
   }, [api]);
 
-  // Pull is a dedicated flow (not the generic api() helper) because a
-  // successful response can carry `unrelatedHistory: true` — a case that
-  // needs a confirmation dialog (Adopt), not a plain success/error toast.
-  const onPull = useCallback(async (fs: GitFsInstance, remote: GitRemote) => {
-    setBusyAction(`fetch-${fs.id}-${remote.name}`);
-    setFsMsg(fs.id, null);
-    try {
-      const res = await fetch("/api/git-remotes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...sessionHeader() },
-        body: JSON.stringify({ action: "fetch", filesystem: fs.id, name: remote.name }),
-      });
-      const data = await res.json();
-      if (data.error) {
-        setFsMsg(fs.id, `Error: ${data.error.message ?? data.error}`);
-        return;
-      }
-      if (data.unrelatedHistory) {
-        setUnrelatedState({ fs, remote, ahead: data.ahead ?? 0, behind: data.behind ?? 0 });
-        return;
-      }
-      // `merged: false` with `behind > 0` means fetch succeeded but the branches
-      // truly diverged (local has commits the remote doesn't, AND vice versa) —
-      // functionally identical to a failure for the user (push still can't
-      // succeed), so it must be just as visible, not a bland "Done."-style line.
-      if (data.merged === false && ((data.behind ?? 0) > 0 || data.escalated)) {
-        // 035 (FR-019): `escalated` means the conflicted rebase went to the
-        // conflict-resolution agent, so the dialog below shows the LIVE
-        // session (and a button into the pane) instead of the old
-        // "resolve manually on the command line, or force-push" dead end.
-        setDivergedState({
-          fs,
-          remote,
-          ahead: data.ahead ?? 0,
-          behind: data.behind ?? 0,
-          sessionId: data.sessionId,
-          devopsConversationId: data.devopsConversationId,
-          message: data.message,
-        });
-        return;
-      }
-      setFsMsg(fs.id, data.message ?? "Done.");
-      await loadRemotes(fs.id);
-    } finally {
-      setBusyAction(null);
-    }
-  }, [loadRemotes, setFsMsg]);
+  // The git output dialog: open while a Pull/Push runs, then showing exactly
+  // what git did. One per page, like every dialog this hook owns.
+  const [gitOutput, setGitOutput] = useState<GitOutputState | null>(null);
 
-  // Push is a dedicated flow (not the generic api() helper) for the same
-  // reason Pull is: the route now auto-recovers a plain rejection (unshallow
-  // + fetch + rebase, mirroring what "Pull" does), and a response can still
-  // carry `unrelatedHistory` or `rebaseConflict` when that recovery can't
-  // resolve things automatically — those need the existing confirmation
-  // dialogs (Adopt / Force push), not a plain success/error toast.
-  const onPush = useCallback(async (fs: GitFsInstance, remote: GitRemote) => {
-    setBusyAction(`push-${fs.id}-${remote.name}`);
+  /** Pull, Push and Force-push: ONE flow (not the generic api() helper),
+   *  because each opens the git output dialog, and a successful answer can
+   *  still need a follow-up dialog — `unrelatedHistory` (Adopt) or a
+   *  divergence/escalation — rather than a plain result line. */
+  const runSync = useCallback(async (kind: "pull" | "push", fs: GitFsInstance, remote: GitRemote, opts: { forceLease?: string; decision?: RemoteConflictChoice; retryKind?: "pull" | "push" } = {}): Promise<void> => {
+    const action = kind === "pull" ? "fetch" : "push";
+    const title = `${kind === "pull" ? "Pull from" : opts.forceLease ? "Force-push to" : "Push to"} ${remote.name}`;
+    setGitOutput({ title, repoLabel: fs.label, running: true, transcript: [] });
+    setBusyAction(`${action}-${fs.id}-${remote.name}`);
     setFsMsg(fs.id, null);
     try {
-      const res = await fetch("/api/git-remotes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...sessionHeader() },
-        body: JSON.stringify({ action: "push", filesystem: fs.id, name: remote.name }),
-      });
-      const data = await res.json();
-      if (data.error) {
-        setFsMsg(fs.id, `Error: ${data.error.message ?? data.error}`);
-        return;
-      }
+      const data = await postRemoteAction({ action, filesystem: fs.id, name: remote.name, ...(opts.forceLease ? { force: true, forceLease: opts.forceLease } : {}), ...(opts.decision ? { decision: opts.decision } : {}) });
+      const failure = errorOf(data);
+      const summary = failure ? `Error: ${failure}` : outcomeOf(data);
+      setGitOutput({ title, repoLabel: fs.label, running: false, message: summary, transcript: data.transcript ?? [],
+        ...(failure && !opts.forceLease ? { retry: () => void runSync(opts.retryKind ?? kind, fs, remote) } : {}) });
+      setFsMsg(fs.id, summary);
+      if (failure) return;
       if (data.unrelatedHistory) {
         setUnrelatedState({ fs, remote, ahead: data.ahead ?? 0, behind: data.behind ?? 0 });
         return;
       }
-      if (data.merged === false && (data.escalated || data.rebaseConflict)) {
+      if (data.redeployBase) {
+        // Base serves a build of the checkout this Pull just moved: rebuild it
+        // through the Supervisor, from here — it stops base, which is what
+        // answered the Pull. Then reload: this page is the old build's too.
+        setGitOutput({ title, repoLabel: fs.label, running: true, message: summary, transcript: data.transcript ?? [] });
+        const redeployed = await redeployBaseAndWait();
+        if (redeployed.status === "done" && !redeployed.needsRestart) {
+          window.location.reload();
+          return;
+        }
+        const after = redeployed.status === "done"
+          ? `${summary}\n${redeployed.message ?? "Restart your dev server so base runs the new code."}`
+          : `Error: ${summary}\nBut BrowserOS could not rebuild to run it: ${redeployed.error ?? "the Supervisor gave no answer"}. The Supervisor's page, /__supervisor, has the build log.`;
+        setGitOutput({ title, repoLabel: fs.label, running: false, message: after, transcript: data.transcript ?? [] });
+        setFsMsg(fs.id, after);
+        return;
+      }
+      // Pull: `merged: false` with `behind > 0` means the fetch worked but the
+      // branches truly diverged — functionally a failure (push still cannot
+      // succeed), so it must be as visible as one. Push: its recovery rebase
+      // conflicted. Either way `escalated` means the conflict went to the
+      // resolution agent (035 FR-019), and the dialog shows the LIVE session.
+      const diverged = kind === "pull"
+        ? data.merged === false && ((data.behind ?? 0) > 0 || data.escalated)
+        : data.merged === false && (data.conflict || data.escalated || data.rebaseConflict);
+      if (diverged) {
         setDivergedState({
           fs,
           remote,
+          kind: opts.retryKind ?? kind,
           ahead: data.ahead ?? 0,
           behind: data.behind ?? 0,
+          conflict: data.conflict,
           sessionId: data.sessionId,
           devopsConversationId: data.devopsConversationId,
           message: data.message,
         });
         return;
       }
-      setFsMsg(fs.id, data.message ?? "Done.");
-      await loadRemotes(fs.id);
+      await loadRemotes(fs.id).catch((e: unknown) =>
+        setFsMsg(fs.id, `Error: ${summary} — but the remotes list could not be reloaded: ${(e as Error).message}`),
+      );
     } finally {
       setBusyAction(null);
     }
   }, [loadRemotes, setFsMsg]);
 
   const onForcePush = useCallback(async () => {
-    if (!divergedState) return;
-    const { fs, remote } = divergedState;
-    await api("push", fs.id, { name: remote.name, force: true }).catch(() => {});
+    if (!divergedState?.conflict) return;
+    const { fs, remote, conflict } = divergedState;
     setDivergedState(null);
-  }, [api, divergedState]);
+    await runSync("push", fs, remote, { forceLease: conflict.theirs });
+  }, [runSync, divergedState]);
+
+  const onConflictChoice = useCallback(async (choice: RemoteConflictChoice["choice"]) => {
+    if (!divergedState?.conflict) return;
+    const { fs, remote, conflict, kind } = divergedState;
+    setDivergedState(null);
+    // Resolve locally. A rejected push is retried explicitly after the merge.
+    await runSync("pull", fs, remote, { decision: { ...conflict, choice }, retryKind: kind });
+  }, [runSync, divergedState]);
+
+  const onRetry = useCallback(async () => {
+    if (!divergedState) return;
+    const { fs, remote, kind } = divergedState;
+    setDivergedState(null);
+    await runSync(kind, fs, remote);
+  }, [runSync, divergedState]);
 
   const onAdopt = useCallback(async () => {
     if (!unrelatedState) return;
     const { fs, remote } = unrelatedState;
-    await api("adopt", fs.id, { name: remote.name }).catch(() => {});
+    await api("adopt", fs.id, { name: remote.name });
     setUnrelatedState(null);
   }, [api, unrelatedState]);
 
   const dialogs = (
     <>
+      <GitOutputDialog state={gitOutput} onClose={() => setGitOutput(null)} />
       <AddRemoteModal
         open={addFor !== null}
         filesystem={addFor}
         onClose={() => setAddFor(null)}
         onAdd={async (data) => {
           if (!addFor) return;
-          await api("add", addFor.id, data);
+          const r = await api("add", addFor.id, data);
+          if (!r.ok) throw new Error(r.error);
         }}
       />
       <EditRemoteModal
@@ -792,7 +872,8 @@ export function useGitRemotes() {
         onClose={() => setEditState(null)}
         onSave={async (originalName, patch) => {
           if (!editState) return;
-          await api("update", editState.fs.id, { name: originalName, patch });
+          const r = await api("update", editState.fs.id, { name: originalName, patch });
+          if (!r.ok) throw new Error(r.error);
         }}
       />
 
@@ -805,11 +886,11 @@ export function useGitRemotes() {
             </div>
             <p className="text-[12px] text-white/70">
               <span className="font-medium">{unrelatedState.remote.name}</span> has no shared history with{" "}
-              <span className="font-medium">{unrelatedState.fs.label}</span> — this usually means the remote
+              <span className="font-medium">{unrelatedState.fs.label}</span>{" "}— this usually means the remote
               already contains its own content (e.g. a pre-existing repo). A normal pull/merge isn&apos;t possible.
             </p>
             <p className="mt-2 text-[12px] text-white/70">
-              <span className="font-medium">Adopt remote content</span> will replace your local content with the
+              <span className="font-medium">Adopt remote content</span>{" "}will replace your local content with the
               remote&apos;s. Nothing is lost — your current content is saved to a backup branch first.
             </p>
             <div className="mt-4 flex justify-end gap-2">
@@ -841,19 +922,17 @@ export function useGitRemotes() {
           <div className="w-full max-w-md rounded-lg border border-red-400/30 bg-neutral-900 p-4 shadow-xl">
             <div className="mb-3 flex items-center gap-2">
               <AlertCircle size={16} className="text-red-400" />
-              <h4 className="text-sm font-semibold">Branches have diverged — automatic rebase failed</h4>
+              <h4 className="text-sm font-semibold">{divergedState.conflict ? "Choose a conflict resolution" : "Conflict resolution"}</h4>
             </div>
             <p className="text-[12px] text-white/70">
-              Local and <span className="font-medium">{divergedState.remote.name}</span> have diverged:{" "}
-              <span className="font-medium">{divergedState.ahead}</span> commit(s) only local,{" "}
-              <span className="font-medium">{divergedState.behind}</span> commit(s) only on the remote. An automatic
-              rebase of local commits onto the remote was attempted, but that hit conflicts.
-              {divergedState.sessionId
-                ? " It has been handed to the conflict-resolution agent — open the resolution to watch it, answer its questions, or roll back."
-                : " It has been handed to the conflict-resolution agent."}{" "}
-              Force-pushing instead makes local win outright (the remote-only commits above are discarded from the
-              branch).
+              {divergedState.message}
+              {divergedState.conflict && " Prefer remote keeps non-conflicting local changes. Force push instead overwrites the remote branch."}
             </p>
+            {divergedState.conflict && (
+              <p className="mt-2 text-[11px] text-white/60">
+                <code>{divergedState.conflict.localBranch}</code>: {divergedState.ahead} local only · {divergedState.remote.name}: {divergedState.behind} remote only
+              </p>
+            )}
             {(divergedState.sessionId || divergedState.devopsConversationId) && (
               <div className="mt-3">
                 <ConflictSessionBadge
@@ -863,25 +942,32 @@ export function useGitRemotes() {
                 />
               </div>
             )}
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
               <button
                 onClick={() => setDivergedState(null)}
                 className="rounded border border-white/15 px-3 py-1.5 text-[11px] font-medium text-white/70 hover:bg-white/10"
               >
-                Cancel
+                Close
               </button>
-              <button
-                onClick={() => void onForcePush()}
-                disabled={busyAction !== null}
-                className="inline-flex items-center gap-1.5 rounded bg-red-500/80 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-50"
-              >
-                {busyAction === `push-${divergedState.fs.id}-${divergedState.remote.name}` ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
+              <button onClick={() => void onRetry()} disabled={busyAction !== null} className="rounded border border-white/15 px-3 py-1.5 text-[11px] hover:bg-white/10 disabled:opacity-50">
+                Retry {divergedState.kind}
+              </button>
+              {divergedState.conflict && (
+                <>
+                  <button onClick={() => void onConflictChoice("theirs")} disabled={busyAction !== null} className="rounded border border-white/15 px-3 py-1.5 text-[11px] hover:bg-white/10 disabled:opacity-50">Prefer remote (theirs)</button>
+                  <button onClick={() => void onConflictChoice("agent")} disabled={busyAction !== null} className="rounded bg-sky-600 px-3 py-1.5 text-[11px] hover:bg-sky-500 disabled:opacity-50">Use agent</button>
+                </>
+              )}
+              {divergedState.conflict && (
+                <button
+                  onClick={() => { if (confirm("Overwrite the remote branch with your checked-out local branch?")) void onForcePush(); }}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 rounded bg-red-500/80 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                >
                   <Send size={12} />
-                )}
-                Force push (overwrite remote)
-              </button>
+                  Force push (overwrite remote)
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -899,8 +985,8 @@ export function useGitRemotes() {
     openAdd: (fs: GitFsInstance) => setAddFor(fs),
     openEdit: (fs: GitFsInstance, remote: GitRemote) => setEditState({ fs, remote }),
     remoteAction: (fsId: string, action: string, remote: GitRemote) => void onRemoteAction(fsId, action, remote),
-    pull: (fs: GitFsInstance, remote: GitRemote) => void onPull(fs, remote),
-    push: (fs: GitFsInstance, remote: GitRemote) => void onPush(fs, remote),
+    pull: (fs: GitFsInstance, remote: GitRemote) => void runSync("pull", fs, remote),
+    push: (fs: GitFsInstance, remote: GitRemote) => void runSync("push", fs, remote),
     /** Render ONCE per page. Every flow above can open one of these. */
     dialogs,
   };

@@ -66,7 +66,7 @@ test("SC-002 — BMM alone by default; +CIS adds its agents; removing CIS takes 
     expect((await listDelegatableAgents()).map((a) => a.id)).not.toContain("brainstorm-coach");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -94,7 +94,7 @@ test("SC-003 / FR-007 — visibility is per MODULE: BMM hidden, CIS and BMB visi
     expect(picker).toContain("brainstorm-coach");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -116,7 +116,7 @@ test("uninstall removes EVERY module's root, not just the pack's bare id", async
     expect((await listDelegatableAgents()).map((a) => a.id)).not.toContain("analyst");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -143,7 +143,7 @@ test("selecting a module the pack does not declare is DROPPED and reported, not 
     expect(await selectedModules(d), "the stale id is not persisted").toEqual(["bmm"]);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -170,7 +170,7 @@ test("a selection left stale by a pack UPGRADE does not block reinstalling", asy
     expect(await selectedModules(after), "and the stale id is gone from disk").toEqual(["bmm"]);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -187,7 +187,7 @@ test("a module the pack STOPPED declaring is dropped from a stored selection", a
     expect((await activeModules(upgraded)).map((m) => m.id)).toEqual(["bmm"]);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -225,7 +225,7 @@ test("a pack persona is delegate-only yet delegatable, and carries its skills al
     expect((await listDelegatableAgents()).map((a) => a.id), "…but must remain reachable").toContain("persona");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -289,7 +289,7 @@ test("a `roles` entry naming an agent nobody provides is REPORTED", async () => 
       .toEqual([{ role: "architect", agentId: "bmad-agent-architect" }]);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 

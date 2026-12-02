@@ -28,6 +28,35 @@ appearance via the config API or the assistant goes through the same store.
 
 ---
 
+## Deep links into Settings (068)
+
+Settings opens at a page when its window's params carry `link`
+(`SettingsLinkRequest`: `{ tab, section?, item?, seq }`, `src/os/settings-link.ts`)
+— today from an app's `__bos.settings.open`, after the server judged the link
+(`checkSettingsLink`, `src/lib/config/settings-link.ts`; see the
+[Apps guide](../guides/apps.md)). Settings is a singleton, so an open window
+comes forward and takes the new params (`launch` in `os-store.ts`). A namespace
+another tab draws (`drawnIn` — an item's voice-engine panel, drawn only in
+Settings → Voice, 066 FR-020) is not in the sidebar, and the judge answers a link to
+it with the tab that draws it.
+
+- **`seq`** grows with every open; each level acts on a new one — React's
+  "adjust state when a prop changes", during render: `SettingsApp` selects the
+  nav entry (`link.tab`, a config namespace) and re-reads `/api/config`;
+  `AgentsTab` switches to its Agents sub-tab; `AssistantTab` selects the agent
+  (`link.item`) over its default; `AgentDetails` is re-keyed on the seq and opens
+  at `link.section`.
+- **What a tab may be opened at** is its schema's `link`
+  (`ConfigSchema.link: { sections?, item? }`); only Settings → Agents declares
+  one (an agent, at `instructions | skills | tools | mcp`).
+- **The tint** is BOS's one "you were sent here" look, shared with Build
+  Studio's artifact highlight (`DEEP_LINK_HIGHLIGHT`,
+  `src/components/ui/deep-link-highlight.ts`) plus `py-2`, on a
+  `data-testid="settings-focus"` wrapper around the section's hint and grid —
+  scrolled to the centre once, cleared only by a click inside it.
+
+---
+
 ## Wallpapers (`src/os/wallpapers.ts`)
 
 Holds the built‑in gradient **presets** and `wallpaperToCss(settings)`, which turns

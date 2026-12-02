@@ -34,6 +34,7 @@ export default function Account() {
   const [showLog, setShowLog] = useState(false);
   const [loadingOp, setLoadingOp] = useState<string | null>(null);
   const [opError, setOpError] = useState("");
+  const [opResult, setOpResult] = useState("");
   const [wipeDialog, setWipeDialog] = useState(false);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
@@ -43,7 +44,11 @@ export default function Account() {
   const [pwOk, setPwOk] = useState(false);
   // Source configuration
   const [remotes, setRemotes] = useState<GitRemote[]>([]);
-  const [srcRemote, setSrcRemote] = useState("bos-default");
+  // "" = Automatic: no saved choice, the update follows the rule — your BOS
+  // source remote if you registered one, else bos-default. `srcEffective` is
+  // what that resolves to now, as the update itself resolves it.
+  const [srcRemote, setSrcRemote] = useState("");
+  const [srcEffective, setSrcEffective] = useState("");
   const [srcBranch, setSrcBranch] = useState("");
   const [srcConfigOk, setSrcConfigOk] = useState(false);
   const [srcConfigErr, setSrcConfigErr] = useState("");
@@ -60,27 +65,39 @@ export default function Account() {
       fetch("/setup/state").then(r => r.ok ? r.json() : null).then(d => {
         if (d) setIsKeycloak((d as { authProvider: string }).authProvider === "keycloak");
       }),
-      fetch("/account/git-remotes").then(r => r.ok ? r.json() : null).then(d => {
-        if (d) setRemotes((d as { remotes: GitRemote[] }).remotes);
+      fetch("/account/git-remotes").then(async r => {
+        const d = await r.json() as { remotes?: GitRemote[]; error?: string };
+        if (!r.ok) { setSrcConfigErr(`Could not read your remotes: ${d.error ?? `HTTP ${r.status}`}`); return; }
+        setRemotes(d.remotes ?? []);
       }),
-      fetch("/account/update-source-config").then(r => r.ok ? r.json() : null).then(d => {
-        if (d) {
-          setSrcRemote((d as { remote: string; branch?: string }).remote ?? "bos-default");
-          setSrcBranch((d as { remote: string; branch?: string }).branch ?? "");
-        }
-      }),
+      loadSrcConfig(),
     ]);
   }, [navigate]);
 
   async function doOp(op: string) {
-    setLoadingOp(op); setOpError("");
-    const res = await fetch("/account/reprovision", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ operation: op, confirm: true }),
-    });
-    setLoadingOp(null);
-    if (!res.ok) { const d = await res.json() as { error: string }; setOpError(d.error); return; }
-    window.location.href = "/";
+    setLoadingOp(op); setOpError(""); setOpResult("");
+    try {
+      const res = await fetch("/account/reprovision", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ operation: op, confirm: true }),
+      });
+      const d = await res.json() as { error?: string; sourceUpdate?: {
+        remote: string; branch: string; fetchedCommit: string; commit: string; changed: boolean;
+      } };
+      if (!res.ok) { setOpError(d.error ?? `Request failed (HTTP ${res.status}).`); return; }
+      if (d.sourceUpdate) {
+        const { remote, branch, fetchedCommit, commit, changed } = d.sourceUpdate;
+        setOpResult(`${changed ? "Source updated" : "Source already current"}: ${remote}/${branch} @ ${fetchedCommit.slice(0, 12)}. ` +
+          (commit !== fetchedCommit ? `Local checkout: ${commit.slice(0, 12)}. ` : "") +
+          "Container started; BrowserOS may still be building.");
+        return;
+      }
+      window.location.href = "/";
+    } catch (err) {
+      setOpError(`Could not confirm the operation: ${(err as Error).message}`);
+    } finally {
+      setLoadingOp(null);
+    }
   }
 
   async function doWipe() {
@@ -94,8 +111,13 @@ export default function Account() {
     setState(await fetch("/account/instance").then(r => r.json()) as InstanceState);
   }
 
-  async function logout() {
-    await fetch("/logout", { method: "POST" });
+  // Sign-out ends the session on the server; "everywhere" ends every session
+  // this account has, on every device.
+  async function logout(everywhere = false) {
+    await fetch("/logout", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ everywhere }),
+    });
     navigate("/login");
   }
 
@@ -104,13 +126,26 @@ export default function Account() {
     if (res.ok) { const d = await res.json() as { log: string }; setLog(d.log); setShowLog(true); }
   }
 
+  // A source that cannot be read says so — it used to show bos-default, which
+  // "Save configuration" then wrote down as the user's choice.
+  async function loadSrcConfig() {
+    const r = await fetch("/account/update-source-config");
+    const d = await r.json() as { remote?: string; branch?: string | null; branchOverride?: string; explicit?: boolean; error?: string };
+    if (!r.ok) { setSrcConfigErr(`Could not read your source configuration: ${d.error ?? `HTTP ${r.status}`}`); return; }
+    setSrcEffective(`${d.remote} / ${d.branch ?? "checked-out branch"}`);
+    setSrcRemote(d.explicit ? d.remote ?? "" : "");
+    setSrcBranch(d.branchOverride ?? "");
+  }
+
   async function saveSrcConfig() {
     setSrcConfigOk(false); setSrcConfigErr("");
+    const choice = srcRemote ? { remote: srcRemote, ...(srcBranch.trim() ? { branch: srcBranch.trim() } : {}) } : { remote: null };
     const res = await fetch("/account/update-source-config", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ remote: srcRemote, ...(srcBranch.trim() ? { branch: srcBranch.trim() } : {}) }),
+      body: JSON.stringify(choice),
     });
     if (!res.ok) { const d = await res.json() as { error: string }; setSrcConfigErr(d.error); return; }
+    await loadSrcConfig();
     setSrcConfigOk(true);
     setTimeout(() => setSrcConfigOk(false), 3000);
   }
@@ -160,7 +195,8 @@ export default function Account() {
         </div>
         <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
           {me?.isAdmin && <a href="/app/admin" style={{ color: "#7af", fontSize: 12 }}>Admin panel</a>}
-          <Button variant="ghost" size="sm" onClick={logout}>Sign out</Button>
+          <Button variant="ghost" size="sm" onClick={() => void logout()}>Sign out</Button>
+          <Button variant="ghost" size="sm" onClick={() => void logout(true)}>Sign out everywhere</Button>
         </div>
       </div>
 
@@ -184,14 +220,14 @@ export default function Account() {
           )}
           <div style={s.row}>
             <Button size="sm" onClick={() => doOp("restart")} loading={loadingOp === "restart"} disabled={loadingOp !== null}>Restart</Button>
-            <Button size="sm" variant="secondary" onClick={() => doOp("pull-and-update-src")} loading={loadingOp === "pull-and-update-src"} disabled={loadingOp !== null} title="Fetch and merge — keeps commits you have made in src/">Pull / Update Source</Button>
-            <Button size="sm" variant="secondary" onClick={() => doOp("update-src")} loading={loadingOp === "update-src"} disabled={loadingOp !== null} title="Fetch and hard-reset — DISCARDS commits you have made in src/">Update source</Button>
+            <Button size="sm" variant="secondary" onClick={() => doOp("pull-and-update-src")} loading={loadingOp === "pull-and-update-src"} disabled={loadingOp !== null}>Update source</Button>
             <Button size="sm" variant="secondary" onClick={() => doOp("rebuild-nm")} loading={loadingOp === "rebuild-nm"} disabled={loadingOp !== null}>Rebuild deps</Button>
             <a href="/" style={{ padding: "4px 10px", border: "1px solid #2563eb", borderRadius: 4, color: "#7af", fontSize: 12, textDecoration: "none" }}>
               Open BrowserOS ↗
             </a>
           </div>
           {opError && <pre style={{ ...s.err, whiteSpace: "pre-wrap", wordBreak: "break-word", fontFamily: "inherit", margin: 0 }}>{opError}</pre>}
+          {opResult && <p role="status" style={{ ...s.ok, overflowWrap: "anywhere" }}>{opResult}</p>}
         </div>
 
         {/* Profile image */}
@@ -230,9 +266,10 @@ export default function Account() {
         <div style={s.card}>
           <div style={s.section}>Source configuration</div>
           <div style={s.opDesc}>
-            Choose which remote and branch the two source operations use. Works even when your instance is offline.
-            &ldquo;Pull / Update Source&rdquo; fetches and <b>merges</b>, keeping commits you have made in your checkout;
-            &ldquo;Update source&rdquo; fetches and hard-resets, which <b>discards</b> them.
+            Choose the remote and branch for Update source.
+            <b> Automatic</b> uses the remote you registered for the BrowserOS source (the one Settings → Repositories → Pull uses),
+            or this server&apos;s deployed source if you registered none. The deployed source (<code>bos-default</code>) only
+            moves when the server itself is redeployed.
           </div>
           <div style={{ display: "flex", flexDirection: "column" as const, gap: 10, marginTop: 10 }}>
             <div>
@@ -242,20 +279,21 @@ export default function Account() {
                 onChange={e => setSrcRemote(e.target.value)}
                 style={{ ...s.input, maxWidth: 320, cursor: "pointer" }}
               >
+                <option value="">Automatic{srcRemote === "" && srcEffective ? ` — currently ${srcEffective}` : ""}</option>
                 {remotes.map(r => (
                   <option key={r.name} value={r.name}>
-                    {r.name}{r.protected ? " (default)" : ""}{r.url ? ` — ${r.url}` : ""}
+                    {r.name}{r.protected ? " (this server's deployed source)" : ""}{r.url ? ` — ${r.url}` : ""}
                   </option>
                 ))}
-                {remotes.length === 0 && <option value="bos-default">bos-default (default)</option>}
               </select>
             </div>
             <div>
-              <label style={s.label}>Branch override <span style={{ color: "#555" }}>(leave blank to use the system default)</span></label>
+              <label style={s.label}>Branch override</label>
               <input
                 type="text"
                 style={s.input}
                 value={srcBranch}
+                disabled={srcRemote === ""}
                 placeholder="e.g. main, claude, develop"
                 onChange={e => setSrcBranch(e.target.value)}
               />

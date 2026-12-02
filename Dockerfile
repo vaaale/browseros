@@ -20,6 +20,7 @@ FROM node:trixie AS runtime
 # LibreOffice requires OpenJDK on Alpine; we include the headless JRE only.
 RUN apt-get update && apt-get install -y \
     git ca-certificates \
+    shared-mime-info \
     gosu \
     sudo \
     python3 \
@@ -106,10 +107,16 @@ RUN pip install --no-cache-dir /tmp/markitdown-pdf-plugin && rm -rf /tmp/markitd
 RUN npm install -g pptxgenjs docx xlsx-populate
 ENV NODE_PATH=/usr/local/lib/node_modules
 
-# bos-vfs-link: narrow privileged helper that lets the non-root "user" process
-# create/remove VFS symlinks at absolute paths for the local-backend run_command.
-# Validates that the link is absolute and the target is absolute before acting.
-RUN printf '#!/bin/bash\nset -e\nACTION="$1"; LINK="$2"; TARGET="$3"\ncase "$LINK" in /*) ;; *) echo "bos-vfs-link: link must be absolute" >&2; exit 1 ;; esac\nif [ "$ACTION" = "add" ]; then\n  [ -z "$TARGET" ] && { echo "bos-vfs-link: target required" >&2; exit 1; }\n  case "$TARGET" in /*) ;; *) echo "bos-vfs-link: target must be absolute" >&2; exit 1 ;; esac\n  mkdir -p "$TARGET"\n  ln -sfn "$TARGET" "$LINK"\nelif [ "$ACTION" = "remove" ]; then\n  [ -L "$LINK" ] && rm "$LINK"\nelse\n  echo "Usage: bos-vfs-link (add|remove) <link> [target]" >&2; exit 1\nfi\n' > /usr/local/bin/bos-vfs-link && chmod 755 /usr/local/bin/bos-vfs-link
+# bos-vfs-link: the one privileged helper. It lets the non-root "user" process
+# link a Command Execution mount (e.g. /Documents) to its VFS folder for the
+# local-backend run_command — and nothing else: only <link_parent>/<name>, only
+# over nothing or an existing VFS link, only to an existing directory inside the
+# VFS roots docker-entrypoint.sh writes to /usr/local/etc/bos-vfs-link.conf at
+# every start. Anything the agent runs can call it through sudo, so it trusts
+# neither argument (docker/bos-vfs-link/bos-vfs-link and its test,
+# tests/assistant/run-command-vfs-link-helper.test.ts). Root-owned, 755.
+COPY docker/bos-vfs-link/bos-vfs-link /usr/local/bin/bos-vfs-link
+RUN chown root:root /usr/local/bin/bos-vfs-link && chmod 755 /usr/local/bin/bos-vfs-link
 
 # Allow the "user" account (created at runtime by docker-entrypoint.sh) to call
 # bos-vfs-link as root without a password (narrow scope). The rule is name-based —
@@ -132,6 +139,11 @@ RUN npm install -g @googleworkspace/cli
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 RUN npx playwright install --force chrome
+# This container has no CAP_SYS_ADMIN and no seccomp override for Chromium's
+# sandbox, which therefore cannot start here: browser automation launches it
+# with --no-sandbox ONLY where this says so (src/lib/automation/playwright-mcp.ts).
+# The container is the boundary here; everywhere else the sandbox stays on.
+ENV BOS_CHROMIUM_NO_SANDBOX=1
 
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh

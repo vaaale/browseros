@@ -1,3 +1,5 @@
+import type { RunToolPolicy } from "./tool-policy";
+
 // The assistant tool contract (framework-free). ONE registry describes every
 // tool; `execution` decides where it runs:
 //   - "server": executed inline by the agent loop via `execute` (kernel-style
@@ -38,6 +40,10 @@ export interface ToolContext {
    *  agent_delegate) look up the actual `Run` via `runManager().get(runId)` to
    *  reuse its `tools`/`toolTimeoutMs`/`awaitFrontendResult` for an inner loop. */
   runId: string;
+  /** The limits the run's CALLER set (`RunToolPolicy`), when it set any —
+   *  enforced by the loop that runs this tool and handed to every delegation
+   *  this tool starts, which enforces it again. */
+  toolPolicy?: RunToolPolicy;
 }
 
 /** A server tool's result, when it needs to hand the model something beyond
@@ -48,6 +54,7 @@ export interface ToolContext {
 export interface ToolExecuteResult {
   text: string;
   attachments?: import("./messages").Attachment[];
+  mcpUi?: import("@/lib/mcp/ui").McpUiPayload;
 }
 
 export interface AssistantTool extends ToolDeclaration {
@@ -66,9 +73,23 @@ export interface AssistantTool extends ToolDeclaration {
    *  and anything that lazily creates a shared singleton (e.g. the
    *  run_command sandbox container), do not. */
   parallelSafe?: boolean;
+  /** Server tools only. The tool STOPS when its `ctx.signal` aborts: once the
+   *  loop's idle timeout fires and aborts it, nothing of the call goes on. It
+   *  decides what the model is told on that timeout (agent-loop.ts
+   *  `timedOutResult`): a tool that declares it was stopped and is not to be
+   *  retried automatically; any other may still be running, so the model is
+   *  told to check before it retries.
+   *
+   *  A claim about the tool's own code — only set it when the handler really
+   *  ends on abort. An item's in-process tool carries it by its contract (062
+   *  FR-007), and the tool bridge reports a handler that settles after its stop
+   *  as the item's failure (A-9). A service's tool does not: the abort cancels
+   *  BOS's IPC waiter, but the worker is never told to stop. */
+  stopsOnAbort?: boolean;
 }
 
-/** Per-run gate configuration, mirroring tool-gate.ts semantics. */
+/** Per-run gate configuration: which tools a run's agent is offered. Built by
+ *  src/lib/assistant/gate.ts (gateFromAgent) and the derived delegation gates. */
 export interface ToolGateConfig {
   /** Agent allowlist (016). Empty ⇒ zero registry tools. */
   allow: Set<string>;
@@ -80,15 +101,21 @@ export interface ToolGateConfig {
   registryIds: Set<string>;
   /** Description overrides (Settings → Tools). */
   descriptions: Record<string, string | undefined>;
+  /** `false`: the discovery pair is neither offered nor named in the prompt
+   *  (057 FR-017). OPTIONAL and read as `!== false` — absent means on: tsc does
+   *  not cover tests or unreachable modules, so a gate literal built without it
+   *  must not silently switch discovery off (S3). */
+  discovery?: boolean;
 }
 
-/** Offered to every agent, whatever its allowlist: the discovery pair. */
-export const ALWAYS_VISIBLE_TOOLS: ReadonlySet<string> = new Set(["find_tools", "find_agent"]);
+/** The discovery pair: offered to every agent whatever its allowlist — unless
+ *  its gate turns discovery off (057 FR-017). */
+export const DISCOVERY_TOOLS: ReadonlySet<string> = new Set(["find_tools", "find_agent"]);
 
 /**
- * Is tool `name` offered to the model under `gate`? THE rule — both gates (the
- * v2 agent loop's `visibleTools` and the CopilotKit middleware in
- * src/lib/agent/tool-gate.ts) call this, so they cannot disagree.
+ * Is tool `name` offered to the model under `gate`? THE rule — `visibleTools`
+ * (what the model is shown) and the agent loop's execution check (what it may
+ * run, Q-3) both call this, so they cannot disagree.
  *
  * DENY BY DEFAULT for server tools. A server tool is offered only if the
  * agent's allowlist grants it — which requires a capabilities-registry entry.
@@ -102,10 +129,10 @@ export const ALWAYS_VISIBLE_TOOLS: ReadonlySet<string> = new Set(["find_tools", 
 export function isToolOffered(
   name: string,
   execution: AssistantTool["execution"] | undefined,
-  gate: Pick<ToolGateConfig, "allow" | "deferred" | "registryIds">,
+  gate: Pick<ToolGateConfig, "allow" | "deferred" | "registryIds" | "discovery">,
   revealed: Set<string>,
 ): boolean {
-  if (ALWAYS_VISIBLE_TOOLS.has(name)) return true;
+  if (DISCOVERY_TOOLS.has(name)) return gate.discovery !== false;
   if (!gate.registryIds.has(name)) return execution !== "server";
   if (!gate.allow.has(name)) return false;
   if (gate.deferred.has(name) && !revealed.has(name)) return false;

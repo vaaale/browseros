@@ -23,7 +23,7 @@ export function sendEventDispatch(worker: Worker, payload: EventDispatchPayload)
 }
 
 /** Distinguishes *why* a pending `waitForToolResult` waiter rejected, without
- *  callers having to pattern-match the error message text — `ServiceToolBridge
+ *  callers having to pattern-match the error message text — `ToolBridge
  *  .invoke` (039-service-tool-exposure T035) uses this to log `tool_call:
  *  timeout`/`tool_call:cancelled` (warn) vs `tool_call:error` (error). */
 export type ToolCallFailureCode = "timeout" | "cancelled" | "worker_exit";

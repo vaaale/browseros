@@ -14,7 +14,7 @@ function decl(name: string, description: string, properties: Record<string, unkn
 export const FRONTEND_TOOL_DECLARATIONS: ToolDeclaration[] = [
   decl(
     "bos_app_launch",
-    "Open an application window. Use bos_app_list to discover available app ids. `params` is passed straight through to the app as its launch parameters, which is how you open a window ALREADY POINTED AT something — e.g. `{appId:\"editor\", params:{file:\"/Documents/report.md\"}}` opens the Editor on that file, `{appId:\"browser\", params:{url:\"https://…\"}}` opens the browser at that URL, `{appId:\"build-studio\", params:{pane:\"self-heal\", caseId:\"0001\"}}` opens Build Studio on one Healing Case. Which keys an app understands is the app's own contract (see its manifest/component); unknown keys are ignored.",
+    "Open an application window. Use bos_app_list to discover available app ids. `params` is passed straight through to the app as its launch parameters, which is how you open a window ALREADY POINTED AT something — e.g. `{appId:\"browser\", params:{url:\"https://…\"}}` opens the browser at that URL, `{appId:\"build-studio\", params:{pane:\"self-heal\", caseId:\"0001\"}}` opens Build Studio on one Healing Case. Which keys an app understands is the app's own contract (see its manifest/component); unknown keys are ignored. To open a FILE, use bos_file_open — it knows which app the user wants for that kind of file.",
     {
       appId: str("The app id, e.g. files, browser, settings, chat"),
       params: {
@@ -24,6 +24,15 @@ export const FRONTEND_TOOL_DECLARATIONS: ToolDeclaration[] = [
       },
     },
     ["appId"],
+  ),
+  decl(
+    "bos_file_open",
+    "Open a file the way the user would by double-clicking it: in the app they chose as the default for that kind of file (Settings → Associations), or in the Files app's own viewer when they chose none. Pass `appId` to open it in a particular app instead, once (\"Open with\") — that app must have declared it can handle the file, and the default is not changed. To see which apps could open a file and which is the default, call file_handlers; to change the default, set the `app-associations` config (config_set, key `files`).",
+    {
+      path: str("The file's VFS path, e.g. /Documents/report.md"),
+      appId: str("Optional: open it in this app (an id from file_handlers, or \"files\") instead of the default."),
+    },
+    ["path"],
   ),
   decl("bos_app_list", "List installed applications and their ids."),
   decl("bos_window_close", "Close an open window by its id.", { windowId: str("The window id") }, ["windowId"]),
@@ -82,18 +91,11 @@ export const FRONTEND_TOOL_DECLARATIONS: ToolDeclaration[] = [
     ["name", "html"],
   ),
   decl(
-    "app_build",
-    "Install a multi-facet marketplace ITEM (not just an app) that a Claude developer sub-agent authored into a staging directory — an app (TypeScript/TSX, may import React), a background service, or both together. The staging directory root IS the item root: put an app under dir/app/ (e.g. dir/app/src/main.tsx), a background service under dir/services/ (service.json + entry script — see the service-daemon item model), any default config under dir/config/, and the item's OWN documentation under dir/docs/ — two audience subfolders, 'usage' and 'dev', each holding one folder named after the app (e.g. dir/docs/usage/<Name>/*.md, dir/docs/dev/<Name>/*.md — inside the item, not BOS's source docs), which BOS's Docs app shows once the item is installed. First delegate to the developer (contentOnly) to WRITE that layout into a fresh staging dir; then call app_build with the item name and that directory. A services-only item (no app/ at all) is valid — nothing needs to be 'an app' for this tool to install it. REBUILDING an already-installed item: call app_list first to find its real id (an item's id is fixed at creation and does NOT track renames of its display name), then pass that id here — omitting id when one already exists for this item creates a second, separate, never-the-one-that's-installed item instead of updating it.",
-    {
-      name: str("Item name"),
-      dir: str("Absolute path of the staging directory the developer wrote the item into (top-level layout: app/, services/, config/, docs/ as applicable)"),
-      entry: str("App build entry relative to dir/app/; defaults to src/main.tsx or src/main.ts if the item has an app facet"),
-      icon: str("Optional lucide icon name; auto-chosen if omitted"),
-      id: str("The item's existing id (from app_list) when rebuilding/updating an already-installed item. Omit only when creating a brand-new item — defaults to a slug of `name`, which will NOT match an existing item whose id was set from a different (e.g. earlier or renamed) name."),
-    },
-    ["name", "dir"],
+    "app_move",
+    "Move one of the user's own items (an app, service or both) to ANOTHER of their marketplaces — e.g. from their personal one to a shared one. Shows the user a confirmation card first; nothing happens unless they press Move. The item is uninstalled, copied byte for byte into the target marketplace with its catalog entry, removed from the source, and installed again from the target — its data stays. This commits DIRECTLY to the branch each marketplace's checkout is on — normally its default — with no feature branch, and pushes a marketplace only if it has auto-push. Refused (with the reason) while a feature branch is open on the item. Use app_list for the item id and the marketplace ids. Only when the user asked for the move.",
+    { id: str("The item id (from app_list)."), to: str("The id of the marketplace to move it to (from app_list's marketplaces).") },
+    ["id", "to"],
   ),
-  decl("app_list", "List apps that were installed at runtime (not built-in)."),
   decl(
     "app_uninstall",
     "Uninstall a runtime-installed app by id. This hides it from the desktop but keeps its files, so the user can restore it from Settings → Apps.",
@@ -112,7 +114,7 @@ export const FRONTEND_TOOL_DECLARATIONS: ToolDeclaration[] = [
   ),
   decl(
     "dev_branch_request",
-    "Set up the active feature branch required to modify BrowserOS itself (its source under src/). Call this BEFORE delegating a source change to the developer when no active feature branch is set; it proposes a name from the task (or from suggestedBranch when provided), lets the user confirm/edit, then creates and activates the bos/<kebab-name> branch on this conversation. Returns a message; only delegate to the developer once a branch is active.\n\nSTATE THE SCOPE. It decides which repositories get the branch, and you already know it — you determined what kind of change this is in order to load the right skills. Getting it wrong creates branches in the user's unrelated projects:\n• `bos-core` — changing BrowserOS itself. Branches BOS's source and user-specs.\n• `marketplace-item` + `scopeId: <item id>` — changing or creating a marketplace app. Branches BOS's source and user-apps.\n• `repository` + `scopeId: <repo id>` — work in one registered repository. Branches that repository ONLY.\nOmitting scope branches BOS's own repositories and never the user's.",
+    "Set up the active feature branch required to modify BrowserOS itself (its source under src/). Call this BEFORE delegating a source change to the developer when no active feature branch is set; it proposes a name from the task (or from suggestedBranch when provided), lets the user confirm/edit, then creates and activates the bos/<kebab-name> branch on this conversation. Returns a message; only delegate to the developer once a branch is active.\n\nSTATE THE SCOPE. It decides which repositories get the branch, and you already know it — you determined what kind of change this is in order to load the right skills. Getting it wrong creates branches in the user's unrelated projects:\n• `bos-core` — changing BrowserOS itself. Branches BOS's source and user-specs.\n• `marketplace-item` + `scopeId: <item id>` — changing or creating a marketplace app. Branches BOS's source and the ONE marketplace of the user's the app lives in (an existing app) or goes in (a new one). For a new app with several marketplaces, the user picks it on the card.\n• `repository` + `scopeId: <repo id>` — work in one registered repository. Branches that repository ONLY.\nOmitting scope branches user-specs only — never the user's repositories or marketplaces.",
     {
       task: str("The source change you want the developer to make"),
       scope: str(
@@ -123,6 +125,9 @@ export const FRONTEND_TOOL_DECLARATIONS: ToolDeclaration[] = [
       ),
       suggestedBranch: str(
         "Branch slug from the spec's Feature Branch field (without the bos/ prefix, e.g. '001-my-feature'). When provided, pre-fills the branch name input for the user to confirm.",
+      ),
+      marketplaceId: str(
+        "Only for a NEW app, and only when the user NAMED which of their marketplaces it goes in (app_list lists them). Otherwise OMIT it: with one marketplace there is nothing to choose, with several the user is asked on the card. Never guess. Ignored for an existing app — it goes where it lives.",
       ),
     },
     ["task", "scope"],

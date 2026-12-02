@@ -35,7 +35,7 @@ test("a store bound to an uninstalled method still RENDERS, carrying the reason"
     expect(userSpecs?.methodMissing, "and it must name the method that is missing").toBe("openspec");
     expect(userSpecs?.writable, "it cannot be written under a method BOS cannot interpret").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -57,7 +57,7 @@ test("the OTHER stores are unaffected — containment, not a global failure", as
     expect(Array.isArray(specs)).toBe(true);
     void method;
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -70,6 +70,6 @@ test("activeMethodSummary degrades to undefined instead of rejecting", async () 
     bindToMissingMethod("user-specs", "definitely-not-installed");
     await expect(activeMethodSummary()).resolves.toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -7,6 +7,7 @@ import * as store from "../../src/lib/events/store";
 import * as dispatch from "../../src/lib/events/dispatch";
 import { migrateIntegrationsToEvents } from "../../src/lib/events/migrate-integrations";
 import { useEventTestRoot } from "./_test-env";
+import { pinDataDir } from "../_pin-data-dir";
 
 function waitUntil(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -100,8 +101,7 @@ test.describe("headless processing end-to-end (US3)", () => {
   test("migrateIntegrationsToEvents is idempotent and uses stable derived ids (R6)", async () => {
     const { cleanup } = useEventTestRoot("headless-migration");
     const integrationsDataDir = join(__dirname, ".tmp", `migration-${process.pid}-${Date.now()}`);
-    const previousDataDir = process.env.BOS_DATA_DIR;
-    process.env.BOS_DATA_DIR = integrationsDataDir;
+    const unpin = pinDataDir(integrationsDataDir);
     try {
       const integrationsDir = join(integrationsDataDir, "integrations");
       mkdirSync(integrationsDir, { recursive: true });
@@ -136,8 +136,7 @@ test.describe("headless processing end-to-end (US3)", () => {
       await migrateIntegrationsToEvents();
       expect(store.totalCount()).toBe(2);
     } finally {
-      if (previousDataDir === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previousDataDir;
+      unpin();
       rmSync(integrationsDataDir, { recursive: true, force: true });
       await cleanup();
     }

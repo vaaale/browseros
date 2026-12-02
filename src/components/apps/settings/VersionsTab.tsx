@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { responseError } from "@/lib/http/response-error";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
 import { supervisorPost, promoteAndWait, promoteAlert, replacesServedBuild, type Ver, type SupState, type Branches } from "@/lib/supervisor/client";
 import { notifySelfHealBranchSettled } from "@/lib/self-heal/branch-settled-client";
 import { archiveConversationsForBranch } from "@/lib/agent/conversations";
@@ -40,18 +42,27 @@ export function VersionsTab() {
   const [gitEmail, setGitEmail] = useState("");
   const [identityMsg, setIdentityMsg] = useState<string | null>(null);
   const [identitySaving, setIdentitySaving] = useState(false);
+  // Blank fields mean "the default identity", so a read that failed must not
+  // show as blank — Save would then reset the user's identity. Not offered
+  // until the stored one is known.
+  const [identityLoaded, setIdentityLoaded] = useState(false);
+  const [identityLoadError, setIdentityLoadError] = useState<string | null>(null);
+  // The Supervisor answered, but not with versions — unlike `absent` (no
+  // Supervisor at all), this is a failure, said with its cause.
+  const [supervisorError, setSupervisorError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
-    fetch("/api/config")
-      .then((r) => r.json())
-      .then((cfg) => {
+    readConfigNamespace("self-modification")
+      .then(({ values }) => {
         if (!alive) return;
-        const ns = (cfg.schemas ?? []).find((s: { namespace: string }) => s.namespace === "self-modification");
-        setGitName((ns?.values?.gitName as string) || "");
-        setGitEmail((ns?.values?.gitEmail as string) || "");
+        setGitName((values.gitName as string) || "");
+        setGitEmail((values.gitEmail as string) || "");
+        setIdentityLoaded(true);
       })
-      .catch(() => {});
+      .catch((err: Error) => {
+        if (alive) setIdentityLoadError(err.message);
+      });
     return () => {
       alive = false;
     };
@@ -61,14 +72,10 @@ export function VersionsTab() {
     setIdentitySaving(true);
     setIdentityMsg(null);
     try {
-      await fetch("/api/config", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ namespace: "self-modification", values: { gitName, gitEmail } }),
-      });
+      await writeConfigNamespace("self-modification", { gitName, gitEmail });
       setIdentityMsg("Saved.");
     } catch (e) {
-      setIdentityMsg(`Error: ${(e as Error).message}`);
+      setIdentityMsg(`Not saved: ${(e as Error).message}`);
     } finally {
       setIdentitySaving(false);
     }
@@ -80,7 +87,11 @@ export function VersionsTab() {
         fetch("/__supervisor/state"),
         fetch("/__supervisor/branches"),
       ]);
-      if (!stateRes.ok || !branchRes.ok) return setAbsent(true);
+      // A BOS not served through the Supervisor has no /__supervisor routes:
+      // Next answers 404 — the one expected "no". Anything else is a failure.
+      if (stateRes.status === 404 || branchRes.status === 404) return setAbsent(true);
+      if (!stateRes.ok) throw new Error(await responseError(stateRes));
+      if (!branchRes.ok) throw new Error(await responseError(branchRes));
       const nextState = (await stateRes.json()) as SupState;
       const nextBranches = (await branchRes.json()) as Branches;
       setState(nextState);
@@ -93,8 +104,9 @@ export function VersionsTab() {
         return nextState.serving?.branch || nextBranches.base;
       });
       setAbsent(false);
-    } catch {
-      setAbsent(true);
+      setSupervisorError(null);
+    } catch (err) {
+      setSupervisorError((err as Error).message);
     }
   }, []);
 
@@ -140,6 +152,8 @@ export function VersionsTab() {
         if (replacesServedBuild(path, String(body?.branch ?? ""), state?.serving)) window.location.reload();
       }
       await load();
+    } catch (err) {
+      setMsg(`Error: ${(err as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -152,7 +166,13 @@ export function VersionsTab() {
       </p>
     );
   }
-  if (!state || !branches) return <p className="text-xs text-white/40">Loading...</p>;
+  if (!state || !branches) {
+    return supervisorError ? (
+      <p role="alert" className="text-xs text-red-400">Could not read the versions from the Supervisor: {supervisorError}</p>
+    ) : (
+      <p className="text-xs text-white/40">Loading...</p>
+    );
+  }
 
   const selectedPreview = state.previews.find((v) => v.branch === selectedBranch) ?? null;
   // Any preview currently sitting in the escalated state — its session is what
@@ -181,8 +201,10 @@ export function VersionsTab() {
       <div className="space-y-2 rounded border border-white/10 bg-black/20 p-3">
         <div className="font-semibold text-white/70">Git identity</div>
         <p className="text-white/45">
-          Name and email used for git commits BOS makes on your behalf (pulls, pushes, rebases, merges) across System Specs, User Specs, User Apps, and BOS Source. Leave blank to use <code>BrowserOS &lt;bos@localhost&gt;</code>.
+          Name and email used for git commits BOS makes on your behalf (pulls, pushes, rebases, merges) across System Specs, User Specs, your marketplaces, and BOS Source. Leave blank to use <code>BrowserOS &lt;bos@localhost&gt;</code>.
         </p>
+        {identityLoadError && <p className="text-red-400">Could not load the git identity: {identityLoadError}</p>}
+        {identityLoaded && (
         <div className="flex flex-wrap items-center gap-2">
           <input
             value={gitName}
@@ -201,6 +223,7 @@ export function VersionsTab() {
           </button>
           {identityMsg && <span className="text-white/60">{identityMsg}</span>}
         </div>
+        )}
       </div>
       <label className="flex items-center gap-2 text-white/60">
         Branch

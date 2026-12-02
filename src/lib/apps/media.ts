@@ -1,48 +1,58 @@
+import { parseUrlOrNull } from "@/lib/safe-parse";
 // Framework-free media classification for the `web_view` tool (no React, no
-// server-only): the v2 handler (components/agent/v2/FrontendToolsV2.tsx) and the
-// v1 handler (components/agent/OSActions.tsx) both import it so their notion of
-// "this target is an image / a video" cannot drift. The extension sets mirror
-// the raw-file route's MIME map (src/lib/files/serve.ts) — keep them in
-// sync, otherwise the tool claims a target is video while the route serves it as
-// application/octet-stream and the preview dead-ends in an error card.
+// server-only): the v2 handler (components/agent/v2/FrontendToolsV2.tsx) shares it
+// with the viewer's labels, so their notion of "this target is an image / a
+// video / audio" cannot drift.
+//
+// It keeps NO list of extensions (086): a file NAME is typed by the one MIME
+// resolver (src/lib/mime, asked through GET /api/mime), and a type is media by its
+// family — image/, video/, audio/. The lookup is injected, so this module stays
+// importable by the server and by a test.
 
-export type MediaType = "image" | "video";
+export type MediaType = "image" | "video" | "audio";
 
-export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"]);
-export const VIDEO_EXTENSIONS = new Set(["mp4", "ogv", "webm", "mov", "m4v", "avi"]);
-
-/** `image/png` → "image", `video/mp4` → "video", anything else → null. */
+/** `image/png` → "image", `video/mp4` → "video", `audio/mpeg` → "audio", anything else → null. */
 export function mediaTypeFromMime(mime: string): MediaType | null {
   const value = mime.trim().toLowerCase();
   if (value.startsWith("image/")) return "image";
   if (value.startsWith("video/")) return "video";
+  if (value.startsWith("audio/")) return "audio";
   return null;
 }
 
+/** What the browser asks to type some file names: the type of each, null for a
+ *  name no rule knows (GET /api/mime). */
+export type MimeLookup = (names: string[]) => Promise<(string | null)[]>;
+
 /**
- * Classify a resolved `web_view` target as image, video, or non-media (null →
- * render as a document in the existing iframe). Handles the shapes a target can
- * take by the time the handler has resolved it: `/api/fs/raw?path=…` (classify
- * the VFS path, not the route), a `data:` URI (classify the MIME prefix), any
- * other URL or path (classify the pathname extension), and a virtual media
- * endpoint whose pathname carries no extension at all (classify the filename
- * hiding in the query string — see `mediaSourceOf`).
+ * Classify a resolved `web_view` target as image, video, audio or non-media
+ * (null → render as a document in the existing iframe). Handles the shapes a
+ * target can take by the time the handler has resolved it: `/api/fs/raw?path=…`
+ * (classify the VFS path, not the route), a `data:` URI (its own MIME prefix — no
+ * lookup), any other URL or path (its pathname's file name), and a virtual media
+ * endpoint whose pathname says nothing (a file name hiding in the query string).
+ * The names are asked in one batch, the pathname's first.
  */
-export function classifyMediaTarget(src: string): MediaType | null {
+export async function classifyMediaTarget(src: string, lookup: MimeLookup): Promise<MediaType | null> {
   const value = typeof src === "string" ? src.trim() : "";
   if (!value) return null;
-  if (value.toLowerCase().startsWith("data:")) {
-    return mediaTypeFromMime(value.slice(5).split(/[;,]/)[0] ?? "");
+  if (value.toLowerCase().startsWith("data:")) return mediaTypeFromMime(value.slice(5).split(/[;,]/)[0] ?? "");
+  const names = nameCandidates(value);
+  if (names.length === 0) return null;
+  const mimes = await lookup(names);
+  for (const mime of mimes) {
+    const type = mime ? mediaTypeFromMime(mime) : null;
+    if (type) return type;
   }
-  return typeFromExtension(mediaSourceOf(value));
+  return null;
 }
 
 /**
  * A short human label for a target, used for the default window title and the
  * in-window "Could not load" card: the file's basename when it has one, else the
  * URL itself (a `data:` URI collapses to its MIME prefix — the payload is
- * megabytes of base64 and useless in an error message). Reads the same source as
- * the classifier, so a virtual endpoint is titled `clip.mp4` rather than `view`.
+ * megabytes of base64 and useless in an error message). A virtual endpoint is
+ * titled by the file name in its query (`clip.mp4`, not `view`).
  */
 export function mediaTargetLabel(src: string): string {
   const value = typeof src === "string" ? src.trim() : "";
@@ -51,9 +61,14 @@ export function mediaTargetLabel(src: string): string {
     const mime = value.slice(5).split(/[;,]/)[0] ?? "";
     return mime ? `data:${mime}` : "data URI";
   }
-  const source = mediaSourceOf(value);
-  const base = source.slice(source.lastIndexOf("/") + 1);
-  return base || value;
+  const pathBase = baseOf(pathnameOf(value));
+  if (looksLikeFileName(pathBase)) return pathBase;
+  const url = parseUrl(value);
+  for (const key of FILENAME_PARAMS) {
+    const param = url?.searchParams.get(key);
+    if (param && looksLikeFileName(baseOf(param))) return baseOf(param);
+  }
+  return pathBase || value;
 }
 
 // Query params that carry the real filename on a "virtual" media endpoint — a
@@ -62,34 +77,30 @@ export function mediaTargetLabel(src: string): string {
 // most explicit first.
 const FILENAME_PARAMS = ["filename", "file", "path", "name"];
 
-// The path-like string a target's extension and label should be read from: the
-// pathname when it has a media extension, else a filename found in the query
-// string (virtual endpoint), else the pathname again so a non-media target is
-// classified and labelled exactly as before.
-function mediaSourceOf(value: string): string {
-  const pathname = pathnameOf(value);
-  if (typeFromExtension(pathname)) return pathname;
-  return queryMediaSourceOf(value) ?? pathname;
-}
+const baseOf = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
+/** A name with an extension (`clip.mp4`) — not a dotfile, not a bare word. */
+const looksLikeFileName = (base: string): boolean => base.lastIndexOf(".") >= 1;
 
-// A query param value that names media, or null. Tries the well-known filename
-// params first, then scans every param as a last resort — a virtual endpoint may
-// spell it anything (`?f=clip.mp4`), and a value only counts when its extension
-// is one we can actually render, so a stray `?redirect=/home` never wins.
-function queryMediaSourceOf(value: string): string | null {
+/** The file names a target might be: its pathname's, then the well-known filename
+ *  params, then every other param as a last resort (a virtual endpoint may spell
+ *  it anything: `?f=clip.mp4`). Only names that have an extension are worth asking
+ *  about, and a stray `?redirect=/home` has none. */
+function nameCandidates(value: string): string[] {
+  const out: string[] = [];
+  const add = (p: string | null | undefined) => {
+    const base = p ? baseOf(p) : "";
+    if (looksLikeFileName(base) && !out.includes(base)) out.push(base);
+  };
+  add(pathnameOf(value));
   const url = parseUrl(value);
-  if (!url) return null;
-  for (const key of FILENAME_PARAMS) {
-    const param = url.searchParams.get(key);
-    if (param && typeFromExtension(param)) return param;
+  if (url) {
+    for (const key of FILENAME_PARAMS) add(url.searchParams.get(key));
+    for (const param of url.searchParams.values()) add(param);
   }
-  for (const param of url.searchParams.values()) {
-    if (typeFromExtension(param)) return param;
-  }
-  return null;
+  return out;
 }
 
-// The path portion a target's extension should be read from: the `path` query
+// The path portion a target's name should be read from: the `path` query
 // param for the raw-file route (whose own pathname has no extension), the
 // pathname for everything else.
 function pathnameOf(value: string): string {
@@ -100,22 +111,8 @@ function pathnameOf(value: string): string {
 }
 
 function parseUrl(value: string): URL | null {
-  try {
-    // A relative target (/Pictures/chart.png) needs a base; it is never used.
-    return new URL(value, "http://browseros.invalid");
-  } catch {
-    return null;
-  }
-}
-
-function typeFromExtension(pathname: string): MediaType | null {
-  const base = pathname.slice(pathname.lastIndexOf("/") + 1);
-  const dot = base.lastIndexOf(".");
-  if (dot < 1) return null; // no extension, or a dotfile like ".gitignore"
-  const ext = base.slice(dot + 1).toLowerCase();
-  if (IMAGE_EXTENSIONS.has(ext)) return "image";
-  if (VIDEO_EXTENSIONS.has(ext)) return "video";
-  return null;
+  // A relative target (/Pictures/chart.png) needs a base; it is never used.
+  return parseUrlOrNull(value, "http://browseros.invalid");
 }
 
 // The same-origin route that re-serves external media
@@ -139,11 +136,8 @@ export function needsProxy(url: string): boolean {
   // Client-only comparison; on the server there is no page origin to compare
   // against, and this module is imported by framework-free callers.
   if (typeof window === "undefined") return false;
-  try {
-    return new URL(value).origin !== window.location.origin;
-  } catch {
-    return false;
-  }
+  const parsed = parseUrlOrNull(value);
+  return parsed !== null && parsed.origin !== window.location.origin;
 }
 
 /**

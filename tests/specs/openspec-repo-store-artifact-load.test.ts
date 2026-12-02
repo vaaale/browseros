@@ -56,6 +56,8 @@ const CHANGE = "changes/playable-core";
 const PROPOSAL = `${CHANGE}/proposal.md`;
 const BODY = "# Playable core — the office vertical slice\n\n## Why\n\nA greenfield FPS arena.\n";
 const FIXTURE_BRANCH = "bos/testfixture-openspec-load";
+/** The registered repository's own branch (053: `prj/*`, scoped to it). */
+const PROJECT_BRANCH = "prj/testfixture-openspec-load";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
@@ -131,7 +133,7 @@ test("a repository is mounted at /Projects/<id>, and reads come from the STORE",
   } finally {
     unregisterMount(`/Projects/${STORE_ID}`);
     unregisterMount(`/Specs/${STORE_ID}`);
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -147,7 +149,11 @@ test("a /Projects write lands in the REPOSITORY, never in data/vfs", async () =>
 
     const { withFeatureScope } = await import("../../src/lib/specs/feature-context");
     const vfs = await import("../../src/os/vfs");
-    await withFeatureScope({ branch: FIXTURE_BRANCH }, async () => {
+    // A branch FOR this repository: a BrowserOS branch does not couple a
+    // registered project (branch-route.ts — the Supervisor's own rule).
+    const { setBranchScope } = await import("../../src/lib/specs/branch-scope");
+    await setBranchScope(PROJECT_BRANCH, { kind: "repository", repoId: STORE_ID });
+    await withFeatureScope({ branch: PROJECT_BRANCH }, async () => {
       await vfs.writeText(`/Projects/${STORE_ID}/openspec/${PROPOSAL}`, BODY);
     });
 
@@ -165,7 +171,7 @@ test("a /Projects write lands in the REPOSITORY, never in data/vfs", async () =>
     // worktree root instead is the same off-by-one-directory the `repoOffset`
     // field exists to prevent, and it fails silently: right content, wrong place.
     const { encodeBranchDir } = await import("../../src/lib/specs/feature-id");
-    const worktree = join(specsRoot(), ".worktrees", encodeBranchDir(FIXTURE_BRANCH));
+    const worktree = join(specsRoot(), ".worktrees", encodeBranchDir(PROJECT_BRANCH));
     expect(existsSync(join(worktree, "openspec", PROPOSAL)), "written inside <repo>/openspec").toBe(true);
     expect(readFileSync(join(worktree, "openspec", PROPOSAL), "utf8")).toBe(BODY);
     expect(existsSync(join(worktree, PROPOSAL)), "and NOT at the repository root").toBe(false);
@@ -173,7 +179,7 @@ test("a /Projects write lands in the REPOSITORY, never in data/vfs", async () =>
     expect(existsSync(join(repo, "openspec", CHANGE)), "the base checkout stays clean").toBe(false);
   } finally {
     unregisterMount(`/Specs/${STORE_ID}`);
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -196,7 +202,7 @@ test("storeRepoRelative uses repoOffset, so a SYMLINKED offset store does not wa
     // The product path: opening a draft-branch artifact in Build Studio.
     expect(await readFileAt(`${STORE_ID}/${PROPOSAL}`, FIXTURE_BRANCH)).toBe(BODY.trim());
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -218,7 +224,7 @@ test("draftChangedFiles and listAllBranchFiles agree on STORE-relative paths for
     // The intersection touchedFeaturesOnBranch computes must be non-empty.
     expect(changed.every((p) => all.includes(p)), "both listings speak the same path vocabulary").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -267,6 +273,6 @@ test("a change written on a draft branch appears in the Build Studio tree for an
     );
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });

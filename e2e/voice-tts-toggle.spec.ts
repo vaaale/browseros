@@ -35,17 +35,17 @@ async function captureTTS(page: Page): Promise<string[]> {
 
 async function openAssistantOnFreshConversation(page: Page): Promise<void> {
   await page.goto("/");
-  await page.getByText("Assistant", { exact: true }).first().dblclick({ timeout: 20000 });
-  await expect(page.getByTestId("assistant-v2")).toBeVisible({ timeout: 20000 });
-  await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+  await page.getByTestId("dock-chat").click({ timeout: 20000 });
+  await expect(page.getByTestId("window-chat").getByTestId("assistant-v2")).toBeVisible({ timeout: 20000 });
+  await expect(page.getByTestId("window-chat").getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
   await page.getByTitle(/New .*conversation/i).first().click();
   await page.waitForTimeout(400);
 }
 
 async function runScriptedReply(page: Page, turn: Record<string, unknown> = {}): Promise<void> {
-  await page.getByTestId("chat-textarea").fill(script([{ text: REPLY, ...turn }]));
-  await page.getByTestId("chat-send-button").click();
-  await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60000 });
+  await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(script([{ text: REPLY, ...turn }]));
+  await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
+  await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60000 });
   await expect(page.getByTestId("assistant-message").last()).toContainText("Second sentence", { timeout: 10000 });
 }
 
@@ -54,6 +54,48 @@ async function readOutput(request: APIRequestContext): Promise<OutputMode> {
     config: { voiceOutput: OutputMode };
   };
   return config.voiceOutput;
+}
+
+
+// 054 expressive speech, end to end: a cue the model streams (split across
+// deltas) is separated on the server, travels to the browser as a `cue` event,
+// and the browser's segmenter sends it with EVERY segment it applies to — while
+// the chat shows none of it. The unit tests pin each side
+// (tests/assistant/speech-cues.test.ts, tests/voice/segments.test.ts); this
+// crosses the run event stream, the chat store and useVoice between them.
+// Before 054, `[[amusement]]` would have reached the first request only — and
+// been shown in the chat. It lives in this file because it shares the
+// server-side voice-output setting these serial tests own: run in parallel
+// from another file, a toggle here muted its reply.
+const CUE_REPLY = "[[amusement]] That's a fun one. It breaks on Tuesdays.";
+
+type TtsBody = { text?: string; cues?: { delivery: string[]; marks: { at: number; name: string }[] } };
+
+/** The active engine, as the browser sees it, declares a vocabulary — no real
+ *  expressive engine is needed for the browser half of the contract. */
+async function declareVocabulary(page: Page): Promise<void> {
+  await page.route("**/api/voice", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const res = await route.fetch();
+    const body = (await res.json()) as { config: { ttsProvider: string }; engines: { id: string; cues?: unknown }[] };
+    const active = body.engines.find((e) => e.id === body.config.ttsProvider);
+    if (active) {
+      active.cues = [
+        { name: "amusement", kind: "delivery", group: "emotion" },
+        { name: "laughter", kind: "positional" },
+      ];
+    }
+    await route.fulfill({ response: res, json: body });
+  });
+}
+
+async function captureTTSBodies(page: Page): Promise<TtsBody[]> {
+  const bodies: TtsBody[] = [];
+  await page.route("**/api/voice/tts", async (route) => {
+    bodies.push(route.request().postDataJSON() as TtsBody);
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, durationMs: 10, audioUrl: null }) });
+  });
+  return bodies;
 }
 
 test.describe("Voice — the speaker and video toggles own output", () => {
@@ -114,6 +156,32 @@ test.describe("Voice — the speaker and video toggles own output", () => {
     await page.waitForTimeout(1500);
 
     expect(spoken).toEqual(["First sentence here.", "Second sentence here."]);
+  });
+
+  test("a streamed delivery cue reaches every segment, and the chat never shows it", async ({ page, request }) => {
+    await setOutput(request, "audio");
+    await declareVocabulary(page);
+    const spoken = await captureTTSBodies(page);
+    await openAssistantOnFreshConversation(page);
+
+    // 20 deltas: `[[amusement]]` arrives split across several of them.
+    await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(script([{ text: CUE_REPLY, deltas: 20, delayMs: 40 }]));
+    await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
+    await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60000 });
+
+    await expect.poll(() => spoken.length, { timeout: 15000 }).toBe(2);
+    await page.waitForTimeout(1000); // a duplicate would arrive by now
+    // Every segment asks for a stream (070 FR-004); this stub answers JSON, as an
+    // engine that cannot stream does.
+    expect(spoken).toEqual([
+      { text: "That's a fun one.", cues: { delivery: ["amusement"], marks: [] }, stream: true },
+      { text: "It breaks on Tuesdays.", cues: { delivery: ["amusement"], marks: [] }, stream: true },
+    ]);
+
+    const shown = page.getByTestId("assistant-message").last();
+    await expect(shown).toContainText("It breaks on Tuesdays.");
+    await expect(shown).not.toContainText("[[");
+    await expect(shown).not.toContainText("amusement");
   });
 
   test("video on opens the face and turns audio on; off leaves audio on", async ({ page, request }) => {

@@ -44,7 +44,7 @@ await getLogStore()._ready;
 
 // A canonical data dir with the breadth a real one has — the stub in
 // production had three of these and was accepted as a finished clone.
-for (const d of ["vfs", "config", "agents", "marketplace", "skills", "events", "user-apps"]) {
+for (const d of ["vfs", "config", "agents", "marketplace", "skills", "events", "user-marketplaces"]) {
   mkdirSync(join(env.dataDir, d), { recursive: true });
   writeFileSync(join(env.dataDir, d, "marker.txt"), `${d} content\n`);
 }
@@ -73,7 +73,7 @@ test("the production stub — a directory holding only what other writers made �
   // Exactly the shape found on the box: three of the source's entries, and
   // they are the three that mountCoupled and a running preview create.
   const target = join(env.clones, "stub");
-  for (const d of ["events", "user-apps", "vfs"]) {
+  for (const d of ["events", "user-marketplaces", "vfs"]) {
     mkdirSync(join(target, d), { recursive: true });
     writeFileSync(join(target, d, "written-by-someone-else.txt"), "not a clone\n");
   }

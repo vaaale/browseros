@@ -94,10 +94,12 @@ See `tests/supervisor/clone-hardlink-eperm.test.mjs`.
 
 ---
 
-## Clone (`src/lib/datafs/clone.ts` + the Supervisor)
+## Clone (the Supervisor)
 
-The actual preview clone is provisioned by the Supervisor's `provisionClone(target)`
-(`tools/supervisor/supervisor.mjs`), which reads the `datafs` method and runs `cp`:
+The preview clone is provisioned by the Supervisor's `provisionClone(target)`
+(`tools/supervisor/lib/worktree.mjs`), which reads the `datafs` method and runs `cp`.
+BOS's server provisions no clone itself (a `src/lib/datafs/clone.ts` that nothing
+called was removed in spec 058):
 
 | method | command | notes |
 |---|---|---|
@@ -174,7 +176,7 @@ before the atomic rename.
 
 The staging dance keeps a half-finished *copy* from ever appearing at the
 target; it cannot stop something else creating that path. Production had
-`/data-clones/bos/<branch>` holding just `events/`, `user-apps/` and `vfs/` —
+`/data-clones/bos/<branch>` holding just `events/`, the local marketplace and `vfs/` —
 what `mountCoupled` and a running preview write — after the real clone was
 deleted from under the in-memory preview record. The old existence check called
 that "already provisioned", so the preview ran against a data dir with no
@@ -186,6 +188,56 @@ It is compared against the clone source's top-level entries: carrying all of
 them means complete, so it is **adopted** (marker written, content untouched);
 missing entries means stub, and it is rebuilt. See
 `tests/supervisor/clone-completeness.test.mjs`.
+
+### A clone keeps its source's links pointing where they pointed
+
+`cp -a` copies a symlink's target *text*. An absolute link therefore resolves in
+the clone as in the source; a relative one only does while it stays inside the
+data dir — then it points at the clone's own copy, which is the isolation the
+clone exists for. A relative link that **leaves** the data dir means something
+else one level deeper. A developer checkout has three:
+`specs/bos-system-specs -> ../../../bos-system-specs/`,
+`specs/user-specs -> ../../../user-specs/` and (before 071) `user-apps -> ../../bos-marketplace`.
+In `bos-data-clones/bos/<branch>/` they pointed at nothing.
+
+No preview reads them (a preview's specs are `<worktree>/specs`, its scoped
+marketplace is the coupled mount), but `next build` walks the whole project root —
+Turbopack references the root for any `fs` call with a path it cannot resolve at
+build time — and an unresolvable link under it is a FATAL panic. Every preview
+branch with a clone broke the production build (2026-10-29).
+
+So `keepEscapingLinksFaithful` (`worktree.mjs`) walks the **source** for
+relative links that leave it and rewrites the clone's copy to the absolute
+target it had — what `cp -a` already does for an absolute link — but only while
+the clone's link still holds the source's text, so a link the preview made
+itself is never second-guessed. It runs on every provision, `existing` included:
+a clone made before it is repaired the next time it is used. Rewriting replaces
+only the clone's own directory entry; in a hardlink farm the source's link is a
+separate name for the same inode and is untouched. See
+`tests/supervisor/clone-escaping-links.test.mjs`.
+
+**A mount is never a link.** `mountCoupled` used to decide "already mounted" by
+looking for `.git` at the mount point — through a symlink. A clone's marketplace
+that resolved to the canonical checkout, while that checkout sat on the
+preview's branch, was taken for the preview's own mount, and the preview wrote
+into the user's real repository. A link at the mount point is now removed (the
+link, never its target) and the worktree created. See
+`tests/supervisor/mount-not-through-a-link.test.mjs`.
+
+### Install links into the user's marketplaces point into the clone
+
+The one exception to keeping links as they were. An install link
+(`system/<id>`) is absolute, so a clone's copy of one made on base points back
+into **canonical** `user-marketplaces/` — and from there a preview would serve
+base's unedited copy of the branch's own item, and write (an app's storage, a
+plugin's files) into base's live repository for every other one.
+`retargetMarketplaceItemLinks` (`worktree.mjs`) therefore rewrites every link
+into canonical `user-marketplaces/` to the clone's own `user-marketplaces/`,
+whichever marketplace it is — the scoped one is then the coupled mount, the
+others the clone's plain copies. A registered read-only marketplace's links are
+left alone: those clones are never copied per preview nor written. It uses the
+071 migration's `relinkItems`, so the two cannot disagree about what "a link
+into" means.
 
 ### Clones are reclaimed when their branch goes away
 
@@ -208,29 +260,81 @@ clone — deleting an abandoned branch by hand left its clone on disk forever.
   Active = canonical `data/`; a candidate = a clone under `BOS_DATA_CLONES`.
 - **Promote is code‑only:** the new active restarts on **canonical** data and the
   clone is discarded — so anything written under `data/` during a preview
-  (config, memory, logs, …) does not survive promote/discard, by design,
-  **except one directory** (below).
+  (config, memory, installed items and their consent, …) does not survive
+  promote/discard, by design, **except** what is branch-coupled (the
+  branch's marketplace, below) and what is rooted in canonical data in the first place (below that).
 
-### Exception: `user-apps/` is branch-coupled, not cloned
+### Exception: canonical data is written for real
 
-`dataDir()/user-apps` (the user's local marketplace — a real git repo,
-`src/lib/gitfs/store.ts`) used to be just part of the blanket clone like
+A few stores must survive a discarded preview, so a preview writes them in the
+**canonical** data dir, not its clone. The one helper for that root is
+`canonicalDataDir()` (`src/os/data-dir.ts`: `BOS_CANONICAL_DATA` under the
+Supervisor, `dataDir()` without one, read per call — 057 FR-012):
+
+| Canonical path | Written by |
+|---|---|
+| `vfs/Documents/Chats/` | the conversation store (`CANONICAL_SUBPATHS`, `src/os/vfs.ts`) |
+| `logs/` | the logger (`src/lib/logging/paths.ts`) |
+| `scheduler/` | the scheduler's container-wide election lock (`src/lib/scheduler/lock.ts`, over `src/lib/locks/file-lock.ts`) |
+| `conversations/` | the cross-process conversation locks and run leases (063, `src/lib/locks/conversation-lock.ts`) |
+| `app-data/<item-id>/` | an item's plugin through `sdk.data`, and the app `storage` capability as `storage.json` (057 FR-013, FR-013a) |
+| `app-storage/<item-id>.json` | the app `storage` capability's legacy mirror, kept current for older versions sharing this data |
+
+This is a deliberate deviation from the isolation above (057 plan, Complexity
+Tracking): an untested plugin or app running in a preview writes the user's real
+item data, so that data is not lost with the clone, as conversations already are
+not.
+
+**Sharing the files is what makes ordering them necessary.** Writers are
+ordered within a process by `enqueuePerKey`, and between a base and a preview
+by the cross-process lock (063): every read-modify-write in
+`conversation-store.ts` and `sidecar.ts` runs inside `withConversationLock`,
+taken *inside* the queue so a process contends once. A write that cannot take
+the lock in time fails naming the holder — it does not wait forever, and it
+does not proceed anyway.
+
+One thing the lock cannot do: a read and a write that are two separate CALLS
+are not one critical section. The agent loop is exactly that — it loads the
+transcript when a run starts and saves its whole in-memory array at every step
+— so a rating written in between is erased by its next save whoever holds what.
+That case is answered by the **run lease**: a run claims the conversation for
+its lifetime, and the other process sees it and refuses rather than accepting a
+write it is about to lose. The rows above that are NOT conversations
+(`logs/`, `app-data/`, `app-storage/`) are append-only or last-writer-wins by
+nature and take no lock.
+
+The consent file (`system/.method-pack-opt-ins.json`) and its grandfather marker
+(`system/.plugin-opt-ins-grandfathered`) are **not** canonical: they sit beside the
+install links in per-process data, so a consent given in a preview goes with that
+preview's install and is discarded with it.
+
+### Exception: the branch's marketplace is branch-coupled, not cloned
+
+Each of the user's marketplaces, `dataDir()/user-marketplaces/<id>` (a real git
+repo, `src/lib/gitfs/store.ts`), used to be just part of the blanket clone like
 everything else here — a disconnected, un-branched snapshot. That silently
 destroyed marketplace apps installed during a preview: they lived only in the
 clone, which is discarded on promote regardless of whether the code merge
-itself succeeded. It's now mounted the same way a spec store is
-(020-branch-coupled-specs): a git worktree of the canonical `user-apps` repo,
-checked out on the *same* `bos/<feature>` branch as the code, placed at
-`<dataDir>/user-apps` inside the clone (not inside the code worktree — unlike
-specs there's no root override to redirect it, so mounting it exactly where
-`dataDir()/user-apps` already resolves needs no changes anywhere in `src/`).
-Promote merges it right after the spec stores and before the clone is
-discarded; discard drops the worktree + branch. See "user-apps/ is
-branch-coupled too" in `docs/dev/self-modification/live-version-control.md`
-for the full mechanics, including the one wrinkle unique to it (its primary
-checkout isn't always on its default branch, unlike a spec store).
+itself succeeded. Now the marketplace a branch's **scope** names — and only that
+one — is mounted the same way a spec store is (020-branch-coupled-specs): a git
+worktree of the canonical repo, checked out on the *same* `bos/<feature>` branch
+as the code, placed at `<dataDir>/user-marketplaces/<id>` inside the clone (not
+inside the code worktree — unlike specs there's no root override to redirect it,
+so mounting it exactly where `dataDir()/user-marketplaces/<id>` already resolves
+needs no changes anywhere in `src/`). Which repositories a branch couples:
 
----
+| Branch scope | Coupled in the clone | Every other marketplace |
+|---|---|---|
+| `marketplace-item` (`marketplaceId: m`) | `user-marketplaces/m` | the clone's plain copy |
+| `bos-core`, `repository`, none | none | the clone's plain copy |
+
+Promote merges the coupled marketplace right after the spec stores and before the
+clone is discarded; discard drops the worktree + branch. Edits to the plain copies
+are discarded with the clone like any other clone data. See "Which repositories a
+branch couples" and "The branch's marketplace is branch-coupled too" in
+[live version control](./live-version-control.md) for the full mechanics,
+including the one wrinkle unique to a marketplace (its primary checkout isn't
+always on its default branch, unlike a spec store).
 
 ## Atomic writes are the contract
 
@@ -243,4 +347,4 @@ agents, config, settings use `writeFileAtomic`.)
 > `writeAtomic`, …) and **five** backends (incl. ZFS/btrfs snapshots and a sparse
 > overlay). Today there is **no unified funnel** (stores use `dataDir()` + atomic
 > write directly) and only **reflink/hardlink/copy** are implemented (snapshot/
-> overlay are not). See `specs/discrepancies.md`.
+> overlay are not). See the Data Isolation owner spec.

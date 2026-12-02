@@ -2,7 +2,7 @@
 //
 // The READ side lives in item-stores.ts: an item store is synthesised from a
 // directory scan and has no manifest of its own, so its binding lives in the
-// item's own `spec/spec-store.json` and travels with the item when published.
+// item's own spec folder's `spec-store.json` (`spec/`, or its method's own — 087) and travels with the item when published.
 // This is the matching write.
 
 import "server-only";

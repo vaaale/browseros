@@ -1,8 +1,10 @@
 import "server-only";
-import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { readJsonFile } from "@/os/json-file";
+import { enqueuePerKey } from "@/lib/agent/write-queue";
+import { secretValuesChanged } from "@/lib/config/secret-values";
 
 /** Resolved per call, NOT captured at module scope. `dataDir()` is env-driven
  *  (`BOS_DATA_DIR`) and BOS changes it at runtime — a feature-branch data clone
@@ -13,29 +15,60 @@ function dir(): string {
   return path.join(dataDir(), "config");
 }
 
-/** Generic per-namespace JSON config storage (data/config/<ns>.json). */
+/** Generic per-namespace JSON config storage (data/config/<ns>.json).
+ *
+ *  A namespace with no file yet is empty. A file that exists but cannot be read
+ *  or parsed THROWS: returned as `{}`, `patchNamespace` would merge one changed
+ *  field into nothing and write that back, wiping every other setting in it. */
 export async function readNamespace(ns: string): Promise<Record<string, unknown>> {
-  try {
-    return JSON.parse(await fs.readFile(path.join(dir(), `${ns}.json`), "utf8")) as Record<string, unknown>;
-  } catch {
-    return {};
+  const parsed = await readJsonFile(path.join(dir(), `${ns}.json`), `settings file ${ns}.json`);
+  if (parsed === undefined) return {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`settings file ${ns}.json is damaged (not a JSON object)`);
   }
+  return parsed as Record<string, unknown>;
+}
+
+/** Every write to one namespace file runs in its turn, in the order asked —
+ *  a patch's read and write inside the same turn — so two overlapping changes
+ *  both land (role-play N-11: two Settings changes at once lost one). Keyed by
+ *  the resolved file, so two data dirs never queue behind each other. A write
+ *  may have changed a secret setting's value: the log redacts the new one
+ *  from the next record on (004 FR-005a). */
+function inTurn<T>(ns: string, task: (file: string) => Promise<T>): Promise<T> {
+  const file = path.join(dir(), `${ns}.json`);
+  return enqueuePerKey(`config-namespace:${file}`, async () => {
+    try {
+      return await task(file);
+    } finally {
+      secretValuesChanged();
+    }
+  });
 }
 
 export async function writeNamespace(ns: string, values: Record<string, unknown>): Promise<void> {
-  await writeFileAtomic(path.join(dir(), `${ns}.json`), JSON.stringify(values, null, 2));
+  await inTurn(ns, (file) => writeFileAtomic(file, JSON.stringify(values, null, 2)));
 }
 
 export async function patchNamespace(ns: string, patch: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const next = { ...(await readNamespace(ns)), ...patch };
-  await writeNamespace(ns, next);
-  return next;
+  return updateNamespace(ns, (stored) => ({ ...stored, ...patch }));
+}
+
+/** Read, change and write one namespace in ONE turn of its queue: what `next`
+ *  decides from the stored values cannot be split by another save (070
+ *  design D-14). Answers what was written. */
+export async function updateNamespace(ns: string, next: (stored: Record<string, unknown>) => Record<string, unknown>): Promise<Record<string, unknown>> {
+  return inTurn(ns, async (file) => {
+    const values = next(await readNamespace(ns));
+    await writeFileAtomic(file, JSON.stringify(values, null, 2));
+    return values;
+  });
 }
 
 /**
  * The git committer identity BOS uses for commits it makes on the user's
  * behalf — tags, rebases, merges, and every repo BOS itself `git init`s (spec
- * stores, user-apps) — sourced from Settings → Versions (namespace
+ * stores, the user's marketplaces) — sourced from Settings → Versions (namespace
  * "self-modification"). Falls back to "BrowserOS" <bos@localhost> when unset,
  * so a fresh instance with no configured identity never hard-fails on
  * "Committer identity unknown". A leaf helper (this file only touches the

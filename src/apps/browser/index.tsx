@@ -5,6 +5,8 @@ import { ArrowLeft, ArrowRight, RotateCw, Home, ExternalLink } from "lucide-reac
 import { useOSStore } from "@/store/os-provider";
 import { toProxyPath } from "@/lib/proxy-path";
 import type { AppProps } from "@/components/apps/types";
+import { parseUrlOrNull } from "@/lib/safe-parse";
+import { UNTRUSTED_APP_SANDBOX } from "@/os/app-sandbox";
 
 const HOME = "https://example.com";
 
@@ -35,11 +37,8 @@ export default function WebBrowser({ windowId, params }: AppProps) {
   useEffect(() => {
     const id = setTimeout(() => {
       setDraft(current);
-      try {
-        setTitle(windowId, `Browser — ${new URL(current).hostname}`);
-      } catch {
-        setTitle(windowId, "Browser");
-      }
+      const url = parseUrlOrNull(current);
+      setTitle(windowId, url ? `Browser — ${url.hostname}` : "Browser");
     }, 0);
     return () => clearTimeout(id);
   }, [current, setTitle, windowId]);
@@ -90,7 +89,11 @@ export default function WebBrowser({ windowId, params }: AppProps) {
         ref={iframeRef}
         src={src}
         className="min-h-0 flex-1 bg-white"
-        sandbox="allow-scripts allow-forms allow-popups allow-same-origin"
+        // No allow-same-origin: the page is served from BOS's own origin
+        // (/api/proxy), so with it the page WAS BOS — parent.fetch("/api/fs"),
+        // parent.document, BOS's storage (002-browser-app FR-008). The proxy
+        // sends the same tokens as its CSP, for a page opened outside this frame.
+        sandbox={UNTRUSTED_APP_SANDBOX}
         title="Web content"
       />
     </div>

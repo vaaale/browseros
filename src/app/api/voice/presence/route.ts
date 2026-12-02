@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { getVoiceEngine } from "@/lib/voice/engine-registry";
+import { resolvePresenceApp } from "@/lib/voice/presence-app";
 import {
   renewPresenceLease,
   releasePresenceLease,
@@ -35,9 +36,13 @@ export async function POST(req: NextRequest) {
 
     switch (state) {
       case "open": {
+        const app = await resolvePresenceApp(engine.surface?.url);
+        if (!app) {
+          return NextResponse.json({ error: "This voice engine must declare an installed app page for Presence." }, { status: 403 });
+        }
         const id = sessionId || randomUUID();
         await engine.onSessionStart?.(id);
-        return NextResponse.json({ sessionId: id, leaseTtlMs: PRESENCE_LEASE_TTL_MS });
+        return NextResponse.json({ app, sessionId: id, leaseTtlMs: PRESENCE_LEASE_TTL_MS });
       }
       case "playing": {
         const id = sessionId || currentPresenceSession()?.sessionId || "";

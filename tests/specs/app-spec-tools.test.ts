@@ -10,6 +10,7 @@ import { test, expect } from "@playwright/test";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { useTestDataDir } from "../services/_test-env";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 import { listCatalog } from "../../src/lib/marketplace/client";
 import { itemSpecTools } from "../../src/lib/assistant/tools/server/specs";
 import type { ToolContext } from "../../src/lib/assistant/tools";
@@ -40,19 +41,21 @@ function fakeCtx(): ToolContext {
 test("with no active feature branch, every app_spec_* WRITE tool refuses and writes nothing", async () => {
   const { dir, cleanup } = useTestDataDir("app-spec-tools-branch-gate");
   try {
+    // 071: the user's marketplace, where an item would land were a write allowed.
+    const marketplace = makeMarketplace(dir, "own");
     const tools = itemSpecTools();
     const ctx = fakeCtx();
 
-    // Creation is gated too — it reaches user-apps via installItem(), not
+    // Creation is gated too — it reaches the marketplace via installItem(), not
     // spec-fs, so spec-fs's own prepareWrite gate never sees it. That was the
     // one hole left in the "every write needs a branch" rule.
     const created = await tools.app_spec_create.execute({ name: "Todo App", specBody: "# Todo App\n" }, ctx);
     expect(String(created)).toMatch(/active feature branch/i);
-    expect(existsSync(join(dir, "user-apps", "items", "todo-app"))).toBe(false);
+    expect(existsSync(join(marketplace, "items", "todo-app"))).toBe(false);
 
     // Lay an item down directly so the write/edit/patch tools have a real
     // target, and confirm each is refused for the same reason.
-    const itemPath = join(dir, "user-apps", "items", "widget");
+    const itemPath = join(marketplace, "items", "widget");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec.md"), "# Widget\n\nv1.\n");
     mkdirSync(join(dir, "system"), { recursive: true });
@@ -76,7 +79,7 @@ test("with no active feature branch, every app_spec_* WRITE tool refuses and wri
     // Nothing landed on disk through any of them.
     expect(readFileSync(join(itemPath, "spec", "spec.md"), "utf8")).toContain("v1.");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -110,6 +113,6 @@ test("every app_spec_* tool refuses a core-store path and redirects to file_*", 
       expect(String(result), name).toContain("file_");
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

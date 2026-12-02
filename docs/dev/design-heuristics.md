@@ -43,9 +43,16 @@ interaction instead — see `AgentSelector.tsx`'s conversation-delete button.
 
 ## The VFS is not the source tree
 
-File tools + Files app see only `data/vfs`. BOS source is edited via the developer
-agent's repo‑scoped tools, jailed to the repo (`src/lib/dev/repo-fs.ts`). Never look
-for BOS code in the VFS.
+File tools + Files app see only `data/vfs`. BOS source is read through the
+repo‑scoped `bos_source_*` tools — read-only, jailed to the repo and refusing
+`data/` (`src/lib/dev/repo-fs.ts`) — and edited by the developer agent on a
+feature branch. Never look for BOS code in the VFS.
+
+A layer with a namespace of its own — the VFS, a skill's bundled files — reports
+failures **in that namespace**. Node's filesystem errors carry the host path they
+failed on; let one through and an agent copies `/home/…/data/vfs/…` into its next
+`file_read`, which can never resolve it. Re-raise with `fsErrorAt`
+(`src/os/fs-error.ts`): same `code`, the caller's path, the original as `cause`.
 
 ## Atomic writes everywhere under `data/`
 
@@ -101,11 +108,25 @@ every `bos/*` branch it found, for previews its own comment called "not-built" �
 ~200 GB of copying per restart on a box with 21 abandoned branches. Register what
 you discover; pay on first use.
 
-## `data/` schema must be backward-compatible
+## `data/` layout changes migrate forward
 
 The Supervisor shares one canonical `data/` across versions and **promote is
-code‑only**; a (deferred) **rollback** would run older code on the same data. So any
-storage change must be readable by the previous version. Migrate forward‑compatibly.
+code‑only**, so a branch's preview and base read the same data. The rule used to be
+that every storage change stays readable by the previous version. **That rule is
+waived for now** (071): BOS has one user, so a change to `data/` need not stay
+readable by older code. What is not waived:
+
+- **Existing data is migrated**, by one migration under `tools/migrate/` that plain
+  Node can run — canonical data, every data clone and every code worktree — and the
+  Supervisor runs it at startup, before anything reads what it moves
+  (`tools/supervisor/lib/data-migrations.mjs`).
+- **BOS without a Supervisor does not half-read the old layout**: a boot step
+  refuses on it, names the command, and every step that depends on it is skipped
+  (071's `user-marketplaces-layout`).
+- **A branch whose code predates the migration breaks** in its preview until it is
+  updated from base — said in the Supervisor log, not shimmed.
+
+Restore the old rule before BOS has a second user.
 
 ## Never capture a `data/` path at module load — resolve it per call
 
@@ -120,10 +141,110 @@ const FILE = path.join(dataDir(), "mcp-servers.json");   // ✗ bound once
 function file() { return path.join(dataDir(), "mcp-servers.json"); }  // ✓
 ```
 
-Found twice now — `src/lib/agent/provider.ts` and `src/lib/mcp/store.ts`. It is
-also invisible to most tests, because a fixture that sets `BOS_DATA_DIR` inside a
-test body runs *after* the import that captured the path: the sandbox appears to
-work and the module quietly reads the real `data/`.
+Documented here as "found twice" (`provider.ts`, `mcp/store.ts`), it was then
+found seven more times — one of which made a unit test write into the
+developer's real `data/voice-config.json`. It is invisible to most tests, because
+a fixture that sets `BOS_DATA_DIR` inside a test body runs *after* the import that
+captured the path: the sandbox appears to work and the module quietly reads the
+real `data/`. It is now a lint error — `bos-lint/no-module-scope-data-path`
+(`eslint.config.mjs`) flags `dataDir()`, `canonicalDataDir()`, `specsRoot()`,
+`dataClonesDir()` and `cloneSource()` evaluated outside a function — and
+`tests/os/data-paths-follow-data-dir.test.ts` crosses the boundary for real
+(import under one data dir, call under another).
+
+## Data that must outlive a preview resolves through `canonicalDataDir()`
+
+A preview runs on a throwaway clone of `data/`, so anything written there is gone
+when the preview is discarded. A few things must not be: conversations
+(`vfs/Documents/Chats`), logs, the scheduler's election lock, and each item's own
+data and app storage (`app-data/<id>/`, 057). They live in **canonical** data —
+`BOS_CANONICAL_DATA` under the Supervisor, `dataDir()` without one. That rule is
+stated once, `canonicalDataDir()` in `src/os/data-dir.ts`, read per call like
+`dataDir()`; `vfs.ts`, `logging/paths.ts`, `scheduler/lock.ts`,
+`bos-plugins/item-data.ts` and `apps/app-storage.ts` call it rather than read the
+env var themselves (057 FR-012, `tests/os/canonical-data-dir.test.ts`). A new
+cross-version store calls it too. Canonical data is shared by a base and a preview,
+so the per-process write queue does not order their writers against each other.
+
+## A damaged state file is an error, never "nothing saved"
+
+Almost every module that keeps state in a JSON file under `data/` saves by
+*load → merge → write*. Read with `try { JSON.parse(...) } catch { return
+DEFAULTS }`, a damaged or unreadable file comes back as "nothing saved", and the
+very next save writes the defaults over the user's data — appearance, provider
+and API key, every tool override, skill usage counts (which the Curator uses to
+retire skills), the assistant's memory, a whole conversation. That shape was
+found in more than a dozen modules.
+
+Read JSON state through `src/os/json-file.ts` — `readJsonFile(file, label)`
+returns `undefined` only for a file that does not exist and throws, naming the
+file, for anything else; `parseJson(raw, label)` for text read some other way
+(the VFS). Never write the try/catch again (`tests/os/json-file.test.ts`,
+`tests/os/damaged-state-files.test.ts`).
+
+## An allow-list names what it permits; nothing named is nothing permitted
+
+Every agent capability list — `tools`, `deferredTools`, `skills`, `mcp` —
+permits exactly the ids it names, and an absent or empty list permits **nothing**,
+for BOS's own agents, items' agents and ephemeral ones alike (072). Read a list
+only through `listPermits` / `filterPermitted` (`src/lib/agent/agent-permissions.ts`,
+framework-free, so the server and Settings' grids cannot disagree).
+
+Before 072 "empty" had four readings: none for tools, *all* for skills, *all* for a
+BOS agent's MCP servers but none for an item's. Fourteen agents carried every
+library skill in their prompt — 36 of them BMAD's — because nobody had chosen any;
+Settings could not express "no skills" at all (unchecking the last one saved `[]`,
+which read back as all); and a reader had to ask who owned an agent before it
+knew what its file meant. A default that grants is a choice the user never made.
+When something should be available by default, write the ids into the list
+(`createSubAgent` writes every tool explicitly) — never read an absent list as them
+(`tests/agent/one-allowlist-rule.test.ts`, `tests/agent/no-old-allowlist-rule.test.ts`).
+
+The rule is not only for capability lists. Who may reach an agent from outside
+is an allow-list too: the Telegram bot's auto-reply answers only the user and
+chat ids its config names, and an empty list answers nobody — before it, any
+stranger who found the bot's @username ran the configured agent
+(`services/telegram/allowlist.ts`, `tests/integrations/telegram-agent-allowlist.test.ts`).
+
+## A `catch` names what it expects
+
+`catch { return fallback }` gives the expected "no" for every failure: a JSON
+parse error, a permission error and a disk error all read as "absent". So a
+`catch` that never binds its error is a lint error, alongside the empty catch
+and the parameterless `.catch(() => x)` (`eslint.config.mjs`). Bind the error,
+test for the one condition you expect, and let everything else propagate — or,
+when continuing is a deliberate containment decision, log the error with its
+cause and say so in a comment.
+
+The common expected answers each have one helper; use it rather than writing the
+narrowing again:
+
+| Question | Helper | The only "no" |
+|---|---|---|
+| Is there a JSON state file? | `readJsonFile` / `parseJson` (`src/os/json-file.ts`) | the file does not exist |
+| Does this path exist? | `pathExists` (`src/os/path-exists.ts`; Supervisor: `tools/supervisor/lib/fsutil.mjs`) | `ENOENT` / `ENOTDIR` |
+| Is this text JSON? | `parseJsonOrUndefined` (`src/lib/safe-parse.ts`) | `SyntaxError` |
+| Is this a URL? | `parseUrlOrNull` | `TypeError` |
+| Can JSON represent this? | `stringifyOrString` | `TypeError` (a cycle, a BigInt) |
+| Is the request body JSON? | `readJsonBody` (`src/lib/http/json-body.ts`) → 400 | `SyntaxError` |
+| Did the browser keep this preference? | `readLocal` / `writeLocal` (`src/lib/browser-storage.ts`) | a `DOMException` (storage disabled or full) |
+
+Two shapes are worth recognising. **An optimistic UI hides failed saves**: when a
+change is drawn before it is persisted, the save's failure is the only sign it
+did not stick, so it must reach the screen (the conversation store's `error`,
+shown by `ConversationPanel`). **A settings read must not fail into defaults**: a
+tab that reads "could not load" as "nothing stored" draws its defaults as the
+user's settings, and its next save writes them over the real ones — Dev Harness,
+Build Studio and five more tabs did. A tab reads and writes its namespace through
+`readConfigNamespace` / `writeConfigNamespace` (`src/lib/config/client.ts`), which
+treat a refused request, an unlisted namespace and unreadable stored settings
+(`loadError`) as errors; the tab then says why and draws no form. A tab that
+saves as the user edits uses `useAutoSave`, whose queue (`src/lib/save-queue.ts`)
+merges the field patches waiting behind a running save — it used to keep only
+the last — and keeps patches for different things apart (`keyOf`). And **a guard read must not fail open**: a
+concurrent‑op check that reads "could not tell" as "nothing in flight" starts
+exactly the parallel run it exists to prevent (`activeEscalationFor` in
+`src/lib/gitops/reconcile.ts`).
 
 ## A component inside a collapsed accordion does not run — put anything that fetches outside one
 
@@ -172,14 +293,64 @@ and `e2e/049-concurrent-conversation-switch.spec.ts`.
 ## Reasoning models need token headroom
 
 Always pass the **configured** `maxTokens` to LLM calls — never a tiny hardcoded
-cap. Reasoning models spend output tokens on hidden thought first; too small a cap
-yields an empty reply. Surface `reasoning_content`/`<think>` as a "thinking" stream.
+cap. Reasoning models spend output tokens on hidden thought first. Surface
+`reasoning_content`/`<think>` as a "thinking" stream.
+
+And every call **streams**, through the one model call (`src/lib/agent/model-call/`,
+spec 056). A non-streamed request fails in two ways that look like provider
+problems: the Anthropic SDK refuses one whose `max_tokens` exceeds 21,333 before
+sending it (BOS's default is 65,535), and Node's fetch gives up after 300 s without
+response headers, which a non-streamed generation sends only when it is done. A
+reply cut at the budget in its text is continued, not returned truncated; an
+answer of reasoning only is a named failure — reasoning is never used as the
+answer. Never build a provider client anywhere else
+(`tests/agent/one-model-path.test.ts`).
 
 ## Secrets stay server-side
 
 Provider key lives in `data/provider.json`, **masked** in `/api/agent/provider` and
 `/api/config`; OpenAI calls go through the in‑app proxy so the key never reaches the
-browser. Mark new sensitive fields `secret: true`.
+browser. Mark new sensitive fields `secret: true` (an item panel's or a service
+manifest's `secretFields`) — that one declaration masks the
+value in every API and tool answer and redacts it from the log wherever it appears,
+under any key (`RedactingLogSink`, `src/lib/config/secret-values.ts`). A store of
+settings that is not the config store or `provider.json` calls
+`secretValuesChanged()` after a write, or the log keeps redacting the old value only.
+A new store of secrets outside the config registry gets a reader of its values and
+an entry in `heldSources` (`src/lib/config/secret-values.ts`), stamped by its file.
+
+## Data into a page a route writes by hand goes through `src/lib/http/html.ts`
+
+A route that answers HTML itself (the OAuth callback pages, the app page's
+inlined storage snapshot, the proxy's runtime shim) puts text in through
+`escapeHtml` and data into an inline `<script>` through `jsonForInlineScript` —
+never `JSON.stringify` alone. The HTML parser ends a script at the first
+`</script>` whatever JavaScript thinks of it, so both OAuth callbacks, which
+inlined the provider's `?error=` with `JSON.stringify`, ran any script a link
+put there on BOS's origin. A page with nothing to load also sends a CSP whose
+`script-src` is a per-response nonce (`oauthCallbackPage`,
+`src/lib/integrations/oauth/callback-page.ts`), and a popup posts its result to
+BOS's own origin, never `'*'` (`tests/integrations/oauth-callback-pages.test.ts`).
+
+## A run on text a stranger wrote gets the tools its CALLER chose
+
+An agent whose task carries text the user did not write — a GitLab issue or
+comment, anything a webhook delivers — runs on someone else's words. Its prompt
+saying "this is data" is not a boundary, and neither is the model's reading of
+whether a comment "approves". So the caller that starts such a run sets its
+tool ceiling (`runSubAgent`'s `toolPolicy`: the agent's allow-list ∩ what the
+caller allows, plus a per-call veto — enforced by the agent loop and inherited
+by every delegation the run makes), and anything that widens it — GitLab
+triage's approval — is decided in code from facts the author cannot forge (the
+verified delivery's author, an exact command), before the run. The GitLab
+Issue Agent held a shell, memory, the web and a browser on every issue, and a
+stranger's "approved" started a branch and a BOS-source delegation
+(`tests/integrations/gitlab-triage-approval.test.ts`). Who may approve is
+integration state, not a config namespace the assistant can write. A spec
+reconciliation's reviewer reads a branch's diff — text whoever changed the branch
+wrote — so it runs under a read-only ceiling (`src/lib/specs/reconcile/run-tools.ts`):
+its agent file grants `file_write` and `app_spec_write`, and once only its
+prompt said "write no file" (`tests/specs/spec-reconcile-security.test.ts`).
 
 ## Development is Claude-only
 
@@ -208,9 +379,10 @@ has fallen into both.
 **Trap 1 — sibling files are not discovered.** `instrumentation.node.ts`
 existing next to it, exporting its own `register()`, changes nothing. A Jul 22
 commit renamed `src/instrumentation.ts` → `src/instrumentation.node.ts` and
-thereby disabled the whole boot sequence (`ensureRepo(user-apps)`,
+thereby disabled the whole boot sequence (`ensureRepo` of the local marketplace,
 `serviceRegistry().initialize()`, `serviceManager().startAll()`, the scheduler
-daemon). No error, no warning; `data/user-apps/` didn't even exist on disk.
+daemon). No error, no warning; the local marketplace's directory didn't even exist
+on disk.
 
 **Trap 2 — root and `src/` both count, and one silently wins.** Next resolves
 the hook from EITHER `<root>/instrumentation.ts` OR `<root>/src/instrumentation.ts`.
@@ -221,9 +393,18 @@ both dev and production. Which file wins is not even stable between machines.
 Therefore: **keep all boot logic in `src/instrumentation.ts` itself.** Do not
 create a root `instrumentation.ts`, and do not split Node-only logic into a
 sibling module — the Edge-bundle rationale for splitting does not apply here
-anyway (BOS has no Edge surface: zero `runtime = "edge"`, no `middleware.ts`,
-empty middleware manifest). Gate the whole body on
+anyway (BOS has no Edge surface: zero `runtime = "edge"`, and its one proxy,
+`src/proxy.ts`, runs in Node — Next 16's default for a proxy). Gate the whole body on
 `process.env.NEXT_RUNTIME === "nodejs"` instead.
+
+Boot logic is an ordered list of **steps** run by `runBootSteps`
+(`src/lib/boot/run-steps.ts`). Each step is contained: its failure is logged with
+the cause (component `boot`, so it shows in the Logs app), every independent later
+step still runs, and a step that needs a failed one declares it in `after` and is
+skipped with the reason. Do not wrap new boot logic in its own try/catch, and do
+not put it outside the list: the boot used to be one `try` around everything, so a
+throw from any step that lacked its own catch silently skipped every step after it
+(`tests/boot/run-boot-steps.test.ts`).
 
 After adding or changing boot-time logic, **verify it actually ran** — check
 `data/logs/timeline-*.jsonl` for the components you expect (e.g.
@@ -259,7 +440,42 @@ filesystem lock, not a process-local flag — and the lock must be:
 See [Scheduler concurrency](automation/scheduler-concurrency.md) for the
 implementation (`src/lib/scheduler/lock.ts`).
 
-## Turbopack breaks `new Worker(dynamicPath)` — tests won't catch it
+**The per-conversation write queue is the in-process half of this rule.**
+`enqueuePerKey` (`src/lib/agent/write-queue.ts`) keeps its chains on
+`globalThis.__bosWriteQueueChains`, so every module graph in a process —
+`instrumentation.ts` and each route handler — queues on the same chains. It was
+a module-level `Map`, and a run started from instrumentation (conflict-session
+recovery) then wrote the same conversation file as a route handler with no
+ordering between them (055 D-4). It does **not** span processes, and the queue
+is only half the answer: conversations live in canonical data
+(`vfs/Documents/Chats`, `CANONICAL_SUBPATHS` in `src/os/vfs.ts`), which a BASE
+and a PREVIEW both write. The other half is the **cross-process lock**
+(063): every read-modify-write in `conversation-store.ts` and `sidecar.ts`
+runs inside `withConversationLock`, taken *inside* the queue, so a process
+contends once rather than once per caller.
+
+**A lock does not make a read-modify-write safe if the read and the write are
+two separate calls.** The store's own functions are self-contained and are
+therefore covered; the AGENT LOOP is not — it loads the transcript when a run
+starts and saves its whole in-memory array at every step, so a rating written
+in between is erased by its next save no matter who holds what lock. That case
+is answered by the **run lease**, not by the write lock: a run claims
+`conversations/<id>.run` for its lifetime, and another process asking for a
+safety decision calls `conversationRunActive` and refuses, naming the holder.
+`runManager().activeInThisProcess` is named for what it can actually answer —
+a local "no run here" is only ever optimistic.
+
+**A registry one module graph fills and another reads is the same mistake.**
+The scheduler's `internal` job refs (`src/lib/agent/memory/internal-handler.ts`)
+lived in a module-level `Map`. Instrumentation registered the Diagnostician's
+ref at boot, and its dispatcher is the one the daemon runs. The memory plugin
+was activated from a route handler and registered the memory loops in the other
+graph's `Map`, so the daemon logged `No internal handler registered for ref
+"memory.fast-loop"` every tick and the memory loops never ran. The table is on
+`globalThis.__bosInternalJobRefs` now
+(`tests/scheduler/internal-refs-across-instances.test.ts`).
+
+## Turbopack breaks `new Worker(dynamicPath)` and `fork(dynamicPath)` — tests won't catch it
 
 `next dev`'s Turbopack bundler intercepts every literal `new Worker(...)` call
 site and tries to statically resolve its first argument as a bundlable module.
@@ -278,6 +494,135 @@ real HTTP endpoint. Any code path involving `new Worker(...)`, dynamic
 `import()`, or similar bundler-sensitive constructs needs a live `npm run dev`
 smoke test, not just unit tests, before you trust it.
 
+`fork(dynamicPath)` is the same trap with the opposite symptom: `next dev`
+accepts it, and `next build` fails with "server relative imports are not
+implemented yet" (Next 16.2.9). `/* turbopackIgnore */` does not help there
+either, and the remedy is the same `new Function` construction
+(`forkHelper` in `src/lib/process/connection.ts`). Neither unit tests nor
+`next dev` see this one; the gate is a production build: `npm run e2e:rig --
+run --prod` (the `--` first: npm takes a bare `--prod` as its own flag).
+
+## Turbopack walks the whole project root — nothing under it may hold a link it cannot resolve
+
+`next build` references the **project root** whenever a module calls `fs` with
+a path it cannot resolve at build time — `fs.readdir(dir)`, `fs.access(p)` with
+a run-time argument — and walks everything under it: `data/`,
+`bos-data-clones/`, the external `specs/` links, gitignored or not. A symlink
+there that does not resolve, or that leaves `turbopack.root`, is a **FATAL
+panic**, not an issue: `ignoreIssue` does not cover it, and
+`outputFileTracingExcludes` does not stop the walk (tried, 2026-10-29). Which
+module the panic names is just the first one that reached the bad link —
+`seed.ts`, `run-tests.ts`, `git-ops.ts` — so "fixing" that module only moves it.
+Making `process.cwd()` opaque to the analyser does not help either: an
+unresolvable argument is exactly what makes it reference the root.
+
+So the rule is about the TREE, not the code: **runtime state under the checkout
+must never hold an unresolvable link.** A link leaving the checkout needs
+`BOS_TURBOPACK_ROOT` widened to contain its target (next.config.ts); a link
+that resolves to nothing must not exist. The data clones broke the second half —
+`cp -a` turned the data dir's relative links into dangling ones one level
+deeper — and the Supervisor now keeps them faithful
+([DataFS](self-modification/data-isolation-datafs.md), "A clone keeps its
+source's links pointing where they pointed"). Marketplace updates can also
+retire installed skills. Refresh and Supervisor startup discard the derived
+links when the installed item's bundled skill no longer exists; startup checks
+both canonical data and preview clones before building. The unit tests' scratch dirs
+are under the root too, which is why the unit run fails on anything a test
+leaves there ([testing](testing.md), "…and leaves nothing in it"). Unit tests
+and `next dev` never see the panic itself; the gate is a production build, run on a tree that has the runtime
+state in it. Build in a worktree under a memory cap (`systemd-run --user
+--scope -p MemoryMax=…`) when the machine also serves a model: a build peaks
+near 15 GiB.
+
+## Next's SWC dropped the space before a JSX text that holds an entity
+
+Next 16.2.9's SWC dropped the **leading space** of a JSX text child when that text
+held an HTML entity (`&apos;`, `&mdash;`, …) and its element spanned several lines
+— esbuild and Babel kept it, and so did SWC on one line or without the entity.
+Next 16.4.2's SWC keeps it; the guard below stays, because a compiler regression
+here is invisible in review:
+
+```tsx
+<p>
+  Never edit <span>{rel}</span> itself, … today&apos;s defaults …
+</p>
+// renders "…rel.mditself, …"
+```
+
+Three texts in BOS rendered with two words run together this way ("Its item
+Story Boxwas uninstalled", "embeddingsendpoint powers…") and no review could see
+it; the `{" "}` written before such texts then is harmless and stays the idiom. `tests/config/jsx-text-spaces.test.ts`
+compiles every `.tsx` under `src/` with Next's own SWC and with esbuild and fails
+on a text the two disagree about — the same lesson as the Worker one below: a
+compiler's behaviour is only seen by running that compiler. It compares what the
+literals *say*, so esbuild runs with `charset: "utf8"`: by default it writes `—`
+as `\u2014` where SWC writes it as is, and every text with a non-ASCII character
+in it went unchecked until thirteen more were found that way.
+
+## Spawning a process from BOS's server costs ~250–300 ms — start it through `@/lib/process`
+
+BOS's server is a Next process of 5–10 GB (the Supervisor runs one in
+production too). Node starts a child by forking the process that asks, and the
+fork copies that process's page tables, synchronously: measured on the e2e rig,
+**289 ms mean over 2,139 spawns**, during which the server serves nothing.
+`git branch --list` costs 3 ms from a shell.
+
+**Start every process through `@/lib/process`** (`execFile`, `start`,
+`runOnServerExit`; spec 058). Each call is run by a small helper process the
+server forked once, which forks in ~1–4 ms. `execFile` there *is* Node's
+`execFile`, so results and errors are what Node gives, plus one more failure
+(`ProcessHelperError`, code `ERR_PROCESS_HELPER`) when the helper itself
+fails. Lint (`bos-lint/no-direct-child-process`) refuses `child_process`, and the
+MCP SDK's `StdioClientTransport`, anywhere else in `src/`. Use
+`BosStdioClientTransport` for MCP stdio servers.
+`tests/benchmarks/spawn-helper.test.ts` (`npm run test:bench`) shows the gap at
+~2 GB resident: 96 ms direct against 2 ms through the helper.
+
+**Next.js's own forks were the other half, in `next dev`.** Every request to a
+dynamic route (`[id]`, `[...slug]`: most of BOS's API and every app iframe)
+revalidates that route's static paths in the background, and Next starts a
+fresh jest-worker for each revalidation (`getStaticPathsWorker`, "we don't
+re-use workers"). As a child process, that is a fork of the whole dev server,
+250–550 ms inside the request: 333 forks and 100 s in one e2e run.
+`next.config.ts` puts jest-worker on worker threads for `next dev` only
+(`experimental.workerThreads`, keyed on `PHASE_DEVELOPMENT_SERVER`, so
+`next build` is unchanged), and the same run counted 0. e2e/058 holds it: a
+spaced request to a dynamic route must not take longer than a static one.
+
+The helper does not make a spawn free, so the older advice still stands.
+Before it, Build Studio's tree asked git two questions per store on every load
+and took 2 s for two stores with no draft branch at all, up to 15 s under
+load. Measure inside the server before trusting a shell timing (the
+unit suite runs in a small process and never sees it), and answer the common
+case without a spawn: branches and the current branch come from git's own ref
+files (`src/lib/gitfs/refs.ts`, held to git's answer by
+`tests/specs/git-refs-on-disk.test.ts`), and git runs only for real work.
+
+## A refetch keeps only the newest answer
+
+A component that fetches again — a refresh, a branch switch, an effect that runs
+twice under dev's StrictMode — can have two of the same request in flight, and the
+network does not keep them in order. Build Studio fetched its tree on mount without
+a branch and again with one; when the mount's answer landed last, it put back the
+branchless tree and the badge said "not on this branch". Begin each request with
+`newestRequest()` (`src/lib/newest-request.ts`) and apply an answer only while
+`isNewest()` holds. The reproduction holds the older answers until the newer one is
+on screen (`e2e/037-project-layer.spec.ts`, "an older tree answer…") — a race a
+test merely hopes to hit is not a test.
+
+## A request during the cold start's instrumentation compile can break every route handler
+
+Seen with Next 16.2.9 / Turbopack dev, before 057 too (`claude`: 3 of 12 cold
+starts): a request that reaches `next dev` while it is still compiling
+`src/instrumentation.ts`'s import graph can leave the process answering the
+app's not-found page for **every route handler** (`/api/**`, `/apps/[...slug]`),
+while pages render — until any file changes. Without the instrumentation file it
+never happened (0 of 12); with it present and running no boot step at all, it
+still did. The Supervisor polls `/api/health` from the first moment, so a rig or
+Supervisor start can fail with "base dev server failed to become healthy" and a
+log of `GET /api/health 404`. Upstream; not fixed here. A rig that fails to
+start now tears itself down and prints the Supervisor's log tail.
+
 ## Opaque-origin sandboxed apps can't `fetch()` BOS APIs directly
 
 A `marketplace`-origin installed app (see [Apps guide §Trust tiers](guides/apps.md#trust-tiers-the-sdk--sandbox-028))
@@ -290,18 +635,43 @@ or mutate BOS state), the request fails with a generic, unhelpful
 fetched. This is exactly the failure mode the Terminal app hit once installed
 as a real app (it worked fine opened via `window.open()`, which isn't
 sandboxed). The fix is never "open CORS" — route the call through the
-`window.__bos` postMessage broker (`IframeApp.tsx`'s `dispatch()`, gated by an
-`AppCapability` the user must explicitly grant in Settings → Apps), the same
-pattern `fs`/`settings`/`storage` already use. Adding a broker method **under
-a brand-new capability** means touching **four** places that must all agree:
-`AppCapability` in `src/os/types.ts`, the checkbox list in `AppsTab.tsx`, the
-server-side `VALID_CAPS` allowlist in `src/app/api/apps/[id]/capabilities/route.ts`
-(silently drops any capability not listed there — no error), and the
-dispatch case + `CAP_FOR_METHOD` entry in `IframeApp.tsx`, plus the client
-wrapper in `src/lib/iframe-sdk/index.ts`. A new method that reuses an
-**existing** capability only needs the last two (`services.status`/
-`services.call` were added this way, both under `services:read` alongside
-the pre-existing `services.getConfig` — see docs/dev/apps/services.md §14).
+`window.__bos` postMessage broker (`IframeApp.tsx`, gated by an `AppCapability`
+the user must explicitly grant in Settings → Apps; the stateless calls are
+`dispatch()` in `src/components/apps/broker-dispatch.ts`), the same pattern
+`fs`/`settings`/`storage` already use. Adding a broker method **under a
+brand-new capability** means touching **three** places that must all agree:
+`APP_CAPABILITIES` in `src/os/types.ts` (the server-side `VALID_CAPS` allowlist in
+`src/app/api/apps/[id]/capabilities/route.ts` is derived from it — a hand-written
+copy silently dropped any capability it lacked, with no error), the checkbox list
+in `AppsTab.tsx`, and the `CAP_FOR_METHOD` entry in
+`src/components/apps/capability-gate.ts` (`IframeApp`'s gate, moved out of the
+component so it is tested) with its dispatch case (or its broker), plus the client
+wrapper in `src/lib/iframe-sdk/index.ts`. A capability that is a stronger trust
+grant — one the app must ask for in its own `app.json` before the user can grant
+it — is also added to `DECLARATION_GATED_CAPABILITIES` beside the list
+(`assistant`, `plugin`, `voice`); the capabilities route and `AppsTab` both read
+that one set, and neither keeps a copy (057 FR-021). When a PARAMETER of an
+existing method needs a further capability (`assistant:start-run` with
+`speak: true` needs `voice`, 061), that rule goes in `missingCapability` beside the
+table — the one place the gate is decided. A method that only SHOWS a BOS page or a window
+of the app ITSELF and reads or changes nothing else (`settings:open`, 068 C-4;
+`window:open`/`window:state`, 069) needs no capability at all: it is named in
+`UNGATED_METHODS` beside the table — the gate's one exception, kept as a set so
+it cannot grow by accident (a `window:open` with a `title` still needs
+`window:title`, a parameter rule in `missingCapability`). A new method that reuses an **existing**
+capability only needs the last two (`services.status`/`services.call` were added
+this way, both under `services:read` alongside the pre-existing
+`services.getConfig` — see docs/dev/apps/services.md §14). **A broker method
+that names another item takes the app's own id only** — the app id is the
+parent's, and `plugin:*` (`assertOwnItem`) and `services:*` (`ownServiceId`)
+both refuse any other: a capability grant is for the app's own item, never a
+key to every item's. **A broker call that
+builds a URL from the app's input goes through `confineUrl`**
+(`src/components/apps/confine-url.ts`): the parent's fetch is same-origin, so a
+path the app can steer — `../../../api/marketplace`, or `%2e%2e`, which URL
+parsing treats as `..` — is BOS calling any of its own routes and passes every
+same-origin guard. It is judged on the resolved URL; `plugin:call` and
+`services:call` both use it (057 M1).
 Also: `src/app/__bos/sdk.js/route.ts`
 is dead code (a Next "private folder" path that never registers as a route —
 see its own comment) — the SDK actually served/inlined comes from
@@ -317,7 +687,9 @@ unsolicited `{__bos_event, runId, event}` message, with a bounded per-run buffer
 so a reconnecting child can resume from its own cursor. When a broker method
 needs more than a single round-trip, put the state in a module-level registry
 next to `IframeApp` rather than reaching for new infrastructure. See
-[the assistant broker](assistant/assistant-broker.md).
+[the assistant broker](assistant/assistant-broker.md); the plugin broker
+(`plugin-broker.ts`, an app's own plugin's events) is the second module of that
+shape ([Item plugins](plugins/item-plugins.md#7-events--sdkeventsemit)).
 
 **A WebSocket is the trap in this rule, because it is NOT blocked.** CORS does
 not apply to a WebSocket, so `new WebSocket(...)` from an opaque-origin frame
@@ -333,6 +705,101 @@ way and worked everywhere except the one deployment that authenticates
 over the broker. The lesson generalizes to any credentialed request a sandboxed
 frame makes: "it connected" is not "it was authenticated", and only a
 deployment with a real front door can tell them apart.
+
+**A test double must be as strict as the platform it stands in for.** The
+broker closed a window's sockets with code 1001; a browser refuses that from a
+script (`InvalidAccessError` — only 1000 and 3000-4999 are allowed), and the throw
+landed in IframeApp's unmount and crashed the page on every Terminal close. The
+broker's tests passed, because their fake socket accepted any code. Node's own
+`WebSocket` implements the same WHATWG contract — use it against a local `ws`
+server (`tests/apps/service-socket-close-codes.test.ts`), or make the fake throw
+what the real one throws.
+
+## Another origin's writes are refused once, in the proxy — and the proxy runs only for them
+
+An opaque-origin app cannot READ a BOS API response, but it can still WRITE: a
+no-CORS `fetch(url, { method: "POST", mode: "no-cors", body })` is a "simple"
+request (`text/plain`, no preflight), the browser sends it, and the handler runs
+— its response is merely unreadable. So could any web page the user visits.
+Until `src/proxy.ts`, the guard that refuses such a request
+(`isSameOriginRequest`, `src/lib/http/same-origin.ts`) sat in three routes;
+every other one — another app's storage, a VFS write or delete, an assistant
+run, a marketplace install with `trust: true` — served it. Only a BOS without
+Bastion was exposed (Bastion's session cookie is `SameSite=Lax`, so it is not
+sent cross-site), which is exactly a dev box or a LAN install.
+
+Now every non-GET/HEAD/OPTIONS `/api/**` request passes the one guard in the
+proxy, and a route never repeats it. Its policy is unchanged: BOS's own page
+(`same-origin`), a user's navigation (`none`) and a caller that is not a
+browser (no `Sec-Fetch-Site` — the Supervisor's calls into base, Bastion's
+headless clients, webhooks, curl) pass; `same-site` and `cross-site` get 403. A
+route that must refuse a cross-site READ too (the plugin-event stream, a plugin
+route) still asks `isSameOriginRequest` itself.
+
+**The proxy's matcher is part of the fix, not an optimisation.** Next buffers
+the body of every request its proxy runs for, and TRUNCATES it at 10 MB
+(`proxyClientMaxBodySize`) with only a console warning — so a proxy matched for
+all of `/api` would silently cut BOS's own uploads short. The matcher therefore
+selects only what the guard refuses (`sec-fetch-site` present, not
+`same-origin`/`none`); it must be a literal Next reads statically, so it
+restates the guard's header test, and `tests/http/cross-site-writes.test.ts`
+holds the two equal value by value, and the matcher to every state-changing
+route, using Next's own matcher (`unstable_doesMiddlewareMatch`).
+
+## What BOS serves but did not write is sandboxed by the server — a frame is not enough
+
+`allow-same-origin` on a frame whose URL is BOS's own origin is **no sandbox**:
+the page is BOS, with every `/api` route, `parent.document` and BOS's storage,
+and `src/proxy.ts`'s cross-site guard sees its requests as `same-origin`. The
+Browser app framed every internet page that way (002-browser-app FR-008). And a
+frame's `sandbox` attribute protects only that frame: the same URL opened from a
+link, a typed address or a new tab has no frame at all.
+
+So a route that serves content BOS did not write, at BOS's origin, sends the
+sandbox itself — `Content-Security-Policy: sandbox <tokens>` plus `nosniff`, on
+**every** answer, from the one list in `src/os/app-sandbox.ts` that the frame
+reads too (`sandboxedDocumentHeaders`, `INERT_CONTENT_HEADERS`):
+
+| Route | What it serves | Header |
+|---|---|---|
+| `/apps/<id>/…`, `/api/plugin/<id>/…`, `/api/services/<id>/config-app` | a third-party item's page | `itemPageHeaders` (marketplace items only) |
+| `/api/proxy/…` | an internet page (the Browser) | `sandbox UNTRUSTED_APP_SANDBOX` |
+| `/api/fs/raw`, `/api/fs/raw/<path>` | a file from the user's VFS | `sandbox FILE_DOCUMENT_SANDBOX` (Web View's frame tokens) |
+| `/__supervisor/services/<id>/…` (Supervisor) | a service's own HTTP answers | `sandbox UNTRUSTED_APP_SANDBOX`, a copy in `service-sandbox.mjs` held equal by a test |
+| `/api/docs/asset/…` | an item's documentation asset | `INERT_CONTENT_HEADERS` |
+| `/api/media-proxy` | media from another host (Web View) | `INERT_CONTENT_HEADERS`; only image (not SVG), video, audio; only BOS's own pages |
+
+**An opaque origin carries no session cookie.** Measured in Chrome
+(2026-11-30): a document with an opaque origin — a frame without
+`allow-same-origin`, or a CSP sandbox — sends no `SameSite=Lax` cookie for its
+images, styles, scripts, fetches or the links it follows (`Sec-Fetch-Site:
+cross-site`, `Origin: null`). The frame's first document is requested by BOS's
+own page and does carry it. Behind the Bastion (`bos_session` is `SameSite=Lax`)
+everything after that first document is a 401: a dev box never shows it. Its
+module scripts, fetches and fonts are CORS requests, too: a route that must
+answer them says so (the Browser's proxy sends `Access-Control-Allow-Origin: *`,
+never with credentials — it holds nothing of the user's).
+
+## A frame's launch state that must change without a reload lives in `window.name`, not its URL
+
+BOS hands an iframe app its OS launch shapes on the frame's URL (`bosEvent*`,
+`bosFile*`): small, and fixed for the window's life. A keyed window's params
+(069) are neither. In the URL they would (1) reload the app whenever they change
+— the `src` is the URL, and FR-005 forbids the reload; (2) overflow Node's 16 KB
+request-header limit once 16 KB of JSON is escaped into a query, on the way
+through the Supervisor and Bastion; and (3) live in the app's own history, where
+a `pushState` route drops them and the next reload loses the key.
+
+The frame's `window.name` has none of those problems: the parent seeds it from
+the iframe's `name` attribute when the frame is created, the frame reads it
+synchronously in any origin (opaque included), it survives the frame's reloads
+and navigations, and it is never sent anywhere. The parent cannot update it
+later in Chrome (a changed `name` attribute is not passed into an attached
+frame), so the frame keeps it current itself: the SDK writes each newer set the
+parent pushes back into `window.name`, and on install asks the parent once
+(`window:state`) for anything pushed while it was still loading. Pinned in a
+real opaque-origin frame by `e2e/069-app-opens-own-window.spec.ts` (reuse
+without a reload, a reload with the latest params).
 
 ## An app with zero granted capabilities gets no broker responses — calls hang, they don't reject
 
@@ -352,14 +819,36 @@ calling an ungranted method. Verified live with Playwright + real Chrome
 (`channel: "chrome"`, since bundled Chromium isn't downloaded in this
 environment) driving the actual desktop UI — not just curl against the API.
 
-## `dataDir()/user-apps/` is a marketplace repo — same layout as any other
+## The user's marketplaces are found by listing a folder — and no id is special
 
-`user-apps` is the user's own **private marketplace**, and it is structurally
-identical to the central one: a root `marketplace.json` plus items under
-`items/<id>/`. That equivalence is the point — the same repository can serve as
-either, so a maintainer can point `user-apps` at a published marketplace and
-develop apps to share (`034-user-apps-marketplace-parity`). No code path may
-assume a different shape for `user-apps` than for `dataDir()/marketplace/<id>/`.
+Every marketplace the user can write to is a git repository under
+`dataDir()/user-marketplaces/<id>/` (071), and **the folder is the registration**.
+Ask the one resolver, `src/lib/marketplace/writable.ts` (`listWritableMarketplaces`,
+`marketplaceOfItem`, `marketplaceChoices`); the Supervisor's twin is
+`tools/supervisor/lib/marketplaces.mjs`, and both are held to one fixture. Never
+hardcode a marketplace path or id: before 071 the single `data/user-apps` had five
+roles — the local marketplace, the trust boundary, the target of every item
+write, the home of item spec stores, the one marketplace a branch could couple —
+each implemented by its own hardcoded path at its own call site.
+`tests/marketplace/no-user-apps-literal.test.ts` now fails on any such literal in
+`src/`, `tools/supervisor/` or `seed/`. Three rules replace the hardcoding:
+
+- **Discovery** — list the folder; never keep a second list beside it.
+- **Identity** — item ids are unique across the user's marketplaces, so an
+  existing item's marketplace is *wherever it lives* (`marketplaceOfItem`). Every
+  "which marketplace?" for an existing item is a lookup, never a parameter.
+- **The branch carries the choice** — for a NEW item the marketplace is chosen
+  once, when its feature branch is created, and recorded on the branch scope
+  (`marketplaceId`). Every write on that branch (`itemWriteTarget`,
+  `src/lib/devharness/branch-data-root.ts`) and the Supervisor's coupling read it
+  from there. No write tool takes a marketplace argument.
+
+Each one is structurally identical to any published marketplace: a root
+`marketplace.json` plus items under `items/<id>/`. That equivalence is the point —
+the same repository can serve as either, so a maintainer can add a published
+marketplace as one of their own and develop apps to share
+(`034-user-apps-marketplace-parity`). No code path may assume a different shape for
+one of the user's marketplaces than for `dataDir()/marketplace/<id>/`.
 
 Two things follow, and both reverse earlier rules:
 
@@ -379,18 +868,49 @@ manifest. So: add entries for new directories, prune entries whose directory is
 gone, and never touch a field you did not author.
 
 Still true from the earlier iteration: BOS does **not** seed example items (the
-old additive `copyMissing()` from `seed/user-apps/` is gone — a seed-file fix
-never reached an already-materialized copy), and `uninstallService()` MUST NOT
-delete an item's directory. Uninstalling is purely symlink create/remove, exactly
-as adopting a spec never deletes anything — it creates a new user-apps item. For a runnable example,
-build one under `items/<id>/` or see `tests/services/`'s synthetic fixtures.
+old additive `copyMissing()` from a seed folder is gone — a seed-file fix never
+reached an already-materialized copy), and the uninstall MUST NOT delete an
+item's directory. Uninstalling is purely symlink create/remove, exactly as
+adopting a spec never deletes anything — it creates a new item in one of the
+user's marketplaces. For a runnable example, build one under `items/<id>/` or see
+`tests/services/`'s synthetic fixtures.
 
 **Moving item directories means re-pointing symlinks.** Installed state is a set
-of *absolute* symlinks (`system/{services,app,settings,hooks}/<id>`,
-`config/<id>`, `specs/external-specs/<id>`, `docs/external-docs/<id>`). Any
-change to where items live must re-point every one of them and repair manifest
-entrypoints, or every installed item silently dangles. See
-`src/lib/marketplace/migrate-user-apps.ts`.
+of *absolute* symlinks (`system/<id>`), in canonical data and in every data clone.
+Any change to where items live must re-point every one of them, or every
+installed item silently dangles. There is one helper for it, `relinkItems`
+(`tools/migrate/071-user-marketplaces.mjs`), used by the 071 migration, by clone
+provisioning's retargeting and by an item move's `relink-clones` step — so they
+cannot disagree about what "a link into" means.
+
+## Moving an item between marketplaces is the one write that skips the branch — and it has one function
+
+Everything that changes an item lands on a feature branch, previews and promotes.
+The single, documented exception is **moving** an item between two of the user's
+marketplaces: it changes no code, so the rule that protects code changes does not
+apply, and it runs **directly on the live repositories**. It goes through exactly
+one lifecycle operation, `moveItem` (`src/system/items/move.ts`), behind
+`POST /api/items/move`, the Marketplace app's **Move to…** and the agent's
+`app_move` — never through file tools, `git mv`, or an uninstall + install by
+hand, because a move has invariants no file operation holds:
+
+- **The target receives before the source loses** — copy (byte for byte, `dist/`
+  and dot-files included) and commit the target, then remove and commit the source,
+  so the item is never in neither repository.
+- **The catalog entry is carried verbatim** — curated fields exist only in the
+  manifest (above), so it is moved as raw JSON, never regenerated.
+- **Each repository gets one commit touching only `items/<id>` and
+  `marketplace.json`** — never `add -A`: the live checkout can hold the user's
+  unrelated, uncommitted edits.
+- **It is uninstalled and installed again**, so its link, plugin and service
+  follow it; its data (`app-data/<id>`) is kept. The Supervisor then relinks the
+  data clones (`POST /__supervisor/items/relink`).
+- **It is refused while a feature branch is scoped to the item** — that branch's
+  change was made against the source and would undo or conflict with the move on
+  promote.
+- **A failing step stops the move and is reported with every step before it and
+  where the item is now.** Nothing is rolled back: the order already guarantees a
+  safe state, and a silent undo would hide what happened.
 
 ## A service's own port doesn't survive deployment behind a reverse proxy — go through the Supervisor instead
 
@@ -416,7 +936,7 @@ the public port, and the Supervisor already had a raw `http.Server` with a
 pinned version — the exact primitive needed, just never used for a service's
 own socket. Added `proxyServiceUpgrade()`: a new path,
 `/__supervisor/services/<id>/ws`, resolves the service's actual bound port
-from `<pinned version's dataDir>/config/<id>/runtime.json` and forwards the
+from `<pinned version's dataDir>/system/config/<id>/runtime.json` and forwards the
 upgrade there. `GET /api/services/<id>/config` surfaces this as a `wsPath`
 field whenever `supervisorEnabled()` is true (checks `BOS_SUPERVISOR_URL` —
 `src/lib/devharness/supervisor.ts`); client code should prefer
@@ -510,8 +1030,16 @@ therefore runs in production mode in any deployment (`BOS_BASE_DEV=0`); previews
 always did. Local dev keeps dev mode but bounds it with
 `BOS_DEV_MAX_OLD_SPACE_MB`, which caps the **heap** only — measured RSS lands at
 roughly twice the cap, because about half the footprint is outside V8's old
-space. That is a bound, not a fix; what retains memory per request in dev is
-still unexplained.
+space.
+
+The unbounded growth itself was upstream: React's dev-only Server Components
+async-debug tracking kept every **page** render's promises and stack traces in a
+process-wide map (react#36836, next.js#99983) — 790 KB per render on Next 16.2.9,
+nothing per API request. Next 16.4.2 bounds it: 11 KB per render over 300 renders.
+Measure it, post-GC, on a running rig with `npm run e2e:rig heap-report [url] [n]`;
+a heap that only looks large may be garbage, since Next's restart guard counts
+uncollected heap. The resident compiler remains, so dev mode is still not a
+deployment mode.
 
 ## If a capability is gated on an env var, every spawn path must set it
 
@@ -539,6 +1067,35 @@ looked broken.
 Keep the two concerns apart: report health for humans and dashboards; route
 traffic on whether the container is up. When the upstream is genuinely down its
 own error page is more useful than a synthetic one from the layer in front.
+
+## Behind the Bastion, trust ends at the container's door
+
+BOS has no login of its own; behind the Bastion it trusts what arrives — a
+request with no claim header is "local", one without `Sec-Fetch-Site` passes
+the same-origin guard. Each of the following once made that trust reach too
+far, and each rule is now enforced in one place:
+
+- **No two users' containers share a network.** On the shared `bos-net`, any
+  container could `curl http://bos-bob:8090/api/fs…`. Each user's container is
+  on its own network with the Bastion as its only neighbour
+  (`ensureUserNetwork`, `placeOnUserNetwork`), and every start goes through
+  `startUserContainer`.
+- **Nothing gets in except loopback and the Bastion.** The Supervisor's public
+  port admits a request by its socket's peer address (loopback) or by the
+  container's own Bastion proof — never by a header that merely claims
+  locality (`tools/supervisor/lib/front-door.mjs`). Any server the Supervisor
+  starts listens on loopback behind the Bastion; one listening on every
+  interface is a way around the door.
+- **A credential reaches only what it is for.** A service secret is confined to
+  its own service's routes (`secretMayReach`), at the Bastion and again at the
+  door, judged on the path as the container resolves it.
+- **The Bastion's own credentials never cross into a container.** Its cookies
+  (`BASTION_COOKIES`) are stripped from everything forwarded, HTTP and
+  WebSocket alike — code in the container can read any header it is sent.
+
+What the two sides agree on — header and env names, `behindBastion`, the scope
+rule — is written once, in `bastion/src/gateway-contract.cjs`, and read by both.
+[Deployment](deployment.md) has the details.
 
 ## Anything that stops something must log why
 
@@ -584,23 +1141,43 @@ Installed state is exactly one symlink per item:
 
 ```
 data/system/<item-id>        -> the item, wherever it lives
-                                 data/marketplace/<mktId>/items/<id>   or   data/user-apps/items/<id>
+                                 data/marketplace/<mktId>/items/<id>   or   data/user-marketplaces/<mktId>/items/<id>
 data/system/config/<item-id>/   real directory, seeded from the item's config/ defaults
 ```
 
 Facets are found by a **depth-2 scan** of `data/system/` — `<id>/app/`,
 `<id>/services/service.json`, `<id>/plugin/bos-plugin.json`, `<id>/spec/`,
-`<id>/hooks/` — and uninstall is one `rm`. Config is the only permitted copy,
-because it is mutable *state*: a service writes `runtime.json` there, which must
-never land inside a read-only marketplace clone.
+`<id>/docs/`, `<id>/method/method.json` — and the link itself goes with one `rm`.
+Config is the one permitted copy of item content, because it is mutable *state*:
+BOS writes a bound service's `runtime.json` there, which must never land inside a
+read-only marketplace clone — and which install never seeds from an item, since it
+claims a port is bound right now.
 
-Three rules fall out of this, and each of them was a bug first:
+**The agents an item brings are copied**, by the bundled-asset seeder, into
+`data/agents/<id>/`, each with BOS's provenance record (`.installed-from.json`,
+with the content hash of the copy it made). An agent is a definition the user
+edits in Settings, so it needs a writable home; the provenance is how BOS knows the
+copy is the item's (`itemAgentCopies`). They leave with the item: uninstall removes
+every copy the user did not edit, and keeps — and reports, as `keptAgents` — the
+ones the user edited (057 FR-018). A user's own agent that
+happens to share an id was never the item's copy and is never removed. (An item's
+skills are not copied: they are symlinked read-only into `data/skills/`.)
+
+What the user ALLOWS an item's agent is not part of the copy (068): it lives
+beside it, in `.permissions.json` — a diff against the item's defaults, outside
+the content hash — so an update replaces the definition and keeps it, and only a
+change to the agent's content is a conflict. A marketplace sync seeds the items
+it changed at once (it used to wait for the next restart); an update that no
+longer ships an agent removes its copy by the uninstall's rule; an uninstall
+removes the overlay even of an edited copy it keeps.
+
+Five rules fall out of this, and each of them was a bug first:
 
 **Never write into an item.** `app.json` belongs to whoever authored the item, and
 for a marketplace item it sits in a clone. Provenance (`origin`, `marketplaceId`)
 is *derived* from where the install symlink resolves, so there is nothing to
-persist. An earlier revision wrote `app.json` into `user-apps/items/<id>/app/`
-even for someone else's app — creating content in a repository the user may
+persist. An earlier revision wrote `app.json` into the user's own marketplace
+(`items/<id>/app/`) even for someone else's app — creating content in a repository the user may
 publish, and colliding with the correct link into the clone.
 
 **Never `rm` a path that resolves through the symlink.** `uninstallBosPlugin` did
@@ -608,20 +1185,111 @@ publish, and colliding with the correct link into the clone.
 deleting the item's source instead of uninstalling it. Uninstall removes the
 link, never the target.
 
+**BOS unloads a plugin, not the plugin itself.** Each item plugin gets its own
+SDK object, bound to its item (`makeItemSdk`, `src/lib/bos-plugins/sdk.ts`), and
+every `register*` call on it — hook sets included — is recorded in that item's
+ledger (`src/lib/bos-plugins/ledger.ts`). Unloading releases the whole ledger
+whether or not the plugin's `deactivate()` unregistered anything — or threw
+half-way — and a plugin whose `activate()` throws has its partial registrations
+released and fails to load (a fresh install then fails with the cause and removes
+the link it made). A `deactivate()` failure does not block an uninstall, but comes
+back as a warning in its result, which every caller shows. Before this,
+uninstall trusted `deactivate()`, so a plugin that forgot one left a route
+answering and a voice engine selectable after its files were gone
+(`tests/apps/plugin-item-lifecycle.test.ts`). See
+[Item plugins](plugins/item-plugins.md).
+
+**Never `require` through the link.** Node remembers what a path *resolved to*
+for the life of the process (its path cache, and a realpath cache inside its
+CommonJS loader that nothing can clear), so a module required as
+`system/<id>/plugin/index.js` stays pinned to the folder the link pointed at
+the first time. Role Play, uninstalled from marketplace A and reinstalled from
+B after A was removed, kept running A's code against A's deleted folder. The
+loader requires an item's code by its real path (`fs.realpath` of the link, at
+load time) and purges the cache under the root it recorded when the code stops
+(`tests/apps/item-plugin-reinstall-elsewhere.test.ts`). A Worker (a service) is
+not affected: each one starts with a loader of its own.
+
 **Capability grants are BOS state, not item content.** They live in
 `data/system/config/<id>/capabilities.json`. A permission grant stored in
-marketplace-controlled content could silently widen itself on the next `git pull`.
+marketplace-controlled content could silently widen itself on the next `git pull`. Only a
+missing file means "never granted": a damaged one throws naming it (the item is
+left out of the listings and logged) (`tests/apps/capabilities-damaged.test.ts`).
+**What a manifest declares is a request, never a grant:** the install decides
+the grants once — the user's own app gets what it declares, a third-party app
+only what the user confirmed in the install's consent dialog — and a read never
+writes one. A "migration on first read" that wrote the declaration into the
+grants file once gave every app from every marketplace whatever it asked for,
+and made the declaration gate on `assistant`/`plugin`/`voice` no gate at all
+(`tests/apps/install-grants.test.ts`).
+
+## A copy BOS updates must keep what the user owns apart from what the item owns
+
+An item's agent is a copy BOS replaces on every update, guarded by a content
+hash: "the hash moved" means "the user edited it", and the update then asks
+*keep yours or replace*. Settings → Agents used to save a permission by
+rewriting the agent's whole `AGENT.md` — so the MCP server an item NEEDS its
+agent to be allowed (062 C-5) made the copy "the user's edit", and every later
+update a choice that lost something: keep yours and lose the item's new prompt,
+or replace and lose the server.
+
+The fix is not a smarter merge. It is two files with two owners (068): the
+item's definition (`AGENT.md`, hashed) and the user's overlay
+(`.permissions.json`, a diff of ids added and removed, excluded from the hash as
+bookkeeping). Three rules keep them apart, and each was a trap:
+
+- **One composition point** (`resolveAgents`) applies the overlay; nobody else
+  knows it exists. A second reader that composed for itself would drift.
+- **One writer** (`saveAgentChange`) writes content from the DEFINITION, never
+  from the effective agent — a prompt save that spread the effective agent would
+  bake the overlay into the definition, and the diff, the "Yours" marks and the
+  uninstall's cleanup would all silently vanish.
+- **The update keeps it**: `copyAsset` used to `rm -rf` the copy before copying
+  — fine while the folder held only the item's files, a deletion of the user's
+  permissions once it did not.
+
+A diff, not a stored list: a full list frozen when the user touched it would
+lose every default the item adds later.
 
 ## One scanner per directory, or the registries will drift
 
 Apps, services and plugins all read installed state, and each used to scan for
-itself. That is how `ServiceRegistry` came to scan `user-apps` flat while the
+itself. That is how `ServiceRegistry` came to scan the local marketplace flat while the
 marketplace client scanned `items/` — two subtly different scans that silently
 disagreed about what existed, for an unknown period.
 
 There is now exactly one implementation (`src/system/items/installed.ts`), and
 every registry consumes it. If you add a subsystem that needs to know what is
 installed, call it; do not add a fourth `readdir`.
+
+The same goes for **which facets an item has**: one reader, `readItemFacets(itemPath)`
+in that module, used by the installed-item scan and by the Marketplace install
+before anything is linked. Install, boot and the consent check therefore see the
+same facets (057 FR-005). The Marketplace install used to decide what to load
+from the catalog's keys (`integration`, `voiceEngine`) while boot read the
+directory, and the two disagreed about the same item. A catalog key now only
+decides whether an item is offered at all.
+
+## Whatever moves a repository that hosts items is an item update
+
+Installing is a link, so an item's code is whatever its repository's checkout
+holds right now — and the ways to move a checkout keep multiplying: the
+Marketplace's sync, Settings → Repositories' Pull and Adopt, the setup wizard,
+`reconcile` (agent tools, a conflicted Pull, the Supervisor's coupled repos).
+The sync was the only one that asked consent for changed code and reloaded the
+plugins afterwards; a Pull of the user's own marketplace did neither, and Role Play's new app
+called a route its old plugin, still in memory, did not have.
+
+The steps around a move are one function, `updateHostedItems`
+(`src/system/items/update.ts`): consent before, re-seed and reload after. A move
+made in another process — the Supervisor's promote, which merges a branch's marketplace after
+base has started — is announced to base, which runs the after-move half
+(`POST /api/items/update`). A new
+way of moving such a repository calls it rather than copying the steps it
+needs, and a caller with no dialog to ask consent with refuses by name.
+"Hosted" is decided by path against the repository's own work tree — BOS's
+checkout contains `data/` in development, and the repositories in there are
+their own.
 
 ## Migrations must run before the things that read what they move
 
@@ -749,6 +1417,14 @@ ship a window.** Install, list and uninstall are properties of an item, so they
 belong on the item — one `install-item`, one `uninstall-item`, one scan that
 answers "is this installed", each dispatching on the facets actually present.
 
+**One uninstall, behind every button.** `uninstallItem` (`src/system/items/uninstall.ts`,
+057 FR-005c) is what the Marketplace, Settings → Apps' app rows and plugin rows,
+Purge, and the agent's `app_uninstall` all run. There used to be three paths, and
+only one unloaded a plugin: an item uninstalled from its app row kept its plugin,
+its routes and its hook sets running until the next restart, and
+`DELETE /api/services` also left its consent on record. If you add a way to
+uninstall, call it — do not remove a link yourself.
+
 ## Volatile content at the head of a prompt costs you the entire cache
 
 Every prompt-caching scheme matches a **prefix, from token 0**: llama.cpp's
@@ -823,9 +1499,67 @@ Generally: whenever a read-modify-**replace** writer gains a second call site,
 ask what the in-memory copy holds on the path that reaches it, not on the path
 you were thinking about.
 
+## A check on a path's text cannot see a symbolic link
+
+`relPathOk`, `jailResolve` and every `startsWith(root + path.sep)` judge the
+path as written. A repository can commit a symbolic link, git checks it out as
+one, and `readFile` follows it: a registered marketplace's
+`items/x/app/leak.txt -> /home/…/data/provider.json` passed every textual check,
+and the app route served it. So content from someone else's repository is judged
+where it **really** leads — at the add and at every sync, a registered
+marketplace whose links leave the repository is refused, naming them
+(`src/lib/marketplace/clone-links.ts`, which resolves each link through the
+others in git's tree, before the clone moves); Adopt and a build refuse any link
+by name; the app route compares `realpath`s (`isPathInside`,
+`src/os/path-jail.ts`) and answers 403 (`tests/apps/marketplace-clone-symlinks.test.ts`).
+A link's text is not where it leads either: `escape -> up/..` reads as inside,
+and with `up -> ../..` it is the repository's parent.
+
+The same holds for a path someone else's DATA names. A method pack's
+`method.json` is a stranger's text that BOS turns into `fs` calls — a runtime
+copied from `../../../../home/<user>/.ssh` into a repository, a phase's
+"instructions" written over an agent's `AGENT.md`, a templates mount of `/`. Its
+ids and paths are refused by text at registration (`descriptorPathProblems`,
+`src/lib/specs/method/validate.ts`) and judged where they really lead at every
+use (`declaredPath`, `src/lib/specs/method/pack-path.ts`) — see
+[method packs](method-packs.md) → "Every path a pack declares stays inside its
+root".
+
+## Fetched archives and shell lines each have one door
+
+Two places where BOS hands someone else's bytes to a mechanism that will obey
+them. **An archive from upstream** is unpacked only by `extractTgz`
+(`src/lib/specs/method/tar-extract.ts`), never by the system `tar`, which creates
+what the archive says — a symlink that skill reads and run_command's staging
+follow out of the release, a hardlink to any file BOS can reach, a member at
+`../../x`. The extractor creates directories and regular files inside its
+target; links are listed, not made; anything else refuses the archive. **A value
+written into a shell line** — a path, a method pack's env — goes through
+`shellQuote` (`src/lib/system/shell-export.ts`); a directory named `bin$(…)` in
+`export PATH="…"` once ran shell of a pack's choosing. A pack's env passes
+`envRefusals` first: `LD_PRELOAD`, `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS` and
+their kin turn every program a command starts into the pack's
+(`tests/assistant/run-command-method-tools.test.ts`, `tests/specs/upstream-fetch.test.ts`).
+
+## Root never acts on a tree the user writes — not even through git
+
+The Bastion is root and holds the Docker socket; each user's `src/` and `data/`
+are written by that user's BOS and everything it runs. Three ways that became
+root on the host, all with ordinary-looking code: `git -C <user's src> status`
+obeys that repository's `.git/config` (`core.fsmonitor` runs a command; so do
+hooks, filters, `core.sshCommand`, credential helpers); `writeFileSync(tmp)` in
+the user's `data/` follows a link planted at `tmp`; and the container entrypoint's
+`chown user:user data/vfs` follows a `vfs -> /etc`. So: git on a user's checkout
+runs only in their git sandbox (`withUserSandbox`, `bastion/src/user-sandbox.ts`)
+— no `-c` override list closes every executable config key; a file the Bastion
+reads or writes in `data/` goes through `bastion/src/user-files.ts`, which
+refuses a link at every component and writes as the container's account; and the
+entrypoint refuses a link before every root `mkdir`/`chown` under the data mount
+(`refuse_link`). See [deployment](deployment.md) → "The Bastion is root".
+
 ## Keep mirrors in sync
 
 `tool-manifest.ts` mirrors the registered actions (Tools panel). `specs/` mirrors
 architecture. `docs/usage` + `docs/dev` (the source trees the in‑OS Docs app renders) mirror features for users and developers. Update all relevant mirrors
-when you change behavior — and record intentional spec divergence in
-`specs/discrepancies.md`.
+when you change behavior. Record intentional divergence and open decisions in the
+spec that owns the behavior.

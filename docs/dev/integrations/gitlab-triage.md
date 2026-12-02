@@ -90,14 +90,23 @@ unchanged.
 ## 3. Verification: plain match, and "no token" means reject
 
 GitLab does not sign its deliveries. It echoes the configured secret verbatim in
-`X-Gitlab-Token`, so `verify` is a timing-safe string compare against
-`[previous, primary]` (previous first, for the rotation grace window).
+`X-Gitlab-Token`, so `verify` is a timing-safe string compare —
+`verifyEchoedSecret` (`src/lib/integrations/webhooks/verify.ts`), the one verify
+of every echoed-secret provider — against the secrets accepted NOW
+(`acceptedSecrets`, `webhooks/accepted-secrets.ts`): the primary, and the
+replaced one for `PREVIOUS_SECRET_GRACE_MS` (**one hour**) after a rotation —
+long enough for the user to paste the new token into GitLab and for deliveries
+GitLab already queued to land, short enough that a token rotated because it
+leaked stops working within the hour. Before this, nothing read `rotatedAt`
+and a rotated-out token verified (and routed) until the next rotation.
 
-The neighbouring `TelegramBotWebhookHandler.verify` returns **true** when no
-secret exists anywhere — a legacy-config accommodation for Telegram. **Do not
-copy it here.** With `mintSecret: false`, "no token yet" is the state every
-GitLab user passes through between Enable and Generate, and accept-all during
-that window would leave the receiver open to anyone who guessed the URL.
+"No token" REJECTS, for every echoed-secret provider (`verifyEchoedSecret`).
+Telegram's handler once returned **true** when no secret existed anywhere — a
+legacy-config accommodation that let any POST in as a Telegram update; it
+refuses now too. For GitLab the state is not even unusual: with
+`mintSecret: false`, "no token yet" is the state every GitLab user passes
+through between Enable and Generate, and accept-all during that window would
+leave the receiver open to anyone who guessed the URL.
 `webhook.verify.test.ts` pins this.
 
 ## 4. Being verified requires being routed FIRST (the Bastion index)
@@ -117,7 +126,7 @@ produces the same 401**:
 
 | Half | Where | Was missing for GitLab |
 |---|---|---|
-| the header is recognised as carrying a secret | `WEBHOOK_SECRET_HEADERS` in `bastion/src/webhook-secret-header.ts` | yes — it listed only Telegram's header |
+| the header is recognised as carrying a secret, and its receiver route named | `WEBHOOK_PROVIDERS` in `bastion/src/gateway-contract.cjs` (header, service, the one route the secret may reach) | yes — the header list named only Telegram's header |
 | the container records `sha256(token) → service` | the handler, via `syncRoutingSecrets` | yes — the handler had no lifecycle hooks at all |
 
 The reasoning that produced the gap is worth naming, because it is
@@ -141,8 +150,17 @@ webhook-401 report):
 has already run. A handler that indexed only in `onEnable` would index nothing,
 forever. So the framework grew one hook:
 
-- **`WebhookHandler.onSecretsRotated`** — called by `rotateSecret` right after
-  a new primary is minted. Optional; Gmail and Telegram don't implement it.
+- **`WebhookHandler.onSecretsRotated`** — called whenever the set of accepted
+  secrets changes: by `rotateSecret` right after a new primary is minted
+  (`reason: "rotated"`), and by the integrations daemon's sweep
+  (`retireExpiredPreviousSecrets`, `webhooks/manager.ts`, every tick of the one
+  elected poll process) once the replaced secret's hour is over
+  (`reason: "previous-expired"`, `secrets` without `previous`). The sweep calls
+  the hook FIRST and drops `previous` from the store only when it succeeded, so
+  a failure is logged and retried on the next tick. A sweep rather than "at the
+  next write": a webhook rotated once and left alone is never written again.
+  Optional; Gmail doesn't implement it, Telegram re-registers the new token with
+  `setWebhook` on a rotation.
 
 GitLab implements three, all funnelling their routing work into one private
 `applyRouting`:
@@ -150,12 +168,13 @@ GitLab implements three, all funnelling their routing work into one private
 | Hook | Makes routable |
 |---|---|
 | `onEnable` | whatever tokens already exist (restores routing after a re-enable) |
-| `onSecretsRotated` | the new `primary` **and** the demoted `previous` |
+| `onSecretsRotated` | `rotated`: the new `primary` **and** the demoted `previous`; `previous-expired`: the `primary` alone — the replaced token's hash leaves the index |
 | `onDisable` (also reached by delete) | nothing — every entry it registered is revoked |
 
-**Exactly the tokens `verify` accepts are routable, and nothing else.** Both,
-because `verify` accepts `previous` during the rotation grace window and a
-delivery already in flight must still get through the gateway to be judged. The
+**Exactly the tokens `verify` accepts are routable, and nothing else** — both
+read `acceptedSecrets`. Both tokens for the hour after a rotation, because
+`verify` accepts `previous` then and a delivery already in flight must still
+get through the gateway to be judged; the primary alone after it. The
 hashes are persisted in the webhook config's
 `extras.routingSecretHashes` so teardown removes precisely what this handler
 created, and `disableWebhook` no longer swallows a failing `onDisable` — a
@@ -426,13 +445,13 @@ it** is picked up by that run's *next* spec write and its `dev_delegate` — no
 re-rooting, no second run. That is the seam self-heal uses (it binds *before*
 the run, in `intake.ts`), applied mid-run.
 
-**Why the AGENT binds it, and not the dispatcher.** The note hook carries the
-issue's current `labels[]`, so the dispatcher can see the issue is *at a gate*.
-It cannot see whether the comment **approves** or gives **feedback** — that is a
-semantic read only the model can make. A dispatcher that bound a branch on every
-gate-state note would consume a feature number for every piece of feedback and
-collide with itself on the eventual approval. So the dispatcher supplies the
-*conversation*; the agent supplies the *decision*.
+**Why the AGENT binds it, and not the dispatcher.** The dispatcher decides
+WHETHER the comment approves (§8c — an Approver's `/approve`), and with it what
+the run may do; it does not decide WHAT to start. Which repository, which
+project, what slug — and, for an ambiguous new app, the question to ask — are
+the agent's to pass and `gitlab_start_feature`'s to resolve, mid-run. So the
+dispatcher supplies the *conversation* and the *verdict*; the agent supplies the
+*branch request*.
 
 That split is why there are two new pieces:
 
@@ -453,12 +472,54 @@ That split is why there are two new pieces:
   `__tests__/pipeline.test.ts`.
 
 - **`gitlab_start_feature`** (`src/lib/assistant/tools/server/gitlab-feature-branch.ts`)
-  — the non-interactive counterpart to `dev_branch_request`. It computes the
-  **ordinary** `bos/<NNN>-<slug>` (NNN = next number in the chosen `user-specs`
-  project), validates it with `isValidFeatureBranch`, and binds it with
-  `setConversationActiveFeatureBranch(ctx.conversationId, branch)`. It creates
-  **no git ref** — that is lazy, on the first `dev_delegate`, so a feedback
-  comment leaves nothing behind at all.
+  — the non-interactive counterpart to `dev_branch_request`. It takes the same
+  **scope** — `{ slug, scope?, project?, itemId?, marketplaceId?, repositoryId? }`
+  — decides it through the same `resolveBranchScope`, and starts the branch with
+  the same `startFeatureBranch` (`src/lib/agent/start-feature-branch.ts`, 071), so
+  every branch it cuts has a recorded scope and couples exactly what that scope
+  says. It then binds it with `setConversationActiveFeatureBranch(ctx.conversationId, branch)`.
+  Under the Supervisor a `bos/*` ref stays lazy — the first `dev_delegate` creates
+  it — while a `prj/*` branch's workspace is provisioned at once. It is called
+  only on an approval, so a feedback comment leaves nothing behind at all.
+
+  **Which repository** is decided in this order (071, FR-050–FR-052):
+
+  1. **The issue's own project.** When the dispatcher seeds the ghost conversation
+     it records the issue's `{ host, projectPath }` on it (`recordIssueOrigin`,
+     `triage/issue-origin.ts`) — from the payload's `path_with_namespace` and the
+     host of its URL, server-side, never taken from the agent. The tool matches
+     `https://<host>/<projectPath>` against every remote of the user's
+     marketplaces and registered repositories (`ownerOfRemote`,
+     `src/lib/specs/remote-owner.ts`, URLs normalised as Settings → Repositories
+     does): one of the user's marketplaces → a `marketplace-item` branch in it; a
+     registered repository → a `repository` branch. An argument that contradicts
+     the issue (another `scope`, `marketplaceId` or `repositoryId`) is **refused**,
+     never obeyed.
+  2. **The agent's arguments**, when the issue's project is none of those (e.g.
+     BrowserOS's own tracker): `scope` defaults to `marketplace-item` when
+     `itemId`/`marketplaceId` is given, `repository` when `repositoryId` is, else
+     `bos-core`. An existing `itemId` fixes the marketplace — the one it lives in.
+  3. **What is left is a question.** A new app with several marketplaces and none
+     named returns `{ ambiguous: { choices: [{ id, label }] }, question, nextStep }`
+     and **creates nothing**. The skill (`seed/skills/gitlab-issue-triage/`) posts
+     the question and the choices as a comment on the issue and ends the run; the
+     reply comes back through `gitlab.issue.noted`, and the agent calls again with
+     `marketplaceId`.
+
+  What it returns says where to write the feature's artifacts — use it, never a
+  guessed path:
+
+  | Scope | Branch | `featurePath` |
+  |---|---|---|
+  | `bos-core` | `bos/<NNN>-<slug>` (NNN = next number in the `user-specs` project) | `/Specs/user-specs/<project>/<NNN-slug>` |
+  | `repository` | `prj/<NNN>-<slug>` (numbered in that repository's spec project) | `/Projects/<repo>/<offset>/<project>/<NNN-slug>` |
+  | `marketplace-item` | `bos/<slug>` — unnumbered: an item has no feature folders | `/Specs/item-<id>` (only when the item id is known) |
+
+  `bos-core` and `repository` need `project`; the branch name is validated with
+  `isValidFeatureBranch` before anything is bound.
+
+  It is only in the gate of an APPROVED run (§8c): every other triage run is
+  refused it by the run's tool ceiling, whatever the model calls.
 
   Three properties are load-bearing:
 
@@ -509,6 +570,52 @@ closes the issue, never opens an MR, and **never promotes or merges** — there 
 no promote tool in its gate, and `Needs Review` now means *implementation
 complete, preview healthy, promotion is yours*.
 
+## 8c. Who approves, and what a run may do — decided in code
+
+Every word a triage run reads — the issue in its task, every note it fetches
+over MCP — was written by whoever can write on the GitLab project; on a public
+project, anyone. The pipeline used to treat that as the user's voice: the
+seeded agent held `run_command`, `memory_*`, `web_fetch`, the playwright MCP
+server and `file_*` over the whole VFS on every run, and whether a comment
+"approved" (unlocking `gitlab_start_feature` and `dev_delegate`, a BOS-source
+edit) was the model's reading of any commenter's words. Three mechanisms
+replace that, all in the dispatcher, all before the run starts:
+
+| | Where | What |
+|---|---|---|
+| **Approval** | `triage/approval.ts` | A note approves iff its first line is `/approve` **and** its author (`user.username` of the verified delivery) is in `config.approvers`. A fixed command, not a words list: the code can tell it apart, and GitLab leaves it in an issue note (it is an MR-only quick action). |
+| **Run ceiling** | `triage/run-tools.ts`, `runSubAgent({ toolPolicy })` | Every run's gate is the agent's allow-list ∩ `TRIAGE_RUN_TOOLS` (GitLab MCP + skills) — or ∩ `APPROVED_RUN_TOOLS` (the FR-024 pipeline: `file_*`, `speckit_script`, `gitlab_start_feature`, `dev_delegate`, the app tools) for an approved note. A tool outside it is neither offered nor executable (`isToolOffered`), whatever AGENT.md says or the model calls. A Claude Code agent cannot be narrowed, so a run with a ceiling refuses one (`run_error`). |
+| **No self-approval** | `triageToolPolicy().refuse` | An `mcp_tool_call` whose arguments carry a line beginning `/approve` is refused. The agent's MCP token commonly acts as the user, an Approver — a run steered into commenting `/approve` would approve itself. |
+| **Inherited by delegations** | `runAgentLoop`'s `toolPolicy` → `ToolContext.toolPolicy` → `runInnerLoop`; `delegateToAgent` | The loop enforces the policy and hands it to every tool; a local delegation's inner loop enforces it again (ceiling and veto), however deep. A Claude Code delegation (`dev_delegate`'s Developer) is refused while the dev harness carries MCP servers (`includeInDevHarness`) — their calls would bypass the veto. Claude Code's own shell remains its own; that is the implementation step an Approver approved. |
+
+**Approvers** live in the integration's own service config
+(`state.services.webhooks.config.approvers`), edited in the Workflow card and
+saved with `triageAgentId` — deliberately NOT a Settings config namespace,
+which the assistant's config tools can read and write: no agent may add an
+Approver. The default is WRITTEN, never read from absence: connecting the
+GitLab **git provider** (`/api/git-remotes/oauth/callback`) reads
+`GET /api/v4/user` with the new token, stores the account
+(`setProviderAccount`, shown as `connectedAs`), and sets `approvers` to it when
+no list exists (`seedDefaultApprovers`). An absent or empty list approves
+nothing.
+
+The issue's and the note's text reach the task between `GITLAB_DATA_OPEN` /
+`GITLAB_DATA_CLOSE` markers (`⟦gitlab-data⟧`), whose brackets are rewritten
+inside the content so it cannot close the block, with the instruction that it
+is data. That is defence in depth only; the ceiling is what holds when the
+model follows the text anyway.
+
+The seeded agent's own `tools` are `APPROVED_RUN_TOOLS` and its `mcp` only
+`gitlab-mcp`; an installed copy loses the old grants once, through the
+marker-guarded `revokeAgentTools` (`.gitlab-triage-tools-revoked`).
+
+Pinned by `tests/integrations/gitlab-triage-approval.test.ts` (the real
+dispatcher → runner → loop, with a model on a loopback stub that tries the
+privileged calls), `tests/assistant/delegation-tool-policy.test.ts`,
+`__tests__/untrusted-task.test.ts`,
+`tests/agent/gitlab-issue-agent-tools.test.ts`, and the approver-default cases
+of `tests/integrations/oauth-callback-pages.test.ts`.
+
 ## 9. The skill is guidance, not a mechanism
 
 `seed/skills/gitlab-issue-triage/` is the pipeline: a `SKILL.md` router plus
@@ -518,7 +625,8 @@ workflow → status labels → `Needs Review`, and — since R7 —
 should do. A skill is a prompt the model reads on demand
 (`buildSkillsIndexBlock`), so be honest about what that buys:
 
-**Nothing in code enforces it.** Not the "exactly one active status label"
+**Nothing in code enforces it** — except what a run may DO, and whether a
+comment approves (§8c), which are the dispatcher's. Not the "exactly one active status label"
 invariant (FR-014), not the stage order, not the resume-from-existing-status
 branch, not the Q2 boundary (never close the issue, never open an MR), and —
 since R7 — not the self-termination on the agent's own note, nor "one reply per
@@ -549,11 +657,14 @@ framework-free — the panel imports it from a client component.
 | Webhook verify/receive/projection + routing hooks | `…/gitlab/adapters/webhook.ts` |
 | Routing-index write/revoke policy (shared) | `src/lib/integrations/webhooks/routing-index.ts` |
 | `onSecretsRotated` hook + its caller | `src/lib/integrations/webhooks/{handler,manager}.ts` |
-| Gateway header list | `bastion/src/webhook-secret-header.ts` |
+| Gateway webhook providers (header, service, receiver route) | `bastion/src/gateway-contract.cjs` (`WEBHOOK_PROVIDERS`) |
 | Zero-method actions adapter | `…/gitlab/adapters/webhooks-adapter.ts` |
 | Label vocabulary (work stages / gates / side states) | `…/gitlab/labels.ts` |
 | Core handler | `…/gitlab/triage/handler.ts` (registered from `src/instrumentation.ts`) |
 | Dispatcher + outcome analysis | `…/gitlab/triage/dispatch.ts` |
+| Approval verdict (`/approve` from an Approver) | `…/gitlab/triage/approval.ts` |
+| The run ceilings (triage / approved) | `…/gitlab/triage/run-tools.ts`; applied by `runSubAgent`'s `toolPolicy` |
+| Default Approver (written at the GitLab git-provider connect) | `…/gitlab/approvers.ts`, `src/lib/gitops/gitlab-account.ts` |
 | Per-issue ghost conversation (R8) | `…/gitlab/triage/pipeline.ts` |
 | `gitlab_start_feature` (R8 branch bind) | `src/lib/assistant/tools/server/gitlab-feature-branch.ts`, registered in `src/lib/assistant/registry.ts` |
 | Event-type mapping | `src/lib/events/legacy-mapping.ts` |

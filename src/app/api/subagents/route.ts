@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { listSubAgents, createSubAgent, deleteSubAgent, ProtectedAgentError } from "@/lib/agent/subagents/store";
+import { listSubAgents, createSubAgent, deleteSubAgent, ProtectedAgentError, AgentExistsError } from "@/lib/agent/subagents/store";
 import type { Agent, AgentType } from "@/lib/agent/subagents/types";
 import { listCapabilities } from "@/lib/agent/capabilities-registry";
 import { unresolvedToolIds } from "@/lib/assistant/gate";
@@ -38,6 +38,7 @@ export async function POST(req: NextRequest) {
     });
     return NextResponse.json({ subAgent: agent });
   } catch (err) {
+    if (err instanceof AgentExistsError) return NextResponse.json({ error: err.message }, { status: 409 });
     return NextResponse.json({ error: (err as Error).message }, { status: 400 });
   }
 }

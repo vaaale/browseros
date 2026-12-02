@@ -2,16 +2,20 @@
 //
 // BOS's skill model knew two subdirectories, `scripts/` and `references/`.
 // BMAD's 30 skills use six more plus loose root files, and the templates that
-// make half those skills work live in `assets/`. Seeding through an allowlist
+// make half those skills work live in `assets/`. Reading through an allowlist
 // would have carried nothing it had not been taught, silently — the same
 // allowlist failure this codebase produced twice in one day (a store manifest
 // dropping `workflow`, and a pack declaring a templates dir nobody checked).
+//
+// Since 073 a method's skills are read IN PLACE from the pack
+// (`skills/method-skills.ts`) — no seeding, no copy — through the same reader
+// as the library, so this is asserted on that read.
 //
 //   npm run test:unit -- tests/agent/skill-files.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
+import { mkdirSync, writeFileSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
 
 function write(root: string, rel: string, body: string): void {
@@ -42,142 +46,89 @@ function bmadShapedSkill(dir: string): void {
   write(dir, ".hidden", "no\n");
 }
 
-test("a BMAD-shaped skill survives seeding with every file intact", async () => {
-  const { dir, cleanup } = useTestDataDir("skill-files-roundtrip");
+import { methodPackDescriptor } from "../../e2e/_fixtures/method-pack";
+import { registerMethod, __resetMethodsForTest } from "../../src/lib/specs/method/registry";
+import type { MethodDescriptor } from "../../src/lib/specs/method/types";
+
+/** Register a pack `bmad` rooted at `<dir>/pack` with one BMAD-shaped skill. */
+function packWithSkill(dir: string, skillId = "bmad-prd", shape: (d: string) => void = bmadShapedSkill): string {
+  __resetMethodsForTest();
+  const root = join(dir, "pack");
+  shape(join(root, "skills", skillId));
+  registerMethod(methodPackDescriptor({ packId: "bmad" }) as unknown as MethodDescriptor, root);
+  return root;
+}
+
+const EVERY_FILE = [
+  "agents/sub.md",
+  "assets/prd-template.md",
+  "assets/prd-validation-checklist.md",
+  "assets/validation-report-template.html",
+  "customize.toml",
+  "review-prompts/lens-a.md",
+  "steps/step-01-clarify.md",
+  "templates/inner.md",
+  "workflow.md",
+];
+
+test("a BMAD-shaped method skill is read with every file, build output excluded", async () => {
+  const { dir, cleanup } = useTestDataDir("skill-files-method");
   try {
-    const src = join(dir, "pack", "skills", "bmad-prd");
-    bmadShapedSkill(src);
-
-    // The REAL pack install path, not a hand-copy — FR-016's rule.
-    const { seedPackBundledSkills } = await import("../../src/system/marketplace/install/bundledAssets");
-    const r = await seedPackBundledSkills(join(dir, "pack"), "bmad", "6.12.0");
-    expect(r.failures, "seeding reported no failure").toEqual([]);
-
-    const live = join(dir, "skills", "bmad-prd");
-    expect(existsSync(live), "the skill seeded").toBe(true);
-
-    // The templates — the whole point of FR-024.
-    expect(readFileSync(join(live, "assets/prd-template.md"), "utf8")).toBe("# PRD Template\n");
-    expect(existsSync(join(live, "assets/validation-report-template.html"))).toBe(true);
-    // The customization surface, a ROOT file rather than a directory.
-    expect(readFileSync(join(live, "customize.toml"), "utf8")).toContain("[workflow]");
-    // The four layouts an allowlist would have silently dropped.
-    for (const rel of ["steps/step-01-clarify.md", "review-prompts/lens-a.md", "templates/inner.md", "agents/sub.md", "workflow.md"]) {
-      expect(existsSync(join(live, rel)), `${rel} must be carried`).toBe(true);
-    }
-    // What BOS already carried, unchanged.
-    expect(existsSync(join(live, "references/validate.md"))).toBe(true);
-    expect(existsSync(join(live, "scripts/helper.py"))).toBe(true);
-
-    // Install is a FAITHFUL copy — copyAsset does `fs.cp(..., {recursive: true})`
-    // and is not in the business of deciding what a pack meant to ship. So the
-    // byte-cache lands on disk, and it is the MODEL that must not call it
-    // content. (Stripping it belongs to the import step, 048 T022 — BMAD's own
-    // published tarball carries __pycache__ directories.)
-    expect(existsSync(join(live, "__pycache__")), "copied verbatim, by design").toBe(true);
-
-    const { getSkill } = await import("../../src/lib/agent/skills/store");
-    const skill = await getSkill("bmad-prd");
-    expect(
-      skill?.files?.map((f) => f.name).filter((n) => n.includes("__pycache__")),
-      "build output is not content",
-    ).toEqual([]);
-    expect(skill?.files?.map((f) => f.name).sort(), "reported by RELATIVE PATH").toEqual([
-      "agents/sub.md",
-      "assets/prd-template.md",
-      "assets/prd-validation-checklist.md",
-      "assets/validation-report-template.html",
-      "customize.toml",
-      "review-prompts/lens-a.md",
-      "steps/step-01-clarify.md",
-      "templates/inner.md",
-      "workflow.md",
-    ]);
-    expect(skill?.scripts?.map((s) => s.name), "scripts stay their own field").toEqual(["helper.py"]);
+    packWithSkill(dir);
+    const { methodSkill } = await import("../../src/lib/agent/skills/method-skills");
+    const found = await methodSkill("bmad", "bmad-prd");
+    expect(found?.skill.files?.map((f) => f.name).sort(), "reported by RELATIVE PATH, no __pycache__").toEqual(EVERY_FILE);
+    expect(found?.skill.scripts?.map((s) => s.name), "scripts stay their own field").toEqual(["helper.py"]);
+    expect(found?.skill.references?.map((r) => r.name)).toEqual(["headless.md", "validate.md"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("the OBJECT MODEL reports every file, not just scripts and references", async () => {
-  // What actually changed. Installing already copied the whole directory
-  // (copyAsset does a recursive fs.cp), and listSkillFiles already walked it —
-  // so an agent could always read a template. But getSkill() described a skill
-  // as SKILL.md + scripts + references, so anything reasoning about its contents
-  // saw a partial answer, and the change-hash could not see a template edit.
-  const { dir, cleanup } = useTestDataDir("skill-files-model");
+test("the model and the agent-facing walk describe the same method skill", async () => {
+  const { dir, cleanup } = useTestDataDir("skill-files-walk");
   try {
-    bmadShapedSkill(join(dir, "pack", "skills", "bmad-prd"));
-    const { seedPackBundledSkills } = await import("../../src/system/marketplace/install/bundledAssets");
-    await seedPackBundledSkills(join(dir, "pack"), "bmad", "6.12.0");
-
-    const { getSkill, listSkillFiles } = await import("../../src/lib/agent/skills/store");
-    const skill = await getSkill("bmad-prd");
-    expect(skill?.files?.map((f) => f.name).sort(), "reported by RELATIVE PATH").toEqual([
-      "agents/sub.md",
-      "assets/prd-template.md",
-      "assets/prd-validation-checklist.md",
-      "assets/validation-report-template.html",
-      "customize.toml",
-      "review-prompts/lens-a.md",
-      "steps/step-01-clarify.md",
-      "templates/inner.md",
-      "workflow.md",
-    ]);
-    expect(skill?.scripts?.map((s2) => s2.name), "scripts stay their own field").toEqual(["helper.py"]);
-    expect(skill?.references?.map((r) => r.name)).toEqual(["headless.md", "validate.md"]);
-
-    // The agent-facing walk was always complete; this pins that the two agree.
-    const walked = (await listSkillFiles("bmad-prd")).filter((f) => !f.includes("__pycache__"));
+    packWithSkill(dir);
+    const { methodSkill } = await import("../../src/lib/agent/skills/method-skills");
+    const { listSkillFilesIn } = await import("../../src/lib/agent/skills/store");
+    const found = await methodSkill("bmad", "bmad-prd");
+    const walked = (await listSkillFilesIn(found!.dir, "bmad-prd")).filter((f) => !f.includes("__pycache__"));
     const modelled = [
-      ...(skill?.files ?? []).map((f) => f.name),
-      ...(skill?.scripts ?? []).map((f) => `scripts/${f.name}`),
-      ...(skill?.references ?? []).map((f) => `references/${f.name}`),
+      ...(found?.skill.files ?? []).map((f) => f.name),
+      ...(found?.skill.scripts ?? []).map((f) => `scripts/${f.name}`),
+      ...(found?.skill.references ?? []).map((f) => `references/${f.name}`),
     ];
-    expect(modelled.sort(), "the model and the walk describe the same skill").toEqual(walked.sort());
+    expect(modelled.sort()).toEqual(walked.sort());
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("editing a TEMPLATE counts as a change, so the skill re-seeds", async () => {
-  // The hash covered SKILL.md + scripts + references. A pack whose only change
-  // is a template would have looked current and never refreshed — the skill on
-  // disk silently a version behind.
-  const { dir, cleanup } = useTestDataDir("skill-files-rev");
+test("editing a TEMPLATE in the pack is what the next read sees — there is no copy to go stale", async () => {
+  const { dir, cleanup } = useTestDataDir("skill-files-edit");
   try {
-    const src = join(dir, "pack", "skills", "bmad-prd");
-    bmadShapedSkill(src);
-    const { seedPackBundledSkills } = await import("../../src/system/marketplace/install/bundledAssets");
-    await seedPackBundledSkills(join(dir, "pack"), "bmad", "6.12.0");
-
-    const live = join(dir, "skills", "bmad-prd", "assets", "prd-template.md");
-    expect(readFileSync(live, "utf8")).toBe("# PRD Template\n");
-
-    // An upgrade whose ONLY change is a template must still land.
-    write(src, "assets/prd-template.md", "# PRD Template v2\n");
-    await seedPackBundledSkills(join(dir, "pack"), "bmad", "6.13.0");
-    expect(readFileSync(live, "utf8"), "the edit reached the live copy").toBe("# PRD Template v2\n");
+    const root = packWithSkill(dir);
+    write(join(root, "skills", "bmad-prd"), "assets/prd-template.md", "# PRD Template v2\n");
+    const { methodSkill } = await import("../../src/lib/agent/skills/method-skills");
+    const found = await methodSkill("bmad", "bmad-prd");
+    expect(found?.skill.files?.find((f) => f.name === "assets/prd-template.md")?.content).toBe("# PRD Template v2\n");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("a skill with no extra files is unchanged — the change is additive", async () => {
+test("a method skill with no extra files reports none — nothing invented", async () => {
   const { dir, cleanup } = useTestDataDir("skill-files-additive");
   try {
-    const src = join(dir, "pack", "skills", "plain");
-    write(src, "SKILL.md", "---\nname: plain\ndescription: Plain\n---\n\nBody.\n");
-    write(src, "references/one.md", "One.\n");
-
-    const { seedPackBundledSkills } = await import("../../src/system/marketplace/install/bundledAssets");
-    await seedPackBundledSkills(join(dir, "pack"), "p", "1");
-    const { getSkill } = await import("../../src/lib/agent/skills/store");
-
-    const skill = await getSkill("plain");
-    expect(skill?.references?.map((r) => r.name)).toEqual(["one.md"]);
-    expect(skill?.files, "nothing extra, and nothing invented").toEqual([]);
+    packWithSkill(dir, "plain", (d) => {
+      write(d, "SKILL.md", "---\nname: plain\ndescription: Plain\n---\n\nBody.\n");
+      write(d, "references/one.md", "One.\n");
+    });
+    const { methodSkill } = await import("../../src/lib/agent/skills/method-skills");
+    const found = await methodSkill("bmad", "plain");
+    expect(found?.skill.references?.map((r) => r.name)).toEqual(["one.md"]);
+    expect(found?.skill.files).toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

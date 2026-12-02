@@ -127,32 +127,9 @@ export function eventsTools(): Record<string, AssistantTool> {
       },
     ),
 
-    set_event_preference: serverTool(
-      "set_event_preference",
-      'Set (or clear, by omitting preferredHandlerId) the default UI handler for an event type — "Always use this app for this event type".',
-      schema(
-        {
-          eventType: p.str("The event type to set a default handler for."),
-          preferredHandlerId: p.str("A UI-mode handler id registered for that type. Omit to clear the preference."),
-        },
-        ["eventType"],
-      ),
-      async (input) => {
-        try {
-          const pref = await api.setPreference(
-            String(input.eventType),
-            typeof input.preferredHandlerId === "string" ? input.preferredHandlerId : null,
-          );
-          return JSON.stringify({ eventType: input.eventType, preferredHandlerId: pref?.preferredHandlerId ?? null });
-        } catch (err) {
-          return `Error: ${describeError(err)}`;
-        }
-      },
-    ),
-
     list_event_handlers: serverTool(
       "list_event_handlers",
-      "List every registered event handler (headless + UI), grouped by event type, with enabled state and recent failure counts.",
+      "List the headless event handlers (the ones that process events), grouped by event type, with enabled state and recent failure counts. Which APP opens an event is a setting: the `app-associations` config namespace (config_list / config_set, key `events`).",
       schema({}),
       async () => JSON.stringify(api.listHandlersGrouped()),
     ),

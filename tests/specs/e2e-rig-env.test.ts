@@ -1,8 +1,11 @@
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
-import { readFileSync, readdirSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { execFileSync } from "child_process";
+import { tmpdir } from "os";
 import { join } from "path";
 import { DEFAULT_RIG_ROOT, rigEnv, rigPaths, rigOrigins, rigRoot, snapshotDiff, suiteDataDir } from "../../e2e/rig/env.mjs";
+import { spawnReport } from "../../e2e/rig/spawn-report.mjs";
 
 // The e2e rig's environment, as a contract rather than a shell incantation.
 //
@@ -152,4 +155,54 @@ test("no spec resolves the instance's data dir itself", () => {
     if (/process\.env\.BOS_DATA_DIR/.test(src) || /process\.cwd\(\),\s*["']data["']/.test(src)) offenders.push(name);
   }
   expect(offenders, "use suiteDataDir() from e2e/rig/env.mjs").toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// The spawn meter (spec 058 design §3.9): opt-in, and what it reports.
+
+test("the spawn meter is off unless asked for, and keeps inherited NODE_OPTIONS when on", () => {
+  const off = rigEnv({ root: ROOT });
+  expect(off.NODE_OPTIONS).toBeUndefined();
+  expect(off.BOS_RIG_SPAWN_METER).toBeUndefined();
+
+  const on = rigEnv({ root: ROOT, spawnMeter: "/tmp/meter.jsonl", nodeOptions: "--max-old-space-size=8192" });
+  expect(on.BOS_RIG_SPAWN_METER).toBe("/tmp/meter.jsonl");
+  const preload = join(process.cwd(), "e2e", "rig", "spawn-meter.cjs");
+  expect(existsSync(preload)).toBe(true);
+  expect(on.NODE_OPTIONS).toBe(`--max-old-space-size=8192 --require ${preload}`);
+});
+
+test("the meter records each spawn of the process it is preloaded into: who spawned what, and the blocked ms", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bos-058-meter-"));
+  try {
+    const file = join(dir, "meter.jsonl");
+    const env = { ...process.env, BOS_RIG_SPAWN_METER: file };
+    delete env.NODE_OPTIONS;
+    const script = join(dir, "spawner.js");
+    writeFileSync(script, "require('child_process').execFile('true', ['x'], () => {});\n");
+    execFileSync(process.execPath, ["--require", join(process.cwd(), "e2e", "rig", "spawn-meter.cjs"), script], { env });
+    const rows = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ file: "true", args: ["x"], argv1: script });
+    expect(typeof rows[0].pid).toBe("number");
+    expect(typeof rows[0].ppid).toBe("number");
+    expect(rows[0].ms).toBeGreaterThan(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the spawn report sums blocked time per spawning process, with Next's own workers apart", () => {
+  const rows = [
+    { pid: 10, ppid: 1, argv1: "/r/node_modules/next/dist/server/lib/start-server.js", file: "git", args: ["status"], ms: 250 },
+    { pid: 10, ppid: 1, argv1: "/r/node_modules/next/dist/server/lib/start-server.js", file: "git", args: ["log"], ms: 300 },
+    { pid: 10, ppid: 1, argv1: "/r/node_modules/next/dist/server/lib/start-server.js", file: "/usr/bin/node", args: ["/r/node_modules/next/dist/compiled/jest-worker/processChild.js"], ms: 40 },
+    { pid: 5, ppid: 1, argv1: "/r/tools/supervisor/supervisor.mjs", file: "git", args: ["worktree", "add"], ms: 12 },
+  ];
+  expect(spawnReport(rows)).toEqual({
+    server: { spawns: 2, ms: 550 },
+    serverNextInternal: { spawns: 1, ms: 40 },
+    supervisor: { spawns: 1, ms: 12 },
+    other: { spawns: 0, ms: 0 },
+  });
 });

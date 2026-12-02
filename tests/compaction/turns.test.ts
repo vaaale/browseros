@@ -15,7 +15,7 @@ import {
   findKeepPairsCutIndex,
   findTailCutIndex,
 } from "../../src/lib/agent/compaction/turns";
-import { buildToolHeavyConversation, userMessage, assistantText, assistantToolCall } from "./fixtures/tool-heavy";
+import { buildToolHeavyConversation, userMessage, assistantText, assistantToolCall, toolResult } from "./fixtures/tool-heavy";
 
 describe("turns.ts", () => {
   it("turnStarts finds every user-message index", () => {
@@ -39,15 +39,20 @@ describe("turns.ts", () => {
     for (const m of convo.slice(4, 8)) assert.ok(!protectedIds.has(m.id), `turn-1 message ${m.id} should not be protected`);
   });
 
-  it("protectedTurnMessageIds protects any turn calling an unrecoverable tool", () => {
+  it("protectedTurnMessageIds protects the group that called an unrecoverable tool, not its whole turn", () => {
+    // An agentic run is one turn: protecting the turn let one skill_load keep
+    // every sub-agent result after it (c-mw39frz3bubn, see
+    // tests/agent/compaction-unrecoverable-group.test.ts).
+    const unrecoverable = assistantToolCall("delete_forever", { id: 1 });
+    const sibling = assistantToolCall("do_thing", { id: 2 });
     const convo = [
       userMessage("turn 0"),
       assistantText("ok"),
       userMessage("turn 1 — do something unrecoverable"),
-      ...(() => {
-        const { message } = assistantToolCall("delete_forever", { id: 1 });
-        return [message];
-      })(),
+      unrecoverable.message,
+      toolResult(unrecoverable.callId, "gone for good"),
+      sibling.message,
+      toolResult(sibling.callId, "recoverable"),
       userMessage("turn 2"),
       assistantText("ok"),
     ];
@@ -55,12 +60,16 @@ describe("turns.ts", () => {
     // Turn 0 (pinned intent) protected.
     assert.ok(protectedIds.has(convo[0].id));
     assert.ok(protectedIds.has(convo[1].id));
-    // Turn 1 protected because it calls the unrecoverable tool.
-    assert.ok(protectedIds.has(convo[2].id));
+    // The unrecoverable call and its result are protected...
     assert.ok(protectedIds.has(convo[3].id));
-    // Turn 2 not protected.
-    assert.ok(!protectedIds.has(convo[4].id));
+    assert.ok(protectedIds.has(convo[4].id));
+    // ...the rest of its turn is not.
+    assert.ok(!protectedIds.has(convo[2].id));
     assert.ok(!protectedIds.has(convo[5].id));
+    assert.ok(!protectedIds.has(convo[6].id));
+    // Turn 2 not protected.
+    assert.ok(!protectedIds.has(convo[7].id));
+    assert.ok(!protectedIds.has(convo[8].id));
   });
 
   it("findKeepPairsCutIndex keeps exactly the newest N tool-call pairs", () => {

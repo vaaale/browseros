@@ -1,0 +1,44 @@
+schema_version: "1.0"
+
+extension:
+  id: bos
+  name: "BOS design and test steps"
+  version: "1.0.0"
+  description: "BrowserOS's steps around spec-kit's: a UI mockup, a structural design and its independent review, and the project's tests — each handed to BOS's role agents, each leaving a file"
+  author: BrowserOS
+  license: MIT
+
+requires:
+  speckit_version: ">=1.4.0"
+
+provides:
+  commands:
+    - name: speckit.bos.ui-design
+      file: commands/speckit.bos.ui-design.md
+      description: "Build a UI mockup for the feature, in BOS's design system, through the UI Designer"
+    - name: speckit.bos.design
+      file: commands/speckit.bos.design.md
+      description: "Write the feature's structural design through the Architect, then have it reviewed"
+    - name: speckit.bos.review
+      file: commands/speckit.bos.review.md
+      description: "Review the feature's design independently through the Architect Reviewer"
+    - name: speckit.bos.test
+      file: commands/speckit.bos.test.md
+      description: "Run the feature's tests and record the result"
+
+hooks:
+  after_specify:
+    command: speckit.bos.ui-design
+    optional: true
+    prompt: "Design the screens as a mockup before planning?"
+    description: "A UI mockup, for a feature with screens"
+  before_plan:
+    command: speckit.bos.design
+    optional: true
+    prompt: "Write a structural design (and have it reviewed) before planning?"
+    description: "A design, for a feature with a service, several subsystems, or an unclear App Target"
+  after_implement:
+    command: speckit.bos.test
+    optional: true
+    prompt: "Run the tests now?"
+    description: "The project's tests, recorded"

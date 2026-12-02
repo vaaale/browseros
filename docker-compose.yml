@@ -114,12 +114,18 @@ services:
 
 
 # BOS user containers are spawned at runtime by the bastion.
-# They are NOT defined here — the bastion creates them via the Docker API.
+# They are NOT defined here — the bastion creates them via the Docker API, each
+# on a network of its OWN (bos-user-<username>) whose only other member is the
+# bastion — never on bos-net. A user's container can reach the bastion and the
+# internet, not another user's container, and not anything on bos-net
+# (Keycloak, omnivoice, speaches). docs/dev/deployment.md § "User networks".
 
 networks:
+  # The bastion's own network, for the infrastructure it talks to. Compose
+  # creates (and on down/up recreates) it; no user container joins it.
   bos-net:
     name: bos-net
-    external: false   # created once with: docker network create bos-net
+    external: false
 
 volumes:
   bastion-data:

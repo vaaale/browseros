@@ -1,6 +1,6 @@
 # BOS App UI Conventions
 
-Quick reference for designing and reviewing a BOS app UI. Always defer to the full [style guide](../../../docs/dev/guides/style-guide.md) for exact Tailwind recipes.
+Quick reference for designing and reviewing a BOS app UI. Always defer to the full [style guide](../../../../docs/dev/guides/style-guide.md) for exact Tailwind recipes.
 
 ---
 

@@ -84,3 +84,22 @@ test("a missing base data root is not an error (all preview config is divergent)
 test.after(() => {
   env.cleanup();
 });
+
+// The scan used `catch { return []; }` around reading the preview's config
+// root and its own `pathExists` answered false for ANY failure — so a config
+// root that existed but could not be read produced NO warning, and the user
+// lost the API keys and settings the warning exists to tell them about.
+test("a preview config root that cannot be read is an error, not 'nothing to warn about'", async (t) => {
+  if (process.getuid?.() === 0) return t.skip("root reads every directory");
+  const { chmodSync } = await import("node:fs");
+  const cand = join(env.dataDir, "unreadable-cand");
+  const base = join(env.dataDir, "unreadable-base");
+  seed(cand, { probe: { "secret.json": "{}" } });
+  const root = join(cand, "system", "config");
+  chmodSync(root, 0o000);
+  try {
+    await assert.rejects(scanDataLossWarnings(cand, base), /EACCES/);
+  } finally {
+    chmodSync(root, 0o700);
+  }
+});

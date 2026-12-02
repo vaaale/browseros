@@ -25,8 +25,15 @@
 // The line between the two lists is whether the condition makes the pipeline
 // FAIL. Everything below either throws in `evaluate.ts` or silently drops
 // something the author wrote; nothing below is a matter of taste.
+//
+// Plus one rule that is not about the pipeline at all: every id and path the
+// descriptor declares stays inside its root (`descriptorPathProblems`,
+// security). `registerMethod` applies that part too, so no descriptor reaches
+// the registry around it.
 
-import type { MethodDescriptor, Predicate } from "./types";
+import { normalizeModules, type MethodDescriptor, type Predicate } from "./types";
+import { STORE_KINDS } from "../store-kind";
+import { isSafeItemId } from "@/os/item-id";
 
 export type ProblemCode =
   /** `phases[].requires` names something that is not a phase. `evaluate.ts`
@@ -49,7 +56,29 @@ export type ProblemCode =
   | "unknown-artifact"
   /** No phases at all. `registerMethod` refuses this, so an edit that produced
    *  it would be written and then rejected on reload — an unloadable workflow. */
-  | "no-phases";
+  | "no-phases"
+  /** A module's `implies` names something that is not a module (083). The
+   *  selection would store an id nothing offers, and the skills it meant to
+   *  bring would stay out. */
+  | "unknown-module"
+  /** `storeKinds` names something that is not a kind of store (083): the
+   *  method could then be bound nowhere that name was meant to allow. */
+  | "unknown-store-kind"
+  /** `itemStoreRoot` is not one plain folder name, or is a facet's (087): an
+   *  item's specs would land outside it, or in its app or plugin. */
+  | "invalid-item-store-root"
+  /** `itemUnits` is neither `one` nor `features`, or is `features` on a method
+   *  with no root section (092): there is nowhere to number an app's features. */
+  | "invalid-item-units"
+  /** An id BOS puts into a path as one segment — the method's own, a phase's,
+   *  a skill's, a module's, an agent's — is not one safe segment (the item-id
+   *  rule). `data/method-packs/<id>`, `data/method-releases/<id>`,
+   *  `instructions/<phase>.md` and `skills/<skill>` are all built from them. */
+  | "unsafe-id"
+  /** A path the descriptor declares is absolute or climbs with `..`: it would
+   *  resolve outside the pack, the repository or the store it is declared
+   *  against (security — S1). */
+  | "unsafe-path";
 
 export interface ValidationProblem {
   code: ProblemCode;
@@ -58,6 +87,140 @@ export interface ValidationProblem {
   message: string;
   phase?: string;
   artifact?: string;
+  /** The descriptor field at fault, as a path into it (`projectRuntime.dir`,
+   *  `phases[specify].instructions`) — set for `unsafe-id` and `unsafe-path`. */
+  field?: string;
+}
+
+/**
+ * Why `p` is not a path that stays inside the root it is declared against, or
+ * undefined when it is: a non-empty string, relative (no leading `/`, `\` or
+ * drive letter), with no `..` segment (split on both separators) and no NUL.
+ * `allowEmpty` for the one field whose empty value names the root itself
+ * (`sections[].rel`).
+ *
+ * THE text rule for every path a method declares — the validator below applies
+ * it to the descriptor, `pack-path.ts` again where a path reaches the
+ * filesystem. It judges TEXT only; where the path really leads (a symbolic link
+ * on the way) is judged at use, by the real-location jail.
+ */
+export function declaredPathProblem(p: unknown, opts: { allowEmpty?: boolean } = {}): string | undefined {
+  if (typeof p !== "string") return "must be a string";
+  if (p === "") return opts.allowEmpty ? undefined : "must not be empty";
+  if (p.includes("\0")) return "must not contain a NUL byte";
+  if (/^([/\\]|[A-Za-z]:)/.test(p)) return "must be relative, not absolute";
+  if (p.split(/[\\/]/).includes("..")) return 'must not climb out with ".."';
+  return undefined;
+}
+
+/** Why `id` is not one safe path segment, or undefined when it is — the item-id
+ *  rule (`isSafeItemId`), because a method's ids become path segments exactly
+ *  as an item's does. */
+export function declaredIdProblem(id: unknown): string | undefined {
+  if (typeof id !== "string") return "must be a string";
+  return isSafeItemId(id) ? undefined : "must be one path segment: letters, digits, '.', '_' and '-', not starting with '.'";
+}
+
+/**
+ * Every id and path in `d` that would leave its root (security — S1).
+ *
+ * A pack is a `method/` folder and nothing else, so it installs with no
+ * consent; its descriptor is the attacker's text. Before this, only `storeRoot`
+ * and `itemStoreRoot` were checked, and every other path went straight into a
+ * `path.join` — a runtime copied from `../../../../home/<user>/.ssh` into a
+ * repository, a phase's "instructions" written over an agent's AGENT.md, a
+ * templates mount of `/`. Called by `validateDescriptor` and by
+ * `registerMethod`, which every descriptor passes — the built-in pack and its
+ * flavors, every installed pack, every fork.
+ *
+ * Walks the descriptor by its TYPE (`types.ts`): a new path-valued field must
+ * be added here, the one place, or it is unchecked.
+ */
+export function descriptorPathProblems(d: MethodDescriptor): ValidationProblem[] {
+  const problems: ValidationProblem[] = [];
+  const where = { pack: "the pack", home: "the repository it is installed into", store: "the spec store" } as const;
+  const path = (field: string, value: unknown, root: keyof typeof where, opts: { allowEmpty?: boolean } = {}): void => {
+    if (value === undefined) return;
+    const why = declaredPathProblem(value, opts);
+    if (why) problems.push({ code: "unsafe-path", field, message: `${field} ${JSON.stringify(value)} ${why}: it would resolve outside ${where[root]}.` });
+  };
+  const id = (field: string, value: unknown): void => {
+    if (value === undefined) return;
+    const why = declaredIdProblem(value);
+    if (why) problems.push({ code: "unsafe-id", field, message: `${field} ${JSON.stringify(value)} ${why}: BOS builds paths from it.` });
+  };
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined ? [] : [v]);
+  const rec = d as unknown as Record<string, unknown>;
+
+  id("id", d.id);
+  id("flavor.of", d.flavor?.of);
+
+  // Paths inside the PACK (resolved against its content roots).
+  path("templates", d.templates, "pack");
+  path("agentsDir", rec.agentsDir, "pack"); // MethodManifest's (install.ts)
+  path("tools.dir", d.tools?.dir, "pack");
+  if (d.projectRuntime) {
+    path("projectRuntime.from", d.projectRuntime.from, "pack");
+    path("projectRuntime.dir", d.projectRuntime.dir, "home");
+    path("projectRuntime.marker", d.projectRuntime.marker, "home");
+    list(d.projectRuntime.preserve).forEach((p, i) => path(`projectRuntime.preserve[${i}]`, p, "home"));
+  }
+
+  // Paths inside the REPOSITORY.
+  path("storeRoot", d.storeRoot, "home");
+  path("testFile", d.testFile, "home");
+  list(d.detect).forEach((p, i) => path(`detect[${i}]`, p, "home"));
+
+  // Paths inside the STORE.
+  path("constitution", d.constitution, "store");
+  list(d.sections).forEach((s, i) => {
+    const sec = (s ?? {}) as unknown as Record<string, unknown>;
+    path(`sections[${i}].rel`, sec.rel, "store", { allowEmpty: true });
+    path(`sections[${i}].leafMarker`, sec.leafMarker, "store");
+    list(sec.alsoLeafMarkers).forEach((m, j) => path(`sections[${i}].alsoLeafMarkers[${j}]`, m, "store"));
+  });
+  list(d.artifacts).forEach((a, i) => path(`artifacts[${i}].id`, (a as { id?: unknown } | undefined)?.id, "store"));
+  if (d.project) {
+    path("project.manifest", d.project.manifest, "store");
+    list(d.project.dirs).forEach((p, i) => path(`project.dirs[${i}]`, p, "store"));
+    list(d.project.files).forEach((f, i) => {
+      path(`project.files[${i}].path`, (f as { path?: unknown })?.path, "store");
+      path(`project.files[${i}].template`, (f as { template?: unknown })?.template, "pack");
+    });
+  }
+
+  list(d.phases).forEach((p, i) => {
+    const phase = (p ?? {}) as unknown as Record<string, unknown>;
+    id(`phases[${i}].id`, phase.id);
+    const at = typeof phase.id === "string" && !declaredIdProblem(phase.id) ? `phases[${phase.id}]` : `phases[${i}]`;
+    path(`${at}.instructions`, phase.instructions, "pack");
+    list(phase.skills).forEach((s, j) => id(`${at}.skills[${j}]`, s));
+    // A predicate's file reference and glob, at any nesting depth — the same
+    // structural walk `dependsOnTargets` does, for the same reason.
+    const visit = (node: unknown): void => {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (typeof node !== "object" || node === null) return;
+      const n = node as Record<string, unknown>;
+      // `""` is the file itself: inside a `set`, the file each match names.
+      if (typeof n.file === "object" && n.file !== null) path(`${at}.rules: file`, (n.file as Record<string, unknown>).rel, "store", { allowEmpty: true });
+      if (n.glob !== undefined) path(`${at}.rules: glob`, n.glob, "store");
+      for (const [k, v] of Object.entries(n)) if (k !== "file") visit(v);
+    };
+    visit(phase.rules);
+  });
+
+  id("driverSkill", d.driverSkill);
+  list(d.builders).forEach((b, i) => id(`builders[${i}]`, b));
+  list(d.agents).forEach((a, i) => id(`agents[${i}]`, a));
+  for (const [role, agent] of Object.entries(d.roles ?? {})) id(`roles.${role}`, agent);
+  list(d.workflows).forEach((w, i) => id(`workflows[${i}].id`, (w as { id?: unknown } | undefined)?.id));
+  normalizeModules(Array.isArray(d.modules) ? d.modules : undefined).forEach((m, i) => {
+    id(`modules[${i}].id`, m.id);
+    const at = typeof m.id === "string" && !declaredIdProblem(m.id) ? `modules[${m.id}]` : `modules[${i}]`;
+    path(`${at}.agentsDir`, m.agentsDir, "pack");
+  });
+
+  return problems;
 }
 
 /**
@@ -123,7 +286,9 @@ function findCycle(edges: Map<string, Set<string>>): string[] | null {
 /** Problems with a descriptor, in the order someone would fix them. Empty means
  *  sound — never "probably fine". */
 export function validateDescriptor(d: MethodDescriptor): ValidationProblem[] {
-  const problems: ValidationProblem[] = [];
+  // First: a descriptor whose paths leave their roots is refused before
+  // anything about its structure matters.
+  const problems: ValidationProblem[] = descriptorPathProblems(d);
   const phases = d.phases ?? [];
 
   if (phases.length === 0) {
@@ -207,8 +372,59 @@ export function validateDescriptor(d: MethodDescriptor): ValidationProblem[] {
     }
   }
 
+  const modules = normalizeModules(d.modules);
+  const moduleIds = new Set(modules.map((m) => m.id));
+  for (const m of modules) {
+    for (const id of m.implies ?? []) {
+      if (!moduleIds.has(id)) {
+        problems.push({
+          code: "unknown-module",
+          message: `Module "${m.id}" implies "${id}", which is not a module of this method. Selecting "${m.id}" would store an id nothing offers.`,
+        });
+      }
+    }
+  }
+  const kinds: readonly string[] = STORE_KINDS;
+  for (const k of d.storeKinds ?? []) {
+    if (!kinds.includes(k)) {
+      problems.push({
+        code: "unknown-store-kind",
+        message: `storeKinds names "${k}", which is not a kind of store (${STORE_KINDS.join(", ")}). The method could not be bound where that was meant to allow.`,
+      });
+    }
+  }
+
+  if (d.itemStoreRoot !== undefined) {
+    const r = d.itemStoreRoot;
+    // One ordinary path segment — the item-id rule, which is exactly that.
+    if (!isSafeItemId(r) || ITEM_FACET_FOLDERS.includes(r)) {
+      problems.push({
+        code: "invalid-item-store-root",
+        message: `itemStoreRoot "${r}" must be one folder name that is not an item facet's (${ITEM_FACET_FOLDERS.join(", ")}): an item's specs would land outside it, or among its code.`,
+      });
+    }
+  }
+
+  if (d.itemUnits !== undefined) {
+    if (d.itemUnits !== "one" && d.itemUnits !== "features") {
+      problems.push({
+        code: "invalid-item-units",
+        message: `itemUnits "${String(d.itemUnits)}" must be "one" (an app is one spec) or "features" (numbered features in its spec folder).`,
+      });
+    } else if (d.itemUnits === "features" && !d.sections.some((s) => !s.rel)) {
+      problems.push({
+        code: "invalid-item-units",
+        message: `itemUnits "features" needs a root section to number an app's features in; every section of "${d.id}" is named, so its units are found in those.`,
+      });
+    }
+  }
+
   return problems;
 }
+
+/** An item's facet folders (src/system/items/installed.ts readItemFacets, and
+ *  the retired hooks/) — never a method's spec folder. */
+const ITEM_FACET_FOLDERS = ["app", "services", "plugin", "config", "docs", "doc", "method", "hooks"];
 
 /** One line per problem, for an agent or a log. The UI renders the structured
  *  list; this is for the places that only have a string. */

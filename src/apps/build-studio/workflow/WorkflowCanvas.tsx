@@ -8,8 +8,8 @@
 //
 // LAID OUT BY THE PACK'S DECLARED ORDER, with dependencies drawn OVER it as arcs.
 //
-// Not by dependency depth. `phases[]` declares a TOTAL ORDER — it is what
-// PhaseStrip renders and what a user means by "the pipeline" — and only 2 of
+// Not by dependency depth. `phases[]` declares a TOTAL ORDER — it is what a
+// user means by "the pipeline" — and only 2 of
 // spec-kit's 11 consecutive steps are backed by a dependency. Laying out by depth
 // scattered a pipeline whose order is mostly conventional, and put `ui-design`
 // adrift even though the pack lists it fourth. Position now comes from the array;
@@ -24,6 +24,12 @@
 // itself, the bug that component was fixed for.
 
 import { useEffect, useMemo, useState } from "react";
+import { MethodReleasesPanel } from "./MethodReleasesPanel";
+import { MethodSetupPanel } from "./MethodSetupPanel";
+import { MethodHomeWorkflowsPanel } from "./MethodHomeWorkflowsPanel";
+import { MethodMapPanel } from "./MethodMapPanel";
+import { EDGE_STROKE } from "./edge-style";
+import type { MethodMap } from "@/lib/specs/method/types";
 import { AlertTriangle, ArrowLeft, ArrowRight, GitFork, Loader2, Lock, Package, Plus, RotateCcw, Trash2, Wrench } from "lucide-react";
 
 interface Node { id: string; label: string; order: number; optional?: boolean; writes: string[]; reads: string[]; hasInstructions: boolean; skills: string[] }
@@ -88,6 +94,8 @@ async function patchWorkflow(id: string, op: WorkflowOp, rev: number, preview: b
 interface Detail {
   id: string; label: string; version: string; phases: number; links: number; gates: number;
   customizable: boolean; storeRoot: string; owned?: Owned;
+  /** What the method calls the workflows it keeps in each project (085). */
+  homeWorkflows?: string;
   driverSkill?: string; describedPhases: number; builders: string[];
   nodes: Node[]; edges: Edge[]; isolatedPhases: Isolated[]; unreadable: string[];
 }
@@ -108,9 +116,9 @@ const ISOLATION_TEXT: Record<Isolated["reason"], string> = {
 };
 
 const EDGE_STYLE = {
-  gate:     { stroke: "#a78bfa", dash: undefined as string | undefined, marker: "wf-a-gate" },
-  artifact: { stroke: "#ffffff66", dash: undefined as string | undefined, marker: "wf-a-soft" },
-  flow:     { stroke: "#ffffff40", dash: "3 2", marker: "wf-a-dash" },
+  gate:     { ...EDGE_STROKE.gate, marker: "wf-a-gate" },
+  artifact: { ...EDGE_STROKE.artifact, marker: "wf-a-soft" },
+  flow:     { ...EDGE_STROKE.flow, marker: "wf-a-dash" },
 };
 
 /** One row, in declared order. Arcs bow ABOVE the strip so a dependency that
@@ -128,14 +136,30 @@ function layout(nodes: Node[]) {
   };
 }
 
-export function WorkflowCanvas({ workflowId, onClose, onOpen }: {
+export function WorkflowCanvas({ workflowId, branch = "", conversationId, onClose, onOpen }: {
   workflowId: string;
+  /** The conversation's active feature branch (079): a method's runtime and
+   *  its customisations are written on it, through the store's gate. Shown,
+   *  and gates the controls; never sent. */
+  branch?: string;
+  /** The window's conversation: every request names IT, and the server reads
+   *  its active branch (005 FR-012) — no request names a branch. */
+  conversationId?: string;
   onClose?: () => void;
   /** Switch the canvas to another workflow — used after forking, so the user
    *  lands on the copy they just made rather than on the thing they forked. */
   onOpen?: (id: string) => void;
 }) {
   const [forking, setForking] = useState(false);
+  /** Which view of the method (074, 076). Unchosen, it is the Map when the
+   *  method's source draws one, else the Workflow. */
+  const [chosenView, setView] = useState<"map" | "workflow" | "home" | "setup" | "updates" | null>(null);
+  /** The method's Map (076); null when its source draws none. Re-read each
+   *  time the tab is opened: a Setup change alters which modules it shows. */
+  const [map, setMap] = useState<MethodMap | null>(null);
+  const [mapError, setMapError] = useState("");
+  const [mapReloads, setMapReloads] = useState(0);
+  const view = chosenView ?? (map ? "map" : "workflow");
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
@@ -166,6 +190,24 @@ export function WorkflowCanvas({ workflowId, onClose, onOpen }: {
     })();
     return () => { alive = false; };
   }, [workflowId, reloads]);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const r = await fetch(`/api/methods/map?pack=${encodeURIComponent(workflowId)}`);
+        const d = (await r.json()) as { map?: MethodMap | null; error?: string };
+        if (!alive) return;
+        // A method that is not installed has no map; any other refusal is shown.
+        if (!r.ok && r.status !== 404) { setMapError(d.error ?? `Could not load the map (HTTP ${r.status}).`); return; }
+        setMap(d.map ?? null);
+        setMapError("");
+      } catch (e) {
+        if (alive) setMapError((e as Error).message);
+      }
+    })();
+    return () => { alive = false; };
+  }, [workflowId, mapReloads]);
 
   /** Apply one op. Returns the outcome so a caller can show a preview; reloads
    *  and clears the selection's staleness when it actually wrote. */
@@ -317,6 +359,14 @@ export function WorkflowCanvas({ workflowId, onClose, onOpen }: {
             >
               <Trash2 size={11} /> Delete
             </button>
+          ) : detail.homeWorkflows ? (
+            // Its workflows are forked in a project, where its own tools find them (085).
+            <button
+              onClick={() => setView("home")}
+              className="inline-flex items-center gap-1 rounded bg-violet-500/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-violet-500"
+            >
+              <GitFork size={11} /> Fork in a project
+            </button>
           ) : (
             <button
               onClick={() => setForking(true)}
@@ -333,8 +383,40 @@ export function WorkflowCanvas({ workflowId, onClose, onOpen }: {
         </div>
       </div>
 
+      {/* 074 — the method's views. AgentDetails' TabButton shape. */}
+      <div className="flex shrink-0 items-center gap-1 border-b border-white/10 px-2">
+        {([
+          ...(map || mapError ? [["map", "Map"]] as const : []),
+          ["workflow", "Workflow"],
+          ...(detail.homeWorkflows ? [["home", detail.homeWorkflows]] as const : []),
+          ["setup", "Setup"],
+          ["updates", "Updates"],
+        ] as const).map(([id, label]) => (
+          <button
+            key={id}
+            data-testid={`method-view-${id}`}
+            onClick={() => { setView(id); if (id === "map") setMapReloads((n) => n + 1); }}
+            className={`relative px-3 py-2 text-xs font-medium transition-colors ${view === id ? "text-white" : "text-white/60 hover:text-white/90"}`}
+          >
+            {label}
+            <span className={`absolute inset-x-2 -bottom-px h-px transition-colors ${view === id ? "bg-white" : "bg-transparent"}`} />
+          </button>
+        ))}
+      </div>
+
+      {view === "map" && map && <MethodMapPanel methodId={detail.id} map={map} branch={branch} conversationId={conversationId} />}
+      {view === "map" && !map && mapError && (
+        <div className="flex items-start gap-2 border-b border-amber-400/20 bg-amber-400/10 px-4 py-2 text-[11px] text-amber-100">
+          <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+          <span>{mapError}</span>
+        </div>
+      )}
+      {view === "home" && detail.homeWorkflows && <MethodHomeWorkflowsPanel methodId={detail.id} label={detail.homeWorkflows} branch={branch} conversationId={conversationId} />}
+      {view === "setup" && <MethodSetupPanel methodId={detail.id} label={detail.label} branch={branch} conversationId={conversationId} />}
+      {view === "updates" && <MethodReleasesPanel methodId={detail.id} label={detail.label} conversationId={conversationId} />}
+
       {/* The legend is load-bearing: three edge kinds, and only one is enforced. */}
-      <div className="flex shrink-0 flex-wrap items-center gap-4 border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[10px] text-white/45">
+      <div className={`${view === "workflow" ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-4 border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[10px] text-white/45`}>
         <Legend stroke="#a78bfa" label="gate — enforced, blocks the phase" />
         <Legend stroke="#ffffff66" label="artifact dependency — declared order" />
         <Legend stroke="#ffffff40" dash label="data flow — derived, read-only" />
@@ -369,7 +451,7 @@ export function WorkflowCanvas({ workflowId, onClose, onOpen }: {
           right-hand pane fought it for the one axis the graph needs, and the
           inspector had 288px for a phase's whole prompt. Stacked, the strip gets
           the full width and the detail gets room to be read. */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className={`${view === "workflow" ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
         <div className="min-h-0 flex-1 overflow-auto bg-[#0f1117] p-4">
           <svg width={width} height={height + 8} className="max-w-none">
             <defs>
@@ -468,6 +550,7 @@ export function WorkflowCanvas({ workflowId, onClose, onOpen }: {
               node={node}
               isolationText={isolatedOf ? ISOLATION_TEXT[isolatedOf.reason] : undefined}
               methodLabel={detail.label}
+              homeWorkflows={detail.homeWorkflows}
               driverSkill={detail.driverSkill}
               builders={detail.builders}
               packDeclaresNone={detail.describedPhases === 0}
@@ -523,11 +606,12 @@ function Field({ label, values }: { label: string; values: string[] }) {
  *  Saving posts to the same route the agent's tool calls (FR-019/FR-022). There
  *  is no path here that writes into a pack — the server decides that, and it only
  *  ever writes the overlay. */
-function PhaseInspector({ workflowId, node, isolationText, methodLabel, driverSkill, builders, packDeclaresNone, phases, gates, editable, editBusy, onEdit, onClose }: {
+function PhaseInspector({ workflowId, node, isolationText, methodLabel, homeWorkflows, driverSkill, builders, packDeclaresNone, phases, gates, editable, editBusy, onEdit, onClose }: {
   workflowId: string;
   node: Node;
   isolationText?: string;
   methodLabel: string;
+  homeWorkflows?: string;
   /** The skill that teaches an agent to run this pipeline. For a pack with no
    *  per-phase prompts this is WHERE ITS INSTRUCTIONS ACTUALLY ARE, and saying
    *  so is the difference between "empty" and "organised differently". */
@@ -669,7 +753,7 @@ function PhaseInspector({ workflowId, node, isolationText, methodLabel, driverSk
             // WRITE to the pack's own mechanism — offering its overlay here
             // would put two merges over one file (048 FR-004).
             <p className="mt-1 text-[10px] leading-snug text-white/35">
-              {methodLabel} owns this step&apos;s prompt and how it is changed — see below.
+              {methodLabel}{" "}owns this step&apos;s prompt and how it is changed — see below.
             </p>
           ) : (
             <>
@@ -783,6 +867,7 @@ function PhaseInspector({ workflowId, node, isolationText, methodLabel, driverSk
           editable={editable}
           busy={editBusy}
           methodLabel={methodLabel}
+          homeWorkflows={homeWorkflows}
           onEdit={onEdit}
         />
 
@@ -878,11 +963,11 @@ function SkillPanel({ skill, methodLabel }: { skill: PhaseSkill; methodLabel: st
             <div className="text-[10px] uppercase tracking-wide text-white/40">To change it</div>
             <p className="text-[10px] leading-relaxed text-white/50">
               {methodLabel} customises this itself. Write a SPARSE override at{" "}
-              <span className="font-mono text-white/65">_bmad/custom/{skill.id}.toml</span> in your repository — or just ask
+              <span className="font-mono text-white/65">_bmad/custom/{skill.id}.toml</span>{" "}in your repository — or just ask
               the assistant, which uses the pack&apos;s own <span className="font-mono">bmad-customize</span> skill.
             </p>
             <p className="text-[9px] leading-snug text-white/30">
-              Never edit <span className="font-mono">{skill.customize.rel}</span> itself, and never copy it whole: it is
+              Never edit <span className="font-mono">{skill.customize.rel}</span>{" "}itself, and never copy it whole: it is
               overwritten on update, and a full copy freezes today&apos;s defaults so the next release silently does nothing.
             </p>
             <button onClick={() => setShowSchema((v) => !v)} className="text-[10px] text-white/45 hover:text-white/80">
@@ -912,13 +997,14 @@ function SkillPanel({ skill, methodLabel }: { skill: PhaseSkill; methodLabel: st
  * The gate list is the only control here that PREVIEWS first. It is the only one
  * that can change what existing features report.
  */
-function StructureEditor({ node, phases, gates, editable, busy, methodLabel, onEdit }: {
+function StructureEditor({ node, phases, gates, editable, busy, methodLabel, homeWorkflows, onEdit }: {
   node: Node;
   phases: Node[];
   gates: Edge[];
   editable: boolean;
   busy: boolean;
   methodLabel: string;
+  homeWorkflows?: string;
   onEdit: (op: WorkflowOp, preview?: boolean) => Promise<EditOutcome>;
 }) {
   const current = useMemo(
@@ -950,8 +1036,17 @@ function StructureEditor({ node, phases, gates, editable, busy, methodLabel, onE
     return (
       <div className="rounded border border-white/10 bg-black/20 px-2.5 py-2 text-[10px] leading-snug text-white/40">
         <Lock size={10} className="mr-1 inline" />
-        {methodLabel} owns this pipeline, so its shape is read-only. Fork it to change which steps
-        exist, what they are called, or what gates them — the prompt above is editable either way.
+        {homeWorkflows ? (
+          <>
+            {methodLabel} keeps its workflows in each project. Fork and change one for a project under{" "}
+            <b>{homeWorkflows}</b> — the prompt above is editable either way.
+          </>
+        ) : (
+          <>
+            {methodLabel} owns this pipeline, so its shape is read-only. Fork it to change which steps
+            exist, what they are called, or what gates them — the prompt above is editable either way.
+          </>
+        )}
       </div>
     );
   }

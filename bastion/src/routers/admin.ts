@@ -4,15 +4,19 @@ import type { Request, Response, NextFunction } from "express";
 import fs from "fs";
 import path from "path";
 import type { Config } from "../config";
-import { saveConfig } from "../config";
+import { readPersistedConfig, saveConfig } from "../config";
 import type { AuthProvider } from "../auth/index";
-import { verifySession } from "../sessions";
+import { authenticate, startSession } from "../sessions";
+import type { Session } from "../sessions";
+import type { UserAdmin } from "../user-admin";
 import {
   getAllInstances,
   stopInstance,
   getOrProvision,
   clearInstanceState,
   refreshAllHealth,
+  assertKnownUser,
+  UnknownUserError,
 } from "../lifecycle";
 import {
   killContainer,
@@ -34,24 +38,38 @@ import {
 } from "../provision";
 import * as logStore from "../log-store";
 
-function requireAdmin(cfg: Config) {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const session = verifySession(req, cfg);
+/** The admin's session, as requireAdmin found it. */
+function adminSession(res: Response): Session {
+  return res.locals.session as Session;
+}
+
+/** An admin is whoever the user store says is one NOW (sessions.ts re-reads
+ *  it on every request) — never what a cookie claims. */
+async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const session = await authenticate(req);
     if (!session?.isAdmin) {
       res.status(403).json({ error: "Forbidden" });
       return;
     }
-    (req as Request & { session: typeof session }).session = session;
+    res.locals.session = session;
     next();
-  };
+  } catch (err) {
+    next(err);
+  }
 }
 
-export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
+/** 404 for a user the store does not know; the rest is a failure. */
+function instanceError(res: Response, err: unknown): void {
+  if (err instanceof UnknownUserError) { res.status(404).json({ error: err.message }); return; }
+  res.status(500).json({ error: String(err) });
+}
+
+export function createAdminRouter(cfg: Config, provider: AuthProvider, userAdmin: UserAdmin): Router {
   const router = Router();
   router.use(express.json());
   router.use(express.urlencoded({ extended: false }));
-  const guard = requireAdmin(cfg);
-  router.use(guard);
+  router.use(requireAdmin);
 
   // ── Users ──────────────────────────────────────────────────────────────────
   router.get("/users", async (_req, res) => {
@@ -74,11 +92,12 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
     }
   });
 
-  router.delete("/users/:username", guard, async (req, res) => {
+  router.delete("/users/:username", async (req, res) => {
     const { username } = req.params;
     const { wipeData = false } = req.body as { wipeData?: boolean };
     try {
-      await provider.deleteUser(username);
+      // Ends every session the user has and stops their instance (user-admin.ts).
+      await userAdmin.deleteUser(username, adminSession(res).username);
       if (wipeData) {
         await deprovisionUser(username, cfg, { wipeSrc: true, wipeData: true, wipeNm: true });
         // Also wipe bastion-managed PII: provisioning log and avatar.
@@ -88,6 +107,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
           const f = path.join(avatarDir, ext ? `${username}.${ext}` : username);
           if (fs.existsSync(f)) fs.unlinkSync(f);
         }
+        clearInstanceState(username);
       }
       res.json({ ok: true });
     } catch (err) {
@@ -100,7 +120,11 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
     const { password } = req.body as { password?: string };
     if (!password) { res.status(400).json({ error: "password required" }); return; }
     try {
-      await provider.updatePassword(username, password);
+      // Ends every session the user has (user-admin.ts) — the admin's own
+      // included when they changed their own password, so they get a new one.
+      await userAdmin.setPassword(username, password);
+      const by = adminSession(res);
+      if (by.username === username) startSession(req, res, username);
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: String(err) });
@@ -112,7 +136,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
     const { isAdmin } = req.body as { isAdmin?: boolean };
     if (isAdmin === undefined) { res.status(400).json({ error: "isAdmin required" }); return; }
     try {
-      await provider.setAdmin(username, isAdmin);
+      await userAdmin.setAdmin(username, isAdmin);
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: String(err) });
@@ -126,7 +150,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
 
   router.post("/instances/:username/stop", async (req, res) => {
     try {
-      const admin = (req as Request & { session?: { username?: string } }).session?.username ?? "admin";
+      const admin = adminSession(res).username;
       await stopInstance(req.params.username, `admin action by ${admin}`);
       res.json({ ok: true });
     } catch (err) {
@@ -139,11 +163,11 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
       await getOrProvision(req.params.username, cfg);
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: String(err) });
+      instanceError(res, err);
     }
   });
 
-  router.post("/instances/:username/kill", guard, async (req, res) => {
+  router.post("/instances/:username/kill", async (req, res) => {
     const { username } = req.params;
     try {
       await killContainer(username);
@@ -158,11 +182,12 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
     const { username } = req.params;
     const { operation } = req.body as { operation?: string };
     try {
+      await assertKnownUser(username);
       await runReprovision(username, operation, cfg);
       clearInstanceState(username);
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: String(err) });
+      instanceError(res, err);
     }
   });
 
@@ -180,7 +205,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
   //  - `supervision.restarts` / `lastExit.signal` — makes a crash-restart loop
   //    visible instead of letting supervision quietly hide it.
   //  - `base.dev` — dev mode in production is what caused the OOM; flag it.
-  router.get("/monitor", guard, async (_req, res) => {
+  router.get("/monitor", async (_req, res) => {
     try {
       // Refresh health synchronously so the page never shows a stale verdict.
       await refreshAllHealth(cfg);
@@ -226,7 +251,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
   });
 
   // ── Images ─────────────────────────────────────────────────────────────────
-  router.get("/images", guard, async (_req, res) => {
+  router.get("/images", async (_req, res) => {
     try {
       res.json({ images: await listBosImages() });
     } catch (err) {
@@ -234,7 +259,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
     }
   });
 
-  router.post("/image/build", guard, async (req, res) => {
+  router.post("/image/build", async (req, res) => {
     // Shared with the automatic build a first login triggers when the image is
     // missing (docker.ts's ensureBosImage) — a router-local flag would only
     // have seen admin-initiated builds, and two builds of one tag at once
@@ -264,7 +289,7 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
   });
 
   // ── Instance log ───────────────────────────────────────────────────────────
-  router.get("/instances/:username/log", guard, (req, res) => {
+  router.get("/instances/:username/log", (req, res) => {
     const { username } = req.params;
     res.json({ log: logStore.read(username, { tail: 500 }) });
   });
@@ -272,14 +297,15 @@ export function createAdminRouter(cfg: Config, provider: AuthProvider): Router {
   // ── Config ─────────────────────────────────────────────────────────────────
   router.get("/config", (_req, res) => {
     try {
-      const file = path.join(cfg.dataDir, "config.json");
-      const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown> : {};
+      // A damaged config.json is an error naming it — never the defaults
+      // shown as the settings (readPersistedConfig).
+      const data = readPersistedConfig(cfg.dataDir) as Record<string, unknown>;
       // Fall back to the effective (env-derived) bosImage so the UI shows the
       // active image even when it was never persisted to config.json.
       if (!data.bosImage) data.bosImage = cfg.bosImage;
       res.json(data);
-    } catch {
-      res.json({ bosImage: cfg.bosImage });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
     }
   });
 
@@ -299,9 +325,9 @@ async function runReprovision(username: string, operation: string | undefined, c
   switch (operation) {
     case "restart": return reprovisionRestart(username, cfg);
     case "reset-data": return reprovisionResetData(username, cfg);
-    case "update-src": return reprovisionUpdateSrc(username, cfg, "reset");
+    case "update-src": await reprovisionUpdateSrc(username, cfg, "reset"); return;
     // Same operation, non-destructive integration: keeps local commits.
-    case "pull-and-update-src": return reprovisionUpdateSrc(username, cfg, "pull");
+    case "pull-and-update-src": await reprovisionUpdateSrc(username, cfg, "pull"); return;
     case "rebuild-nm": return reprovisionRebuildNm(username, cfg);
     case "full": return reprovisionFull(username, cfg);
     default: throw new Error(`Unknown operation: ${operation}`);

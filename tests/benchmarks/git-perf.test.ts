@@ -13,6 +13,7 @@ import { test, expect } from "@playwright/test";
 import { performance } from "node:perf_hooks";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import { redactSecrets, redactUrlCredentials } from "../../tools/supervisor/redact.cjs";
 
 // ── Re-implemented pure functions (mirrors src/lib/gitops/) ──────────────────
 
@@ -55,34 +56,10 @@ function remoteHash(url: string): string {
   return createHash("sha256").update(url).digest("hex").slice(0, 16);
 }
 
-// From logging.ts
-const SENSITIVE_KEYS = new Set([
-  "token", "tokens", "access_token", "refresh_token", "accessToken",
-  "refreshToken", "pat", "password", "passphrase", "secret",
-  "sshKey", "sshKeyData", "sshKeyPath", "privateKey", "private_key",
-  "credentials", "authorization",
-]);
-const URL_CREDENTIAL_RE = /(https?:\/\/)[^:]+:[^@]+@/gi;
-
-function sanitizeUrl(url: string): string {
-  return url.replace(URL_CREDENTIAL_RE, "$1****@");
-}
-
-function redactSensitiveStrings(obj: unknown): unknown {
-  if (typeof obj === "string") return sanitizeUrl(obj);
-  if (Array.isArray(obj)) return obj.map(redactSensitiveStrings);
-  if (obj && typeof obj === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (SENSITIVE_KEYS.has(k)) out[k] = "[REDACTED]";
-      else if (typeof v === "string") out[k] = sanitizeUrl(v);
-      else if (typeof v === "object" && v !== null) out[k] = redactSensitiveStrings(v);
-      else out[k] = v;
-    }
-    return out;
-  }
-  return obj;
-}
+// logging.ts redacts with the one log redaction, which is importable as it
+// is — benchmarked directly rather than through a copy that can drift.
+const sanitizeUrl = redactUrlCredentials;
+const redactSensitiveStrings = redactSecrets;
 
 // From git-ops.ts
 function applyTokenToUrl(url: string, token: string): string {

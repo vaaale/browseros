@@ -4,7 +4,7 @@
 //   npx playwright test -c playwright.unit.config.ts tests/agent/service-tool-groups.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
-import { ServiceToolBridge } from "../../src/lib/agent/service-tool-bridge";
+import { ToolBridge, ToolRegistrationRefusedError } from "../../src/lib/agent/tool-bridge";
 import { listCapabilities, unregisterCapabilities } from "../../src/lib/agent/capabilities-registry";
 import { groupById, unregisterToolGroups } from "../../src/lib/agent/tool-groups";
 import { validateManifest } from "../../src/core/service/manifestValidator";
@@ -80,9 +80,9 @@ test("toolGroups on a non-tools service is rejected rather than ignored", async 
 
 // ── Registration (FR-037/FR-038/FR-041) ────────────────────────────────────
 
-test("a tool lands under the service's declared group, not a generic bucket", () => {
-  const bridge = new ServiceToolBridge();
-  expect(bridge.registerTool("workflows", decl("wf_run"), [WORKFLOWS])).toBe(true);
+test("a tool lands under the service's declared group, not a generic bucket", async () => {
+  const bridge = new ToolBridge();
+  await bridge.register({ kind: "service", id: "workflows" }, decl("wf_run"), [WORKFLOWS]);
   const cap = listCapabilities().find((c) => c.id === "wf_run");
   expect(cap?.group).toBe("workflows");
   expect(groupById("workflows")?.name).toBe("Workflows");
@@ -91,51 +91,51 @@ test("a tool lands under the service's declared group, not a generic bucket", ()
   expect(listCapabilities().some((c) => c.group === "Service Tools")).toBe(false);
 });
 
-test("an item may declare several groups and assign each tool to one", () => {
-  const bridge = new ServiceToolBridge();
+test("an item may declare several groups and assign each tool to one", async () => {
+  const bridge = new ToolBridge();
   const groups = [WORKFLOWS, KNOWLEDGE];
-  expect(bridge.registerTool("multi", decl("wf_run", "workflows"), groups)).toBe(true);
-  expect(bridge.registerTool("multi", decl("kb_find", "knowledge"), groups)).toBe(true);
+  await bridge.register({ kind: "service", id: "multi" }, decl("wf_run", "workflows"), groups);
+  await bridge.register({ kind: "service", id: "multi" }, decl("kb_find", "knowledge"), groups);
   expect(listCapabilities().find((c) => c.id === "wf_run")?.group).toBe("workflows");
   expect(listCapabilities().find((c) => c.id === "kb_find")?.group).toBe("knowledge");
 });
 
-test("with several groups declared, a tool that names none is REJECTED, not guessed", () => {
-  const bridge = new ServiceToolBridge();
-  expect(bridge.registerTool("multi", decl("wf_run"), [WORKFLOWS, KNOWLEDGE])).toBe(false);
+test("with several groups declared, a tool that names none is REJECTED, not guessed", async () => {
+  const bridge = new ToolBridge();
+  await expect(bridge.register({ kind: "service", id: "multi" }, decl("wf_run"), [WORKFLOWS, KNOWLEDGE])).rejects.toThrow(ToolRegistrationRefusedError);
   expect(listCapabilities().some((c) => c.id === "wf_run")).toBe(false);
 });
 
-test("a tool naming an undeclared group is rejected", () => {
-  const bridge = new ServiceToolBridge();
-  expect(bridge.registerTool("workflows", decl("wf_run", "not-declared"), [WORKFLOWS])).toBe(false);
+test("a tool naming an undeclared group is rejected", async () => {
+  const bridge = new ToolBridge();
+  await expect(bridge.register({ kind: "service", id: "workflows" }, decl("wf_run", "not-declared"), [WORKFLOWS])).rejects.toThrow(ToolRegistrationRefusedError);
   expect(listCapabilities().some((c) => c.id === "wf_run")).toBe(false);
 });
 
-test("a pre-041 service declaring no groups at all is rejected, not defaulted", () => {
-  const bridge = new ServiceToolBridge();
-  expect(bridge.registerTool("legacy", decl("wf_run"), [])).toBe(false);
+test("a pre-041 service declaring no groups at all is rejected, not defaulted", async () => {
+  const bridge = new ToolBridge();
+  await expect(bridge.register({ kind: "service", id: "legacy" }, decl("wf_run"), [])).rejects.toThrow(ToolRegistrationRefusedError);
   expect(listCapabilities().some((c) => c.id === "wf_run")).toBe(false);
   expect(groupById("workflows")).toBeUndefined();
 });
 
 // ── Lifecycle (FR-004) ──────────────────────────────────────────────────────
 
-test("a group is dropped once its last tool unregisters", () => {
-  const bridge = new ServiceToolBridge();
-  bridge.registerTool("workflows", decl("wf_run"), [WORKFLOWS]);
-  bridge.registerTool("workflows", decl("wf_list"), [WORKFLOWS]);
-  bridge.unregisterTool("workflows", "wf_run");
+test("a group is dropped once its last tool unregisters", async () => {
+  const bridge = new ToolBridge();
+  await bridge.register({ kind: "service", id: "workflows" }, decl("wf_run"), [WORKFLOWS]);
+  await bridge.register({ kind: "service", id: "workflows" }, decl("wf_list"), [WORKFLOWS]);
+  bridge.unregister({ kind: "service", id: "workflows" }, "wf_run");
   expect(groupById("workflows")).toBeTruthy(); // wf_list still holds it open
-  bridge.unregisterTool("workflows", "wf_list");
+  bridge.unregister({ kind: "service", id: "workflows" }, "wf_list");
   expect(groupById("workflows")).toBeUndefined();
 });
 
-test("unregistering a whole service drops only its own groups", () => {
-  const bridge = new ServiceToolBridge();
-  bridge.registerTool("a", decl("wf_run"), [WORKFLOWS]);
-  bridge.registerTool("b", decl("kb_find"), [KNOWLEDGE]);
-  bridge.unregisterServiceTools("a");
+test("unregistering a whole service drops only its own groups", async () => {
+  const bridge = new ToolBridge();
+  await bridge.register({ kind: "service", id: "a" }, decl("wf_run"), [WORKFLOWS]);
+  await bridge.register({ kind: "service", id: "b" }, decl("kb_find"), [KNOWLEDGE]);
+  bridge.unregisterOwner({ kind: "service", id: "a" });
   expect(groupById("workflows")).toBeUndefined();
   expect(groupById("knowledge")).toBeTruthy();
 });

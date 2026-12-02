@@ -19,6 +19,14 @@ import { registerMethod, __resetMethodsForTest } from "../../src/lib/specs/metho
 import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
 const SPEC_KIT = loadBuiltinDescriptor();
 import type { MethodDescriptor } from "../../src/lib/specs/method/types";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+
+/** `items/<id>` in the user's own marketplace `own` (071: an item store is an
+ *  item of one of the user's marketplaces — a git repo under
+ *  `user-marketplaces/`, no longer the one `user-apps`). */
+function ownItemPath(dataDir: string, id: string): string {
+  return join(makeMarketplace(dataDir, "own"), "items", id);
+}
 
 const OTHER: MethodDescriptor = { ...SPEC_KIT, id: "other", label: "Other" };
 
@@ -27,6 +35,9 @@ function write(root: string, rel: string, body: string): void {
   mkdirSync(join(p, ".."), { recursive: true });
   writeFileSync(p, body);
 }
+
+/** What the default method (spec-kit) resolves to in BOS's own stores and apps (090). */
+const BOS_FLAVOR = "spec-kit-bos";
 
 test("a method set on spec-store.json is READ back (not dropped by readManifest)", async () => {
   const { cleanup } = useTestDataDir("binding-store");
@@ -41,7 +52,7 @@ test("a method set on spec-store.json is READ back (not dropped by readManifest)
     // silently dropped, so the binding would read as unset with no error.
     expect(store?.method).toBe("other");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -61,7 +72,7 @@ test("US3 scenario 3 — a method survives a server restart", async () => {
     expect(JSON.parse(readFileSync(join(dir, "spec-store.json"), "utf8")).method).toBe("other");
     expect((await listStores()).find((s) => s.id === "user-specs")?.method).toBe("other");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -76,7 +87,7 @@ test("a per-Project override is read back (not dropped by readProjectManifest)",
     const project = (await listProjects("user-specs")).find((p) => p.id === "alpha");
     expect(project?.method).toBe("other");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -124,7 +135,7 @@ test("an item store's method is read from its own spec/spec-store.json", async (
   // reach the global default. The picker then showed a value it had not read.
   const { dir, cleanup } = useTestDataDir("binding-item-store");
   try {
-    const itemPath = join(dir, "user-apps", "items", "my-app");
+    const itemPath = ownItemPath(dir, "my-app");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec.md"), "# My App\n");
     writeFileSync(join(itemPath, "spec", "spec-store.json"), JSON.stringify({ method: "other" }));
@@ -132,17 +143,17 @@ test("an item store's method is read from its own spec/spec-store.json", async (
     const store = (await listStores()).find((s) => s.id === "item-my-app");
     expect(store?.method, "the binding travels WITH the item's specs").toBe("other");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("an item store's manifest cannot override its identity — only `method` is taken", async () => {
-  // The file sits inside user-apps, which any item can write to. Honouring
+  // The file sits inside the user's marketplace, which any item can write to. Honouring
   // `label`/`owner` from it would let one item present itself as another, or
   // as a system store, in the sidebar.
   const { dir, cleanup } = useTestDataDir("binding-item-spoof");
   try {
-    const itemPath = join(dir, "user-apps", "items", "plain-app");
+    const itemPath = ownItemPath(dir, "plain-app");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(
       join(itemPath, "spec", "spec-store.json"),
@@ -154,7 +165,7 @@ test("an item store's manifest cannot override its identity — only `method` is
     expect(store?.owner, "owner comes from being an item, never from the file").toBe("item");
     expect(store?.label, "label comes from the item's own manifest").not.toBe("bos-system-specs");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -163,7 +174,7 @@ test("a malformed item manifest leaves the item usable", async () => {
   // as the item being deleted.
   const { dir, cleanup } = useTestDataDir("binding-item-malformed");
   try {
-    const itemPath = join(dir, "user-apps", "items", "broken-app");
+    const itemPath = ownItemPath(dir, "broken-app");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec-store.json"), "{ not json");
 
@@ -171,7 +182,7 @@ test("a malformed item manifest leaves the item usable", async () => {
     expect(store, "still discovered").toBeDefined();
     expect(store?.method, "falls back to the chain, not to a crash").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -193,7 +204,7 @@ test("the TREE carries each node's OWN method — one store's binding is not sho
     writeFileSync(join(userSpecs, "spec-store.json"), JSON.stringify({ ...manifest, method: "other" }, null, 2));
 
     // A second store that is NOT bound — it must not inherit user-specs' pick.
-    const itemPath = join(dir, "user-apps", "items", "unbound-app");
+    const itemPath = ownItemPath(dir, "unbound-app");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec.md"), "# Unbound\n");
 
@@ -208,13 +219,14 @@ test("the TREE carries each node's OWN method — one store's binding is not sho
     // the GROUP must agree with its own child. Carrying the binding on only the
     // drawn node left every non-UI reader seeing `undefined` for item stores.
     const itemGroup = tree.find((g) => g.name === "item-unbound-app");
-    expect(itemGroup?.method, "the group reports its store's binding too").toBe(DEFAULT_METHOD_ID);
+    // The default method's flavor for an app's spec store (090).
+    expect(itemGroup?.method, "the group reports its store's binding too").toBe(BOS_FLAVOR);
     const itemRow = itemGroup?.children?.[0];
-    expect(itemRow?.method, "resolves independently of user-specs").toBe(DEFAULT_METHOD_ID);
+    expect(itemRow?.method, "resolves independently of user-specs").toBe(BOS_FLAVOR);
     expect(itemRow?.methodBound, "inherited — the picker must say so").toBe(false);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -248,12 +260,13 @@ test("a store that binds at STORE level ignores a per-project binding, and repor
 
     // The binding is still READ from the manifest — it is not deleted from the
     // user's file — it is simply not honoured here, and a warning names it.
-    expect(pinned?.method, "resolves to the STORE's method, not the project's").toBe(DEFAULT_METHOD_ID);
-    expect(plain?.method).toBe(DEFAULT_METHOD_ID);
+    // The default method's flavor for user-specs (090).
+    expect(pinned?.method, "resolves to the STORE's method, not the project's").toBe(BOS_FLAVOR);
+    expect(plain?.method).toBe(BOS_FLAVOR);
     expect(group?.bindingScope, "and the tree says why, so the UI offers no picker here").toBe("store");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -305,7 +318,7 @@ test("a store bound by WORKFLOW resolves — the field was written and never rea
     expect((await methodForStore("user-specs")).id, "the workflow binding is honoured").toBe("other");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 

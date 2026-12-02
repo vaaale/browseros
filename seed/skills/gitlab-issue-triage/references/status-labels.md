@@ -10,7 +10,7 @@ Read this once at the start of a run. Every stage reference defers to it for the
 
 ## The status set
 
-Three kinds, and the kind decides who moves it. In a **work stage** you advance on your own. At a **human-waiting gate** you stop, and only a comment moves it — read as approval or feedback (`references/notes.md`). A **side state** is a stop, not a detour.
+Three kinds, and the kind decides who moves it. In a **work stage** you advance on your own. At a **human-waiting gate** you stop, and only an Approver's `/approve` comment moves it — BrowserOS tells you whether a comment is one (`references/notes.md`); any other comment is feedback. A **side state** is a stop, not a detour.
 
 ### Work stages — you advance these yourself
 
@@ -81,7 +81,7 @@ any stage → Needs Input  (stop)
 any stage → Failed       (stop)
 ```
 
-A gate is only passed by a human comment you read as an approval. Never advance through one on your own initiative, and never advance past `Needs Review` at all — **you never promote and you never merge**.
+A gate is only passed by an approval — the `/approve` command from one of the integration's Approvers, which BrowserOS verifies and states in your task. Never advance through one on your own initiative, and never advance past `Needs Review` at all — **you never promote and you never merge**.
 
 ## The side states
 

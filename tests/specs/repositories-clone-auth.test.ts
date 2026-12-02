@@ -194,7 +194,7 @@ test("clone by URL is authenticated with the provider's stored token, through th
   } finally {
     shim.restore();
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -229,7 +229,7 @@ test("a generic host authenticates with the token stored for another remote on t
   } finally {
     shim.restore();
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -263,7 +263,7 @@ test("with no credential for the host, the error names the problem instead of gi
   } finally {
     shim.restore();
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -292,6 +292,6 @@ test("with a credential that the server rejects, the error says the credential w
   } finally {
     shim.restore();
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });

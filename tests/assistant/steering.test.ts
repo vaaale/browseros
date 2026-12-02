@@ -24,13 +24,11 @@ import { runAgentLoop, type AgentLoopDeps, type StreamTurn, type TurnResult } fr
 import { RunManager, type Run } from "../../src/lib/assistant/run-manager";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 import type { RunEventInput } from "../../src/lib/assistant/run-events";
-import type { AssistantTool, ToolGateConfig } from "../../src/lib/assistant/tools";
+import type { AssistantTool } from "../../src/lib/assistant/tools";
+import { gateGranting } from "./_gate";
 
 type TurnScript = TurnResult | ((opts: Parameters<StreamTurn>[0]) => Promise<TurnResult>);
 
-function openGate(): ToolGateConfig {
-  return { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} };
-}
 
 function userMsg(content: string): ChatMessage {
   return { id: `inj-${content}`, role: "user", content };
@@ -79,7 +77,7 @@ function harness(opts: {
     },
     composeSystem: async () => "system prompt",
     tools: opts.tools ?? {},
-    gate: openGate(),
+    gate: gateGranting(opts.tools ?? {}),
     io: {
       loadMessages: async () => [...store.messages],
       saveMessages: async (m) => {
@@ -317,7 +315,7 @@ test.describe("049 FR-010 — a run that ends before the next drain loses nothin
         streamTurn: async () => ({ text: "", toolCalls: [] }),
         composeSystem: async () => "s",
         tools: {},
-        gate: openGate(),
+        gate: gateGranting({}),
         io: {
           loadMessages: async () => {
             throw new Error("disk is on fire");

@@ -37,6 +37,16 @@ test("no BOS-owned file routes method work at `workflow_list`", () => {
   // it fails silently because that tool really does exist.
   const allowed = (lineText: string) => lineText.includes("Workflows app");
 
+  // `workflow_list` is the one name the two families ever shared, and it is now
+  // the Workflows app's alone. An agent's allowlist line that ALSO grants tools
+  // only the Workflows app ever had (the method layer never had a `workflow_run`
+  // or a `workflow_status`) is granting the app's family — the assistant's
+  // `tools:` / `deferredTools:` lines — and is not method work. The method
+  // layer's other old names never belonged to the app, so they stay stale
+  // everywhere.
+  const WORKFLOWS_APP_ONLY = /\bworkflow_(run|status|modify|cancel|resume)\b/;
+  const grantsWorkflowsApp = (lineText: string) => /^(tools|deferredTools): \[/.test(lineText) && WORKFLOWS_APP_ONLY.test(lineText);
+
   // The WHOLE family moved, not just the listing tool — `workflow_*` is the
   // Workflows app's namespace now, with no overlap left in either direction.
   const METHOD_TOOLS = [
@@ -53,12 +63,15 @@ test("no BOS-owned file routes method work at `workflow_list`", () => {
     let body = "";
     try {
       body = readFileSync(f, "utf8");
-    } catch {
-      continue;
+    } catch (err) {
+      // Listed but gone since (a race with another worker's fixture): skip it.
+      // An unreadable file would hide stale references, so it fails the test.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
     }
     body.split("\n").forEach((lineText, i) => {
       for (const t of METHOD_TOOLS) {
-        if (lineText.includes(t) && !allowed(lineText)) {
+        if (lineText.includes(t) && !allowed(lineText) && !(t === "workflow_list" && grantsWorkflowsApp(lineText))) {
           stale.push(`${f}:${i + 1}  ${t}`);
           break;
         }
@@ -85,7 +98,7 @@ test("the drivers that tell an agent to call it were updated too", () => {
   // confusion this rename exists to remove.
   for (const f of [
     "seed/agents/build-studio/AGENT.md",
-    "seed/method-packs/spec-kit/skills/spec-kit-driver/SKILL.md",
+    "seed/method-packs/spec-kit/flavors/bos/skills/speckit-bos-flavor/SKILL.md",
   ]) {
     const body = readFileSync(f, "utf8");
     expect(body, `${f} must name the method tool`).toContain("methods_list");
@@ -101,7 +114,7 @@ test("the guard scans the files that matter", () => {
   for (const f of [
     "src/lib/assistant/tools/server/specs.ts",
     "seed/agents/build-studio/AGENT.md",
-    "seed/method-packs/spec-kit/skills/spec-kit-driver/SKILL.md",
+    "seed/method-packs/spec-kit/flavors/bos/skills/speckit-bos-flavor/SKILL.md",
   ]) {
     expect(scanned, `${f} is inside the scanned corpus`).toContain(f);
   }

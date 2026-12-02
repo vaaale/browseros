@@ -137,7 +137,9 @@ test.describe("FR-015b — the branch is pre-conditioned before the first token"
     expect(selfHealBranchFor("0141")).not.toContain("EHS");
   });
 
-  test("class d-bis gets NO feature branch — it ships via app_build", async () => {
+  // 071: it USED to get none — and so could never deliver, since app_build
+  // refuses without an active branch and a headless run cannot ask for one.
+  test("class d-bis gets a branch scoped to its app and marketplace — it ships via app_build on it", async () => {
     const root = useSelfHealTestRoot("handoff-dbis");
     try {
       root.writeConfig(ALL_ON);
@@ -149,13 +151,20 @@ test.describe("FR-015b — the branch is pre-conditioned before the first token"
           return new Promise(() => {});
         },
       });
+      const { mkdirSync } = await import("fs");
+      const { execFileSync } = await import("child_process");
+      const marketplace = join(root.dir, "user-marketplaces", "user-apps");
+      mkdirSync(join(marketplace, "items", "okf-knowledge-base"), { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: marketplace });
       const caseId = await diagnosedClassE(root);
-      await updateCase(caseId, { scopeClass: "d-bis", ownership: "user-app", appId: "okf-knowledge-base" });
+      await updateCase(caseId, { scopeClass: "d-bis", ownership: "user-app", appId: "okf-knowledge-base", marketplaceId: "user-apps" });
       await intake.escalateCase(caseId);
 
       expect(launches).toHaveLength(1);
-      expect(launches[0].featureBranch).toBeUndefined();
-      expect((await getCase(caseId))?.activeFeatureBranch).toBeUndefined();
+      expect(launches[0].featureBranch).toBe(selfHealBranchFor(caseId));
+      expect((await getCase(caseId))?.activeFeatureBranch).toBe(selfHealBranchFor(caseId));
+      const { getBranchScope } = await import("../../src/lib/specs/branch-scope");
+      expect(await getBranchScope(selfHealBranchFor(caseId))).toEqual({ kind: "marketplace-item", itemId: "okf-knowledge-base", marketplaceId: "user-apps" });
     } finally {
       await root.cleanup();
     }
@@ -290,7 +299,9 @@ test.describe("the autonomous brief carries the constraints code cannot enforce"
     }
   });
 
-  test("class e is told never to call dev_branch_request; class d-bis is told to use app_build", async () => {
+  // 071: d-bis now HAS a branch (selfHealBranchFor), already active — so it is
+  // told, like class e, not to ask for one, and told which branch it is on.
+  test("class e is told never to call dev_branch_request; class d-bis is told to use app_build on its own branch", async () => {
     const root = useSelfHealTestRoot("brief-delivery");
     try {
       const caseId = await diagnosedClassE(root);
@@ -302,13 +313,14 @@ test.describe("the autonomous brief carries the constraints code cannot enforce"
       expect(coreBrief).toContain("self_heal_complete_fix");
       expect(coreBrief).toContain("You do NOT promote");
 
-      await updateCase(caseId, { scopeClass: "d-bis", appId: "okf-knowledge-base" });
+      await updateCase(caseId, { scopeClass: "d-bis", appId: "okf-knowledge-base", marketplaceId: "team-apps" });
       const app = await getCase(caseId);
       if (!app) throw new Error("missing case");
       const appBrief = buildAutonomousBrief({ record: app, cfg: SELF_HEAL_DEFAULTS, reportBody: "b" });
       expect(appBrief).toContain("app_build");
-      expect(appBrief).toContain("okf-knowledge-base");
-      expect(appBrief).not.toContain("dev_branch_request");
+      expect(appBrief).toContain("data/user-marketplaces/team-apps/items/okf-knowledge-base/");
+      expect(appBrief).toContain(selfHealBranchFor(caseId));
+      expect(appBrief).toMatch(/do NOT call `dev_branch_request`/);
     } finally {
       await root.cleanup();
     }
@@ -582,13 +594,15 @@ test.describe("previewStateFor + the Supervisor gate (ADR-8)", () => {
     }
   });
 
-  test("returns undefined when the Supervisor is unreachable, rather than failing the fix", async () => {
+  // It returned undefined — "not under a Supervisor, nothing to verify" — and
+  // completeFix then reported the agent's fix ready without checking it.
+  test("an unreachable Supervisor is an error, never 'nothing to verify'", async () => {
     const root = useSelfHealTestRoot("preview-unreachable");
     const previous = process.env.BOS_SUPERVISOR_URL;
     // A port nothing is listening on.
     process.env.BOS_SUPERVISOR_URL = "http://127.0.0.1:1";
     try {
-      expect(await intake.previewStateFor("bos/self-heal-0001")).toBeUndefined();
+      await expect(intake.previewStateFor("bos/self-heal-0001")).rejects.toThrow(/Supervisor did not answer/);
     } finally {
       if (previous === undefined) delete process.env.BOS_SUPERVISOR_URL;
       else process.env.BOS_SUPERVISOR_URL = previous;

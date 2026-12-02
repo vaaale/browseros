@@ -52,12 +52,12 @@ async function grep(input: Record<string, unknown>): Promise<GrepResult> {
   return JSON.parse(raw) as GrepResult;
 }
 
-let env: { dir: string; cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 test.beforeEach(() => {
   env = useTestDataDir("file-grep");
 });
-test.afterEach(() => {
-  env.cleanup();
+test.afterEach(async () => {
+  await env.cleanup();
 });
 
 // ── US1: grep one named file, line-numbered matches (FR-001/002/005, SC-001) ─
@@ -198,13 +198,13 @@ test("a missing path is an explicit error — not [] (FR-008)", async () => {
 test("an unreadable file is an explicit error — not [] (FR-008)", async () => {
   const file = `${LAB}/locked.txt`;
   await writeText(file, "secret\n");
-  chmodSync(hostPath(file), 0o000);
+  chmodSync(await hostPath(file), 0o000);
   try {
     const raw = await run("file_grep", { path: file, pattern: "secret" });
     expect(raw).toMatch(/^Error: file_grep:/);
     expect(raw).toMatch(/cannot read/i);
   } finally {
-    chmodSync(hostPath(file), 0o600);
+    chmodSync(await hostPath(file), 0o600);
   }
 });
 
@@ -307,14 +307,14 @@ test("file_search still searches a subtree case-insensitively — and still retu
 test("file_search still skips unreadable files silently and caps at 200 results", async () => {
   const locked = `${LAB}/cap/locked.md`;
   await writeText(locked, "needle\n");
-  chmodSync(hostPath(locked), 0o000);
+  chmodSync(await hostPath(locked), 0o000);
   try {
     await writeText(`${LAB}/cap/dense.md`, Array.from({ length: 201 }, () => "needle").join("\n"));
     const hits = JSON.parse(await run("file_search", { path: `${LAB}/cap`, query: "needle" })) as GrepRow[];
     expect(hits).toHaveLength(200);
     expect(hits.every((h) => h.path === `${LAB}/cap/dense.md`)).toBe(true);
   } finally {
-    chmodSync(hostPath(locked), 0o600);
+    chmodSync(await hostPath(locked), 0o600);
   }
 });
 

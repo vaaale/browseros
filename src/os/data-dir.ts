@@ -3,8 +3,8 @@ import path from "path";
 
 // Root directory for BrowserOS runtime state (VFS, settings, config, memory,
 // skills, agents, docs, mcp servers, provider config). Installed items (apps,
-// services, hooks) live here too: their content under user-apps/ (the user's
-// own GitFS repo) and their install symlinks under system/<type>/<id>.
+// services, hooks) live here too: their content under user-marketplaces/<m>/ (the
+// user's own GitFS repos) or a marketplace clone and their install symlinks under system/<type>/<id>.
 //
 // Configurable via BOS_DATA_DIR so the live-version-control feature
 // (specs/005-self-modification/) can run multiple BOS versions: the active version
@@ -14,6 +14,18 @@ import path from "path";
 export function dataDir(): string {
   const override = process.env.BOS_DATA_DIR;
   return override && override.trim() ? override.trim() : path.join(process.cwd(), "data");
+}
+
+// The CANONICAL data root: where data that must survive a discarded preview
+// lives (conversations, logs, the scheduler's election lock, item data). Every
+// Supervisor-managed process — base and each preview — has BOS_CANONICAL_DATA
+// set to the one real data dir, while a preview's BOS_DATA_DIR is its own
+// copy-on-write clone. Outside the Supervisor it is unset and this is
+// dataDir(). Read per call, like dataDir(): one helper, so no module can
+// resolve it differently or once at load (057 FR-012).
+export function canonicalDataDir(): string {
+  const canonical = process.env.BOS_CANONICAL_DATA;
+  return canonical && canonical.trim() ? canonical.trim() : dataDir();
 }
 
 // Root under which the Supervisor writes a previewed candidate's isolated data

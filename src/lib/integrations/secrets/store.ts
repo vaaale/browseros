@@ -1,6 +1,8 @@
 import "server-only";
-import { promises as fs } from "fs";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { readJsonFile } from "@/os/json-file";
+// The rule that decides a value is a secret by its key's name (004 FR-005).
+import { secretStrings } from "../../../../tools/supervisor/redact.cjs";
 import { ensureIntegrationsRoot, secretsFile } from "../paths";
 import { loadOrCreateKey } from "./keyfile";
 import { decrypt, encrypt, type Sealed } from "./crypto";
@@ -52,6 +54,10 @@ function makeKey(integrationId: string, name: string): StoredKey {
   return `${integrationId}:${name}` as StoredKey;
 }
 
+/** The plain key names this store's writers keep a secret under (see
+ *  `secretValues`). */
+const SECRET_NAMES = ["keyData", "value", "verifier", "primary", "previous"];
+
 class Mutex {
   private queue: Array<() => void> = [];
   private locked = false;
@@ -86,24 +92,22 @@ class Mutex {
 export class SecretsStore {
   private readonly mutex = new Mutex();
 
+  /** No file is no secrets. A file that cannot be read, is not JSON or is
+   *  not this store's shape is an ERROR naming it: read as empty, the next
+   *  `set` wrote its one entry over every credential the user had. */
   private async readAll(): Promise<OnDisk> {
-    try {
-      const raw = await fs.readFile(secretsFile(), "utf8");
-      const parsed = JSON.parse(raw) as OnDisk;
-      if (parsed?.version !== 1 || typeof parsed.entries !== "object" || parsed.entries === null) {
-        return emptyOnDisk();
-      }
-      return parsed;
-    } catch {
-      // Missing file or malformed JSON — treat as empty rather than crashing.
-      return emptyOnDisk();
+    const parsed = (await readJsonFile(secretsFile(), "encrypted secrets file integrations/secrets.json")) as OnDisk | undefined;
+    if (parsed === undefined) return emptyOnDisk();
+    if (parsed?.version !== 1 || typeof parsed.entries !== "object" || parsed.entries === null || Array.isArray(parsed.entries)) {
+      throw new Error("encrypted secrets file integrations/secrets.json is damaged (not a version-1 store of entries)");
     }
+    return parsed;
   }
 
   private async writeAll(data: OnDisk): Promise<void> {
     await ensureIntegrationsRoot();
-    await writeFileAtomic(secretsFile(), JSON.stringify(data, null, 2));
-    await fs.chmod(secretsFile(), 0o600).catch(() => {});
+    // Owner-only from its first byte (the temp file is created so).
+    await writeFileAtomic(secretsFile(), JSON.stringify(data, null, 2), { mode: 0o600 });
   }
 
   async set<T>(integrationId: string, name: string, value: T): Promise<void> {
@@ -149,6 +153,38 @@ export class SecretsStore {
   /** Read the OAuth client credentials for a provider, or `null` if unset. */
   async getGitProviderCredentials(providerId: string): Promise<OAuthClientCredentials | null> {
     return this.get<OAuthClientCredentials>("git_remote_oauth", `${providerId}:client`);
+  }
+
+  /** Every secret value the store holds, for the log's redaction of held
+   *  secrets (src/lib/config/secret-values.ts) — never to be written anywhere.
+   *  A value counts when its key's name marks it a secret (`access_token`,
+   *  `client_secret`, `token`, `passphrase`, …: redact.cjs's rule) or is one of
+   *  the plain names this store's writers keep a secret under: `keyData` (an
+   *  SSH key), `value` (Telegram's API hash and session), `verifier` (a
+   *  pending OAuth flow's PKCE verifier), `primary`/`previous` (a webhook's
+   *  signing secrets). Scopes, client ids and URLs beside them are not.
+   *  `service-secrets` entries hold only a salted hash of each headless-client
+   *  secret — the raw value is never kept, so there is nothing to redact.
+   *  An entry that cannot be decrypted is named in `failures`; the others
+   *  still count. */
+  async secretValues(): Promise<{ values: string[]; failures: string[] }> {
+    const disk = await this.readAll();
+    const keys = Object.keys(disk.entries) as StoredKey[];
+    if (keys.length === 0) return { values: [], failures: [] };
+    const cryptoKey = await loadOrCreateKey();
+    const values: string[] = [];
+    const failures: string[] = [];
+    for (const key of keys) {
+      let value: unknown;
+      try {
+        value = JSON.parse(decrypt(disk.entries[key], cryptoKey));
+      } catch (err) {
+        failures.push(`${key}: ${(err as Error).message}`);
+        continue;
+      }
+      values.push(...secretStrings(value, SECRET_NAMES));
+    }
+    return { values, failures };
   }
 
   /** Return the `name` portion of every key owned by `integrationId`. */

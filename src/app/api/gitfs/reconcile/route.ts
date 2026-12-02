@@ -25,7 +25,7 @@ export const dynamic = "force-dynamic";
 // whether anything polls it.
 
 const MERGE_STRATEGIES: MergeStrategy[] = ["merge-squash", "merge", "commit"];
-const REPO_KINDS: RepoKind[] = ["source", "user-specs", "user-apps", "vfs-mount", "generic"];
+const REPO_KINDS: RepoKind[] = ["source", "user-specs", "marketplace", "vfs-mount", "generic"];
 
 function err(code: string, message: string, status = 400) {
   return NextResponse.json({ error: { code, message } }, { status });
@@ -79,7 +79,7 @@ export async function POST(req: NextRequest) {
 
   // 035: the escalation's WORKING CONTEXT, passed straight through from the
   // caller. This is what lets the Supervisor (a separate Node process that
-  // never imports BOS `@/` source) route a spec-store or user-apps conflict
+  // never imports BOS `@/` source) route a spec-store or marketplace conflict
   // into the same pipeline with the right repo parameters — the access
   // mechanism is identical, only these values differ (FR-003/FR-004).
   const repoKind = REPO_KINDS.includes(body.repoKind as RepoKind) ? (body.repoKind as RepoKind) : undefined;

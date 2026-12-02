@@ -14,11 +14,16 @@
 // surface tools per mounted embed (register/unregister with the component).
 
 import { runToolHandler } from "@/lib/agent/tool-kernel";
+import { getVoiceConfig } from "@/lib/voice/client/config-store";
+import { desktopSpeech } from "@/lib/voice/client/desktop-speech";
+import type { ConversationVoice } from "@/lib/voice/types";
+import { chatMessageIds, chatStoreSource } from "@/lib/voice/client/chat-speech-source";
 import { maybeGenerateTitleInBackground } from "@/lib/agent/conversations";
-import type { ChatMessage, Attachment } from "../messages";
+import { buildRetryPrompt, lastUserIndex, type ChatMessage, type Attachment } from "../messages";
+import { viewOf, type AlternativesIndex } from "../alternatives";
 import type { RunEvent } from "../run-events";
 import type { ToolDeclaration } from "../tools";
-import { applyRunEvent, getChatState, markRunStarting, setHistory, stampFeedbackLocal } from "./chat-store";
+import { applyRunEvent, getChatState, markRunStarting, setHistory, stampFeedbackLocal, restoreFeedbackLocal, reportChatError } from "./chat-store";
 import {
   findSurfaceToolHandler,
   getActiveSurfaceToolDeclarations,
@@ -27,6 +32,9 @@ import {
 } from "./surface-tools";
 import { getActiveSurfaceAgents, onSurfaceAgentsChanged, type SurfaceAgentEntry } from "./surface-agents";
 import { noteRunFinished, noteRunStarted } from "./active-runs";
+import { responseError } from "@/lib/http/response-error";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { chatWorkContext } from "./work-context";
 
 export type { FrontendToolHandler };
 
@@ -59,12 +67,24 @@ function retryUnclaimedCalls(name?: string): void {
   }
 }
 
-async function pushSurfaceTools(runId: string, declarations: ToolDeclaration[]): Promise<void> {
-  await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/surface-tools`, {
+/** POST to the run; a failure throws with the server's own message. */
+async function postToRun(runId: string, path: string, body: unknown): Promise<void> {
+  const res = await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ declarations }),
-  }).catch(() => undefined);
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await responseError(res));
+}
+
+/** The conversation whose run this is, for reporting a failure where it shows. */
+function conversationOfRun(runId: string): string | undefined {
+  return runConversations.get(runId);
+}
+const runConversations = new Map<string, string>();
+
+async function pushSurfaceTools(runId: string, declarations: ToolDeclaration[]): Promise<void> {
+  await postToRun(runId, "surface-tools", { declarations });
 }
 
 // A window can open (and register its Tier 2 surface tools) DURING an active
@@ -80,6 +100,10 @@ async function pushSurfaceTools(runId: string, declarations: ToolDeclaration[]):
 // return immediately — otherwise dispatchFrontendCall could post a tool's
 // result (unblocking the server loop) before the matching push has actually
 // reached the server, which is the one guarantee this function exists to give.
+//
+// A push that fails is reported and FORGOTTEN (the key is reset), so the next
+// change or tool call pushes again; it never blocks the tool result that
+// follows it — the run goes on, without the new window's tools.
 let lastPushedSurfaceToolsKey = "";
 let lastPushPromise: Promise<void> = Promise.resolve();
 async function flushSurfaceTools(runId: string): Promise<void> {
@@ -90,16 +114,15 @@ async function flushSurfaceTools(runId: string): Promise<void> {
     return;
   }
   lastPushedSurfaceToolsKey = key;
-  lastPushPromise = pushSurfaceTools(runId, declarations);
+  lastPushPromise = pushSurfaceTools(runId, declarations).then(undefined, (err: Error) => {
+    if (lastPushedSurfaceToolsKey === key) lastPushedSurfaceToolsKey = "";
+    reportRunError(runId, "Could not tell the run about this window's tools", err);
+  });
   await lastPushPromise;
 }
 
 async function pushSurfaceAgents(runId: string, agents: SurfaceAgentEntry[]): Promise<void> {
-  await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/surface-agents`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ agents }),
-  }).catch(() => undefined);
+  await postToRun(runId, "surface-agents", { agents });
 }
 
 // Mirrors flushSurfaceTools exactly (025-agent-delegation-v2, FR-010's
@@ -120,7 +143,10 @@ async function flushSurfaceAgents(runId: string): Promise<void> {
     return;
   }
   lastPushedSurfaceAgentsKey = key;
-  lastAgentsPushPromise = pushSurfaceAgents(runId, agents);
+  lastAgentsPushPromise = pushSurfaceAgents(runId, agents).then(undefined, (err: Error) => {
+    if (lastPushedSurfaceAgentsKey === key) lastPushedSurfaceAgentsKey = "";
+    reportRunError(runId, "Could not tell the run about this window's agent", err);
+  });
   await lastAgentsPushPromise;
 }
 
@@ -148,12 +174,20 @@ export function registerFrontendTool(name: string, handler: FrontendToolHandler)
   };
 }
 
-async function postToolResult(runId: string, callId: string, result: string): Promise<void> {
-  await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/tool-results`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ callId, result }),
-  }).catch(() => undefined);
+/** Deliver a frontend tool's result. A failure is reported: the run is left
+ *  waiting for it until its tool timeout. */
+async function postToolResult(runId: string, callId: string, toolName: string, result: string): Promise<void> {
+  try {
+    await postToRun(runId, "tool-results", { callId, result });
+  } catch (err) {
+    reportRunError(runId, `Could not deliver the result of ${toolName}`, err);
+  }
+}
+
+function reportRunError(runId: string, what: string, err: unknown): void {
+  const conversationId = conversationOfRun(runId);
+  if (conversationId) reportChatError(conversationId, what, err);
+  else console.error(`[chat] ${what}:`, err);
 }
 
 function dispatchFrontendCall(runId: string, conversationId: string, e: Extract<RunEvent, { type: "tool_call" }>) {
@@ -165,12 +199,9 @@ function dispatchFrontendCall(runId: string, conversationId: string, e: Extract<
     unclaimedCalls.set(e.callId, { runId, conversationId, event: e });
     return;
   }
-  let input: Record<string, unknown> = {};
-  try {
-    input = e.args ? (JSON.parse(e.args) as Record<string, unknown>) : {};
-  } catch {
-    /* tool reports its own validation error */
-  }
+  // Arguments that are not JSON reach the handler as {}: the tool reports its
+  // own validation error, which is what the model needs to see.
+  const input = ((e.args ? parseJsonOrUndefined(e.args) : undefined) ?? {}) as Record<string, unknown>;
   void runToolHandler(e.name, ({ signal }) => handler(input, { signal, conversationId })).then(async (result) => {
     // Give a window this call may have just opened a couple of paints to
     // mount and register its surface tools, THEN sync — and post the tool's
@@ -182,7 +213,7 @@ function dispatchFrontendCall(runId: string, conversationId: string, e: Extract<
     await new Promise((r) => requestAnimationFrame(r));
     await flushSurfaceTools(runId);
     await flushSurfaceAgents(runId);
-    await postToolResult(runId, e.callId, result);
+    await postToolResult(runId, e.callId, e.name, result);
   });
 }
 
@@ -192,20 +223,26 @@ function dispatchFrontendCall(runId: string, conversationId: string, e: Extract<
 export async function attachToRun(conversationId: string, runId: string): Promise<void> {
   if (attached.has(runId)) return;
   attached.add(runId);
+  runConversations.set(runId, conversationId);
   try {
     for (;;) {
       const since = getChatState(conversationId).runId === runId ? getChatState(conversationId).lastSeq : 0;
       let finished = false;
       let sawEvent = false;
+      // Only the CONNECTION is retried — a dropped stream, a server restarting
+      // (5xx). An error in handling an event is a bug and propagates: retrying
+      // it would loop forever and show nothing.
       try {
-        const res = await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/events?since=${since}`);
+        const res = await reach(`/api/assistant/runs/${encodeURIComponent(runId)}/events?since=${since}`);
         if (res.status === 404) return; // expired from retention — history has the truth
-        if (!res.ok || !res.body) throw new Error(`events stream: HTTP ${res.status}`);
+        if (!res.ok || !res.body) throw new StreamDropped(`events stream: HTTP ${res.status}`);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = "";
         for (;;) {
-          const { done, value } = await reader.read();
+          const { done, value } = await reader.read().then(undefined, (err: Error) => {
+            throw new StreamDropped(err.message);
+          });
           if (done) break;
           buf += decoder.decode(value, { stream: true });
           let nl: number;
@@ -213,10 +250,11 @@ export async function attachToRun(conversationId: string, runId: string): Promis
             const line = buf.slice(0, nl).trim();
             buf = buf.slice(nl + 1);
             if (!line) continue;
-            let event: RunEvent;
-            try {
-              event = JSON.parse(line) as RunEvent;
-            } catch {
+            const event = parseJsonOrUndefined(line) as RunEvent | undefined;
+            if (!event) {
+              // The server only ever writes JSON lines; one that is not is a
+              // protocol fault, and whatever it carried is lost — say so.
+              reportChatError(conversationId, "A run event could not be read", new Error(line.slice(0, 200)));
               continue;
             }
             sawEvent = true;
@@ -247,39 +285,79 @@ export async function attachToRun(conversationId: string, runId: string): Promis
             }
           }
         }
-      } catch {
-        /* network drop — retry below */
+      } catch (err) {
+        if (!isConnectionFailure(err)) throw err;
       }
       if (finished) return;
       // Stream ended without run_finished: transient drop or server restart.
-      // Back off briefly and re-attach from the last seen seq.
+      // Back off briefly and re-attach from the last seen seq — unless the run
+      // is known to be gone. A probe that cannot reach the server is not
+      // "gone": keep following until it answers.
       await new Promise((r) => setTimeout(r, sawEvent ? 500 : 2000));
-      const probe = await fetch(`/api/assistant/runs?conversationId=${encodeURIComponent(conversationId)}`)
-        .then((r) => r.json())
-        .catch(() => undefined);
-      if (!probe || probe.runId !== runId) return; // run is gone; nothing to tail
+      let probe: { runId?: string | null };
+      try {
+        const res = await reach(`/api/assistant/runs?conversationId=${encodeURIComponent(conversationId)}`);
+        if (!res.ok) throw new StreamDropped(`run probe: HTTP ${res.status}`);
+        probe = (await res.json()) as { runId?: string | null };
+      } catch (err) {
+        if (isConnectionFailure(err)) continue;
+        throw err;
+      }
+      if (probe.runId !== runId) return; // run is gone; nothing to tail
     }
+  } catch (err) {
+    reportChatError(conversationId, "Lost the live reply", err);
   } finally {
     attached.delete(runId);
   }
 }
 
-/** Load the persisted transcript into the store (server-sanitized). */
-export async function loadHistory(conversationId: string): Promise<void> {
-  const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages`).catch(
-    () => undefined,
-  );
-  const data = res?.ok ? ((await res.json()) as { messages?: ChatMessage[] }) : undefined;
-  setHistory(conversationId, Array.isArray(data?.messages) ? data!.messages! : []);
+/** The server or the network did not deliver — worth reconnecting for. */
+class StreamDropped extends Error {}
+
+/** fetch(), with a network failure (fetch's TypeError) marked as a dropped
+ *  connection AT THE CALL — so a TypeError from a bug anywhere else is never
+ *  mistaken for one and retried forever. */
+function reach(url: string): Promise<Response> {
+  return fetch(url).then(undefined, (err: Error) => {
+    throw new StreamDropped(err.message);
+  });
+}
+
+function isConnectionFailure(err: unknown): boolean {
+  return err instanceof StreamDropped;
+}
+
+/** Load the persisted transcript into the store (server-sanitized). A load
+ *  that fails is reported and changes nothing — it used to become an EMPTY
+ *  conversation, indistinguishable from a new one. Returns whether it loaded. */
+export async function loadHistory(conversationId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages`);
+    if (!res.ok) throw new Error(await responseError(res));
+    const data = (await res.json()) as { messages?: unknown; alternatives?: AlternativesIndex };
+    if (!Array.isArray(data.messages)) throw new Error("the server sent no message list");
+    setHistory(conversationId, data.messages as ChatMessage[], data.alternatives);
+    return true;
+  } catch (err) {
+    reportChatError(conversationId, "Could not load this conversation", err);
+    return false;
+  }
 }
 
 /** Open a conversation: load history and re-attach to its active run, if any. */
 export async function openConversation(conversationId: string): Promise<void> {
-  await loadHistory(conversationId);
-  const probe = await fetch(`/api/assistant/runs?conversationId=${encodeURIComponent(conversationId)}`)
-    .then((r) => r.json())
-    .catch(() => undefined);
-  if (probe?.runId) {
+  if (!(await loadHistory(conversationId))) return;
+  let probe: { runId?: string | null; agentId?: string };
+  try {
+    const res = await fetch(`/api/assistant/runs?conversationId=${encodeURIComponent(conversationId)}`);
+    if (!res.ok) throw new Error(await responseError(res));
+    probe = (await res.json()) as { runId?: string | null; agentId?: string };
+  } catch (err) {
+    reportChatError(conversationId, "Could not check for a reply in progress", err);
+    return;
+  }
+  if (probe.runId) {
     markRunStarting(conversationId, probe.runId);
     noteRunStarted(conversationId, probe.runId, probe.agentId);
     void attachToRun(conversationId, probe.runId);
@@ -301,10 +379,31 @@ export interface SendOptions {
  *  `mode: "steer"`, fold the message into the run already going. Resolves once
  *  the server has accepted it and this page is attached; the run itself is
  *  server-owned. */
-export async function sendMessage(
+export function sendMessage(
   conversationId: string,
   agentId: string,
   message: string,
+  opts?: SendOptions,
+): Promise<{ ok: true; steered: boolean } | { ok: false; error: string }> {
+  return startRun(conversationId, agentId, message, opts);
+}
+
+/** Answer the conversation's last user message again (059 FR-023): the
+ *  message is KEPT — id, content, time, attachments — and only its reply is
+ *  replaced. No `message` is sent: one with the same text would be an EDIT,
+ *  which deletes the user's message and appends a copy under a new id. */
+export function regenerateReply(
+  conversationId: string,
+  agentId: string,
+  userMessageId: string,
+): Promise<{ ok: true; steered: boolean } | { ok: false; error: string }> {
+  return startRun(conversationId, agentId, undefined, { editOfMessageId: userMessageId });
+}
+
+async function startRun(
+  conversationId: string,
+  agentId: string,
+  message: string | undefined,
   opts?: SendOptions,
 ): Promise<{ ok: true; steered: boolean } | { ok: false; error: string }> {
   // Every currently-open app window contributes its surface tools automatically
@@ -317,6 +416,14 @@ export async function sendMessage(
   // same way (025-agent-delegation-v2); mid-run registrations are covered by
   // flushSurfaceAgents above.
   const surfaceAgents = getActiveSurfaceAgents();
+  // Spoken replies are asked for with the run itself (061 C-1), and the
+  // conversation's messages are noted BEFORE it starts, so a reply that lands
+  // quickly is still known to be this run's, not history.
+  const speak = (getVoiceConfig()?.voiceOutput ?? "off") !== "off";
+  const before = chatMessageIds(conversationId);
+  // Where this conversation works (073) — Build Studio's selection — so the
+  // run gets the method that governs it.
+  const workContext = chatWorkContext(conversationId);
 
   const res = await fetch("/api/assistant/runs", {
     method: "POST",
@@ -330,12 +437,14 @@ export async function sendMessage(
       surfaceAgents: surfaceAgents.length ? surfaceAgents : undefined,
       attachments: opts?.attachments,
       mode: opts?.mode,
+      ...(speak ? { speak: true } : {}),
+      ...(workContext ? { workContext } : {}),
     }),
-  }).catch((e) => ({ ok: false, status: 0, json: async () => ({ error: (e as Error).message }) }) as unknown as Response);
-  const data = (await res.json().catch(() => ({}))) as { runId?: string; steered?: boolean; error?: string };
-  if (!res.ok || !data.runId) {
-    return { ok: false, error: data.error ?? `HTTP ${res.status}` };
-  }
+  }).then(undefined, (e: Error) => e);
+  if (res instanceof Error) return { ok: false, error: res.message };
+  if (!res.ok) return { ok: false, error: await responseError(res) };
+  const data = (await res.json()) as { runId?: string; steered?: boolean; claimId?: string | null; voice?: ConversationVoice | null; error?: string };
+  if (!data.runId) return { ok: false, error: data.error ?? "the server started no run" };
   if (data.steered) {
     // The message joined a run that is ALREADY streaming into this store.
     // markRunStarting would reset the live projection (stream buffers, tool
@@ -349,25 +458,48 @@ export async function sendMessage(
   markRunStarting(conversationId, data.runId);
   noteRunStarted(conversationId, data.runId, agentId);
   void attachToRun(conversationId, data.runId);
+  // The desktop's one speaker speaks it — in this tab, which asked (061).
+  // Only a CLAIMED run: no claim back means the server found voice output off,
+  // and this page's copy of the setting is the stale one.
+  if (data.claimId) {
+    desktopSpeech().speak({ runId: data.runId, claimId: data.claimId, caller: "bos", source: chatStoreSource(conversationId, data.runId, before), voice: data.voice ?? null });
+  }
   return { ok: true, steered: false };
 }
 
-/** Server-side stop for the conversation's active run. */
-export async function stopRun(conversationId: string): Promise<void> {
+/** Server-side stop for the conversation's active run. A stop the server did
+ *  not accept is reported — the reply would otherwise keep coming while the
+ *  Stop button (or a voice barge-in) looked like it worked. */
+export async function stopRun(conversationId: string): Promise<{ ok: true } | { ok: false; error: string }> {
   const runId = getChatState(conversationId).runId;
-  if (!runId) return;
-  await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }).catch(() => undefined);
+  if (!runId) return { ok: true };
+  try {
+    const res = await fetch(`/api/assistant/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+    if (!res.ok) throw new Error(await responseError(res));
+    return { ok: true };
+  } catch (err) {
+    reportChatError(conversationId, "Could not stop the reply", err);
+    return { ok: false, error: (err as Error).message };
+  }
 }
 
 /** Thumbs feedback: optimistic local stamp + server persistence (the client no
  *  longer writes the transcript). */
 export async function sendFeedback(conversationId: string, messageId: string, rating: "up" | "down"): Promise<void> {
+  const previous = getChatState(conversationId).messages.find((m) => m.id === messageId)?.feedback;
   stampFeedbackLocal(conversationId, messageId, rating);
-  await fetch(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages`, {
-    method: "PATCH",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ messageId, feedback: { rating, at: Date.now() } }),
-  }).catch(() => undefined);
+  try {
+    const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messageId, feedback: { rating, at: Date.now() } }),
+    });
+    if (!res.ok) throw new Error(await responseError(res));
+  } catch (err) {
+    // Not saved: the thumb must not stay lit.
+    restoreFeedbackLocal(conversationId, messageId, previous);
+    reportChatError(conversationId, "Could not save your rating", err);
+  }
 }
 
 /** Delete the last turn (last user message + its responses). Server-owned
@@ -376,13 +508,70 @@ export async function sendFeedback(conversationId: string, messageId: string, ra
 export async function deleteLastTurn(conversationId: string): Promise<{ ok: true } | { ok: false; error: string }> {
   const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages`, {
     method: "DELETE",
-  }).catch(() => undefined);
-  if (!res) return { ok: false, error: "Network error" };
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    return { ok: false, error: data.error ?? `HTTP ${res.status}` };
+  }).then(undefined, (e: Error) => e);
+  if (res instanceof Error || !res.ok) {
+    const error = res instanceof Error ? res.message : await responseError(res);
+    reportChatError(conversationId, "Could not delete the last turn", new Error(error));
+    return { ok: false, error };
   }
-  const data = (await res.json()) as { messages?: ChatMessage[] };
-  setHistory(conversationId, Array.isArray(data.messages) ? data.messages : []);
+  const data = (await res.json()) as { messages?: ChatMessage[]; alternatives?: AlternativesIndex };
+  // With the index (064 C-2): the turn before is the last again, its versions switchable.
+  setHistory(conversationId, Array.isArray(data.messages) ? data.messages : [], data.alternatives);
   return { ok: true };
+}
+
+/** Make a kept version the last turn's reply (064). The page applies the
+ *  server's answer — no optimistic switch, as Delete last turn — and a refusal
+ *  (a run started meanwhile, another tab's stale view) is reported where the
+ *  chat shows it. */
+export function switchReply(conversationId: string, turnId: string, alternativeId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  return changeVersions(conversationId, "POST", { turnId, alternativeId }, "Could not switch to that version");
+}
+
+/** Delete one version of a reply (064 FR-010); the answer is applied as a switch's. */
+export function deleteReplyVersion(conversationId: string, turnId: string, alternativeId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  return changeVersions(conversationId, "DELETE", { turnId, alternativeId }, "Could not delete that version");
+}
+
+async function changeVersions(
+  conversationId: string,
+  method: "POST" | "DELETE",
+  body: { turnId: string; alternativeId: string },
+  what: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(conversationId)}/alternatives`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await responseError(res));
+    const data = (await res.json()) as { messages?: unknown; alternatives?: AlternativesIndex };
+    if (!Array.isArray(data.messages)) throw new Error("the server sent no message list");
+    setHistory(conversationId, data.messages as ChatMessage[], data.alternatives);
+    return { ok: true };
+  } catch (err) {
+    reportChatError(conversationId, what, err);
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+/** The error card's Retry.
+ *
+ *  On a turn with kept versions it REGENERATES the reply (064 C-7): the user's
+ *  message stays, and so do its versions. Without kept versions it is what it
+ *  always was — an edit-resubmit of the last user message with a summary of
+ *  the failed attempt (buildRetryPrompt), which cuts the message itself, and
+ *  would cut every kept version with it. */
+export function retryAfterError(
+  conversationId: string,
+  agentId: string,
+  errorText: string,
+): Promise<{ ok: true; steered: boolean } | { ok: false; error: string }> {
+  const { messages, alternatives } = getChatState(conversationId);
+  const at = lastUserIndex(messages);
+  if (at === -1) return Promise.resolve({ ok: false, error: "there is no message to retry" });
+  const turnId = messages[at].id;
+  if (viewOf(messages, alternatives)[turnId]?.versions.length) return regenerateReply(conversationId, agentId, turnId);
+  return sendMessage(conversationId, agentId, buildRetryPrompt(messages, errorText), { editOfMessageId: turnId });
 }

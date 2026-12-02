@@ -2,9 +2,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { SPECS_ROOT, APPS_REPO, CANONICAL_DATA } from "./config.mjs";
+import { SPECS_ROOT, CANONICAL_DATA } from "./config.mjs";
+import { listWritableMarketplaces, WRITABLE_DIR } from "./marketplaces.mjs";
 import { git, refExists, mutate, GIT_IDENTITY, deleteMergedBranch, deleteBranchForDiscard } from "./gitutil.mjs";
-import { reconcileViaApi } from "./reconcile-client.mjs";
+import { reconcileViaApi, requireReconciled } from "./reconcile-client.mjs";
 
 /** The reconcile pipeline call, behind a seam so the escalation/merge outcomes
  *  can be driven in a test without a live BOS. Same `_set…ForTests` convention
@@ -13,26 +14,27 @@ let reconcileImpl = reconcileViaApi;
 export function _setReconcileForTests(fn) {
   reconcileImpl = fn || reconcileViaApi;
 }
-import { runAutoPush } from "./push.mjs";
+import { runAutoPush, fastForwardFromAutoPushRemote } from "./push.mjs";
 import { slog } from "./log.mjs";
 
 const exec = promisify(execFile);
 
 // ---------------------------------------------------------------------------
-// CoupledRepo abstraction (020-branch-coupled-specs, retrofitted onto
-// user-apps). One feature = one branch name across the BOS repo AND every
-// coupled repo (each spec store, plus user-apps). A coupled repo is mounted
+// CoupledRepo abstraction (020-branch-coupled-specs, retrofitted onto the
+// user's marketplaces). One feature = one branch name across the BOS repo AND
+// every coupled repo (the spec stores and the marketplace its scope names, 071).
+// A coupled repo is mounted
 // into a preview as a GIT WORKTREE checked out on the feature branch;
 // promote merges every one of them (code + every coupled repo) as a single
 // logical operation, discard drops every one of them. This replaces the
 // previously hand-duplicated spec-store pair (mountSpecStores/
 // commitSpecStores/specStoreConflicts/promoteSpecStores/discardSpecStores)
-// and user-apps pair (mountUserApps/commitUserApps/userAppsConflicts/
+// and the old local-marketplace pair (mountUserApps/commitUserApps/userAppsConflicts/
 // promoteUserApps/discardUserApps) with ONE implementation, parameterized by
 // repo — one place to get merge/cleanup error-handling right instead of two
 // hand-copied near-duplicates that could (and did) silently drift apart.
 //
-// @typedef {{id:string, root:string, kind:"spec-store"|"user-apps"}} CoupledRepo
+// @typedef {{id:string, root:string, kind:"spec-store"|"marketplace"|"project"}} CoupledRepo
 
 async function symbolicRefOrNull(root) {
   try {
@@ -50,9 +52,9 @@ async function symbolicRefOrNull(root) {
  *  checkout is busy — in which case merging must go through git plumbing
  *  instead of touching the working tree.
  *
- *  Every coupled repo (spec stores AND user-apps) now has exactly ONE branch
+ *  Every coupled repo (spec stores AND marketplaces) now has exactly ONE branch
  *  scheme over it: the feature-branch coupling this module implements. The
- *  old app-candidate mechanism used to check user-apps out onto a second,
+ *  old app-candidate mechanism used to check the apps repo out onto a second,
  *  in-place branch, which needed a `liveCheckoutOwners` registry here so a
  *  concurrent promote wouldn't flip branches on the directory BASE was
  *  live-serving from. With that mechanism retired there is no second owner
@@ -62,7 +64,7 @@ async function symbolicRefOrNull(root) {
  *
  *  `origin/HEAD` first (what the remote calls default), then whichever of the
  *  conventional names actually EXISTS. The literal "master" this replaces was a
- *  guess, and a wrong one: the user's `user-apps` has no master — its default is
+ *  guess, and a wrong one: the user's marketplace had no master — its default is
  *  `main` — so a detached HEAD there made both callers fail with
  *  `fatal: invalid reference: master`, one of them (mountCoupled) while cutting
  *  the branch a marketplace change lives on. */
@@ -99,10 +101,27 @@ async function coupledMergeTarget(repo) {
  *  the first step, while a registered project keeps its specs where the
  *  framework's CLI expects them (`<repo>/openspec`, `<repo>/specs`) so the repo
  *  is one level up. */
+/** The filesystem's "nothing at that path" — the only failure discovery may
+ *  read as an absence. Mirrors `isAbsence` in src/lib/specs/stores.ts: the two
+ *  discoveries implement one contract and must answer alike. */
+function isAbsence(err) {
+  return err?.code === "ENOENT" || err?.code === "ENOTDIR";
+}
+
+async function hasGitDir(dir) {
+  try {
+    await fs.access(path.join(dir, ".git"));
+    return true;
+  } catch (err) {
+    if (isAbsence(err)) return false;
+    throw err;
+  }
+}
+
 async function nearestRepoRoot(storeRoot) {
   let dir = storeRoot;
   for (let up = 0; up <= 1; up++) {
-    if (await fs.access(path.join(dir, ".git")).then(() => true).catch(() => false)) return dir;
+    if (await hasGitDir(dir)) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -134,12 +153,12 @@ export async function listSpecStores() {
   try {
     entries = await fs.readdir(SPECS_ROOT, { withFileTypes: true });
   } catch (e) {
-    // ENOENT (no specs root provisioned yet) is expected and silent; anything
-    // else (permissions, a broken mount) means store discovery is silently
-    // returning "no stores" when the real answer is "couldn't check" —
-    // exactly the kind of gap that reads as "specs are just empty".
-    if (e?.code !== "ENOENT") slog("warn", "specs", `reading SPECS_ROOT (${SPECS_ROOT}) failed: ${e?.message || e}`);
-    return [];
+    // No specs root provisioned yet is no stores. Anything else (permissions,
+    // a broken mount) is "could not check" — and it is THROWN, not logged:
+    // coupledReposFor builds a promote's coupled repos from this list, so
+    // answering [] promoted a feature without merging its specs.
+    if (isAbsence(e)) return [];
+    throw new Error(`cannot read the spec stores in ${SPECS_ROOT}: ${e?.message || e}`);
   }
   const stores = [];
   for (const e of entries) {
@@ -152,8 +171,11 @@ export async function listSpecStores() {
       storeRoot = await fs.realpath(link);
       if (!(await fs.stat(storeRoot)).isDirectory()) continue;
       await fs.access(path.join(storeRoot, "spec-store.json"));
-    } catch {
-      continue; // not a store — the normal case for anything else in here
+    } catch (err) {
+      // No manifest, or a dangling link: not a store — the normal case for
+      // anything else in here. A store BOS cannot REACH is not that.
+      if (isAbsence(err)) continue;
+      throw new Error(`cannot read spec store "${e.name}" (${link}): ${err?.message || err}`);
     }
     const root = await nearestRepoRoot(storeRoot);
     if (!root) {
@@ -182,22 +204,6 @@ export async function listSpecStores() {
     stores.push({ id: e.name, root, storeRoot, offset: path.relative(root, storeRoot), kind: "spec-store", owner, writable });
   }
   return stores;
-}
-
-async function appsRepoExists() {
-  try { await fs.access(path.join(APPS_REPO, ".git")); return true; } catch { return false; }
-}
-
-/** Idempotent: creates data/user-apps as its own git repo the first time
- *  anything needs it mounted. */
-export async function ensureAppsRepo(warnings) {
-  if (await appsRepoExists()) return;
-  await fs.mkdir(APPS_REPO, { recursive: true });
-  await git(["init", "-q"], APPS_REPO);
-  // An init commit is the repo's documented invariant (every consumer assumes
-  // at least one commit exists) — its failure must be visible, not a
-  // silent-empty-repo footgun for whatever mounts it next.
-  await mutate("user-apps: create init commit", () => git([...GIT_IDENTITY, "commit", "--allow-empty", "-q", "-m", "init content repo"], APPS_REPO), warnings);
 }
 
 /** The spec-store worktrees ACTUALLY mounted under `<worktree>/specs/`, read
@@ -276,8 +282,8 @@ export async function branchScope(dataDir, branch) {
  * answer.
  *
  * `repository` and `marketplace-item` branches both carry no BOS commits BY
- * CONSTRUCTION: their work is in the registered repository and in `user-apps`
- * respectively. So "fully merged into base" is permanently TRUE for them and
+ * CONSTRUCTION: their work is in the registered repository and in the user's
+ * marketplace respectively. So "fully merged into base" is permanently TRUE for them and
  * says nothing whatever about whether the work is finished — anything that
  * reclaims merged branches has to skip them. `bos-core` and unscoped branches
  * do commit to BOS's source and are judged normally.
@@ -294,7 +300,7 @@ export function externalWorkScope(scope) {
     return `the "${scope.repoId}" project, whose work lives in that repository`;
   }
   if (scope?.kind === "marketplace-item") {
-    return `the "${scope.itemId}" marketplace item, whose work lives in user-apps`;
+    return `the "${scope.itemId ?? "(new)"}" marketplace item, whose work lives in the ${scope.marketplaceId} marketplace`;
   }
   return null;
 }
@@ -303,27 +309,25 @@ export function externalWorkScope(scope) {
  *  each is (or will be) mounted as a worktree for this branch's preview.
  *
  *  SCOPED, because it was not. A change to one marketplace app created its
- *  branch in FIVE repositories — BOS's source, user-apps, user-specs, the
+ *  branch in FIVE repositories — BOS's source, the user's marketplace, user-specs, the
  *  read-only bos-system-specs, and a user's entirely unrelated `police-mcp`.
- *  The old set ("every spec store, plus user-apps") was correct when the only
+ *  The old set ("every spec store, plus the user's marketplace") was correct when the only
  *  stores were BOS's own two; 050 made an arbitrary registered repository into a
  *  spec store and nothing here knew.
  *
  *    bos-core          BOS's source (the worktree itself) + user-specs
- *    marketplace-item  BOS's source + user-apps
+ *    marketplace-item  BOS's source + THE marketplace the scope names (071)
  *    repository        that repository only
  *
  *  A store that is not WRITABLE is excluded from every scope: `bos-system-specs`
  *  is read-only by documentation, and was being branched regardless.
  *
- *  UNSCOPED falls back to BOS's OWN repos — user-specs and user-apps — and never
- *  to a registered repository. A branch created before this existed keeps
- *  working, and the reported damage is still fixed for it, because the damage
- *  was never in the BOS-owned repos. */
+ *  UNSCOPED falls back to user-specs and nothing else (071 FR-024): with several
+ *  marketplaces there is no "BOS's own" one to couple, and branching one nobody
+ *  chose puts the user's work where nothing promotes it. */
 export async function coupledReposFor(worktree, dataDir, branch) {
   const scope = await branchScope(dataDir, branch);
   const stores = (await listSpecStores()).filter((s) => s.writable !== false && s.owner !== "system");
-  const apps = { id: "user-apps", root: APPS_REPO, kind: "user-apps", dst: path.join(dataDir, "user-apps") };
   const mount = (s) => ({ ...s, dst: path.join(worktree, "specs", s.id) });
   const userSpecs = () => stores.filter((s) => s.id === "user-specs").map(mount);
 
@@ -346,11 +350,21 @@ export async function coupledReposFor(worktree, dataDir, branch) {
     }
     return decided(only.map(mount), `repository:${scope.repoId}`);
   }
-  if (scope?.kind === "marketplace-item") return decided([apps], "marketplace-item");
+  if (scope?.kind === "marketplace-item") {
+    const mk = (await listWritableMarketplaces(CANONICAL_DATA)).find((m) => m.id === scope.marketplaceId && m.isRepo);
+    if (!mk) {
+      slog("warn", "specs", `branch "${branch}" is scoped to marketplace "${scope.marketplaceId}", which is not one of the user's marketplaces`);
+      return decided([], `marketplace-item:${scope.marketplaceId}`);
+    }
+    return decided(
+      [{ id: mk.id, root: mk.root, kind: "marketplace", dst: path.join(dataDir, WRITABLE_DIR, mk.id) }],
+      `marketplace-item:${mk.id}`,
+    );
+  }
   if (scope?.kind === "bos-core") return decided(userSpecs(), "bos-core");
 
-  if (branch) slog("warn", "specs", `branch "${branch}" has no recorded scope — coupling BOS-owned repos only`);
-  return decided([...userSpecs(), apps], "unscoped");
+  if (branch) slog("warn", "specs", `branch "${branch}" has no recorded scope — coupling user-specs only`);
+  return decided(userSpecs(), "unscoped");
 }
 
 /** Mount (or refresh) `repo`'s worktree for `branch` at `dst`. Reuses an
@@ -373,8 +387,16 @@ export async function coupledReposFor(worktree, dataDir, branch) {
  *  loses, the winner's branch now exists — just check that out instead of
  *  failing the mount. */
 export async function mountCoupled(repo, dst, branch) {
-  if (repo.kind === "user-apps") await ensureAppsRepo();
-  const mounted = await fs.access(path.join(dst, ".git")).then(() => true).catch(() => false);
+  // A mount is a worktree DIRECTORY, never a link: `.git` and `rev-parse`
+  // below both follow one, and a data clone's marketplace can be a link to the
+  // canonical checkout (`cp -a` copies it). Taken for a mount when that
+  // checkout sat on the preview's branch, it made the preview write into the
+  // user's real repository. Only the link is removed, below — never its target.
+  const isLink = await fs.lstat(dst).then((st) => st.isSymbolicLink(), (e) => {
+    if (e?.code === "ENOENT") return false;
+    throw e;
+  });
+  const mounted = !isLink && (await fs.access(path.join(dst, ".git")).then(() => true).catch(() => false));
   if (mounted) {
     let cur;
     try {
@@ -420,7 +442,7 @@ export async function commitCoupled(repo, dst, branch) {
  * Unlike the BOS code checkout — where nothing legitimate lives and the safety
  * gate resets it (worktree.mjs `assertRepoIntegrity`) — a coupled repo's
  * canonical checkout is live content the running system writes into: installing
- * an item symlinks `data/system/<id>` → `data/user-apps/items/<id>`, so every
+ * an item symlinks `data/system/<id>` → `data/user-marketplaces/<m>/items/<id>`, so every
  * agent edit and e2e run against an INSTALLED item lands here, uncommitted. So
  * this commits; it must never reset.
  *
@@ -506,9 +528,9 @@ function workContextFor(repo, base, busy) {
     // spec store when it is resolving a user's own source tree — which is the
     // same misdirection that made a developer sub-agent write a game into the
     // VFS because its workspace note said "spec stores".
-    repoKind: repo.kind === "project" ? "project" : repo.kind === "user-apps" ? "user-apps" : "user-specs",
+    repoKind: repo.kind === "project" ? "project" : repo.kind === "marketplace" ? "marketplace" : "user-specs",
     repoRoot: repo.root,
-    repoLabel: repo.kind === "project" ? `the ${repo.id} project` : repo.kind === "user-apps" ? "user-apps" : `${repo.id} store`,
+    repoLabel: repo.kind === "project" ? `the ${repo.id} project` : repo.kind === "marketplace" ? `the ${repo.id} marketplace` : `${repo.id} store`,
     // A busy (detached-HEAD) primary checkout means there is no tree to
     // merge in — resolutions are landed with commit-tree/update-ref.
     mode: busy ? "plumbing" : "working-tree",
@@ -658,7 +680,98 @@ async function pushCoupledBase(repo, base, warnings) {
   return results;
 }
 
-export async function promoteCoupled(repo, branch, dst, warnings, onEscalate) {
+/**
+ * Fast-forward `repo`'s merge target to its autoPush remote before a promote
+ * merges into it (see push.mjs's fastForwardFromAutoPushRemote for why). Runs
+ * in promote's pre-flight, where nothing is irreversible yet.
+ *
+ * Never blocks a promote: a base that cannot be brought current still merges
+ * locally, exactly as before — but the reason is a warning NOW, rather than an
+ * auto-push rejection discovered after the code has already landed.
+ */
+export async function syncCoupledBase(repo, warnings) {
+  const { busy, base } = await coupledMergeTarget(repo);
+  const r = await fastForwardFromAutoPushRemote(repo.root, base, repo.id, { checkedOut: !busy });
+  if (r.status === "fast-forwarded") {
+    slog("info", "promote", `${repo.id}: fast-forwarded ${base} to ${r.remote}/${base} (${r.from.slice(0, 8)}..${r.to.slice(0, 8)}) before merging`);
+  } else if (r.status === "diverged") {
+    warnings.push(`${repo.id}: ${base} has diverged from ${r.remote}/${base} — the merge lands here, but cannot be pushed until the two are reconciled (Settings → Repositories → Pull).`);
+  } else if (r.status === "failed") {
+    warnings.push(`${repo.id}: could not bring ${base} up to date with ${r.remote ?? "its remote"} before merging: ${r.error}`);
+  }
+  return r;
+}
+
+/** Integrate base into the candidate, never the other way around, before review. */
+export async function prepareCoupledForReview(repo, branch, onEscalate) {
+  if (!(await refExists(repo.root, `refs/heads/${branch}`))) return undefined;
+  const { base } = await coupledMergeTarget(repo);
+  const baseCommit = await git(["rev-parse", `refs/heads/${base}`], repo.root);
+  const oldHead = await git(["rev-parse", `refs/heads/${branch}`], repo.root);
+  if (await isAncestor(repo.root, oldHead, baseCommit)) return { base, baseCommit, head: oldHead, hasChanges: false };
+  if (!(await isAncestor(repo.root, baseCommit, oldHead))) {
+    const outcome = await reconcileImpl({
+      ...workContextFor({ ...repo, root: repo.dst }, branch, false),
+      repoPath: repo.dst,
+      sourceRef: baseCommit,
+      strategy: "merge",
+      featureBranchForDelegate: branch,
+      operationLabel: "prepare coupled candidate for review",
+    }, onEscalate);
+    try {
+      await requireReconciled({ branch }, outcome, repo.dst, `preparing ${repo.id} for spec reconciliation`);
+    } catch (err) {
+      err.sessionId = outcome.sessionId;
+      err.devopsConversationId = outcome.devopsConversationId;
+      throw err;
+    }
+    return await finishCoupledPreparation(repo, branch, base, baseCommit, oldHead, outcome.sessionId);
+  }
+  return finishCoupledPreparation(repo, branch, base, baseCommit, oldHead);
+}
+
+async function finishCoupledPreparation(repo, branch, base, baseCommit, oldHead, sessionId) {
+  const head = await git(["rev-parse", `refs/heads/${branch}`], repo.root);
+  if (!(await isAncestor(repo.root, baseCommit, head)) || !(await isAncestor(repo.root, oldHead, head))) {
+    throw new Error(`promote blocked — ${repo.id} did not integrate ${base} into ${branch}; no candidate changes were promoted.`);
+  }
+  return { base, baseCommit, head, sessionId, hasChanges: true };
+}
+
+export async function assertPreparedCoupled(repo, branch, prepared) {
+  if ((await coupledMergeTarget(repo)).base !== prepared.base ||
+      await git(["rev-parse", `refs/heads/${prepared.base}`], repo.root) !== prepared.baseCommit ||
+      await git(["rev-parse", `refs/heads/${branch}`], repo.root) !== prepared.head ||
+      await git(["status", "--porcelain"], repo.dst)) {
+    throw new Error(`${repo.id} changed after spec reconciliation; run Promote again.`);
+  }
+}
+
+export async function promoteCoupled(repo, branch, dst, warnings, onEscalate, prepared) {
+  if (prepared) {
+    try {
+      await assertPreparedCoupled(repo, branch, prepared);
+      const { busy, base } = await coupledMergeTarget(repo);
+      if (!prepared.hasChanges) {
+        await removeCoupledWorktree(repo, dst, warnings);
+        await deleteMergedBranch(repo, branch, base, warnings);
+        return { id: repo.id, merged: false, nothingToMerge: true, reason: `"${branch}" brought no commits that ${base} lacks` };
+      }
+      if (busy) {
+        await git(["update-ref", `refs/heads/${base}`, prepared.head, prepared.baseCommit], repo.root);
+      } else {
+        await git([...GIT_IDENTITY, "merge", "--ff-only", prepared.head], repo.root);
+      }
+      await removeCoupledWorktree(repo, dst, warnings);
+      await deleteMergedBranch(repo, branch, base, warnings);
+      const push = await pushCoupledBase(repo, base, warnings);
+      return { id: repo.id, merged: true, target: base, push };
+    } catch (err) {
+      const reason = `${repo.id}: could not land the reviewed commit: ${err.message}`;
+      warnings.push(reason);
+      return { id: repo.id, merged: false, target: prepared.base, reason };
+    }
+  }
   if (!(await refExists(repo.root, `refs/heads/${branch}`))) {
     // Not a failure, and it must not read like one: most promotes couple repos
     // the branch never wrote to, and a caller that cannot tell this apart from
@@ -668,6 +781,17 @@ export async function promoteCoupled(repo, branch, dst, warnings, onEscalate) {
   }
   await removeCoupledWorktree(repo, dst, warnings);
   const { busy, base } = await coupledMergeTarget(repo);
+  // A branch whose tip `base` already contains brought nothing — the usual
+  // shape for a source-only feature, which still couples user-specs and gets a
+  // branch there that is never written to. That is the nothing-to-merge
+  // outcome, not a merge: `git merge` answering "Already up to date" was logged
+  // as "merged … onto master", and the push that followed shipped a stale base
+  // and failed the promote over it (prod user-specs, 2026-10-16).
+  if (await isAncestor(repo.root, branch, base)) {
+    await deleteMergedBranch(repo, branch, base, warnings);
+    slog("info", "promote", `${repo.id}: ${branch} has nothing ${base} lacks — nothing to merge, nothing pushed`, { branch });
+    return { id: repo.id, merged: false, nothingToMerge: true, reason: `"${branch}" brought no commits that ${base} lacks` };
+  }
   let untracked = [];
   try {
     if (!busy) {
@@ -761,10 +885,27 @@ export async function discardCoupled(repo, branch, dst, warnings) {
  *  (their worktrees lived inside code worktrees the Supervisor is about to
  *  remove) so a later mount/branch-delete can't fail on them. */
 export async function pruneAllCoupledWorktrees() {
-  for (const s of await listSpecStores()) {
+  // Startup hygiene, deliberately contained: a Supervisor that refuses to boot
+  // over an unreadable specs root is a box nobody can repair from the UI. The
+  // paths that DEPEND on the list (promote, preview mounting) let it throw.
+  let stores = [];
+  try {
+    stores = await listSpecStores();
+  } catch (e) {
+    slog("error", "reconcile", `spec-store worktrees not pruned this boot — ${e?.message || e}`);
+  }
+  for (const s of stores) {
     await git(["worktree", "prune"], s.root).catch((e) => slog("warn", "reconcile", `worktree prune in spec store ${s.id} (${s.root}) failed: ${e?.message || e}`));
   }
-  await git(["worktree", "prune"], APPS_REPO).catch((e) => slog("warn", "reconcile", `worktree prune in ${APPS_REPO} failed: ${e?.message || e}`));
+  let marketplaces = [];
+  try {
+    marketplaces = (await listWritableMarketplaces(CANONICAL_DATA)).filter((m) => m.isRepo);
+  } catch (e) {
+    slog("error", "reconcile", `marketplace worktrees not pruned this boot — ${e?.message || e}`);
+  }
+  for (const m of marketplaces) {
+    await git(["worktree", "prune"], m.root).catch((e) => slog("warn", "reconcile", `worktree prune in marketplace ${m.id} (${m.root}) failed: ${e?.message || e}`));
+  }
 }
 
 /** Drop a branch's scope once the branch is gone (promote/discard).

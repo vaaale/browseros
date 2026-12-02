@@ -1,8 +1,10 @@
 // Framework-free error hierarchy for the integrations subsystem. Safe to
 // import from client OR server code.
 //
-// Adapter methods throw these; the CopilotKit action wrapper turns them
-// into structured tool results the LLM can reason about (see plan §D6).
+// Adapter methods throw these. The assistant's integration tools turn them into
+// tool results the LLM can reason about (mapError in
+// src/lib/assistant/tools/server/integrations.ts), and the invoke route into
+// structured `{ error: { code, … } }` responses.
 
 export class IntegrationError extends Error {
   /** Stable machine-readable code, used by API/tool wrappers. */
@@ -58,5 +60,17 @@ export class IntegrationConfigError extends IntegrationError {
   constructor(message: string, opts?: { integrationId?: string; cause?: unknown }) {
     super("config_invalid", message, opts);
     this.name = "IntegrationConfigError";
+  }
+}
+
+/**
+ * Thrown when an invoke names something that is not registered: the service
+ * (`unknown_service`), its adapter (`no_adapter`), or the method
+ * (`unknown_method`).
+ */
+export class IntegrationNotFoundError extends IntegrationError {
+  constructor(code: "unknown_service" | "no_adapter" | "unknown_method", message: string, opts?: { integrationId?: string }) {
+    super(code, message, opts);
+    this.name = "IntegrationNotFoundError";
   }
 }

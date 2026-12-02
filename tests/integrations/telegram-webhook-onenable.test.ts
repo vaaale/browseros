@@ -20,7 +20,7 @@ import { _resetKeyCache } from "../../src/lib/integrations/secrets/keyfile";
 import { getSecretsStore } from "../../src/lib/integrations/secrets/store";
 import { IntegrationError } from "../../src/lib/integrations/errors";
 import { TelegramBotWebhookHandler } from "../../src/lib/integrations/services/telegram/adapters/bot-webhook";
-import { readWebhookConfig } from "../../src/lib/integrations/webhooks/store";
+import { ensureWebhookSecret, readWebhookConfig } from "../../src/lib/integrations/webhooks/store";
 
 const BOT_TOKEN = "12345:TEST_TOKEN_abcdefghijklmnopqrst";
 
@@ -56,9 +56,9 @@ function setup(label: string) {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- useTestDataDir is a test helper (temp-dir setup), not a React hook
   const { cleanup } = useTestDataDir(label);
   _resetKeyCache();
-  return () => {
+  return async () => {
     _resetKeyCache();
-    cleanup();
+    await cleanup();
   };
 }
 
@@ -79,6 +79,9 @@ test.describe("Telegram bot webhook onEnable", () => {
     });
     try {
       await getSecretsStore().set("telegram", "bot_token", { token: BOT_TOKEN });
+      // enableWebhook mints the secret before onEnable; a webhook without one
+      // is refused (it could never receive — tests/integrations/webhook-verification-required.test.ts).
+      await ensureWebhookSecret("telegram", "bot");
       const handler = new TelegramBotWebhookHandler();
       const enable = handler.onEnable({
         integrationId: "telegram",
@@ -95,7 +98,7 @@ test.describe("Telegram bot webhook onEnable", () => {
       expect(extras.registeredUrl).toBeUndefined();
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 
@@ -106,6 +109,9 @@ test.describe("Telegram bot webhook onEnable", () => {
     });
     try {
       await getSecretsStore().set("telegram", "bot_token", { token: BOT_TOKEN });
+      // enableWebhook mints the secret before onEnable; a webhook without one
+      // is refused (it could never receive — tests/integrations/webhook-verification-required.test.ts).
+      await ensureWebhookSecret("telegram", "bot");
       const handler = new TelegramBotWebhookHandler();
       await handler.onEnable({
         integrationId: "telegram",
@@ -119,7 +125,7 @@ test.describe("Telegram bot webhook onEnable", () => {
       expect(extras.registeredUrl).toBe("https://bos.example.com/api/integrations/webhooks/telegram/bot");
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 });

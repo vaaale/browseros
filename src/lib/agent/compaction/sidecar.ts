@@ -6,20 +6,24 @@ import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { looksLikeInjection } from "@/lib/agent/memory/injection";
 import { logger } from "@/lib/logging";
+import { conversationLocation } from "@/lib/assistant/conversation-location";
+import { withSidecarLock } from "@/lib/locks/conversation-lock";
 
 // Per-conversation compaction state (block-based redesign). The client-owned
 // transcript at /Documents/Chats/<id>.json is never touched by this module —
 // this is a derived cache only, safe to discard and regenerate at any time.
 //
 // Keyed by stable ChatMessage id instead of array position or content hash:
-// ChatMessage.content/.toolCalls are never mutated in place once persisted
-// (src/lib/assistant/messages.ts's truncateForEdit only ever removes the
-// newest turn and everything after it), so a projection referencing an id is
-// either still valid or the message is simply gone — no staleness/hash check
-// needed at all.
+// a cut (conversation-store.ts's truncateAt) only ever removes a message and
+// everything after it, so a projection referencing an id is either still
+// valid or the message is simply gone. The one in-place change to a persisted
+// message is mutateMessage (059 FR-025): a block records a digest of what it
+// summarised, and blocks.ts's withoutStaleBlocks drops a block whose members
+// were edited or partly cut — mutateMessage itself never touches this cache.
 
 const COMPONENT = "compaction";
-const DIR = path.join(dataDir(), "memory", "compaction");
+// Resolved per call — never at module load (see bos-lint/no-module-scope-data-path).
+const sidecarDir = () => path.join(dataDir(), "memory", "compaction");
 const DEFAULT_STALENESS_MS = 600_000;
 const SIDECAR_VERSION = 2;
 
@@ -30,6 +34,9 @@ export interface Block {
   memberIds: string[];
   turnCount: number;
   createdAt: string;
+  /** What the summary was written from (blocks.ts `blockOf`). Absent on a
+   *  block formed before it existed, which is used as it always was. */
+  digest?: string;
 }
 
 /** A message folded into a block summary. Layer 1's tool-result placeholders
@@ -74,8 +81,22 @@ export function emptySidecar(): Sidecar {
   };
 }
 
-function sidecarPath(convId: string): string {
-  return path.join(DIR, `${convId}.json`);
+/** WHERE a conversation's summary lives — beside the conversation, never in
+ *  BOS's shared data dir for a conversation BOS does not own (060 FR-023).
+ *
+ *  This is the last piece of 059's privacy property. 059 moved the transcript
+ *  and the attachments of an `app.<item>.<uuid>` conversation into the item's
+ *  own data; the compaction sidecar is a SUMMARY of that transcript, and it
+ *  stayed behind — so a private conversation's contents were still readable in
+ *  BOS's data dir, in prose, by anything that could read a file.
+ *
+ *  Resolved through the one function that knows (059's `conversationLocation`),
+ *  not by re-deriving the layout here. */
+async function sidecarPath(convId: string): Promise<string> {
+  const where = await conversationLocation(convId);
+  if (where.kind === "vfs") return path.join(sidecarDir(), `${convId}.json`);
+  const uuid = convId.slice(convId.lastIndexOf(".") + 1);
+  return path.join(where.dir, "compaction", `${uuid}.json`);
 }
 
 /** Read the sidecar for a conversation. Returns null when the file does not
@@ -84,7 +105,7 @@ function sidecarPath(convId: string): string {
  *  regenerated fresh on next use. */
 export async function readSidecar(convId: string): Promise<Sidecar | null> {
   try {
-    const raw = await fs.readFile(sidecarPath(convId), "utf8");
+    const raw = await fs.readFile(await sidecarPath(convId), "utf8");
     const parsed = JSON.parse(raw) as Partial<Sidecar>;
     if (parsed.version !== SIDECAR_VERSION) return null;
     return {
@@ -104,16 +125,23 @@ export async function readSidecar(convId: string): Promise<Sidecar | null> {
 
 /** Atomically persist the sidecar (temp-file + rename). */
 export async function writeSidecar(convId: string, sidecar: Sidecar): Promise<void> {
-  await fs.mkdir(DIR, { recursive: true });
-  await writeFileAtomic(sidecarPath(convId), JSON.stringify({ ...sidecar, updatedAt: new Date().toISOString() }, null, 2));
+  // Its OWN lock name, not the transcript's (063 C-3): a slow summarisation
+  // must not block a reply from being saved.
+  await withSidecarLock(convId, async () => {
+    const file = await sidecarPath(convId);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await writeFileAtomic(file, JSON.stringify({ ...sidecar, updatedAt: new Date().toISOString() }, null, 2));
+  });
 }
 
 export async function deleteSidecar(convId: string): Promise<void> {
-  try {
-    await fs.unlink(sidecarPath(convId));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
+  await withSidecarLock(convId, async () => {
+    try {
+      await fs.unlink(await sidecarPath(convId));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  });
 }
 
 /** Acquire the sidecar's block-formation lock. Returns the sidecar with the

@@ -1,5 +1,5 @@
 import type { PluginDefinition, PluginContext } from "@/lib/plugins/types";
-import { logger } from "@/lib/logging";
+import { enqueuePerKey } from "@/lib/agent/write-queue";
 
 // Memory plugin — wraps the existing memory system (fast-loop + slow-loop)
 // into a plugin. The memory loops run exclusively as scheduler jobs; this
@@ -10,18 +10,19 @@ async function getMemoryLoopsConfig() {
   return getMemoryLoopsConfig();
 }
 
-// ── Mutex guard ───────────────────────────────────────────────────────────
-// Prevents concurrent activate/deactivate from racing each other.
+// ── One lifecycle step at a time ──────────────────────────────────────────
+// initialize, dispose and setConfig each run after the previous step has
+// SETTLED, on the process-wide queue (057 design §3.6, S1): a step's own
+// failure reaches its own caller — Settings, the boot step — and the next step
+// still runs. A module-level mutex awaited the previous promise, so one failed
+// step failed every later one with the old error, and two module instances
+// (Next compiles instrumentation and the routes separately) did not serialise
+// each other at all.
 
-let _lifecyclePromise: Promise<void> | null = null;
+const LIFECYCLE_KEY = "plugins.bos-memory.lifecycle";
 
-async function runLifecycle(fn: () => Promise<void>): Promise<void> {
-  const prev = _lifecyclePromise;
-  _lifecyclePromise = (async () => {
-    if (prev) await prev;
-    await fn();
-  })();
-  return _lifecyclePromise;
+function runLifecycle(fn: () => Promise<void>): Promise<void> {
+  return enqueuePerKey(LIFECYCLE_KEY, fn);
 }
 
 // ── Job lifecycle helpers ─────────────────────────────────────────────────
@@ -78,43 +79,26 @@ const memoryPlugin: PluginDefinition = {
     } as Record<string, unknown>,
   },
   hooks: {},
-  initialize: async (ctx: PluginContext) => {
-    await runLifecycle(async () => {
-      try {
-        await seedAndResumeJobs();
-        ctx.log("info", "memory plugin: scheduler jobs seeded and resumed");
-      } catch (error) {
-        ctx.log("error", "memory plugin: failed to seed scheduler jobs", { error: (error as Error).message });
-      }
-    });
-  },
-  dispose: async () => {
-    await runLifecycle(async () => {
-      try {
-        await pauseJobs();
-      } catch (error) {
-        logger().error("plugins.memory", "failed to pause scheduler jobs", undefined, {
-          error: (error as Error).message,
-        });
-      }
-    });
-  },
+  // No catches: a step that fails rejects with its cause, and the caller —
+  // savePluginSettings, initializeActivePlugins — reports it, records it as
+  // this plugin's last error, and does not count it as done (FR-011).
+  initialize: (ctx: PluginContext) =>
+    runLifecycle(async () => {
+      await seedAndResumeJobs();
+      ctx.log("info", "memory plugin: scheduler jobs seeded and resumed");
+    }),
+  dispose: () => runLifecycle(pauseJobs),
   getConfig: async () => {
     const config = await getMemoryLoopsConfig();
     return config as unknown as Record<string, unknown>;
   },
-  setConfig: async (config: Record<string, unknown>) => {
-    const { patchPluginConfig } = await import("@/lib/plugins/registry");
-    await patchPluginConfig("bos-memory", config);
-    // Re-seed jobs with new intervals
-    try {
+  setConfig: (config: Record<string, unknown>) =>
+    runLifecycle(async () => {
+      const { patchPluginConfig } = await import("@/lib/plugins/registry");
+      await patchPluginConfig("bos-memory", config);
+      // Re-seed jobs with the new intervals.
       await seedAndResumeJobs();
-    } catch (error) {
-      logger().error("plugins.memory", "failed to re-seed scheduler jobs after config change", undefined, {
-        error: (error as Error).message,
-      });
-    }
-  },
+    }),
 };
 
 export default memoryPlugin;

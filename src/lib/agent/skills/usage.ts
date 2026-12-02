@@ -3,10 +3,12 @@ import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { readJsonFile } from "@/os/json-file";
 
 // Per-skill usage telemetry, kept in a sidecar so it never pollutes SKILL.md.
 // Drives the Curator's staleness decisions.
-const FILE = path.join(dataDir(), "skills", ".usage.json");
+// Resolved per call — never at module load (see bos-lint/no-module-scope-data-path).
+const file = () => path.join(dataDir(), "skills", ".usage.json");
 
 export interface UsageRecord {
   useCount: number;
@@ -15,17 +17,16 @@ export interface UsageRecord {
 }
 type UsageMap = Record<string, UsageRecord>;
 
+/** No file yet: no usage. A damaged file is an error — read as "no usage", the
+ *  next write would reset every count, and the Curator retires skills it
+ *  believes are unused. */
 async function read(): Promise<UsageMap> {
-  try {
-    return JSON.parse(await fs.readFile(FILE, "utf8")) as UsageMap;
-  } catch {
-    return {};
-  }
+  return ((await readJsonFile(file(), "skill usage file skills/.usage.json")) as UsageMap | undefined) ?? {};
 }
 
 async function write(map: UsageMap): Promise<void> {
-  await fs.mkdir(path.dirname(FILE), { recursive: true });
-  await writeFileAtomic(FILE, JSON.stringify(map, null, 2));
+  await fs.mkdir(path.dirname(file()), { recursive: true });
+  await writeFileAtomic(file(), JSON.stringify(map, null, 2));
 }
 
 export async function touchSkill(id: string, kind: "use" | "patch" = "use"): Promise<void> {

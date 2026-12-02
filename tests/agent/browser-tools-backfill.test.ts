@@ -13,12 +13,11 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { readFileSync, writeFileSync, rmSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
+import { freshModule } from "../services/_fresh-module";
 
-/* eslint-disable @typescript-eslint/no-require-imports */
 const AGENT_STORE = "../../src/lib/agent/subagents/store";
 function agentStore(): typeof import("../../src/lib/agent/subagents/store") {
-  delete require.cache[require.resolve(AGENT_STORE)];
-  return require(AGENT_STORE) as typeof import("../../src/lib/agent/subagents/store");
+  return freshModule(require.resolve(AGENT_STORE));
 }
 
 // The on-disk marker contract (like .conflict-tools-backfilled): pinned as a
@@ -34,7 +33,7 @@ test("a fresh seed ships the assistant with the browser driving tools", async ()
       expect(src, `seeded assistant should allow ${id}`).toContain(id);
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -55,7 +54,7 @@ test("a pre-existing assistant from before the feature gains the tools exactly o
     expect(after).toContain("browser_navigate");
     expect(after).toContain("browser_take_screenshot");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -75,6 +74,6 @@ test("a user who removes a browser tool after the backfill keeps it removed", as
     expect(after).not.toContain("browser_evaluate");
     expect(after).toContain("browser_navigate");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

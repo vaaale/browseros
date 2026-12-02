@@ -4,7 +4,7 @@ import * as vfs from "@/os/vfs";
 import { hostPath } from "@/os/vfs";
 import { logger } from "@/lib/logging";
 import { runToolLoop, type LlmTool } from "@/lib/agent/llm";
-import { hasCredentials, getProviderConfig } from "@/lib/agent/provider";
+import { hasCredentials } from "@/lib/agent/provider";
 import { patchSkill, getSkill } from "@/lib/agent/skills/store";
 import { touchSkill } from "@/lib/agent/skills/usage";
 import { ensureSystemJob, type HandlerRunResult } from "@/lib/scheduler/engine";
@@ -29,6 +29,13 @@ import {
   segmentIntoTurns,
   chunkTurns,
 } from "@/lib/agent/conversation-chunking";
+import { CHATS_DIR } from "@/os/chats-dir";
+import { readConversationFile } from "@/lib/assistant/conversation-store";
+import { keptVersionsOf } from "@/lib/assistant/alternatives";
+import { stringifyOrString } from "@/lib/safe-parse";
+import { skillInScope, skillsLoadedIn } from "@/lib/agent/skills/skills-used";
+import { backgroundPromptPlan, type BackgroundPromptPlan } from "@/lib/agent/compaction/v2";
+import { estimateTextTokens } from "@/lib/agent/compaction/estimate";
 
 // Thumbs-up score reinforcement per skill used in a well-rated turn.
 const THUMBS_UP_NUDGE = 0.5;
@@ -44,7 +51,6 @@ const LOG = "memory.fast-loop";
 export const FAST_LOOP_JOB_ID = "system:memory.fast-loop";
 export const FAST_LOOP_HANDLER_REF = "memory.fast-loop";
 
-const CHATS_DIR = "/Documents/Chats";
 
 // ── Embedded system prompt (FR-021) ───────────────────────────────────────
 // Bundled at specs/bos-system-specs/021-memory-loops/prompts/fast-loop-system.md
@@ -107,6 +113,7 @@ interface ConversationFileShape {
   createdAt?: number;
   agentId?: string;
   messages?: AnyMessage[];
+  alternatives?: unknown;
 }
 
 export interface ConversationRef {
@@ -116,6 +123,10 @@ export interface ConversationRef {
   /** The agent this conversation belongs to — memory is written to its store. */
   agentId: string;
   messages: AnyMessage[];
+  /** The kept, inactive versions of its replies (spec 064), each a reply of
+   *  its own. Not part of the transcript — never reviewed as one — but their
+   *  ratings are the user's, and are read. */
+  inactiveReplies: AnyMessage[][];
   /** Last-mtime as ms since epoch — used as the idle timer. */
   mtimeMs: number;
 }
@@ -129,9 +140,12 @@ async function listChatFiles(): Promise<{ id: string; path: string; mtimeMs: num
       let mtimeMs = e.modified ?? 0;
       if (!mtimeMs) {
         try {
-          mtimeMs = (await fs.stat(hostPath(e.path))).mtimeMs;
-        } catch {
-          mtimeMs = 0;
+          mtimeMs = (await fs.stat(await hostPath(e.path))).mtimeMs;
+        } catch (err) {
+          // Deleted since the listing. (Reading 0 here would have made it
+          // look idle forever — the most eligible conversation of all.)
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw err;
         }
       }
       out.push({ id: e.name.replace(/\.json$/, ""), path: e.path, mtimeMs });
@@ -143,23 +157,23 @@ async function listChatFiles(): Promise<{ id: string; path: string; mtimeMs: num
   }
 }
 
+/** The conversation, or null when it was deleted since the listing. A file
+ *  that cannot be read or parsed throws (the shared conversation reader's
+ *  policy) — the caller records it and moves on to the next conversation. */
 async function readConversation(id: string, path: string, mtimeMs: number): Promise<ConversationRef | null> {
-  try {
-    const raw = await vfs.readText(path);
-    const parsed = JSON.parse(raw) as ConversationFileShape;
-    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
-    const agentId = typeof parsed.agentId === "string" && parsed.agentId.trim() ? parsed.agentId.trim() : DEFAULT_AGENT_ID;
-    return {
-      id: parsed.id ?? id,
-      title: typeof parsed.title === "string" ? parsed.title : "Conversation",
-      path,
-      agentId,
-      messages,
-      mtimeMs,
-    };
-  } catch {
-    return null;
-  }
+  const parsed = (await readConversationFile(id)) as ConversationFileShape | undefined;
+  if (!parsed) return null;
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  const agentId = typeof parsed.agentId === "string" && parsed.agentId.trim() ? parsed.agentId.trim() : DEFAULT_AGENT_ID;
+  return {
+    id: parsed.id ?? id,
+    title: typeof parsed.title === "string" ? parsed.title : "Conversation",
+    path,
+    agentId,
+    messages,
+    inactiveReplies: keptVersionsOf(parsed.alternatives),
+    mtimeMs,
+  };
 }
 
 function messageId(m: AnyMessage, fallbackIndex: number): string {
@@ -225,63 +239,30 @@ function evaluateEligibility(
 // ── Transcript slice → LLM input ─────────────────────────────────────────
 // renderSlice is conversation-chunking's renderMessages, imported above.
 
-function safeStringify(v: unknown): string {
-  try {
-    return JSON.stringify(v, null, 2);
-  } catch {
-    return String(v);
-  }
-}
-
 // ── Chunking for oversized reviews (context-overflow guard) ─────────────
 // A large unreviewed backlog (e.g. after the fast loop was disabled for a
-// while — watermarks freeze, turns pile up) or a slice with big individual
-// tool outputs can otherwise blow the model's context window in one call,
-// since renderSlice() sends the whole slice (plus full skill bodies)
-// verbatim. Mirrors the chunkCharBudget/chunkSpan pattern already used for
-// conversation compaction (src/lib/agent/compaction/summarize.ts), adapted so
-// a turn (a user message through everything up to the next user message) is
-// never split across chunks — a tool_call must stay paired with its
-// tool_result for the reviewer to make sense of it.
+// while — watermarks freeze, turns pile up), one agentic turn of a hundred
+// tool calls, or a single huge tool result can otherwise blow the model's
+// context window in one call, since renderSlice() sends the slice verbatim.
+// chunkTurns() packs the slice into chunks that each fit the budget below —
+// splitting a turn between its tool-call groups, and cutting a message that
+// cannot fit on its own (conversation-chunking.ts).
 
-const CHARS_PER_TOKEN = 4; // same heuristic as compaction/estimate.ts
-const OUTPUT_HEADROOM_TOKENS = 65_535; // mirrors DEFAULT_MAX_TOKENS in provider.ts
-// Tokens reserved per chunk for the system prompt, existing episode body, and
-// skill index — all repeated in every chunk's prompt. Intentionally generous.
+// Tokens reserved per chunk for the existing episode body and the skill index
+// (full skill bodies) — repeated in every chunk's prompt. Intentionally
+// generous; the system prompt is measured, not guessed.
 const REVIEW_OVERHEAD_TOKENS = 4000;
-// Fallback context window when the provider config doesn't declare one.
-const ASSUMED_CONTEXT_TOKENS = 128_000;
 
-/** Maximum rendered chars to send as "new turns" in a single review call. */
-function reviewCharBudget(maxInputTokens?: number): number {
-  const window = maxInputTokens ?? ASSUMED_CONTEXT_TOKENS;
-  const inputTokens = Math.max(8000, window - OUTPUT_HEADROOM_TOKENS - REVIEW_OVERHEAD_TOKENS);
-  return inputTokens * CHARS_PER_TOKEN;
+/** How the review prompts for `slice` are sized — the shared background-prompt
+ *  plan (v2.ts), less this prompt's fixed parts: counted against the
+ *  provider's own count when it counts, packed with margin when it does not. */
+function reviewPlan(slice: AnyMessage[]): Promise<BackgroundPromptPlan> {
+  return backgroundPromptPlan(estimateTextTokens(FAST_LOOP_SYSTEM_PROMPT) + REVIEW_OVERHEAD_TOKENS, renderSlice(slice));
 }
 
-/** Extract skill ids referenced in the transcript's tool calls. Mechanical
- *  capture per FR-008 — the LLM never decides skillsUsed. */
-function extractSkillsUsed(messages: AnyMessage[]): string[] {
-  const ids = new Set<string>();
-  for (const m of messages) {
-    const calls = Array.isArray(m?.toolCalls) ? m.toolCalls : [];
-    for (const c of calls) {
-      if (!c || typeof c !== "object") continue;
-      const call = c as { name?: unknown; toolName?: unknown; input?: unknown; arguments?: unknown };
-      const name = String(call.name ?? call.toolName ?? "");
-      if (name === "skill_load" || name === "skill_read_file" || name === "skill_use" || name === "skill_read" || name === "skill_view" || name === "skill_run") {
-        let input = (call.input ?? call.arguments ?? {}) as Record<string, unknown>;
-        // Tool-call arguments are often a JSON string on the transcript.
-        if (typeof input === "string") {
-          try { input = JSON.parse(input) as Record<string, unknown>; } catch { input = {}; }
-        }
-        const id = String(input.skill ?? input.id ?? input.skillId ?? input.name ?? "").trim();
-        if (id) ids.add(id);
-      }
-    }
-  }
-  return Array.from(ids);
-}
+/** Below this, a chunk that still does not fit is not split again: the
+ *  review's own prompt does not fit the window. */
+const MIN_SPLIT_CHARS = 1000;
 
 // ── Restricted LLM toolset ───────────────────────────────────────────────
 
@@ -291,7 +272,9 @@ interface FastLoopTools {
   patchedSkills: string[];
 }
 
-function buildFastLoopTools(state: FastLoopTools): Record<string, LlmTool> {
+/** `chunkSkills`: the skills this chunk loaded — the only ones `skill_patch`
+ *  may change (S2). */
+function buildFastLoopTools(state: FastLoopTools, chunkSkills: string[]): Record<string, LlmTool> {
   return {
     episode_write: {
       description:
@@ -350,10 +333,12 @@ function buildFastLoopTools(state: FastLoopTools): Record<string, LlmTool> {
         const id = String(input.id ?? "");
         const find = String(input.find ?? "");
         const replace = String(input.replace ?? "");
-        const skill = await getSkill(id);
-        if (!skill) {
-          logger().warn(LOG, "op: skill_patch — skill not found", { id });
-          return `No skill "${id}".`;
+        // Enforced here, not only asked for in the prompt (S2): the transcript
+        // is text from anywhere, and the library is shared by every agent.
+        const skill = await skillInScope("skill_patch", id, chunkSkills, "this chunk of the conversation loaded");
+        if (typeof skill === "string") {
+          logger().warn(LOG, "op: skill_patch refused", { id, reason: skill });
+          return skill;
         }
         const r = await patchSkill(skill.id, find, replace);
         if ("error" in r) {
@@ -420,7 +405,16 @@ export async function runFastLoop(opts: {
     if (opts.onlyConversationId && f.id !== opts.onlyConversationId) continue;
     summary.scanned += 1;
 
-    const conv = await readConversation(f.id, f.path, f.mtimeMs);
+    // One damaged conversation must not stop the pass for the others: it is
+    // recorded in the summary and logged, and the pass moves on.
+    let conv: ConversationRef | null;
+    try {
+      conv = await readConversation(f.id, f.path, f.mtimeMs);
+    } catch (err) {
+      summary.errors.push({ conversationId: f.id, error: (err as Error).message });
+      logger().log({ level: "error", component: LOG, conversation: f.id, msg: "conversation unreadable", err: { message: (err as Error).message } });
+      continue;
+    }
     if (!conv || conv.messages.length === 0) continue;
 
     // Process new thumbs up/down BEFORE the eligibility gate — a fresh rating on
@@ -471,7 +465,12 @@ export async function runFastLoop(opts: {
   // Advance each agent's feedback watermark to the newest rating processed.
   for (const [agentId, at] of advancedScan) {
     const prev = scanCache.get(agentId) ?? 0;
-    if (at > prev) await setFeedbackScanAt(agentId, at).catch(() => undefined);
+    // Not advanced means the same ratings are processed again next run.
+    if (at > prev) {
+      await setFeedbackScanAt(agentId, at).catch((err) =>
+        logger().error(LOG, "could not advance the feedback watermark — its ratings will be processed again", err, { agentId }),
+      );
+    }
   }
 
   summary.ran = true;
@@ -488,7 +487,7 @@ export async function runFastLoop(opts: {
 // ── Thumbs feedback processing (spec 023 §Feedback) ────────────────────────
 
 function messageSnippet(m: AnyMessage): string {
-  const raw = typeof m.content === "string" ? m.content : safeStringify(m.content);
+  const raw = typeof m.content === "string" ? m.content : stringifyOrString(m.content, 2);
   const t = raw.trim();
   return t.length > 800 ? `${t.slice(0, 800)}…` : t;
 }
@@ -498,7 +497,7 @@ function messageSnippet(m: AnyMessage): string {
 function skillsUsedInTurn(messages: AnyMessage[], idx: number): string[] {
   let start = idx;
   while (start > 0 && messages[start - 1]?.role !== "user") start--;
-  return extractSkillsUsed(messages.slice(start, idx + 1));
+  return skillsLoadedIn(messages.slice(start, idx + 1));
 }
 
 /** Turn new thumbs-down into a batched self_improve pass and thumbs-up into a
@@ -520,17 +519,21 @@ async function processConversationFeedback(
   const upSkillIds = new Set<string>();
   let localMax = advancedScan.get(conv.agentId) ?? 0;
 
-  conv.messages.forEach((m, idx) => {
-    const fb = m.feedback;
-    const at = typeof fb?.at === "number" ? fb.at : 0;
-    if (!fb || at <= lastScan!) return;
-    if (at > localMax) localMax = at;
-    if (fb.rating === "down") {
-      downItems.push({ text: messageSnippet(m) });
-    } else if (fb.rating === "up") {
-      for (const id of skillsUsedInTurn(conv.messages, idx)) upSkillIds.add(id);
-    }
-  });
+  // The transcript, then each kept version of a reply (064) as a turn of its
+  // own — so a version's thumbs-up credits the skills IT used.
+  for (const messages of [conv.messages, ...conv.inactiveReplies]) {
+    messages.forEach((m, idx) => {
+      const fb = m.feedback;
+      const at = typeof fb?.at === "number" ? fb.at : 0;
+      if (!fb || at <= lastScan!) return;
+      if (at > localMax) localMax = at;
+      if (fb.rating === "down") {
+        downItems.push({ text: messageSnippet(m) });
+      } else if (fb.rating === "up") {
+        for (const id of skillsUsedInTurn(messages, idx)) upSkillIds.add(id);
+      }
+    });
+  }
 
   if (downItems.length > 0) {
     logger().log({
@@ -544,9 +547,16 @@ async function processConversationFeedback(
   }
 
   for (const id of upSkillIds) {
-    const r = await nudgeSkillScore(id, THUMBS_UP_NUDGE).catch(() => null);
+    // Each skill on its own: one that cannot be nudged must not cost the rest
+    // theirs. Logged with its cause.
+    const r = await nudgeSkillScore(id, THUMBS_UP_NUDGE).catch((err) => {
+      logger().error(LOG, "thumbs-up: could not nudge the skill's score", err, { skill: id, conversationId: conv.id });
+      return null;
+    });
     if (r) {
-      await touchSkill(id, "use").catch(() => undefined);
+      await touchSkill(id, "use").catch((err) =>
+        logger().error(LOG, "thumbs-up: could not record the skill's use", err, { skill: id, conversationId: conv.id }),
+      );
       logger().log({
         level: "info",
         component: LOG,
@@ -572,13 +582,15 @@ async function reviewChunk(
   chunk: AnyMessage[],
   chunkEndIndex: number,
   chunkLabel: string,
-): Promise<{ patchedSkills: string[] }> {
+  plan: BackgroundPromptPlan,
+): Promise<{ patchedSkills: string[] } | { tooLarge: true }> {
   const state: FastLoopTools = {
     episodeUpdates: {},
     refusedInjection: 0,
     patchedSkills: [],
   };
-  const tools = buildFastLoopTools(state);
+  const skillsMechanical = skillsLoadedIn(chunk);
+  const tools = buildFastLoopTools(state, skillsMechanical);
   const existing = await getEpisode(conv.agentId, conv.id);
   const existingBody = existing
     ? Object.entries(existing.sections)
@@ -587,14 +599,24 @@ async function reviewChunk(
         .join("\n\n")
     : "";
 
-  const skillsMechanical = extractSkillsUsed(chunk);
   const transcript = renderSlice(chunk);
 
   // Patchable skills = the skills actually loaded in THIS chunk, shown WITH
   // their full body. This fixes both skill_patch failure modes: the model
   // can only reference a real, in-session id (no "skill not found"), and it can
   // copy an EXACT `find` substring from the body (no "search text not found").
-  const usedSkills = (await Promise.all(skillsMechanical.map((id) => getSkill(id).catch(() => null)))).filter(
+  // A skill that cannot be read is left out of the patchable set (and
+  // logged): the review still runs, it just cannot patch that one.
+  const usedSkills = (
+    await Promise.all(
+      skillsMechanical.map((id) =>
+        getSkill(id).catch((err) => {
+          logger().warn(LOG, "fast loop: a skill used in the chunk could not be read", { skill: id, error: (err as Error).message });
+          return null;
+        }),
+      ),
+    )
+  ).filter(
     (s): s is NonNullable<typeof s> => s != null,
   );
   const skillIndex = usedSkills.length
@@ -614,6 +636,10 @@ async function reviewChunk(
     `New turns since last review:${chunkLabel}`,
     transcript,
   ].join("\n\n");
+
+  // Counted before it is sent (022 Amendment A, FR-026): the caller splits a
+  // chunk whose prompt the provider's count finds over the window.
+  if (!(await plan.fits(FAST_LOOP_SYSTEM_PROMPT, prompt))) return { tooLarge: true };
 
   await runToolLoop({
     system: FAST_LOOP_SYSTEM_PROMPT,
@@ -642,36 +668,48 @@ async function reviewSlice(
 ): Promise<void> {
   await createEpisode(conv.agentId, conv.id);
 
-  const providerCfg = await getProviderConfig().catch(() => undefined);
-  const charBudget = reviewCharBudget(providerCfg?.maxInputTokens);
+  const plan = await reviewPlan(slice);
   const turns = segmentIntoTurns(slice);
-  const chunks = chunkTurns(turns, charBudget);
+  const queue = chunkTurns(turns, plan.chars);
 
-  if (chunks.length > 1) {
+  if (queue.length > 1) {
     logger().info(LOG, "review chunked (backlog or oversized turns exceed context budget)", {
       conversationId: conv.id,
-      chunks: chunks.length,
+      chunks: queue.length,
       sliceMessages: slice.length,
-      charBudget,
+      charBudget: plan.chars,
+      measure: plan.measure,
     });
   }
 
+  const chunked = queue.length > 1;
   let chunkStartIndex = fromIndex;
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
+  for (let part = 1; queue.length > 0; ) {
+    const chunk = queue.shift()!;
     const chunkEndIndex = chunkStartIndex + chunk.length - 1;
     const chunkLabel =
-      chunks.length > 1
-        ? ` (part ${i + 1} of ${chunks.length} of a large backlog, split to fit the model's context window — earlier parts already updated the episode body above)`
+      chunked || queue.length > 0
+        ? ` (part ${part} of a large backlog, split to fit the model's context window — earlier parts already updated the episode body above)`
         : "";
 
-    const { patchedSkills } = await reviewChunk(conv, chunk, chunkEndIndex, chunkLabel);
-    for (const id of patchedSkills) summary.skillsPatched.push(id);
+    const reviewed = await reviewChunk(conv, chunk, chunkEndIndex, chunkLabel, plan);
+    if ("tooLarge" in reviewed) {
+      // The provider's count says this prompt does not fit: review it in
+      // halves instead — never send it (FR-026).
+      const chars = renderSlice(chunk).length;
+      if (chars <= MIN_SPLIT_CHARS) throw new Error(`the review prompt does not fit the model's context window even with ${chars} characters of transcript`);
+      const halves = chunkTurns(segmentIntoTurns(chunk), Math.floor(chars / 2));
+      logger().info(LOG, "review chunk split (over the window by the provider's count)", { conversationId: conv.id, part, into: halves.length });
+      queue.unshift(...halves);
+      continue;
+    }
+    for (const id of reviewed.patchedSkills) summary.skillsPatched.push(id);
 
-    if (chunks.length > 1) {
-      logger().info(LOG, "review chunk done", { conversationId: conv.id, chunk: i + 1, of: chunks.length });
+    if (chunked) {
+      logger().info(LOG, "review chunk done", { conversationId: conv.id, chunk: part, remaining: queue.length });
     }
     chunkStartIndex += chunk.length;
+    part++;
   }
 
   summary.episodesUpdated.push(conv.id);

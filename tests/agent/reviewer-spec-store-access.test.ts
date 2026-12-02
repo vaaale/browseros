@@ -38,7 +38,10 @@ import { join } from "path";
 import { readFileSync } from "fs";
 
 const REPO_ROOT = join(__dirname, "..", "..");
-const REVIEWER = join(REPO_ROOT, "seed", "method-packs", "spec-kit", "agents", "architect-reviewer", "AGENT.md");
+// BOS's own since 089 (it was the spec-kit pack's); its how-to is the
+// `bos-architecture-review` skill it loads first, which must carry the rule too.
+const REVIEWER = join(REPO_ROOT, "seed", "agents", "architect-reviewer", "AGENT.md");
+const REVIEW_SKILL = join(REPO_ROOT, "seed", "skills", "bos-architecture-review", "SKILL.md");
 
 /** The `tools:` frontmatter list, as ids. */
 function declaredTools(agentPath: string): string[] {
@@ -67,6 +70,12 @@ test("the reviewer's prompt names the tool that reaches an item spec store", () 
   ).toContain("app_spec_read");
 });
 
+test("and so does the review skill it loads", () => {
+  const skill = readFileSync(REVIEW_SKILL, "utf8");
+  expect(skill).toContain("app_spec_read");
+  expect(skill).toMatch(/item-<id>\//);
+});
+
 test("the reviewer's prompt does not present a VFS path as the only location", () => {
   const body = promptBody(REVIEWER);
   // A marketplace item's artifacts are store-prefixed (`item-<id>/spec.md`),
@@ -93,7 +102,7 @@ test("the reviewer can actually call the tool its prompt names", () => {
 
 test("a verify-against-BOS-source agent has no web tools to fall back to", () => {
   const tools = declaredTools(REVIEWER);
-  // Its stated job is checking design.md's claims "against BOS's real source
+  // Its stated job is checking a design's claims "against BOS's real source
   // and docs". The web cannot verify a BOS internal, so a web tool here has no
   // correct use — and in production its ONLY use was loop filler plus a
   // last-resort lookup of a spec it should have read locally.

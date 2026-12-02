@@ -16,7 +16,7 @@ Your job in one sentence: resolve the conflict with the `conflict_*` tools — a
 
 ## The conflict tools (035)
 
-Your task message names a **resolution session** and a `repo_path`. Every `conflict_*` tool takes that exact `repo_path`; they work identically for every repo BOS manages (its own source, a spec store, user-apps, a VFS mount), so there is nothing repo-specific for you to figure out.
+Your task message names a **resolution session** and a `repo_path`. Every `conflict_*` tool takes that exact `repo_path`; they work identically for every repo BOS manages (its own source, a spec store, one of the user's marketplaces, a VFS mount), so there is nothing repo-specific for you to figure out.
 
 1. `conflict_read` — the ours / base / theirs content and the marker hunks. Read every conflicting file before deciding anything.
 2. `conflict_write` — the full merged file, markers removed. **This is your default.** Anything you can reasonably decide — a superset, a formatting-only divergence, one side clearly subsuming the other — you resolve yourself, without asking.

@@ -35,6 +35,8 @@ const ALL_CAPABILITIES: AppCapability[] = [
   "storage",
   "services:read",
   "assistant",
+  "plugin",
+  "voice",
 ];
 
 /** Install an item the only way an install is recorded: one `system/<id>`
@@ -77,7 +79,7 @@ test("granting a capability does not revoke the app's storage grant", async () =
     expect(stored).toContain("assistant");
     expect(stored.length).toBe(6);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -96,7 +98,7 @@ test("every capability in the AppCapability union is grantable", async () => {
     // UI gives no sign, because the PUT succeeds.
     expect(grantFile(dir, "everything").sort()).toEqual([...ALL_CAPABILITIES].sort());
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -112,7 +114,7 @@ test("an undeclared assistant grant is still refused, and reported", async () =>
     expect(body.warning).toContain("assistant");
     expect(grantFile(dir, "quiet")).toEqual(["storage"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -129,6 +131,78 @@ test("GET reports granted and declared separately", async () => {
     expect(body.capabilities).toEqual(["storage"]);
     expect(body.declared.sort()).toEqual(["assistant", "storage"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
+});
+
+// ── The `plugin` capability, and declaration gating declared once (spec 057
+// FR-019, FR-021; design §3.10, §8 row 31) ───────────────────────────────────
+// `plugin` lets an app call its OWN item's plugin and hear its events — a trust
+// grant like `assistant`, so it is declaration-gated the same way. The gating
+// was a policy written twice: the route's DECLARATION_GATED and AppsTab's
+// `requiresDeclaration` flags.
+
+import { readdirSync, statSync } from "fs";
+import { relative } from "path";
+
+test("the plugin capability is refused unless the app declares it, and granted when it does", async () => {
+  const { dir, cleanup } = useTestDataDir("caps-plugin");
+  try {
+    installApp(dir, "quiet", { entry: "src/main.tsx" });
+    const refused = (await (await put("quiet", ["storage", "plugin"])).json()) as { rejected?: string[] };
+    expect(refused.rejected).toEqual(["plugin"]);
+    expect(grantFile(dir, "quiet")).toEqual(["storage"]);
+
+    installApp(dir, "role-play", { entry: "src/main.tsx", capabilities: ["plugin"] });
+    const granted = (await (await put("role-play", ["plugin"])).json()) as { rejected?: string[] };
+    expect(granted.rejected).toBeUndefined();
+    expect(grantFile(dir, "role-play")).toEqual(["plugin"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+// ── The `voice` capability (spec 061 FR-006, C-3) ────────────────────────────
+// Speech is heard by everyone in the room, so — like `assistant` and `plugin` —
+// only an app whose app.json says it speaks can be granted it.
+
+test("the voice capability is refused unless the app declares it, and granted when it does", async () => {
+  const { dir, cleanup } = useTestDataDir("caps-voice");
+  try {
+    installApp(dir, "quiet", { entry: "src/main.tsx" });
+    const refused = (await (await put("quiet", ["storage", "voice"])).json()) as { rejected?: string[] };
+    expect(refused.rejected).toEqual(["voice"]);
+    expect(grantFile(dir, "quiet")).toEqual(["storage"]);
+
+    installApp(dir, "role-play", { entry: "src/main.tsx", capabilities: ["assistant", "voice"] });
+    const granted = (await (await put("role-play", ["assistant", "voice"])).json()) as { rejected?: string[] };
+    expect(granted.rejected).toBeUndefined();
+    expect(grantFile(dir, "role-play").sort()).toEqual(["assistant", "voice"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a body that is not JSON is a 400 that says so", async () => {
+  const { dir, cleanup } = useTestDataDir("caps-bad-body");
+  try {
+    installApp(dir, "editor", { entry: "src/main.tsx" });
+    const res = await PUT(new Request("http://t/api/apps/editor/capabilities", { method: "PUT", body: "{not json" }) as never, {
+      params: Promise.resolve({ id: "editor" }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/JSON/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("which capabilities need a declaration is stated once, beside the capability list", () => {
+  const SRC = join(__dirname, "..", "..", "src");
+  const walk = (d: string): string[] =>
+    readdirSync(d).flatMap((n) => (statSync(join(d, n)).isDirectory() ? walk(join(d, n)) : /\.(ts|tsx)$/.test(n) ? [join(d, n)] : []));
+  const copies = walk(SRC)
+    .filter((f) => /requiresDeclaration|DECLARATION_GATED\b|DECLARATION_GATED_CAPABILITIES\s*[:=]/.test(readFileSync(f, "utf8")))
+    .map((f) => relative(SRC, f).split("\\").join("/"));
+  expect(copies).toEqual(["os/types.ts"]);
 });

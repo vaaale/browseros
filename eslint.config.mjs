@@ -10,17 +10,13 @@ const escape = (f) => f.replace(/[[\]]/g, "\\$&");
 
 const BASELINE = [
   "src/app/api/a2ui/route.ts",
-  "src/app/api/apps/[id]/capabilities/route.ts",
-  "src/app/api/assistant/conversations/[conversationId]/messages/route.ts",
   "src/app/api/assistant/feature-branches/route.ts",
   "src/app/api/assistant/reflect/route.ts",
   "src/app/api/assistant/runs/[runId]/events/route.ts",
   "src/app/api/assistant/runs/[runId]/surface-agents/route.ts",
   "src/app/api/assistant/runs/[runId]/surface-tools/route.ts",
   "src/app/api/assistant/runs/[runId]/tool-results/route.ts",
-  "src/app/api/assistant/runs/route.ts",
   "src/app/api/assistant/self-improve/route.ts",
-  "src/app/api/copilotkit/route.ts",
   "src/app/api/events/[id]/ack/route.ts",
   "src/app/api/events/handlers/route.ts",
   "src/app/api/events/preference/route.ts",
@@ -28,40 +24,21 @@ const BASELINE = [
   "src/app/api/events/route.ts",
   "src/app/api/events/stream/route.ts",
   "src/app/api/events/unregister/route.ts",
-  "src/app/api/git-remotes/route.ts",
   "src/app/api/gitfs/reconcile/route.ts",
   "src/app/api/integrations/[id]/credentials/route.ts",
   "src/app/api/integrations/[id]/services/[serviceId]/poll/route.ts",
-  "src/app/api/integrations/git-providers/route.ts",
   "src/app/api/integrations/telegram/user/disconnect/route.ts",
   "src/app/api/integrations/telegram/user/status/route.ts",
-  "src/app/api/integrations/webhooks/[integrationId]/[serviceId]/route.ts",
-  "src/app/api/llm/openai/[...path]/route.ts",
-  "src/app/api/logs/route.ts",
-  "src/app/api/media-proxy/route.ts",
   "src/app/api/memory/consolidate/route.ts",
   "src/app/api/methods/route.ts",
-  "src/app/api/repositories/route.ts",
   "src/app/api/secrets/[service]/route.ts",
   "src/app/api/secrets/[service]/verify/route.ts",
   "src/app/api/self-heal/route.ts",
-  "src/app/api/services/[id]/config/route.ts",
-  "src/app/api/services/[id]/route.ts",
   "src/app/api/services/events/route.ts",
-  "src/app/api/specs/route.ts",
-  "src/app/api/system/git/route.ts",
   "src/app/api/voice/test/route.ts",
-  "src/app/api/voice/voices/route.ts",
-  "src/app/apps/[...slug]/route.ts",
-  "src/apps/build-studio/HistoryDialog.tsx",
-  "src/apps/build-studio/MethodPicker.tsx",
   "src/apps/build-studio/conflict/ConflictStatusHeader.tsx",
-  "src/apps/build-studio/index.tsx",
   "src/apps/chat/index.tsx",
   "src/apps/docs/index.tsx",
-  "src/apps/event-viewer/index.tsx",
-  "src/apps/files/index.tsx",
-  "src/apps/marketplace/index.tsx",
   "src/apps/memory/components/EpisodesTab.tsx",
   "src/apps/memory/components/LoopsTab.tsx",
   "src/apps/memory/components/ProfileTab.tsx",
@@ -72,192 +49,78 @@ const BASELINE = [
   "src/apps/scheduler/index.tsx",
   "src/components/agent/MermaidDiagram.tsx",
   "src/components/agent/SelfImproveIndicator.tsx",
-  "src/components/agent/v2/ChatInputV2.tsx",
   "src/components/agent/v2/ElicitationCards.tsx",
-  "src/components/agent/v2/FrontendToolsV2.tsx",
-  "src/components/agent/v2/InfoPanelV2.tsx",
-  "src/components/apps/IframeApp.tsx",
-  "src/components/apps/ProviderSettings.tsx",
-  "src/components/apps/assistant-broker.ts",
   "src/components/apps/assistant/AgentSelector.tsx",
-  "src/components/apps/assistant/ConversationPanel.tsx",
-  "src/components/apps/settings/AppsTab.tsx",
-  "src/components/apps/settings/AssistantTab.tsx",
-  "src/components/apps/settings/BuildStudioTab.tsx",
-  "src/components/apps/settings/CompactionTab.tsx",
-  "src/components/apps/settings/ConfigForm.tsx",
   "src/components/apps/settings/DefaultAgentTab.tsx",
-  "src/components/apps/settings/DevHarnessTab.tsx",
-  "src/components/apps/settings/LogsTab.tsx",
   "src/components/apps/settings/McpServersTab.tsx",
-  "src/components/apps/settings/SelfImprovementTab.tsx",
-  "src/components/apps/settings/ServiceConfigPanel.tsx",
   "src/components/apps/settings/ServiceLogViewer.tsx",
-  "src/components/apps/settings/ServicesTab.tsx",
-  "src/components/apps/settings/ToolsTab.tsx",
-  "src/components/apps/settings/VersionsTab.tsx",
-  "src/components/apps/settings/VoiceTab.tsx",
-  "src/components/apps/settings/assistant/AgentDetails.tsx",
   "src/components/apps/settings/assistant/DangerZone.tsx",
   "src/components/apps/settings/assistant/NewAgentDialog.tsx",
-  "src/components/apps/settings/assistant/ToolAccordions.tsx",
   "src/components/apps/settings/integrations/ClientSecretUpload.tsx",
-  "src/components/apps/settings/integrations/IntegrationDetailView.tsx",
   "src/components/apps/settings/integrations/OAuthCredentialsPanel.tsx",
   "src/components/apps/settings/integrations/PollingSection.tsx",
-  "src/components/apps/settings/integrations/TelegramBotAgentConfig.tsx",
   "src/components/apps/settings/integrations/TelegramBotAuthSection.tsx",
   "src/components/apps/settings/integrations/WebhookSection.tsx",
-  "src/components/apps/settings/integrations/useIntegrations.ts",
-  "src/components/apps/settings/versions/GitRemotesTab.tsx",
   "src/components/desktop/ConflictLaunch.tsx",
   "src/components/desktop/EventBell.tsx",
   "src/components/desktop/SetupWizard.tsx",
-  "src/components/desktop/Topbar.tsx",
-  "src/components/desktop/VersionControls.tsx",
-  "src/components/desktop/setup-wizard/Step1AiProvider.tsx",
   "src/components/desktop/setup-wizard/Step6SettingUp.tsx",
   "src/components/desktop/subscribeEventStream.ts",
   "src/components/gitops/ConflictSessionBadge.tsx",
   "src/components/logging/useLogContextMenu.tsx",
-  "src/components/settings/TelegramWebhookConfig.tsx",
   "src/components/voice/VoiceWaveform.tsx",
-  "src/core/service/ServiceManager.ts",
   "src/core/service/ServiceRegistry.ts",
-  "src/core/service/manifestValidator.ts",
-  "src/hooks/useVoice.ts",
-  "src/lib/agent/compaction/summarize.ts",
   "src/lib/agent/compaction/v2.ts",
-  "src/lib/agent/conversations-server.ts",
-  "src/lib/agent/conversations.ts",
-  "src/lib/agent/llm.ts",
   "src/lib/agent/memory/agent-memory.ts",
   "src/lib/agent/memory/consolidate.ts",
   "src/lib/agent/memory/episodes.ts",
-  "src/lib/agent/memory/fast-loop.ts",
-  "src/lib/agent/memory/search.ts",
   "src/lib/agent/memory/topics.ts",
   "src/lib/agent/memory/watermarks.ts",
   "src/lib/agent/seed-sync.ts",
   "src/lib/agent/skills/store.ts",
-  "src/lib/agent/subagents/claude-runner.ts",
   "src/lib/agent/subagents/run-registry.ts",
-  "src/lib/agent/subagents/store.ts",
   "src/lib/agent/subagents/transcript.ts",
-  "src/lib/agent/tool-kernel.ts",
-  "src/lib/agent/tool-metadata-overrides.ts",
-  "src/lib/apps/build.ts",
-  "src/lib/apps/store.ts",
-  "src/lib/assistant/agent-loop.ts",
-  "src/lib/assistant/client/run-client.ts",
   "src/lib/assistant/client/surface-agents.ts",
-  "src/lib/assistant/conversation-store.ts",
-  "src/lib/assistant/gate.ts",
-  "src/lib/assistant/messages.ts",
-  "src/lib/assistant/model-turn.ts",
-  "src/lib/assistant/run-manager.ts",
-  "src/lib/assistant/start-run.ts",
   "src/lib/assistant/tools/server/conflict-resolve.ts",
-  "src/lib/assistant/tools/server/conversation-review.ts",
-  "src/lib/assistant/tools/server/delegate-common.ts",
   "src/lib/assistant/tools/server/file-to-markdown.ts",
   "src/lib/assistant/tools/server/files.ts",
-  "src/lib/assistant/tools/server/git-remotes.ts",
-  "src/lib/assistant/tools/server/git.ts",
   "src/lib/assistant/tools/server/memory.ts",
   "src/lib/assistant/tools/server/skills.ts",
-  "src/lib/assistant/tools/server/specs.ts",
   "src/lib/assistant/tools/server/video-tools.ts",
-  "src/lib/datafs/clone.ts",
-  "src/lib/dev/repo-fs.ts",
-  "src/lib/dev/spec-fs.ts",
   "src/lib/docs/roots.ts",
   "src/lib/docs/store.ts",
   "src/lib/events/loopback.ts",
   "src/lib/events/migrate-integrations.ts",
   "src/lib/events/store.ts",
   "src/lib/events/stream.ts",
-  "src/lib/file-handlers/registry.ts",
-  "src/lib/gitops/auth.ts",
   "src/lib/gitops/conflict-agent.ts",
-  "src/lib/gitops/filesystems.ts",
   "src/lib/gitops/git-credential-helper.ts",
-  "src/lib/gitops/git-ops.ts",
   "src/lib/gitops/lock.ts",
-  "src/lib/gitops/logging.ts",
-  "src/lib/gitops/reconcile.ts",
   "src/lib/gitops/sessions/store.ts",
-  "src/lib/gitops/sync-status.ts",
-  "src/lib/iframe-sdk/index.ts",
   "src/lib/integrations/__tests__/oauth-delta-scope.test.ts",
   "src/lib/integrations/actions/dispatcher.ts",
   "src/lib/integrations/adapters/base.ts",
   "src/lib/integrations/oauth/manager.ts",
-  "src/lib/integrations/scheduler/daemon.ts",
   "src/lib/integrations/scheduler/jobs.ts",
   "src/lib/integrations/secrets/keyfile.ts",
-  "src/lib/integrations/secrets/store.ts",
-  "src/lib/integrations/services/gsuite/adapters/gmail-webhook.ts",
   "src/lib/integrations/services/gsuite/adapters/gmail.ts",
   "src/lib/integrations/services/gsuite/client.ts",
-  "src/lib/integrations/services/telegram/adapters/bot-webhook.ts",
-  "src/lib/integrations/services/telegram/adapters/bot.ts",
   "src/lib/integrations/services/telegram/auth.ts",
-  "src/lib/integrations/services/telegram/context-cache.ts",
   "src/lib/integrations/services/telegram/mtproto-client.ts",
   "src/lib/integrations/services/telegram/search-index.ts",
   "src/lib/integrations/services/telegram/user-cache.ts",
-  "src/lib/integrations/webhooks/manager.ts",
-  "src/lib/integrations/webhooks/verify.ts",
   "src/lib/logging/client/browser-logger.ts",
-  "src/lib/logging/local-reader.ts",
-  "src/lib/logging/services/logging-service.ts",
-  "src/lib/logging/sinks/file-log-sink.ts",
-  "src/lib/marketplace/client.ts",
   "src/lib/marketplace/migrate-installed-state.ts",
   "src/lib/marketplace/migrate-user-apps.ts",
-  "src/lib/mcp/client.ts",
-  "src/lib/mcp/gateway.ts",
-  "src/lib/plugins/loader.ts",
-  "src/lib/plugins/registry.ts",
-  "src/lib/scheduler/engine.ts",
-  "src/lib/scheduler/lock.ts",
   "src/lib/scheduler/migrate.ts",
-  "src/lib/self-heal/diagnostician.ts",
   "src/lib/self-heal/intake.ts",
   "src/lib/self-heal/report.ts",
   "src/lib/self-heal/runs.ts",
   "src/lib/self-heal/store.ts",
-  "src/lib/specs/item-stores.ts",
   "src/lib/specs/method/builtin-pack.ts",
-  "src/lib/specs/method/constitution.ts",
   "src/lib/specs/method/modules.ts",
-  "src/lib/specs/method/overlay.ts",
-  "src/lib/specs/method/preflight.ts",
-  "src/lib/specs/pipeline.ts",
-  "src/lib/specs/promote.ts",
-  "src/lib/specs/repositories.ts",
-  "src/lib/specs/seed.ts",
-  "src/lib/specs/store-git.ts",
-  "src/lib/specs/stores.ts",
-  "src/lib/system/bash.ts",
-  "src/lib/system/git.ts",
-  "src/lib/system/run-command.ts",
-  "src/lib/voice/client/config-store.ts",
-  "src/lib/voice/stt-client.ts",
-  "src/lib/voice/tts/omnivoice.ts",
   "src/lib/voice/tts/openai.ts",
-  "src/os/atomic-write.ts",
   "src/os/fs/docs-fs.ts",
-  "src/os/fs/git-fs.ts",
-  "src/os/fs/spec-fs.ts",
-  "src/os/vfs.ts",
-  "src/plugins/self-heal/index.ts",
-  "src/system/items/capabilities.ts",
-  "src/system/items/installed.ts",
-  "src/system/marketplace/install/bundledAssets.ts",
-  "src/system/marketplace/install/serviceInstaller.ts",
-  "src/system/marketplace/install/symlinkManager.ts",
   "tests/agent/delegation-targets.test.ts",
   "tests/bastion/image-autobuild.test.ts",
   "tests/e2e/mounts-sync.test.ts",
@@ -278,8 +141,93 @@ const BASELINE = [
   "tools/supervisor/lib/push.mjs",
   "tools/supervisor/lib/secrets.mjs",
   "tools/supervisor/lib/worktree.mjs",
-  "tools/supervisor/log-store.mjs",
 ].map(escape);
+
+// ── Data paths are resolved per call, never at module load ──────────────────
+//
+// `dataDir()` and the roots derived from it are NOT constants for the life of a
+// process: a Supervisor preview, a DataFS clone and every unit test point them
+// somewhere else after the module was imported. `const FILE =
+// path.join(dataDir(), "x.json")` at module level binds whichever directory was
+// current at first import — design-heuristics.md documented it as "found twice";
+// seven more were then found, one of which made a unit test write into the
+// developer's real data/voice-config.json. A rule rather than a convention.
+const DATA_ROOT_FNS = new Set(["dataDir", "canonicalDataDir", "specsRoot", "dataClonesDir", "cloneSource"]);
+const FUNCTION_NODES = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
+// spec 058: BOS's server is a multi-GB process, and Node starts a child by
+// forking the process that calls it — ~250 ms during which the server serves
+// nothing. `@/lib/process` runs every child in a small helper process instead,
+// and this rule keeps it the only way. Its own rule, not a no-restricted-syntax
+// selector, because BASELINE turns that one off for the very files that
+// spawned; and not no-restricted-imports, which cannot see import() or require.
+const CHILD_PROCESS = new Set(["child_process", "node:child_process"]);
+const MCP_STDIO = "@modelcontextprotocol/sdk/client/stdio.js";
+const MCP_STDIO_ALLOWED = new Set(["getDefaultEnvironment"]);
+const literalSource = (node) => (node && node.type === "Literal" && typeof node.value === "string" ? node.value : null);
+const bosPlugin = {
+  rules: {
+    "no-direct-child-process": {
+      meta: {
+        type: "problem",
+        messages: {
+          direct:
+            "Start processes through `@/lib/process` (execFile / start), not `{{source}}`. A spawn from BOS's server forks a multi-GB process and blocks its event loop for ~250 ms (spec 058, docs/dev/design-heuristics.md).",
+          mcp: "Use BosStdioClientTransport (src/lib/mcp/stdio-transport.ts): the SDK's StdioClientTransport spawns from the server (spec 058). Only `getDefaultEnvironment` may be imported from {{source}}.",
+        },
+        schema: [],
+      },
+      create(context) {
+        const check = (node, source, names) => {
+          if (source === null) return;
+          if (CHILD_PROCESS.has(source)) context.report({ node, messageId: "direct", data: { source } });
+          // `names` null: what is used cannot be seen (import *, a default import, import(), require).
+          else if (source === MCP_STDIO && (names === null || names.some((n) => !MCP_STDIO_ALLOWED.has(n))))
+            context.report({ node, messageId: "mcp", data: { source } });
+        };
+        const namedImports = (specifiers) =>
+          specifiers.every((sp) => sp.type === "ImportSpecifier") ? specifiers.map((sp) => (sp.imported.type === "Identifier" ? sp.imported.name : sp.imported.value)) : null;
+        return {
+          ImportDeclaration(node) {
+            check(node, literalSource(node.source), namedImports(node.specifiers));
+          },
+          ExportNamedDeclaration(node) {
+            if (!node.source) return;
+            check(node, literalSource(node.source), node.specifiers.map((sp) => (sp.local.type === "Identifier" ? sp.local.name : sp.local.value)));
+          },
+          ExportAllDeclaration(node) {
+            check(node, literalSource(node.source), null);
+          },
+          ImportExpression(node) {
+            check(node, literalSource(node.source), null);
+          },
+          CallExpression(node) {
+            if (node.callee.type === "Identifier" && node.callee.name === "require") check(node, literalSource(node.arguments[0]), null);
+          },
+        };
+      },
+    },
+    "no-module-scope-data-path": {
+      meta: {
+        type: "problem",
+        messages: {
+          capture:
+            "`{{name}}()` evaluated at module load binds whichever data directory was current when this module was first imported — previews, DataFS clones and tests change it later. Resolve it per call: `const file = () => path.join({{name}}(), …)`. See docs/dev/design-heuristics.md.",
+        },
+        schema: [],
+      },
+      create(context) {
+        return {
+          CallExpression(node) {
+            const name = node.callee.type === "Identifier" ? node.callee.name : null;
+            if (!name || !DATA_ROOT_FNS.has(name)) return;
+            if (context.sourceCode.getAncestors(node).some((a) => FUNCTION_NODES.has(a.type))) return;
+            context.report({ node, messageId: "capture", data: { name } });
+          },
+        };
+      },
+    },
+  },
+};
 
 const eslintConfig = defineConfig([
   ...nextVitals,
@@ -347,7 +295,7 @@ const eslintConfig = defineConfig([
   //
   // Empty `catch {}` blocks are the same thing in statement form.
   {
-    files: ["src/**/*.{ts,tsx,mjs}", "tools/**/*.{ts,mjs}", "tests/**/*.{ts,tsx}"],
+    files: ["src/**/*.{ts,tsx,mjs}", "tools/**/*.{ts,mjs}", "tests/**/*.{ts,tsx}", "e2e/rig/**/*.mjs"],
     rules: {
       "no-restricted-syntax": [
         "error",
@@ -368,6 +316,18 @@ const eslintConfig = defineConfig([
             "Swallowed error: this `.catch` takes no parameter, so nothing about the failure was examined. Bind the error and either report it (`logger().error(...)`) or rethrow.",
         },
         {
+          // `try { ... } catch { return {}; }` — the statement form of the
+          // parameterless `.catch` above. Never having bound the error, it
+          // cannot have inspected it. This shape was most of the data-loss
+          // defects fixed with it (settings store, voice config, conversation
+          // store, provider config): "nothing saved" and "could not read" came
+          // back as the same answer, and the next save wrote defaults over the
+          // user's data.
+          selector: "CatchClause[param=null]",
+          message:
+            "Parameterless catch: the error is never bound, so it cannot have been inspected — an expected absence and a real failure take the same path. Bind it and test for the case you expect (`if ((err as NodeJS.ErrnoException).code === 'ENOENT') ...`), and rethrow or report everything else. For JSON state files use src/os/json-file.ts.",
+        },
+        {
           // `try { ... } catch { }` / `catch (err) { }`.
           selector: "CatchClause > BlockStatement[body.length=0]",
           message:
@@ -375,6 +335,21 @@ const eslintConfig = defineConfig([
         },
       ],
     },
+  },
+
+  {
+    files: ["src/**/*.{ts,tsx,mjs}"],
+    plugins: { "bos-lint": bosPlugin },
+    rules: { "bos-lint/no-module-scope-data-path": "error" },
+  },
+
+  // One way to start a process (spec 058). Test code under src/ and the
+  // process module itself are the only exemptions.
+  {
+    files: ["src/**/*.{ts,tsx,mjs,js}"],
+    ignores: ["src/lib/process/**", "src/**/__tests__/**"],
+    plugins: { "bos-lint": bosPlugin },
+    rules: { "bos-lint/no-direct-child-process": "error" },
   },
 
   // BASELINE — every file that already had one when the rule went in.
@@ -390,8 +365,9 @@ const eslintConfig = defineConfig([
   // are one decision not to stop the world for a cleanup.
   //
   // THE HOLE THIS LEAVES, stated rather than discovered: a file on this list is
-  // unprotected, so a NEW swallow added to one of these 271 files goes unflagged.
-  // 1146 of the 1417 linted files are covered, and every new file is. If you are
+  // unprotected, so a NEW swallow added to one of these 180 files goes unflagged.
+  // 1197 of the 1377 linted files are covered, and every new file is (counted
+  // with ESLint's own calculateConfigForFile, 058). If you are
   // editing a file that is on this list, fix its swallows and remove the entry —
   // that is the intended way for the list to empty.
   // Spread, because flat config rejects an empty `files` array — so when the

@@ -25,7 +25,9 @@ Three transports:
 - **`sse`** — server‑sent events. Same fields as `http`.
 - **`stdio`** — a local spawned process: `command` + `args` + `env` + `cwd`
   (e.g. `command: "docker"`, `args: ["run","-i","--rm", …]`). Older configs that
-  packed a command line into `endpoint` still work (parsed as a fallback).
+  packed a command line into `endpoint` still work (parsed as a fallback). The
+  process gets the SDK's default environment plus `env`. None of the server's
+  own environment is inherited.
 
 ---
 
@@ -36,6 +38,12 @@ Persists the server list at `data/mcp-servers.json`
 upsert by name; remove takes a name). Seeded from `BOS_MCP_SERVERS`
 (comma‑separated endpoints) on first use.
 
+Every write is queued on the file (`enqueuePerKey`): two read‑modify‑writes at
+once used to read the same list, and the second save dropped the first's server
+(062 A‑11). Inside the queue, after the write, the store tells the session pool
+(`serverSettingsWritten`, below): a stdio server whose process‑making settings
+changed — or that was removed — is retired, and discovery forgets its tools.
+
 ---
 
 ## Client (`src/lib/mcp/client.ts`)
@@ -43,8 +51,68 @@ upsert by name; remove takes a name). Seeded from `BOS_MCP_SERVERS`
 Wraps `@modelcontextprotocol/sdk`: `connectMcpClient` (right transport, with custom
 headers / stdio command+args), `extractContent` (text + MCP‑UI passthrough +
 images), and `probeMcpServer` (used by the MCP panel status and the Settings
-**Test** button). Designed to **degrade gracefully** — an unreachable server yields
-an error for that server rather than failing the chat.
+**Test** button). A `stdio` server is started by `BosStdioClientTransport`
+(`src/lib/mcp/stdio-transport.ts`), **not** the SDK's `StdioClientTransport`.
+It is the SDK's transport on `start()` from `@/lib/process`, so the server runs
+under BOS's process helper instead of being forked from the multi-GB server
+(spec 058). It keeps the SDK's framing and its close sequence: stdin EOF, then
+SIGTERM after 2 s, then SIGKILL after 2 s more. Unlike the SDK, `send()` settles
+on the write itself, so a request whose stream is destroyed (the helper died)
+rejects instead of hanging. Lint refuses the SDK's stdio transport anywhere
+else in `src/`. The transport records how the process ended (`exit` —
+`{ code, signal }`) *before* it reports the close, so the gateway can say a call
+died because its server exited. Designed to **degrade gracefully** — an
+unreachable server yields an error for that server rather than failing the chat.
+
+A connect is bounded (8 s; 30 s for stdio, which may have to boot). A connect
+that times out **closes what it started** and clears its timer — it used to leave
+the stdio child running until BOS exited (062 A‑4). And a client closed right
+after a stop still **delivers the stop**: the SDK sends `notifications/cancelled`
+without awaiting it, and a close that landed first aborted that send, so the
+server never learned the call was stopped. `close()` waits for every
+notification already being sent (requests are not waited for).
+
+## Sessions (`src/lib/mcp/sessions.ts`, 062)
+
+How the gateway reaches a server: `openSession(cfg)` → `{ client, pooled,
+tools(), exit(), release() }`.
+
+- **A stdio server keeps one live process**, per server configuration, per BOS
+  process, shared by every caller (an agent's `mcp_tool_call`, an item's
+  `sdk.mcp`, an MCP app's proxy call). Its first call starts it; its tool list
+  is read **once per session** (cleared by `notifications/tools/list_changed`);
+  concurrent calls share the client, multiplexed by JSON‑RPC id. Before this,
+  every call started the process anew — one role‑play image was five `uvx
+  comfy-mcp` start‑ups and five `tools/list`.
+- **Pool on `globalThis`** (`__bosMcpStdioSessions`), keyed by the server's
+  `name` with a **fingerprint** (sha‑256 of `command`, `args`, resolved `cwd`,
+  `env`, `endpoint`). Instrumentation and each route handler are separate module
+  graphs; a module‑level map would start one server per graph. Editing a
+  server's description restarts nothing.
+- **Single flight**: two first calls start one process; a failed connect fails
+  every waiter and leaves no entry.
+- **It ends** when idle for `MCP_STDIO_IDLE_MS` (5 min, after its last call),
+  when its settings are written (the store's hook) or found changed at the next
+  open (the fingerprint — a write by another process or by hand), and when its
+  process dies. *Retired* means no new call uses it; a call already running
+  finishes against the server it started on, and the process ends after it. A
+  removed server's next call is refused by the allow‑list (`no-such-server`),
+  never by a dead session.
+- **A crash** drops the session at once; the calls in flight fail
+  `server-exited` with the exit code (its stderr is in BOS's log), and the next
+  call starts it again.
+- **HTTP/SSE stay per call** — connect, list, call, close — as before: a
+  streamable‑HTTP session is the server's own state with its own expiry.
+  `probeMcpServer` (Settings → **Test**) is never pooled: it tests a config,
+  maybe unsaved, and must start it fresh.
+
+A stdio server now keeps whatever state it holds between calls (a working
+directory, a login) for the life of its session.
+
+Discovery's short memory lives here too: `recentTools(cfg)` / `rememberTools`
+— a 60 s cache of each server's tool list for `find`/`list`, keyed by name and
+fingerprint, dropped when the server's settings are written. **Calls never use
+it**: a call reads the tool list through its session.
 
 ### Images come out of the result, not through it
 
@@ -72,18 +140,72 @@ result reads to them as a short description.
 
 How the agent actually uses MCP tools (014). Instead of injecting tools, the agent
 gets a tiny fixed tool set and the per‑server **descriptions** in its instructions
-(`composeInstructions` injects an index of the agent's *allowed* servers). The
-gateway provides three operations, all enforcing the agent's allowlist (`011`):
+(`composeInstructions` injects an index of the agent's *allowed* servers). Every
+entry point takes an **`McpCaller`** — `{ agentId, caller, runId? }` — whose agent's
+allow‑list (`011`) decides which servers it reaches, and whose `caller`
+(`"assistant"`, `"api"`, `"mcp-app"`, `item:<id>`) is logged:
 
-- `findTools(query, agentId?)` — search tool name+description across allowed servers
+- `findTools(query, who)` — search tool name+description across allowed servers
   (v1 matcher = wildcard/substring via `makeToolMatcher`, isolated so semantic
   search can replace it; returns `McpToolDescriptor[]` with schemas).
-- `listServerTools(server, agentId?)` — one server's tools, with schemas.
-- `callServerTool(server, tool, args, agentId?)` — execute, reusing
-  `connectMcpClient` + `extractContent` (MCP‑UI passthrough, images lifted out).
-  Returns `{ result, attachments? }`; `mcp_tool_call` persists the attachments and
-  hands the loop a `ToolExecuteResult`. Per‑server tool lists are cached briefly
-  (TTL) so repeated find/list/call don't reconnect each time.
+- `listServerTools(server, who)` — one server's tools, with schemas.
+- `callServerToolRaw(server, tool, args, opts)` — **the one call policy** (below).
+- `callServerTool(server, tool, args, opts)` — the policy plus the agent‑facing
+  encoding (`extractContent`: MCP‑UI passthrough, images lifted out). Returns
+  `{ result, attachments? }` or `{ error, failure }`; `mcp_tool_call` persists the
+  attachments and hands the loop a `ToolExecuteResult`.
+- `readServerResource(server, uri, who)` — an MCP app's `ui://` document.
+
+### The one call policy — `callServerToolRaw` (062 ADR‑1)
+
+`opts` is `McpCallOptions` = `McpCaller` + `{ signal?, onProgress?, timeoutMs? }`.
+In order: resolve the server for the caller, open its session, read its tools,
+validate the arguments against the tool's schema (`validate.ts`, cached by tool
+**and schema content** — a server whose schema changed is validated against the
+new one, 062 A‑5), apply the adapter, call, log, release.
+
+- **Resolution and its three refusals.** The agent is a persisted one, or — for a
+  headless run — the in‑memory agent registered under that id for `runId`. An id
+  no agent has is refused **`unknown-agent`** (062 A‑2). An agent's MCP list
+  permits exactly the servers it names — none when it names none, for every
+  kind of agent (072). Then **`no-such-server`** (*no MCP server named "x" is
+  configured (Settings → MCP Servers)*) and **`not-allowed`** (*MCP server "x" is
+  not allowed for agent Writer ("writer") — allow it in Settings → Agents → Writer →
+  MCP*): the path names the agent as that page lists it, by its display name, and the
+  id follows to tell two of a name apart. The old single sentence named neither the
+  agent nor the fix.
+- **What an empty list means** is one rule, `mcpListPermits`
+  (`src/lib/agent/agent-permissions.ts`, 068 C-5): a non-empty list permits only
+  the servers it names (by name or endpoint); an empty or absent one is **every
+  server** for BOS's own agents and **no server** for an installed item's agent
+  (the agent store stamps its `itemId`). The prompt's MCP index block reads the
+  same rule, so it names exactly what the agent can reach. An item agent's list
+  is its effective one — the item's defaults with what the user allowed in
+  Settings → Agents ([item plugins §11](../plugins/item-plugins.md#11-the-agents-an-item-brings)).
+- **A stop is not a failure.** When `opts.signal` aborts, the call **rejects with
+  the signal's own reason** — after the SDK has sent `notifications/cancelled`
+  (the SDK's own rejection, `McpError(RequestTimeout)`, is replaced).
+- **Progress** goes to `opts.onProgress`, and resets the request's timer.
+- **The limit**: `timeoutMs` per request, reset on progress; default
+  `MCP_CALL_TIMEOUT_MS` = 280 s (`mcpRequestOptions`).
+- **A tool that ran and failed is a result** (`isError: true`), never a failure.
+  Only "the call did not happen / did not finish" is: the answer is then
+  `{ error, failure }`, `failure` one of `unknown-agent`, `no-such-server`,
+  `not-allowed`, `connect`, `unknown-tool`, `invalid-arguments`, `timeout`
+  (`timeoutMs`), `server-exited` (`code`, `signal`), `call` (`cause`). `error` is
+  `describeMcpFailure(failure)` — the one wording.
+- **One log line per call**, component `mcp.gateway`: `server`, `tool`,
+  `agentId`, `caller`, `transport`, `session` (`pooled` | `per-call`),
+  `durationMs`, `outcome` (`ok` | `tool-error` | `failed` | `refused` |
+  `aborted`), `failure`. `info` for ok/tool‑error/aborted, `warn` otherwise.
+  Arguments and results never enter it.
+
+The Assistant's `mcp_tool_call` passes the run's `signal` and turns progress into
+`ctx.onEvent({ type: "mcp_progress", mcp: { server, tool }, progress, total? })`
+— a `tool_progress` event that also re‑arms the run's idle tool timeout, so a
+long call that reports progress is not cut off. (No top‑level `tool` key: the
+chat card would draw it as a nested child card. The card does not draw MCP
+progress.) The routes pass no signal.
 
 ### `mcp_tool_call.args` is a hand‑escaped JSON **string**
 
@@ -105,33 +227,36 @@ payload must still parse.
 
 The agent‑facing read tool **`mcp_server_list`**
 (`src/lib/assistant/tools/server/mcp.ts`) enforces the allowlist too: it resolves its
-list through the same gate — `allowedServers(agentId)` — rather than the raw global
+list through the same gate — `allowedServers(who)` — rather than the raw global
 registry (`listMcpServers()`), so the servers it advertises are exactly the ones the
 rest of the gateway will accept for that agent (`048`). A missing `agentId` surfaces
 the gateway's in‑band `Error: … (no active-agent fallback)` instead of falling back
 to the full registry.
 
-Exposed at **`/api/mcp/tools`** (GET `?server=` / `?find=`; POST `{server,tool,args}`)
-and to the agent as `findTools` / `listMcpServerTools` / `callMcpServerTool`
-(`McpActions.tsx`, which threads the chat's `agentId` for scoping).
+**No tool result carries a server's credentials.** `mcp_server_list`, and the server
+lists `mcp_server_add` and `mcp_server_remove` answer with, are summaries —
+`{ name, description?, transport }`, from the gateway's `serverSummary` — never the
+config: its `endpoint`, `apiKey`, `headers`, `command`, `args` and `env` stay in
+Settings. A tool result is the model's context and is saved in the chat transcript, and
+the full config once put every bearer token and header secret into both. An item's
+`sdk.mcp.servers()` answers the same summary, from the same function
+(`tests/assistant/mcp-tools-no-credentials.test.ts`).
 
-## Runtime wiring (`src/lib/agent/runtime.ts`)
+Exposed at **`/api/mcp/tools`** (GET `?server=` / `?find=` with a required
+`agent` — 400 without it; POST `{server, tool, arguments, agent}`) and to the
+agent as the server tools `mcp_server_list`, `mcp_tool_search`,
+`mcp_server_tools`, `mcp_tool_schema` and `mcp_tool_call`
+(`src/lib/assistant/tools/server/mcp.ts`), which pass the run's agent.
 
-`buildRuntimeOptions()` does **not** inject user‑configured MCP servers (the gateway
-handles those). It injects **only** the managed browser‑automation server (when
-enabled — see [Browser automation](../automation/browser-automation.md)), a small
-curated tool set. Note: CopilotKit 1.61 only fetches MCP tools when the runtime is
-given an `actions` array (`handleServiceAdapter → getToolsFromMCP`), so it passes
-`actions: []` to enable that path for the automation server. (This is the gate that
-previously left the chat with **no** MCP tools at all.)
-
----
+An item calls MCP through the same policy, as one of its own agents —
+`sdk.mcp` ([item plugins §17](../plugins/item-plugins.md)).
 
 ## Interactive UI: MCP‑UI and MCP Apps (`src/lib/mcp/ui.ts`)
 
 Two conventions exist for a tool that wants to show a UI, and BOS supports both.
-Either way the result is encoded into one `MCP-UI…` marker string
-(`encodeMcpUi`/`parseMcpUi`) and rendered by `components/agent/v2/McpAppFrame.tsx`
+The MCP gateway builds a structured `mcpUi` field from the tool's declaration
+or embedded resource. The assistant streams and saves it on the tool message
+alongside the model-facing result text. `components/agent/v2/McpAppFrame.tsx` renders it
 in a **sandboxed iframe** (no `allow-same-origin` — a third‑party document stays in
 an opaque origin).
 
@@ -142,12 +267,11 @@ an opaque origin).
 | How BOS gets it | `extractContent()` in `client.ts` | `resources/read`, on render, via `GET /api/mcp/ui` |
 | Payload field | `html` / `url` | `resource: { server, uri }` |
 
-**The MCP Apps branch deliberately carries a reference, not the document.** The
-marker string *is* the tool result: the model reads it and it is persisted with
-the conversation. A real app's single‑file bundle runs to hundreds of kilobytes of
-markup the model cannot act on (the reference server's dashboard is 319 KB), so
-only the tool's own `text` and `structured` output are spent on context and
-`McpAppFrame` fetches the document when the card renders.
+For declared MCP Apps, `mcpUi` carries the resource reference and the data for
+the app. `McpAppFrame` fetches the document when the message renders. The model
+receives result text through the normal tool message path. The renderer treats
+all result text, including legacy `MCP-UI…` strings, as text even if it resembles
+app metadata.
 
 Both spellings of the declaration are read — `_meta.ui.resourceUri` and the
 deprecated `_meta["ui/resourceUri"]` — because `registerAppTool` in
@@ -234,17 +358,16 @@ pure and cannot do I/O — and `McpAppFrame` performs it against
 
 Two boundaries, both deliberate:
 
-- **The server is host‑supplied.** It comes from the payload BOS encoded when the
+- **The server is host‑supplied.** It comes from the app metadata BOS built when the
   tool ran, never from the app, so a third‑party document cannot name a different
   server than the one it came from. The app sends only a tool name and arguments.
 - **The agent's allowlist still applies.** The route delegates to
   `callServerToolRaw()` — the same function `mcp_tool_call` uses. It is not a
   softer door into the gateway; it is the same door.
 
-`callServerToolRaw()` is where the call policy now lives (allowlist, tool lookup,
-schema validation, adapter, timeout); `callServerTool()` is a thin wrapper that
-adds the agent‑facing string/marker encoding. One gate, two callers — a
-duplicated gate is how one copy eventually drifts into a weaker one.
+`callServerToolRaw()` is where the call policy lives (above); `callServerTool()` is
+a thin wrapper that extracts text, attachments and app metadata. One gate, every
+caller — a duplicated gate is how one copy eventually drifts into a weaker one.
 
 The result crosses back **raw**. An app is an MCP client: it reads
 `structuredContent` and `isError` off the real object, so the agent path's
@@ -269,14 +392,15 @@ otherwise.
   what the Settings "Test connection" button uses.
 - **DELETE `?name=<name>`** removes (also accepts `?endpoint=` for back‑compat).
 
-**GET `/api/mcp/ui?server=<name>&uri=<ui://…>&agent=<id>`** → `{ html, mimeType }`
-resolves an MCP app's declared resource. A thin delegate over
+**GET `/api/mcp/ui?server=<name>&uri=<ui://…>&agent=<id>`** (all three required)
+→ `{ html, mimeType }` resolves an MCP app's declared resource. A thin delegate over
 `readServerResource()`, so the agent's server allowlist is enforced on it exactly
 as on every other gateway entry point.
 
 Config UI: **Settings → MCP Servers** (`src/components/apps/settings/McpServersTab.tsx`,
 registered as the `mcp` namespace) — CRUD for all three transports, a **Description**
-field, custom headers/env editors, a **Test** button, and JSON import. Agent actions
-(`McpActions.tsx`): management — `listMcpServers` / `addMcpServer` / `removeMcpServer`;
-usage (the gateway) — `findTools` / `listMcpServerTools` / `callMcpServerTool`. The MCP
+field, custom headers/env editors, a **Test** button, and JSON import. The agent's
+server tools (`src/lib/assistant/tools/server/mcp.ts`): management —
+`mcp_server_add` / `mcp_server_remove`; usage (the gateway) — `mcp_server_list`,
+`mcp_tool_search`, `mcp_server_tools`, `mcp_tool_schema`, `mcp_tool_call`. The MCP
 panel (`InfoPanel.tsx`) lists servers and probes each for live status.

@@ -1,5 +1,7 @@
 import "server-only";
-import { spawn, type ChildProcess } from "node:child_process";
+import { dataDir } from "@/os/data-dir";
+import { start } from "@/lib/process";
+import { orAbsent, pathExists } from "@/os/path-exists";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,10 +10,15 @@ import { gitLogger } from "./logging";
 import type { GitAuth } from "./auth";
 import { buildCredentialConfig } from "./git-credential-helper";
 import { getGitIdentity } from "@/lib/config/store";
+import { recordGitInvocation } from "./transcript";
+import { assertAllowedRemote, CONFIGURED_REMOTE_PROTOCOLS } from "./remote-policy";
+import { remoteNameRefusal } from "./remote-url";
+import { LOCK_FILE } from "./lock";
 
 // Core git operations — thin wrappers around the git CLI. Auth and locking are
-// the caller's responsibility. All functions use `spawn` (not `exec`) for
-// security and streaming capability.
+// the caller's responsibility. Every git run goes through one collector,
+// `collectGit`, which starts git through the process helper (spec 058): no
+// shell, stdin empty, no output cap.
 
 export type MergeStrategy = "merge" | "merge-squash" | "commit";
 
@@ -66,6 +73,9 @@ async function runGit(
      *  plumbing merge against a scratch index). Passed per-spawn rather than
      *  set on `process.env`, which would race every concurrent git call. */
     env?: Record<string, string>;
+    /** GIT_ALLOW_PROTOCOL for a run against a URL a user or agent just named
+     *  (`assertAllowedRemote`'s answer). Default: CONFIGURED_REMOTE_PROTOCOLS. */
+    allowProtocols?: string;
   } = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   // Wire up the credential helper so HTTPS token/OAuth auth works for
@@ -73,32 +83,43 @@ async function runGit(
   // Returns empty for SSH/unauthenticated ops, so this is safe to apply always.
   const cred = await buildCredentialConfig(opts.auth);
   const finalArgs = cred.args.length ? [...cred.args, ...args] : args;
+  const t0 = Date.now();
+  // `args`, not `finalArgs`: the transcript shows the command as typed, never
+  // the credential plumbing prepended above.
+  const record = (exitCode: number, stdout: string, stderr: string) =>
+    recordGitInvocation({ args, cwd: opts.cwd, exitCode, stdout, stderr, durationMs: Date.now() - t0 });
 
-  return new Promise((resolve, reject) => {
-    const child: ChildProcess = spawn("git", finalArgs, {
+  try {
+    const { stdout, stderr, exitCode } = await collectGit(finalArgs, {
       cwd: opts.cwd,
-      env: { ...process.env, ...authEnv(opts.auth), ...cred.env, ...(opts.env ?? {}) },
+      // GIT_ALLOW_PROTOCOL last, so nothing above can widen it: it overrides
+      // every `protocol.*.allow` in git config, and leaves `ext::`, `fd::`,
+      // `git://` and remote helpers unrunnable (remote-policy.ts).
+      env: { ...process.env, ...authEnv(opts.auth), ...cred.env, ...(opts.env ?? {}), GIT_ALLOW_PROTOCOL: opts.allowProtocols ?? CONFIGURED_REMOTE_PROTOCOLS },
       timeout: opts.timeout,
-      stdio: ["ignore", "pipe", "pipe"],
     });
+    const out = stdout.toString("utf8").trim();
+    record(exitCode, out, stderr);
+    return { stdout: out, stderr, exitCode };
+  } catch (err) {
+    record(-1, "", (err as GitError).message);
+    throw err;
+  }
+}
 
-    let stdout = "";
-    let stderr = "";
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-
-    child.on("error", (err) => {
-      reject(makeError("GIT_SPAWN_FAILED", `git spawn failed: ${err.message}`));
-    });
-
-    child.on("close", (code) => {
-      resolve({ stdout: stdout.trim(), stderr: stderr.trim(), exitCode: code ?? 1 });
-    });
+/** One git run, collected: stdout as one Buffer — decoded once by the caller,
+ *  so a UTF-8 character split across two pipe chunks survives (it was decoded
+ *  chunk by chunk) — stderr as trimmed text, and the exit code (a signal reads
+ *  as 1). Git that could not be run at all rejects GIT_SPAWN_FAILED. */
+function collectGit(args: string[], opts: { cwd?: string; env: NodeJS.ProcessEnv; timeout?: number }): Promise<{ stdout: Buffer; stderr: string; exitCode: number }> {
+  return new Promise((resolve, reject) => {
+    const child = start("git", args, { cwd: opts.cwd, env: opts.env, timeout: opts.timeout, stdin: "ignore" });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr!.on("data", (chunk: Buffer) => err.push(chunk));
+    child.on("error", (e) => reject(makeError("GIT_SPAWN_FAILED", `git spawn failed: ${e.message}`)));
+    child.on("close", (code) => resolve({ stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8").trim(), exitCode: code ?? 1 }));
   });
 }
 
@@ -110,13 +131,46 @@ async function runGit(
  *  step) as well as remote-tracking refs. Callers own their own logging. */
 export async function runGitCommand(
   args: string[],
-  opts: { cwd?: string; auth?: GitAuth; timeout?: number; env?: Record<string, string> } = {},
+  opts: { cwd?: string; auth?: GitAuth; timeout?: number; env?: Record<string, string>; allowProtocols?: string } = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return runGit(args, opts);
 }
 
 export function makeError(code: string, message: string, suggestion?: string): GitError {
   return { code, message, suggestion };
+}
+
+export interface RestoreStep {
+  label: string;
+  run: () => Promise<unknown>;
+}
+
+/** THE cleanup after a failed merge or rebase (here and reconcile.ts): every
+ *  step runs, and each that failed comes back as "<label> failed: <cause>" for
+ *  the caller to ATTACH to what it reports — a repository left mid-merge is an
+ *  irreversible state the user must hear about, not a log line (AGENTS §1.2). */
+export async function restore(steps: RestoreStep[]): Promise<string[]> {
+  const failed: string[] = [];
+  for (const step of steps) {
+    try {
+      await step.run();
+    } catch (err) {
+      failed.push(`${step.label} failed: ${(err as { message?: string }).message ?? String(err)}`);
+    }
+  }
+  return failed;
+}
+
+/** The sentence a caller attaches, or null when everything was restored. */
+export function notRestored(failed: string[]): string | null {
+  return failed.length ? `The repository could not be restored: ${failed.join("; ")}` : null;
+}
+
+/** A git command whose non-zero exit is itself the failure (the cleanup
+ *  steps above). */
+export async function gitOrThrow(args: string[], opts: { cwd: string }): Promise<void> {
+  const { exitCode, stderr } = await runGit(args, opts);
+  if (exitCode !== 0) throw makeError("GIT_RESTORE_FAILED", `git ${args.join(" ")}: ${stderr}`);
 }
 
 function parseAheadBehind(output: string): AheadBehind {
@@ -147,15 +201,18 @@ function isAuthFailure(stderr: string): boolean {
   );
 }
 
-export function isMergeConflict(stderr: string): boolean {
-  return /CONFLICT/i.test(stderr) || /merge failed/i.test(stderr);
+/** Did a merge or rebase stop on a conflict? git reports one on STDOUT
+ *  ("CONFLICT (content): …", "Automatic merge failed") — reading stderr alone
+ *  took every conflict for some other failure, and left the merge in place. */
+export function isMergeConflict(output: { stdout: string; stderr: string }): boolean {
+  return [output.stdout, output.stderr].some((text) => /CONFLICT/i.test(text) || /merge failed/i.test(text));
 }
 
 /**
  * A committer identity for a history-writing git command, used ONLY when the
  * repo (and the environment) doesn't already have one.
  *
- * Every repo BOS manages that BOS itself created — a spec store, `user-apps`,
+ * Every repo BOS manages that BOS itself created — a spec store, a marketplace,
  * a VFS mount clone — is a bare `git init` with no `user.email`, and a
  * container image typically has no global identity either. `git tag -a`,
  * `git commit` and `git merge` all HARD-FAIL in that state ("Committer
@@ -188,6 +245,7 @@ export async function cloneRepo(
   targetPath: string,
   branch?: string,
   auth?: GitAuth,
+  opts: { allowProtocols?: string } = {},
 ): Promise<void> {
   const op = "git.clone";
   // Auth is supplied to git via the credential helper (see runGit), never
@@ -200,7 +258,7 @@ export async function cloneRepo(
   gitLogger().debug({ op, repoPath: targetPath, remote: url });
   const t0 = Date.now();
 
-  const { stdout, stderr, exitCode } = await runGit(args, { auth });
+  const { stdout, stderr, exitCode } = await runGit(args, { auth, allowProtocols: opts.allowProtocols });
   const durationMs = Date.now() - t0;
 
   if (exitCode !== 0) {
@@ -222,7 +280,7 @@ export async function fetchRepo(
   auth?: GitAuth,
 ): Promise<AheadBehind> {
   const op = "git.fetch";
-  const args = ["fetch", remote ?? "all"];
+  const args = ["fetch", "--", remote ?? "all"];
   if (branch) args.push(branch);
 
   gitLogger().debug({ op, repoPath, remote });
@@ -291,7 +349,7 @@ export async function unshallowRepo(
 ): Promise<void> {
   const op = "git.unshallow";
   const { stderr, exitCode } = await runGit(
-    ["fetch", "--unshallow", remote],
+    ["fetch", "--unshallow", "--", remote],
     { cwd: repoPath, auth, timeout: 600_000 },
   );
   if (exitCode !== 0) {
@@ -306,13 +364,23 @@ export async function pushRepo(
   remote: string,
   branch: string,
   auth?: GitAuth,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; sourceBranch?: string; forceLease?: string } = {},
 ): Promise<void> {
   const op = "git.push";
   // --force-with-lease (not --force): fails instead of overwriting if the
   // remote moved since our last fetch of it, so an explicit user-requested
   // force-push still can't silently clobber someone else's concurrent push.
-  const args = opts.force ? ["push", "--force-with-lease", remote, branch] : ["push", remote, branch];
+  let refspec = branch;
+  if (opts.sourceBranch !== undefined) {
+    const refs = [opts.sourceBranch, branch].map((name) => `refs/heads/${name}`);
+    for (const ref of refs) await gitOrThrow(["check-ref-format", ref], { cwd: repoPath });
+    refspec = `${refs[0]}:${refs[1]}`;
+  }
+  if (opts.forceLease !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(opts.forceLease)) {
+    throw makeError("INVALID_FORCE_LEASE", "The remote commit must be an exact commit ID.");
+  }
+  const lease = opts.forceLease ? `--force-with-lease=refs/heads/${branch}:${opts.forceLease}` : "--force-with-lease";
+  const args = ["push", ...(opts.force ? [lease] : []), "--", remote, refspec];
 
   gitLogger().debug({ op, repoPath, remote, durationMs: undefined });
   const t0 = Date.now();
@@ -321,10 +389,14 @@ export async function pushRepo(
   const durationMs = Date.now() - t0;
 
   if (exitCode !== 0) {
-    const code = isAuthFailure(stderr) ? "GIT_AUTH_FAILURE" : "GIT_PUSH_FAILED";
+    const code = isAuthFailure(stderr) ? "GIT_AUTH_FAILURE"
+      : opts.forceLease && /\(stale info\)/i.test(stderr || stdout) ? "STALE_FORCE_LEASE"
+      : opts.sourceBranch !== undefined && /\[rejected\].*\((?:non-fast-forward|fetch first)\)/i.test(stderr || stdout)
+        ? "GIT_NON_FAST_FORWARD" : "GIT_PUSH_FAILED";
     const suggestion = code === "GIT_AUTH_FAILURE"
       ? "Check your credentials in Settings → Git Providers."
-      : "Verify the remote is accessible and the branch exists.";
+      : code === "STALE_FORCE_LEASE" ? "The remote moved. Pull again and review its current commits before deciding."
+        : "Verify the remote is accessible and the branch exists.";
     gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code, message: stderr || stdout, suggestion } });
     throw makeError(code, stderr || stdout, suggestion);
   }
@@ -335,6 +407,7 @@ export async function pushRepo(
 export async function listRemoteBranches(
   url: string,
   auth?: GitAuth,
+  opts: { allowProtocols?: string } = {},
 ): Promise<string[]> {
   const op = "git.listRemoteBranches";
 
@@ -343,8 +416,8 @@ export async function listRemoteBranches(
 
   // Auth is supplied via the credential helper (see runGit), not the URL.
   const { stdout, stderr, exitCode } = await runGit(
-    ["ls-remote", "--heads", url],
-    { auth },
+    ["ls-remote", "--heads", "--", url],
+    { auth, allowProtocols: opts.allowProtocols },
   );
   const durationMs = Date.now() - t0;
 
@@ -372,11 +445,13 @@ export async function addRemote(
   url: string,
 ): Promise<void> {
   const op = "git.addRemote";
+  // THE allow-list (remote-url.ts), for every caller: refused before git runs.
+  await assertAllowedRemote({ name, url });
   gitLogger().debug({ op, repoPath, remote: name });
   const t0 = Date.now();
 
   const { stderr, exitCode } = await runGit(
-    ["remote", "add", name, url],
+    ["remote", "add", "--", name, url],
     { cwd: repoPath },
   );
   const durationMs = Date.now() - t0;
@@ -398,7 +473,7 @@ export async function removeRemote(
   const t0 = Date.now();
 
   const { stderr, exitCode } = await runGit(
-    ["remote", "remove", name],
+    ["remote", "remove", "--", name],
     { cwd: repoPath },
   );
   const durationMs = Date.now() - t0;
@@ -417,8 +492,9 @@ export async function setRemoteUrl(
   url: string,
 ): Promise<void> {
   const op = "git.setRemoteUrl";
+  await assertAllowedRemote({ url });
   const { stderr, exitCode } = await runGit(
-    ["remote", "set-url", name, url],
+    ["remote", "set-url", "--", name, url],
     { cwd: repoPath },
   );
   if (exitCode !== 0) {
@@ -434,8 +510,10 @@ export async function renameRemote(
   newName: string,
 ): Promise<void> {
   const op = "git.renameRemote";
+  const refusal = remoteNameRefusal(newName);
+  if (refusal) throw makeError("INVALID_NAME", refusal);
   const { stderr, exitCode } = await runGit(
-    ["remote", "rename", oldName, newName],
+    ["remote", "rename", "--", oldName, newName],
     { cwd: repoPath },
   );
   if (exitCode !== 0) {
@@ -488,7 +566,7 @@ export async function getDefaultBranch(
 
   // Auth is supplied via the credential helper (see runGit), not the URL.
   const { stdout, stderr, exitCode } = await runGit(
-    ["ls-remote", "--symref", url, "HEAD"],
+    ["ls-remote", "--symref", "--", url, "HEAD"],
     { auth },
   );
   const durationMs = Date.now() - t0;
@@ -651,18 +729,18 @@ export async function mergeBranch(
     // AD-002: stash local → squash merge remote → commit → pop stash.
     await stashChanges(repoPath);
     try {
-      const { stderr: mergeErr, exitCode: mergeCode } = await runGit(
+      const { stdout: mergeOut, stderr: mergeErr, exitCode: mergeCode } = await runGit(
         ["merge", "--squash", `${remote}/${branch}`],
         { cwd: repoPath },
       );
-      if (mergeCode !== 0 && isMergeConflict(mergeErr)) {
+      if (mergeCode !== 0 && isMergeConflict({ stdout: mergeOut, stderr: mergeErr })) {
         const durationMs = Date.now() - t0;
         // merge --squash never sets MERGE_HEAD — discard it with reset+clean
         // BEFORE popping the stash in `finally`, so the stash doesn't get
         // applied on top of a half-conflicted working tree.
-        await resetHardAndClean(repoPath).catch(() => undefined);
-        gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code: "MERGE_CONFLICT", message: mergeErr } });
-        throw makeError("MERGE_CONFLICT", mergeErr, "Resolve manually or try a different strategy.");
+        const unrestored = notRestored(await restore([{ label: "reset --hard and clean", run: () => resetHardAndClean(repoPath) }]));
+        gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code: "MERGE_CONFLICT", message: unrestored ? `${mergeErr}\n${unrestored}` : mergeErr } });
+        throw makeError("MERGE_CONFLICT", mergeErr, unrestored ?? "Resolve manually or try a different strategy.");
       }
       await runGit(
         ["commit", "-m", `Fetch remote changes from ${remote}/${branch}`],
@@ -680,20 +758,22 @@ export async function mergeBranch(
     // it — but the plain "merge" strategy auto-commits on a non-fast-forward,
     // so it needs the same fallback identity as every other commit-writing
     // call here. Harmless to pass unconditionally either way.
-    const { stderr, exitCode } = await runGit(args, { cwd: repoPath, env: await gitIdentityEnv(repoPath) });
+    const { stdout, stderr, exitCode } = await runGit(args, { cwd: repoPath, env: await gitIdentityEnv(repoPath) });
     const durationMs = Date.now() - t0;
 
-    if (exitCode !== 0 && isMergeConflict(stderr)) {
+    if (exitCode !== 0 && isMergeConflict({ stdout, stderr })) {
       // Abort cleanly before surfacing the conflict: `merge --squash` never
       // sets MERGE_HEAD (reset+clean is the only way to discard it); a real
       // `merge` conflict does, so `merge --abort` applies there.
-      if (strategy === "merge-squash") {
-        await resetHardAndClean(repoPath).catch(() => undefined);
-      } else {
-        await runGit(["merge", "--abort"], { cwd: repoPath }).catch(() => undefined);
-      }
-      gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code: "MERGE_CONFLICT", message: stderr } });
-      throw makeError("MERGE_CONFLICT", stderr, "Resolve manually or try a different strategy.");
+      const unrestored = notRestored(
+        await restore([
+          strategy === "merge-squash"
+            ? { label: "reset --hard and clean", run: () => resetHardAndClean(repoPath) }
+            : { label: "merge --abort", run: () => gitOrThrow(["merge", "--abort"], { cwd: repoPath }) },
+        ]),
+      );
+      gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code: "MERGE_CONFLICT", message: unrestored ? `${stderr}\n${unrestored}` : stderr } });
+      throw makeError("MERGE_CONFLICT", stderr, unrestored ?? "Resolve manually or try a different strategy.");
     }
     if (exitCode !== 0) {
       gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code: "GIT_MERGE_FAILED", message: stderr } });
@@ -743,19 +823,7 @@ async function runGitBuffer(
   args: string[],
   opts: { cwd?: string } = {},
 ): Promise<{ stdout: Buffer; stderr: string; exitCode: number }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("git", args, {
-      cwd: opts.cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const chunks: Buffer[] = [];
-    let stderr = "";
-    child.stdout?.on("data", (c: Buffer) => chunks.push(c));
-    child.stderr?.on("data", (c: Buffer) => { stderr += c.toString(); });
-    child.on("error", (err) => reject(makeError("GIT_SPAWN_FAILED", `git spawn failed: ${err.message}`)));
-    child.on("close", (code) => resolve({ stdout: Buffer.concat(chunks), stderr: stderr.trim(), exitCode: code ?? 1 }));
-  });
+  return collectGit(args, { cwd: opts.cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
 }
 
 /** Read `<rel>`'s content at `<ref>` — the three-way snapshot primitive.
@@ -865,14 +933,15 @@ export async function mergeFileWithMarkers(
       ["merge-file", "-p", "--diff3", "-L", labels.ours, "-L", labels.base, "-L", labels.theirs, oursPath, basePath, theirsPath],
       { cwd: dir },
     );
-    // Exit code is the number of conflicts (>=0); only a negative/failed spawn
-    // means it genuinely couldn't run.
-    if (exitCode < 0) return null;
+    // Exit code is the number of conflicts (0-127); merge-file's own failure
+    // exits 255 — the one "could not merge these" answer. A git that cannot
+    // be run at all, or a temp file that cannot be written, is an error.
+    if (exitCode > 127) return null;
     return stdout.toString("utf8");
-  } catch {
-    return null;
   } finally {
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    // Contained: a temp dir left behind is harmless and the merge's answer is
+    // already in hand; the cause is logged.
+    await fs.rm(dir, { recursive: true, force: true }).catch((err: Error) => gitLogger().warn({ op: "git.mergeFileWithMarkers", repoPath: dir, success: false, error: { code: "TMP_CLEANUP_FAILED", message: err.message } }));
   }
 }
 
@@ -931,13 +1000,21 @@ export async function rebaseOntoRemote(
     if (exitCode !== 0) {
       // Always abort — a half-applied rebase must never be left in place,
       // whether this was a real conflict or some other failure.
-      await runGit(["rebase", "--abort"], { cwd: repoPath }).catch(() => undefined);
-      // Defensive belt-and-braces: `rebase --abort` can itself fail to fully
-      // clean up (e.g. a corrupted rebase state) — remove the state dirs
-      // directly so a stuck rebase never blocks the next operation.
-      await fs.rm(path.join(repoPath, ".git", "rebase-merge"), { recursive: true, force: true }).catch(() => undefined);
-      await fs.rm(path.join(repoPath, ".git", "rebase-apply"), { recursive: true, force: true }).catch(() => undefined);
-      if (isMergeConflict(stderr) || isMergeConflict(stdout)) {
+      // `rebase --abort` can itself fail to fully clean up (a corrupted rebase
+      // state), so the state dirs are removed directly too — `force` makes an
+      // absent dir no failure, so whatever rm reports is real.
+      const unrestored = notRestored(
+        await restore([
+          { label: "rebase --abort", run: () => gitOrThrow(["rebase", "--abort"], { cwd: repoPath }) },
+          { label: "remove rebase-merge state", run: () => fs.rm(path.join(repoPath, ".git", "rebase-merge"), { recursive: true, force: true }) },
+          { label: "remove rebase-apply state", run: () => fs.rm(path.join(repoPath, ".git", "rebase-apply"), { recursive: true, force: true }) },
+        ]),
+      );
+      if (unrestored) {
+        gitLogger().error({ op, repoPath, remote, durationMs, success: false, error: { code: "GIT_REBASE_FAILED", message: unrestored ? `${stderr || stdout}\n${unrestored}` : stderr || stdout } });
+        throw makeError("GIT_REBASE_FAILED", `${stderr || stdout}\n${unrestored}`, unrestored);
+      }
+      if (isMergeConflict({ stdout, stderr })) {
         gitLogger().warn({ op, repoPath, remote, durationMs, success: false, error: { code: "REBASE_CONFLICT", message: stderr || stdout } });
         return { status: "conflict" };
       }
@@ -1059,6 +1136,10 @@ export async function popStash(repoPath: string): Promise<void> {
  * work. Throws on a genuine read failure instead of returning `false`.
  */
 export async function hasUncommittedChanges(repoPath: string): Promise<boolean> {
+  return (await workingTreeStatus(repoPath)).length > 0;
+}
+
+export async function workingTreeStatus(repoPath: string): Promise<string> {
   const op = "git.hasUncommittedChanges";
   const { stdout, stderr, exitCode } = await runGit(
     ["status", "--porcelain"],
@@ -1069,7 +1150,7 @@ export async function hasUncommittedChanges(repoPath: string): Promise<boolean> 
     throw makeError("GIT_STATUS_FAILED", stderr);
   }
   gitLogger().debug({ op, repoPath, success: true });
-  return stdout.length > 0;
+  return stdout.split("\n").filter((line) => line !== `?? ${LOCK_FILE}`).join("\n");
 }
 
 /**
@@ -1088,39 +1169,44 @@ export async function hasUncommittedChanges(repoPath: string): Promise<boolean> 
  * directory, regardless of which linked worktree `cwd` is in (in the main
  * worktree itself, `--git-common-dir` and `--git-dir` are the same path, so
  * this is a no-op there) — its parent directory is always the true
- * main-worktree root. Falls back to `cwd` itself on any failure (bare repo,
- * not a git repo, git not on PATH, etc.) so callers can treat this as a
- * best-effort upgrade, never a hard requirement.
+ * main-worktree root. Falls back to `cwd` itself when git says no (a bare repo,
+ * not a git repo), so callers can treat this as a best-effort upgrade; a git
+ * that cannot be run at all is an error.
  */
 export async function resolveMainWorktreeRoot(cwd: string): Promise<string> {
-  try {
-    const { stdout, exitCode } = await runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
-    if (exitCode !== 0 || !stdout) return cwd;
-    const gitDir = path.resolve(stdout);
-    const parent = path.dirname(gitDir);
-    return path.basename(gitDir) === ".git" ? parent : cwd;
-  } catch {
-    return cwd;
-  }
+  // git's own "no" (a bare repo, not a repo) is a non-zero exit: answered by
+  // `cwd`. A git that cannot be run at all is an error — it was read as "no".
+  const { stdout, exitCode } = await runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
+  if (exitCode !== 0 || !stdout) return cwd;
+  const gitDir = path.resolve(stdout);
+  const parent = path.dirname(gitDir);
+  return path.basename(gitDir) === ".git" ? parent : cwd;
 }
 
 export async function hasGitDir(repoPath: string): Promise<boolean> {
   const op = "git.hasGitDir";
-  try {
-    await fs.access(path.join(repoPath, ".git"));
-    gitLogger().debug({ op, repoPath, success: true });
-    return true;
-  } catch {
-    gitLogger().debug({ op, repoPath, success: false });
-    return false;
-  }
+  const found = await pathExists(path.join(repoPath, ".git"));
+  gitLogger().debug({ op, repoPath, success: found });
+  return found;
 }
 
+/** Where one URL's bare cache lives: `<dataDir>/.git-cache/<name>.git`.
+ *
+ *  Through `dataDir()`, like `mount-manager.ts`'s `remoteCachePath` and the
+ *  `git_mounts` tool — the two other users of this same cache. This used to
+ *  join a literal `"data"` RELATIVE path, which was wrong three ways: it
+ *  ignored BOS_DATA_DIR; it resolved against `process.cwd()`, which under the
+ *  Supervisor is the version's own worktree, so a preview cached into a
+ *  directory its next teardown removed; and `path.join("data", …)` is a
+ *  statically-foldable project-relative directory, so Turbopack made a
+ *  DirAssetReference of it and walked the whole data dir at build time —
+ *  a fatal panic wherever an installed item is symlinked to a marketplace
+ *  clone outside the checkout (035-install-by-symlink). */
 export function getBareCachePath(url: string): string {
   // Create a deterministic path from the URL using a simple hash.
   const sanitized = url.replace(/[^a-zA-Z0-9]/g, "_").slice(0, 128);
   const hash = randomBytes(8).toString("hex");
-  return path.join("data", ".git-cache", `${sanitized}.${hash}.git`);
+  return path.join(dataDir(), ".git-cache", `${sanitized}.${hash}.git`);
 }
 
 export async function updateBareCache(
@@ -1131,17 +1217,15 @@ export async function updateBareCache(
   const op = "git.updateBareCache";
   const cachePath = getBareCachePath(url);
 
-  try {
-    await fs.access(cachePath);
-  } catch {
+  if (!(await pathExists(cachePath))) {
     // Bare cache doesn't exist — create it. Auth flows through the credential
     // helper (runGit), so the URL stays plain.
-    await runGit(["clone", "--bare", url, cachePath], { auth });
+    await runGit(["clone", "--bare", "--", url, cachePath], { auth });
   }
 
   // Fetch latest — checked, not fire-and-forget: a failed fetch here left
   // the bare cache silently stale while this function still reported success.
-  const { stderr, exitCode } = await runGit(["fetch", "origin", branch], { cwd: cachePath, auth });
+  const { stderr, exitCode } = await runGit(["fetch", "--", "origin", branch], { cwd: cachePath, auth });
   if (exitCode !== 0) {
     gitLogger().error({ op, repoPath: cachePath, remote: url, success: false, error: { code: "GIT_FETCH_FAILED", message: stderr } });
     throw makeError("GIT_FETCH_FAILED", stderr);
@@ -1154,23 +1238,18 @@ export async function scanSymlinkEscapes(dirPath: string): Promise<string[]> {
   const resolvedRoot = path.resolve(dirPath);
 
   async function walk(dir: string): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    // A directory gone since its parent was listed has nothing to escape.
+    // One that cannot be read is an error: a security scan that skips what it
+    // cannot read reports "no escapes" for what it never checked.
+    const entries = await orAbsent(fs.readdir(dir, { withFileTypes: true }));
+    if (!entries) return;
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
-        try {
-          const target = await fs.readlink(fullPath);
-          const resolvedTarget = path.resolve(dir, target);
-          if (!resolvedTarget.startsWith(resolvedRoot)) {
-            escapes.push(fullPath);
-          }
-        } catch {
-          // ignore unreadable symlinks
+        const target = await fs.readlink(fullPath);
+        const resolvedTarget = path.resolve(dir, target);
+        if (!resolvedTarget.startsWith(resolvedRoot)) {
+          escapes.push(fullPath);
         }
       } else if (entry.isDirectory()) {
         if (entry.name === ".git") continue;

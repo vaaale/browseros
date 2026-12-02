@@ -59,12 +59,12 @@ export const TELEGRAM_BOT_METHOD_DESCRIPTORS: readonly BotMethodDescriptor[] = [
     method: "messages_send_photo",
     scope: TELEGRAM_BOT_SCOPES.send,
     description:
-      "Send a photo to a Telegram chat. Provide either `url` (Telegram fetches it), `fileId` (reuse a previously uploaded file), or `path` (BOS VFS or absolute path — the file is uploaded multipart). Max 10 MB via URL / file_id; larger files must use `path`.",
+      "Send a photo to a Telegram chat. Provide either `url` (Telegram fetches it), `fileId` (reuse a previously uploaded file), or `path` (a BrowserOS VFS path such as `/Documents/photo.jpg` — the file is uploaded multipart; nothing outside the VFS can be sent). Max 10 MB via URL / file_id; larger files must use `path`.",
     parameters: [
       { name: "chatId", type: "string", description: "Target chat id.", required: true },
       { name: "url", type: "string", description: "Public URL Telegram will fetch. Mutually exclusive with fileId/path.", required: false },
       { name: "fileId", type: "string", description: "Cached file_id from a previous send. Mutually exclusive with url/path.", required: false },
-      { name: "path", type: "string", description: "BOS VFS path (`/Documents/...`) or absolute filesystem path to upload.", required: false },
+      { name: "path", type: "string", description: "BrowserOS VFS path to upload, starting with `/` (e.g. `/Documents/photo.jpg`). Only files in the VFS can be sent.", required: false },
       { name: "caption", type: "string", description: "Optional caption (max 1024 chars).", required: false },
       { name: "parseMode", type: "string", description: "Parse mode for the caption.", required: false },
       { name: "replyToMessageId", type: "number", description: "Message id being replied to.", required: false },
@@ -79,7 +79,7 @@ export const TELEGRAM_BOT_METHOD_DESCRIPTORS: readonly BotMethodDescriptor[] = [
       { name: "chatId", type: "string", description: "Target chat id.", required: true },
       { name: "url", type: "string", description: "Public URL to the file.", required: false },
       { name: "fileId", type: "string", description: "Cached file_id.", required: false },
-      { name: "path", type: "string", description: "BOS VFS path or absolute filesystem path to upload.", required: false },
+      { name: "path", type: "string", description: "BrowserOS VFS path to upload, starting with `/` (e.g. `/Documents/report.pdf`). Only files in the VFS can be sent.", required: false },
       { name: "caption", type: "string", description: "Optional caption.", required: false },
       { name: "parseMode", type: "string", description: "Parse mode for the caption.", required: false },
       { name: "replyToMessageId", type: "number", description: "Message id being replied to.", required: false },

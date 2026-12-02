@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import { logger } from "@/lib/logging";
 import { createJob, listJobs, readDaemonStatus } from "@/lib/scheduler/engine";
 import { installBuiltInHandlers } from "@/lib/scheduler/executor";
@@ -35,12 +36,9 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   installBuiltInHandlers();
-  let body: Record<string, unknown>;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<Record<string, unknown>>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body: Record<string, unknown> = bodyResult.body;
   const input = normalizeCreateInput(body);
   if (typeof input === "string") return NextResponse.json({ error: input }, { status: 400 });
   try {

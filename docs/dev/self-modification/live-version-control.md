@@ -36,8 +36,8 @@ across promotes and lets an orphaned preview be recovered after a restart.
 
 ### Spec stores are branch-coupled (020)
 
-One feature = **one branch name across the BOS repo and every spec store**. On
-provision/restore, each store under `BOS_SPECS_ROOT` is mounted into the code
+One feature = **one branch name across the BOS repo and every repository its
+scope couples** (below). On provision/restore, each coupled store under `BOS_SPECS_ROOT` is mounted into the code
 worktree at `specs/<store>/` as a **git worktree of that store** checked out on
 the same `bos/<feature>` branch (created off the store's default when missing).
 Real directories — no symlink for Turbopack to trip on — and new files reach the
@@ -52,40 +52,103 @@ base the canonical `BOS_SPECS_ROOT`. Base renders in-progress drafts from the
 store refs (Build Studio draft nodes), so spec work is visible without
 previewing the branch.
 
-### user-apps/ is branch-coupled too
+**How BOS reaches a branch's copy of a store** is one module,
+`src/lib/specs/branch-route.ts`, shared by both doors into a spec store (Build
+Studio's spec API and the VFS's `/Specs`, `/Projects`): it couples a store by
+the same scope rule the Supervisor mounts by (below), reads and writes the
+Supervisor's mount, and FAILS — naming the branch and the cause — when a store
+the branch couples has no mount or `begin` failed; it never answers with base
+in its place (038 FR-015). Without a Supervisor (standalone dev) a branch's copy
+is a worktree of the store on the branch under `<specs root>/.worktrees/`, so a
+write lands on the branch there too — never on the store's default branch. The
+branch itself is the conversation's, resolved on the server; no request names
+it (005 FR-012). See [Build Studio](../build-studio.md) → "One route, two doors".
 
-`dataDir()/user-apps` (the user's local marketplace — a real GitFS repo,
-`src/lib/gitfs/store.ts`) is the one part of `data/` that is **not** just
-cloned with everything else (`docs/dev/self-modification/data-isolation-datafs.md`).
-A plain clone would leave it a disconnected, un-branched snapshot — anything
+### Which repositories a branch couples — its scope
+
+A branch is created with a **scope** — what it is for — recorded in
+`data/system/branch-scopes.json` (`src/lib/specs/branch-scope.ts`), and the
+Supervisor's `coupledReposFor` (`tools/supervisor/lib/coupled-repos.mjs`) reads it
+to decide what to mount, promote and discard:
+
+| Scope | Couples | Prefix |
+|---|---|---|
+| `bos-core` | BOS's source + `user-specs` | `bos/` |
+| `marketplace-item` (`marketplaceId`, optional `itemId`) | BOS's source + **the one** marketplace of the user's named by `marketplaceId` | `bos/` |
+| `repository` (`repoId`) | that registered repository only | `prj/` |
+| none recorded | BOS's source + `user-specs` — **no** marketplace | `bos/` |
+
+A store that is not writable (`bos-system-specs`) is never coupled. An unscoped
+branch couples no marketplace (071): with several there is no "BOS's own" one, and
+branching one nobody chose puts work where nothing promotes it.
+
+**One function decides a scope**: `resolveBranchScope` in
+`src/lib/agent/start-feature-branch.ts`, and `startFeatureBranch` records it (the
+prefix follows from the scope; there is no parameter to say otherwise). Its callers
+— `POST /api/assistant/feature-branches` (the chat's branch card and Build
+Studio's dialog), `gitlab_start_feature`, and self-heal — share its rules:
+
+- an **existing** item goes to the marketplace it lives in (`marketplaceOfItem`); a
+  `marketplaceId` that disagrees is refused, naming where it lives — move it first;
+- a **new** item goes to the named marketplace; with none named, to the only one;
+  with several, the answer is **ambiguous** — the route returns 409 with the
+  choices and the card shows a picker, GitLab triage asks on the issue — never a
+  guess;
+- with no marketplace at all, it is refused, pointing at Settings → Repositories.
+
+Writes on a branch read the scope too: `itemWriteTarget`
+(`src/lib/devharness/branch-data-root.ts`) puts an item write in the scoped
+marketplace — refused for a branch that is not a `marketplace-item` one, for an
+item that lives in another marketplace, or when that marketplace is not mounted
+for the branch — and `branchItemStoreRoot` (`src/lib/dev/spec-fs.ts`) does the same
+for an item's spec. No write tool takes a marketplace argument.
+
+### The branch's marketplace is branch-coupled too
+
+Each of the user's marketplaces, `dataDir()/user-marketplaces/<id>` (a real GitFS
+repo, `src/lib/gitfs/store.ts`), is part of `data/` that is **not** just cloned
+with everything else (`docs/dev/self-modification/data-isolation-datafs.md`). A
+plain clone would leave it a disconnected, un-branched snapshot — anything
 installed into it during a preview would silently vanish on promote (Promote is
-code-only for the data clone). Instead it's mounted the same way a spec store
-is: a git worktree of `APPS_REPO`, checked out on the same `bos/<feature>`
-branch, placed at `<dataDir>/user-apps` — inside the data **clone**, not the
-code worktree, since (unlike specs) nothing overrides where `user-apps` lives;
-`dataDir()/user-apps` already always resolves there. `mountUserApps` mounts on
-provision/restore; `promoteUserApps`/`discardUserApps` merge/drop the branch
-right alongside the spec stores, before the clone itself is discarded. A
-`merge-tree` pre-check (`userAppsConflicts`) runs before the code promote's
-point of no return, same as specs.
+code-only for the data clone). Instead the marketplace a `marketplace-item` branch
+is scoped to is mounted the same way a spec store is: a git worktree of
+`<canonicalData>/user-marketplaces/<id>`, checked out on the same `bos/<feature>`
+branch, placed at `<dataDir>/user-marketplaces/<id>` — inside the data **clone**,
+not the code worktree, since (unlike specs) nothing overrides where a marketplace
+lives; `dataDir()/user-marketplaces/<id>` already always resolves there. The other
+marketplaces stay the clone's plain copies, never branched. `mountCoupled` mounts
+it on provision/restore and links the code worktree's own
+`data/user-marketplaces/<id>` at the mount (`linkMarketplaceIntoWorktree`,
+`preview.mjs`), so a developer sub-agent writing to that natural relative path
+writes into the coupled worktree; `promoteCoupled`/`discardCoupled` merge/drop the
+branch right alongside the spec stores, before the clone itself is discarded. A
+`merge-tree` pre-check runs before the code promote's point of no return, same as
+specs. Discarding a branch that has no preview record drops the branch from
+**every** one of the user's marketplaces that has the ref — a ref is proof it was
+coupled there.
 
-`user-apps` is coupled exactly like a spec store: one feature = one branch
-across the BOS repo, every spec store, and `user-apps`. It used to carry a
+A marketplace is coupled exactly like a spec store: one feature = one branch
+across the BOS repo and every repository its scope couples. It used to carry a
 SECOND branch scheme — `appBegin`/`appPromote`/`appDiscard`, which checked its
 primary checkout out onto an `app-candidate` branch **in place** so a draft app
 could be installed straight on BASE with no code preview. That required a
 `liveCheckoutOwners` registry so a concurrent promote wouldn't flip branches on
 the exact directory BASE was live-serving from mid-request. It is **retired**:
-there is one scheme over `user-apps` now, so a promote merges directly into the
-checked-out default branch, falling back to plumbing (`merge-tree` write-tree +
+there is one scheme over each marketplace now, so a promote merges directly into
+the checked-out default branch, falling back to plumbing (`merge-tree` write-tree +
 `commit-tree` + `update-ref`) only for the one genuine case left, a detached
 HEAD.
+
+**Moving an item between marketplaces is the one exception**: `moveItem`
+(`src/system/items/move.ts`) commits directly to both live repositories with no
+branch, because it changes no code — and it is refused while a branch is scoped
+to the item. See [Installed apps](../apps/installed-apps.md#moving-an-item-to-another-of-your-marketplaces-071).
 
 #### A coupled repo's canonical checkout is live — promote COMMITS it, never resets it
 
 Unlike the BOS code checkout (where nothing legitimate lives, so the safety gate
-`reset --hard`s it), `data/user-apps` is written into by the running system:
-installing an item symlinks `data/system/<id>` → `data/user-apps/items/<id>`
+`reset --hard`s it), each of the user's marketplaces is written into by the running system:
+installing an item symlinks `data/system/<id>` → `data/user-marketplaces/<m>/items/<id>`
 (035), so every agent edit and e2e run against an **installed** item lands in the
 canonical checkout, uncommitted. Two consequences, both enforced in
 `commitCoupledPrimary` (`tools/supervisor/lib/coupled-repos.mjs`):
@@ -109,14 +172,62 @@ canonical checkout, uncommitted. Two consequences, both enforced in
   nothing is committed there — a commit made on a detached HEAD would belong to
   no branch.
 
+#### A coupled base is fast-forwarded before the merge, never rebased
+
+The code base is synced with `origin` before every promote; a coupled repo's base
+now is too. In promote's pre-flight — before the conflict pre-check, while
+nothing is irreversible — `syncCoupledBase` (`coupled-repos.mjs`) fetches the
+repo's **autoPush** remote (the one the auto-push that follows will target) and
+calls `fastForwardFromAutoPushRemote` (`push.mjs`):
+
+| base vs. remote | what happens |
+|---|---|
+| same, or **ahead** | nothing — the push publishes the local commits |
+| **behind** | fast-forwarded (`merge --ff-only` on the checkout, `update-ref` on a detached one) |
+| **diverged** | left exactly where it is, with a promote **warning** before the merge |
+| fetch failed | a warning naming the cause; the merge proceeds on the base as it was |
+
+It never merges, rebases or resets. Without it, a promote merged onto whatever
+the canonical checkout last saw: the two spec stores share one repository, so
+when another clone pushed, a feature carrying a spec created a real divergence
+its auto-push could never get past.
+
+`pushWithRecovery` also tells **behind** from **diverged**: a local branch that
+is an ancestor of the remote has nothing to publish, so a rejected push of it
+returns `{ upToDate: true }` and is recorded as a success with nothing pushed —
+it used to report "local and the remote have genuinely diverged" (prod
+user-specs, 2026-10-16).
+
+#### Base runs the promoted items' new code at once
+
+An installed item is a link into one of the user's canonical marketplaces, and the promote moves
+that checkout — the fast-forward above, then the merge — in the Supervisor's
+process, after `deployToBase` has already (re)started base, or, for a reused
+base, never restarted it. Base loaded the items' plugins at its boot, so it went
+on running the old code: an item's app, served from disk, was new and its
+plugin was not. Once the coupled repos have landed, the Supervisor tells base
+which moved — `announceMovedItems` (`tools/supervisor/lib/item-update-client.mjs`),
+`POST /api/items/update { filesystem: <marketplace id>, from }` (a marketplace's GitFS id is its folder name) with the commit the
+checkout was at before the promote touched it — and base runs the after-move
+half of **the item update** (`updateItemsMovedFrom`, `src/system/items/update.ts`):
+the changed items' agents re-seeded, every plugin that marketplace hosts reloaded,
+changed services restarted. Only a coupled marketplace (`kind: "marketplace"`) is
+announced; no other coupled repo can host an installed item. New code that failed to load comes back as a promote
+**warning** naming it; a base that is not running is told nothing, because it
+loads every plugin when it starts (`tests/supervisor/promote-updates-coupled-items.test.mjs`).
+
 #### A promote reports per repo, in three states
 
 `promoteCoupled` returns `{ merged: true, target, push }`, `{ merged: false,
 nothingToMerge: true }` (this branch never touched this repo — the ordinary
-case, not a failure), or `{ merged: false, target, reason }`. It reaches the
+case, not a failure), or `{ merged: false, target, reason }`. A branch that
+EXISTS but whose tip the base already contains — a source-only feature still
+couples user-specs and gets a branch there that is never written to — is
+`nothingToMerge` too: the spent branch is deleted and nothing is pushed. It used
+to run `git merge` ("Already up to date"), log "merged … onto master", and push. It reaches the
 promote response as `coupled[]`, a structured field beside `dataLossWarnings`
 for the same reason: a line in `warnings: string[]` cannot tell the UI "the code
-promoted but user-apps did not" apart from "a worktree cleanup printed
+promoted but the marketplace did not" apart from "a worktree cleanup printed
 something".
 
 That is what `promoteAlert` (`src/lib/supervisor/client.ts`, used by **both**
@@ -153,7 +264,9 @@ everyone else stays on `base`.
   developer agent to edit. `branch` is mandatory and must match
   `bos/<kebab-name>` with one to four lowercase dash-separated segments. An
   existing branch is checked out **with its history**; a missing branch is created
-  off base. (Re)mounts the spec-store worktrees on the same branch. Does **not**
+  from the source remote's tip when base is behind it, else from base's commit
+  (`pullBaseBeforeNewBranch` fetches and answers `{ from, warning }`). It never
+  moves the live checkout: that is what base's running server was built from. (Re)mounts the spec-store worktrees on the same branch. Does **not**
   build.
 - `buildAndStart(v)` — **stop any existing server for this version first** (so a
   rebuild never collides on its port), commit the spec-store worktrees + the code
@@ -202,7 +315,13 @@ everyone else stays on `base`.
      (now‑merged) feature branch, delete that branch, drop the preview's data clone.
   There is **no `rollback`** action (a tag is left on every promote as a durable
   anchor for a future rollback feature).
-- Boot runs four reclamation passes in this order, and each depends on the one
+- Boot runs the **data migrations** first (`runDataMigrations`,
+  `tools/supervisor/lib/data-migrations.mjs`) — every later step reads the data
+  they move; a failure stops the Supervisor, naming the step. Today that is 071's
+  move of `data/user-apps` to `data/user-marketplaces/user-apps` across canonical
+  data, every data clone and worktree (see
+  [Repository & data layout](../repository-and-data-layout.md#the-071-migration-datauser-apps--datauser-marketplacesuser-apps)).
+  It then runs four reclamation passes in this order, and each depends on the one
   before it:
 
 > **Why the gate, not a second check.** Step 1 used to be its own dirty-check
@@ -229,7 +348,7 @@ everyone else stays on `base`.
 > **"Merged" is only evidence for a branch that commits to BOS's source.** A
 > `repository`-scoped branch (a registered project) and a `marketplace-item`-scoped
 > one both put their work somewhere else — the project's own repo, and
-> `user-apps` — so they carry no BOS commits *by construction* and are
+> the scoped marketplace — so they carry no BOS commits *by construction* and are
 > permanently, meaninglessly "fully merged into base". `reconcileFeatureBranches`
 > asks `externalWorkScope()` (coupled-repos.mjs) and keeps them; that function is
 > the single place the judgement is made, and **a new scope kind must go there
@@ -254,7 +373,12 @@ everyone else stays on `base`.
 
   Then `restorePreviews()` scans
   `bos/*` branches and **registers** each as a branch-owned preview record in
-  state `not-built`. Runtime state is reconstructed, not persisted.
+  state `not-built`. Runtime state is reconstructed, not persisted. The
+  Supervisor does this before starting base and listens for loopback `GET`
+  requests to `/__supervisor/state` and `/__supervisor/branches` so that
+  base's self-heal reconciliation can read the registry during boot. Other
+  admitted requests receive `503` until startup completes. This does not
+  bypass the normal front-door checks.
 
   **Registration is free; provisioning happens on first use.** A restored record
   carries `provisioned: false` and has no worktree, data clone or port until
@@ -282,17 +406,40 @@ everyone else stays on `base`.
 
 ### App content (GitFS, no extra port)
 
-App/item content lives in the user-apps repo (`<canonicalData>/user-apps` — the
-ONE install target for items, apps included), which is branch-coupled: it mounts
-as a worktree on the active feature branch and is promoted or discarded with
-that branch's code and specs. There is no separate app-only candidate, and no
+App/item content lives in the user's marketplaces
+(`<canonicalData>/user-marketplaces/<id>` — the install target for every item they
+author, apps included). The one a feature branch is scoped to is branch-coupled: it
+mounts as a worktree on that branch and is promoted or discarded with the
+branch's code. There is no separate app-only candidate, and no
 separate "Promote app"/"Discard app" control. See
 [Installed apps](../apps/installed-apps.md).
 
 ### Control endpoints (`/__supervisor/...`)
 
 `state` · `branches` · `preview-changes` (alias `next-changes`) · `logs` · `pin` ·
-`begin` · `build` · `activate` · `promote` · `stop` · `discard` · `push`.
+`begin` · `build` · `activate` · `promote` · `promote-status` · `base/redeploy` ·
+`stop` · `discard` · `push` · `items/relink` (071: after an item move, point the
+data clones' install links at the item's new folder; both paths must be inside
+`<canonicalData>/user-marketplaces/`).
+
+**Base's checkout moves only through a redeploy.** `redeployBase` (`base.mjs`)
+is the one step that makes base *serve* the commit its checkout is at: regenerate
+the app registry, `npm install` if deps changed, stop, rebuild (`prod`) or
+restart (`dev`), and health-gate. A `reused` base is not restarted; instead it
+reports `needsRestart` when deps or config changed. Promote's merge goes
+through it, and so does `base/redeploy` (`redeployBaseToHead`), which a
+Settings → Repositories Pull of BrowserOS's own source triggers. That Pull
+answers `redeployBase: true` (`remote-sync.ts`), and the Pull dialog calls
+`base/redeploy` from the **browser** (`redeployBaseAndWait`), because the
+redeploy stops base, and base is what answered the Pull. Before this, a Pull
+fast-forwarded `/app` under a `next start` base and nothing rebuilt it. Base
+went on serving the old build while git named the new commit (an app's Voice
+button, waiting for a push the old voice broker never sent, did not appear).
+
+`promote` and `base/redeploy` are background jobs: the POST answers `{ jobId }`
+at once, and `promote-status?jobId=` reports any job's state. The name is
+older than redeploys and stays, because the Supervisor does not hot-reload, so
+new BOS code may be polling an older Supervisor.
 `state` reports `base`, `preview`,
 and **`serving`** (which version the pin routes THIS session to) so
 the UI can tell "previewing" from "a preview exists but you're still on base".
@@ -340,9 +487,9 @@ segments).
 
 `runClaudeAgent` refuses source edits unless the caller has resolved a valid active
 feature branch. The public LLM tool schema does **not** accept a branch parameter;
-`/api/subagents/delegate` resolves it server-side from the current conversation, and
-automation can pass a validated `featureBranch` directly to workflow/delegate
-server APIs. With no active branch, the harness fails before Claude/OpenCode/MCP is
+`/api/subagents/delegate` resolves it server-side from the conversation it names
+(`conversationId`) and refuses a request that names a `featureBranch` itself — automation
+passes the conversation, never a branch. With no active branch, the harness fails before Claude/OpenCode/MCP is
 spawned, so it cannot edit the running checkout by accident.
 
 ### UI
@@ -357,7 +504,43 @@ already-ready preview switches to it immediately. **Stop** stops the preview ser
 but keeps branch/worktree. **Discard** deletes the branch/worktree. **Promote** is
 available for stopped/not-built previews and builds first if needed. A **Log** button
 opens recent Supervisor logs. Control failures are **surfaced inline**, never
-silently swallowed. The Versions Settings tab (`self-modification` namespace,
+silently swallowed — the background polls' too (a log that failed to load says so,
+and a failing state poll shows its error until the next success).
+
+**Spec reconciliation (093).** `buildAndStart` (`build.mjs`), the one build path,
+sends base a notice once the candidate is committed — `notifySpecReconciliation`
+(`lib/spec-reconcile.mjs`): `POST /api/specs/reconcile { branch }` — the branch
+and nothing else. Not awaited and never fatal to the build: a refusal or a down base
+is logged. Base works out the repositories itself (`reconcile/repos.ts`): BOS's
+source, every spec store the branch's scope couples (`branchCouplesStore` in
+`branch-route.ts`, the rule base shares with `coupledReposFor`) and, for a
+marketplace-item branch, its marketplace — each compared from what its main checkout
+has checked out to the commit `refs/heads/<branch>` names there, every ref resolved
+to a commit and passed after `--end-of-options`. A caller's `repos` is refused, and
+`branch` must be a `bos/*` feature branch on POST and GET: the route once took
+`{ id, root, base, head }` from anyone, which ran git in any directory with any
+option. Base (`src/lib/specs/reconcile/`) runs the Architect Reviewer headless on
+the branch's diff, in a conversation on the branch (so it reads the branch's specs),
+under a read-only tool ceiling (`reconcile/run-tools.ts`, `runSubAgent`'s
+`toolPolicy`): spec and BOS-source reads and the review skills — no write,
+delegation or memory, and `file_*` reads only under `/Specs` — since its task
+carries text whoever changed the branch wrote;
+one run per branch and the base and feature commits in each repository (`key`):
+changed commits supersede a running review (its late answer is discarded by
+`runId`). `force` (the bar's Reconcile again) reruns at the current commits. The reply is the report: `## Spec
+updates` (`### [agreed] …` / `### [needs you] …`), `## Questions`, `## Code
+findings`. All three sections are required, with one heading per finding or
+`None.` for an empty section. `parseReport` (`report.ts`) rejects incomplete
+reports instead of counting them as clear. The result is kept in
+`data/reconcile/<branch>/{state.json,reconcile.md}`: a report about a
+branch, never promoted. The bar's **Specs** item (`SpecReconcile.tsx`,
+`spec-reconcile-view.ts`) reads `GET /api/specs/reconcile?branch=`. Promote uses
+the same review endpoint after preparing the candidate. Coupled conflict
+resolutions land in the candidate worktree; base sync only brings in existing
+base changes. The Supervisor waits for a complete, clear report and verifies
+the exact source and coupled commits before landing them. A failed review,
+unresolved finding or incomplete diff blocks Promote. The reviewer is read-only;
+the user addresses findings on the feature branch. The Versions Settings tab (`self-modification` namespace,
 `VersionsTab`) surfaces the same branch-owned operations. **Push** is exposed on the
 `/__supervisor` page.
 

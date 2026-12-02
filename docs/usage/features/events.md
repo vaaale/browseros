@@ -39,17 +39,23 @@ in place when it completes, with no refresh needed.
 
 ## Opening an event
 
-Click an event to mark it read. What happens next depends on whether an app
-has registered to handle that type of event:
+Click an event to mark it read and open it. What opens depends on **your
+choice** in [Settings → Associations → Events](../settings/associations.md):
 
-- **One app can handle it (or you've set a default)** — that app opens
-  automatically, showing the event's details.
-- **Multiple apps can handle it, no default set yet** — you'll see an
-  "Open with…" dialog. Pick one, and optionally check **"Always open with
-  this app for this event type"** so you're not asked again next time.
-- **No app handles it** — the Event Viewer shows its own built-in detail
-  view: the full payload as a table, plus the complete processing history
-  (which handlers ran, what they returned, and any failures).
+- **You chose an app for that type of event** (or for its namespace, like
+  everything from self-heal) — that app opens, showing the event.
+- **You chose "Open the file"** for an event that refers to a file — the file
+  opens in *its* default app.
+- **You chose nothing** — the Event Viewer shows its own detail view: the full
+  payload as a table, plus the complete processing history (which handlers ran,
+  what they returned, and any failures). The same view lists every app that can
+  handle the event, so you can open it there right away.
+
+**Right-click** an event for **Open with**: every app that can handle it, plus —
+for an event that refers to a file — the file's own **Open** and **Open with**.
+Picking one opens the event once; it never changes your choice. **Change
+default…** takes you to Settings. One app, **Assistant**, can handle *every*
+event: "Ask the assistant about this event" starts a conversation about it.
 
 ## "Mark all as read"
 
@@ -70,21 +76,20 @@ it) to see, per handler:
   does **not** stop the event from being marked processed — a failure in one
   handler never blocks any other.
 
-## Configuration
+## Processing
 
-The Event Viewer's **Configuration** tab lists every registered handler,
-grouped by event type:
+The Event Viewer's **Processing** tab lists the background handlers — the ones
+that run automatically when an event arrives — grouped by the event type they
+process:
 
-- **Headless handlers** (invoked automatically in the background) — toggle
-  a handler off to stop it from running (and stop it from holding an event
-  in "processing"); the recent-failure count next to it flags a handler
-  that's been erroring.
-- **UI handlers** (the apps you can open an event with) — set or clear the
-  default app used when you click an event of that type, without being
-  asked each time.
+- Toggle a handler off to stop it from running (and stop it from holding an event
+  in "processing"); the recent-failure count next to it flags a handler that's
+  been erroring.
+- Disabling and re-enabling a handler is safe: re-enabling it picks back up
+  any events it hadn't gotten to yet.
 
-Disabling and re-enabling a handler is safe: re-enabling it picks back up
-any events it hadn't gotten to yet.
+Which *app* opens an event is not here: it is set in
+[Settings → Associations](../settings/associations.md).
 
 ## Where does this data come from?
 

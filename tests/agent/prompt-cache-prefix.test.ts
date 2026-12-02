@@ -32,7 +32,7 @@ import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 
 import { currentDateTimeBlock } from "../../src/lib/agent/instructions";
-import { _usageInternals } from "../../src/lib/assistant/model-turn";
+import { _usageInternals } from "../../src/lib/agent/model-call/usage";
 
 const { toTokenUsage } = _usageInternals;
 

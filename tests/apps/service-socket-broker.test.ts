@@ -54,6 +54,12 @@ class FakeSocket implements ServiceSocketLike {
     this.sent.push(data);
   }
   close(code?: number, reason?: string): void {
+    // A browser's rule, not a convenience: a script may close only with 1000
+    // or 3000-4999. A fake that took any code let closeWindow's 1001 — which
+    // throws in a real page — pass here (service-socket-close-codes.test.ts).
+    if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException("invalid code", "InvalidAccessError");
+    }
     this.closedWith = { code, reason };
     this.serverClose(code ?? 1005, reason ?? "");
   }
@@ -106,6 +112,7 @@ function harness(config: ServiceEndpointConfig = SUPERVISED, location: PageLocat
   });
   const pushed = new Map<string, ServiceSocketEnvelope[]>();
   const target = (windowId: string) => ({
+    appId: "terminal",
     windowId,
     push: (m: ServiceSocketEnvelope) => pushed.set(windowId, [...(pushed.get(windowId) ?? []), m]),
   });

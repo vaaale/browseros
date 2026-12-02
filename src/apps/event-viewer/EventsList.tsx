@@ -18,6 +18,7 @@ export function EventsList({
   events,
   flashIds,
   onSelect,
+  onContext,
   hasMore,
   onLoadMore,
   showHistorical,
@@ -25,6 +26,8 @@ export function EventsList({
   events: EventSummaryView[];
   flashIds: Set<string>;
   onSelect: (id: string) => void;
+  /** Right-click on a row (086): the Open / Open with menu. */
+  onContext: (id: string, x: number, y: number) => void;
   hasMore: boolean;
   onLoadMore: () => void;
   showHistorical: boolean;
@@ -82,6 +85,10 @@ export function EventsList({
               key={e.id}
               type="button"
               onClick={() => onSelect(e.id)}
+              onContextMenu={(ev) => {
+                ev.preventDefault();
+                onContext(e.id, ev.clientX, ev.clientY);
+              }}
               data-testid={`event-row-${e.id}`}
               style={{ position: "absolute", top: idx * ROW_HEIGHT, left: 0, right: 0, height: ROW_HEIGHT }}
               className={`flex items-center gap-3 border-t border-white/5 px-3.5 text-left transition-colors hover:bg-white/5 ${

@@ -1,5 +1,5 @@
 // Unit tests for tools/supervisor/lib/coupled-repos.mjs — the one feature =
-// one branch name mechanism spec stores and user-apps (the data-clone-
+// one branch name mechanism spec stores and the user's marketplaces (the data-clone-
 // resident marketplace repo) share (020-branch-coupled-specs).
 //
 // Includes a regression test for the mountCoupled race fix
@@ -16,14 +16,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, makeSpecStore, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, makeSpecStore, makeMarketplace, setBranchScope, git } from "./_data-helpers.mjs";
 
 const env = makeSupervisorEnv("coupled-repos-");
 const {
   listSpecStores,
   mountedSpecStoresIn,
   coupledReposFor,
-  ensureAppsRepo,
   mountCoupled,
   commitCoupled,
   promoteCoupled,
@@ -44,7 +43,7 @@ test("listSpecStores: discovers every directory with .git + spec-store.json, ign
   assert.deepEqual(ids, ["bos-system-specs", "user-specs"]);
 });
 
-test("coupledReposFor: stores mount nested under the worktree; user-apps is data-clone-rooted", async () => {
+test("coupledReposFor: stores mount nested under the worktree; a marketplace is data-clone-rooted", async () => {
   // specStoreReposFor is GONE — it returned every store WITH a mount
   // destination, and beginPreview mounted from it, which is how a marketplace
   // change kept creating bos/* in every registered repository long after
@@ -55,12 +54,15 @@ test("coupledReposFor: stores mount nested under the worktree; user-apps is data
 
   // Unscoped: BOS's own repos, never a registered one.
   const all = await coupledReposFor(wt, dataDir, "bos/testfixture-unscoped-example");
-  assert.deepEqual(all.map((r) => r.id).sort(), ["user-apps", "user-specs"]);
+  // 071: no marketplace nobody chose — an unscoped branch couples user-specs only.
+  assert.deepEqual(all.map((r) => r.id).sort(), ["user-specs"]);
   const store = all.find((r) => r.kind === "spec-store");
   assert.equal(store.dst, join(wt, "specs", store.id), "a spec store mounts inside the code worktree");
-  const userApps = all.find((r) => r.kind === "user-apps");
-  assert.ok(userApps, "user-apps must be included");
-  assert.equal(userApps.dst, join(dataDir, "user-apps"), "user-apps mounts inside the DATA clone, not the code worktree");
+  makeMarketplace(env.dataDir, "user-apps");
+  setBranchScope(env.dataDir, "bos/testfixture-scoped-example", { kind: "marketplace-item", marketplaceId: "user-apps" });
+  const [mk] = await coupledReposFor(wt, dataDir, "bos/testfixture-scoped-example");
+  assert.equal(mk.kind, "marketplace");
+  assert.equal(mk.dst, join(dataDir, "user-marketplaces", "user-apps"), "a marketplace mounts inside the DATA clone, not the code worktree");
 
   // The read-only system store is excluded from every scope.
   assert.ok(!all.some((r) => r.id === "bos-system-specs"), "bos-system-specs is read-only and never coupled");
@@ -68,14 +70,6 @@ test("coupledReposFor: stores mount nested under the worktree; user-apps is data
 
 test("mountedSpecStoresIn: reads the mounts on disk, and an absent specs/ is not an error", async () => {
   assert.deepEqual(await mountedSpecStoresIn(join(env.dataDir, "no-such-worktree")), []);
-});
-
-test("ensureAppsRepo: idempotent — creates the repo with an init commit once, never twice", async () => {
-  await ensureAppsRepo();
-  assert.equal(existsSync(join(env.dataDir, "user-apps", ".git")), true);
-  const firstTip = git(join(env.dataDir, "user-apps"), ["rev-parse", "HEAD"]);
-  await ensureAppsRepo();
-  assert.equal(git(join(env.dataDir, "user-apps"), ["rev-parse", "HEAD"]), firstTip, "a second call must not add another init commit");
 });
 
 test("mountCoupled: fresh mount creates a new branch off the store's default and checks it out", async () => {

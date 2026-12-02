@@ -32,6 +32,10 @@ import { specTree } from "../../src/lib/specs/pipeline";
 import { createItemSpec } from "../../src/lib/specs/create";
 import { itemSpecTools } from "../../src/lib/assistant/tools/server/specs";
 import { STORE_MANIFEST } from "../../src/lib/specs/stores";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
+
+/** The user's marketplace the items live in (071). */
+const MARKETPLACE = "own";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
@@ -65,25 +69,28 @@ function methods(): void {
   registerMethod(BMAD);
 }
 
-/** A user-apps repo on a branch, ready to be written to. With no Supervisor the
- *  branch IS the checkout's HEAD (item-stores.test.ts's own note). */
-function layOutUserApps(dataDir: string, branch: string): string {
-  const apps = join(dataDir, "user-apps");
+/** A marketplace repo on a branch, ready to be written to. With no Supervisor the
+ *  branch IS the checkout's HEAD (item-stores.test.ts's own note). 071: the
+ *  user's marketplace is `user-marketplaces/<id>`, and the branch is tied to it
+ *  (an item write on a branch lands in the marketplace its scope names). */
+async function layOutUserApps(dataDir: string, branch: string): Promise<string> {
+  const apps = join(dataDir, "user-marketplaces", MARKETPLACE);
   mkdirSync(apps, { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
   writeFileSync(
     join(apps, "marketplace.json"),
-    JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [] }, null, 2),
+    JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [] }, null, 2),
   );
   git(apps, ["add", "-A"]);
   git(apps, ["commit", "-q", "-m", "init"]);
   git(apps, ["checkout", "-q", "-b", branch]);
+  await setBranchScope(branch, { kind: "marketplace-item", marketplaceId: MARKETPLACE });
   return apps;
 }
 
 /** An item laid down directly, with whatever binding manifest the case needs. */
 function layOutItem(dataDir: string, id: string, manifest: Record<string, unknown> | null): void {
-  const itemPath = join(dataDir, "user-apps", "items", id);
+  const itemPath = join(dataDir, "user-marketplaces", MARKETPLACE, "items", id);
   mkdirSync(join(itemPath, "spec"), { recursive: true });
   writeFileSync(join(itemPath, "spec", "spec.md"), `# ${id}\n`);
   if (manifest) writeFileSync(join(itemPath, "spec", STORE_MANIFEST), JSON.stringify(manifest, null, 2) + "\n");
@@ -97,7 +104,7 @@ test("an item bound by `workflow` reports that method, not the default", async (
   const { dir, cleanup } = useTestDataDir("item-binding-read");
   try {
     methods();
-    layOutUserApps(dir, BRANCH);
+    await layOutUserApps(dir, BRANCH);
     // EXACTLY what setItemWorkflow writes — the key the binding chain reads
     // (`store.workflow ?? store.method`) and the one an item store never filled.
     layOutItem(dir, "follow-the-money", { workflow: "bmad" });
@@ -106,7 +113,7 @@ test("an item bound by `workflow` reports that method, not the default", async (
     expect(group?.method, "the method the item is bound to").toBe("bmad");
     expect(group?.methodBound, "and it is a real binding, not an inherited default").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -114,14 +121,14 @@ test("`method` keeps working — the older spelling is not dropped", async () =>
   const { dir, cleanup } = useTestDataDir("item-binding-read-legacy");
   try {
     methods();
-    layOutUserApps(dir, BRANCH);
+    await layOutUserApps(dir, BRANCH);
     layOutItem(dir, "legacy-app", { method: "bmad" });
 
     const group = (await specTree()).find((g) => g.path === "item-legacy-app");
     expect(group?.method).toBe("bmad");
     expect(group?.methodBound).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -129,14 +136,14 @@ test("an unbound item still reports the default — a binding is not invented", 
   const { dir, cleanup } = useTestDataDir("item-binding-unbound");
   try {
     methods();
-    layOutUserApps(dir, BRANCH);
+    await layOutUserApps(dir, BRANCH);
     layOutItem(dir, "plain-app", null);
 
     const group = (await specTree()).find((g) => g.path === "item-plain-app");
-    expect(group?.method, "the global default").toBe("spec-kit");
+    expect(group?.method, "the global default, as its flavor for an app (090)").toBe("spec-kit-bos");
     expect(group?.methodBound, "inherited, so the picker must not claim it was chosen").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -144,7 +151,7 @@ test("createItemSpec RECORDS the method it created the item under", async () => 
   const { dir, cleanup } = useTestDataDir("item-binding-create");
   try {
     methods();
-    layOutUserApps(dir, BRANCH);
+    await layOutUserApps(dir, BRANCH);
 
     // The method decides the primary artifact's NAME, which is why it is passed
     // at creation at all. Recording it is the other half of the same fact: an
@@ -157,7 +164,7 @@ test("createItemSpec RECORDS the method it created the item under", async () => 
       branch: BRANCH,
     });
 
-    const manifestPath = join(dir, "user-apps", "items", id, "spec", STORE_MANIFEST);
+    const manifestPath = join(dir, "user-marketplaces", MARKETPLACE, "items", id, "spec", STORE_MANIFEST);
     expect(existsSync(manifestPath), `the item must record its method at ${manifestPath}`).toBe(true);
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { workflow?: string };
     expect(String(manifest.workflow), "bound to the method it was created under").toContain("bmad");
@@ -166,7 +173,7 @@ test("createItemSpec RECORDS the method it created the item under", async () => 
     expect(group?.method, "and the tree reads back what was written").toBe("bmad");
     expect(group?.methodBound).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -185,15 +192,15 @@ test("creating with an UNKNOWN method is refused, not silently defaulted", async
   const { dir, cleanup } = useTestDataDir("item-binding-unknown");
   try {
     methods();
-    layOutUserApps(dir, BRANCH);
+    await layOutUserApps(dir, BRANCH);
 
     // A typo'd method that quietly became spec-kit is precisely the failure
     // being fixed — it has to be louder than the thing it replaces.
     await expect(
       createItemSpec({ name: "Typo App", specBody: "# Typo\n", workflow: "bmadd", branch: BRANCH }),
     ).rejects.toThrow(/bmadd/);
-    expect(existsSync(join(dir, "user-apps", "items", "typo-app")), "and nothing is created").toBe(false);
+    expect(existsSync(join(dir, "user-marketplaces", MARKETPLACE, "items", "typo-app")), "and nothing is created").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

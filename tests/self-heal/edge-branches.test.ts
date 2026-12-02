@@ -1,6 +1,7 @@
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
+import { execFileSync } from "child_process";
 import * as intake from "../../src/lib/self-heal/intake";
 import { buildAutonomousBrief, buildResumeBrief } from "../../src/lib/self-heal/brief";
 import { triggerContextFromEvent } from "../../src/lib/self-heal/spine-handler";
@@ -172,7 +173,10 @@ test.describe("routing degraded cases", () => {
     try {
       root.writeConfig(ALL_ON);
       const { mkdirSync, writeFileSync, symlinkSync } = await import("fs");
-      const owned = join(root.dir, "user-apps", "items", "okf-knowledge-base");
+      const marketplace = join(root.dir, "user-marketplaces", "user-apps");
+      mkdirSync(marketplace, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: marketplace });
+      const owned = join(marketplace, "items", "okf-knowledge-base");
       mkdirSync(join(owned, "app"), { recursive: true });
       writeFileSync(join(owned, "app", "index.html"), "<html></html>", "utf8");
       mkdirSync(join(root.dir, "system"), { recursive: true });
@@ -200,8 +204,11 @@ test.describe("routing degraded cases", () => {
       expect(after?.scopeClass).toBe("d-bis");
       expect(after?.appId).toBe("okf-knowledge-base");
       expect(after?.status).toBe("bs-pipeline");
-      // app_build delivery ⇒ no BOS-source feature branch (SC-004).
-      expect(launched[0].featureBranch).toBeUndefined();
+      // 071: app_build delivery rides a branch scoped to the app and the
+      // marketplace it lives in — app_build refuses without one, and this run
+      // cannot ask (SC-004).
+      expect(launched[0].featureBranch).toBe(selfHealBranchFor(record.id));
+      expect(after?.marketplaceId).toBe("user-apps");
     } finally {
       await root.cleanup();
     }
@@ -266,7 +273,9 @@ test.describe("routing degraded cases", () => {
     }
   });
 
-  test("an unreadable build-studio config falls back to the default agent id", async () => {
+  // It used to fall back to the default agent: a damaged settings file read as
+  // "not chosen", and the fix ran on an agent the user may have replaced.
+  test("an unreadable build-studio config fails the escalation naming the file — never a silent default agent", async () => {
     const root = useSelfHealTestRoot("edge-agent-fallback");
     try {
       root.writeConfig(ALL_ON);
@@ -280,8 +289,10 @@ test.describe("routing degraded cases", () => {
         },
       });
       const record = await bareCase("e");
-      await intake.escalateCase(record.id);
-      expect(asked).toEqual(["build-studio"]);
+      const outcome = await intake.escalateCase(record.id);
+      expect(outcome.action).toBe("skipped");
+      expect(asked).toEqual([]);
+      expect((await getCase(record.id))?.error).toContain("build-studio.json");
     } finally {
       await root.cleanup();
     }
@@ -400,7 +411,7 @@ test.describe("resume and completion with pieces missing", () => {
     }
   });
 
-  test("previewStateFor tolerates a Supervisor that answers with nonsense", async () => {
+  test("previewStateFor says so when the Supervisor answers with nonsense — it is not 'nothing to verify'", async () => {
     const root = useSelfHealTestRoot("edge-preview-nonsense");
     const previous = process.env.BOS_SUPERVISOR_URL;
     const http = await import("node:http");
@@ -409,7 +420,7 @@ test.describe("resume and completion with pieces missing", () => {
     const addr = server.address();
     process.env.BOS_SUPERVISOR_URL = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
     try {
-      expect(await intake.previewStateFor("bos/self-heal-0001")).toBeUndefined();
+      await expect(intake.previewStateFor("bos/self-heal-0001")).rejects.toThrow(/Supervisor did not answer/);
     } finally {
       server.close();
       if (previous === undefined) delete process.env.BOS_SUPERVISOR_URL;

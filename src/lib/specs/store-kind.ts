@@ -27,6 +27,9 @@ export type StoreKind =
   /** Any non-BOS repository. The repo is one project. Many allowed. `050`. */
   | "arbitrary";
 
+/** Every kind, for whatever has to check a name against them (083). */
+export const STORE_KINDS = ["system", "user-specs", "marketplace", "item", "arbitrary"] as const satisfies readonly StoreKind[];
+
 /** Where a method/workflow may be bound within this store.
  *
  *  `none`    — nothing may be bound (read-only).

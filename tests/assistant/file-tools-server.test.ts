@@ -73,7 +73,7 @@ for (const scenario of FILE_TOOL_SCENARIOS) {
     try {
       await scenario.run(serverDriver, env);
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 }

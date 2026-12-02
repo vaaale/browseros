@@ -18,6 +18,7 @@ import type { AuthProvider, UserRecord } from "../../bastion/src/auth/index";
 import type { Config } from "../../bastion/src/config";
 import { createAuthRouter } from "../../bastion/src/routers/auth";
 import { initAuditLog, auditLogPath, type AuditRecord } from "../../bastion/src/audit-log";
+import { initSessions } from "../../bastion/src/sessions";
 
 const PASSWORDS: Record<string, string> = { alice: "correct-horse", root: "hunter2" };
 
@@ -36,7 +37,8 @@ function stubProvider(): AuthProvider {
     deleteUser: async () => {},
     updatePassword: async () => {},
     setAdmin: async () => {},
-    adminExists: async () => true,
+    needsBootstrap: async () => false,
+    bootstrapAdmin: async () => {},
   };
 }
 
@@ -72,9 +74,12 @@ async function harness(authProvider: "simple" | "keycloak" = "simple"): Promise<
   const cfg = makeConfig(dataDir, authProvider);
   initAuditLog(cfg);
   const logFile = auditLogPath();
+  const provider = stubProvider();
+  // A successful login starts a real server-side session (sessions.ts).
+  initSessions(cfg, provider);
 
   const app = express();
-  app.use(createAuthRouter(cfg, stubProvider()));
+  app.use(createAuthRouter(cfg, provider));
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };

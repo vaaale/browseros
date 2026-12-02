@@ -10,9 +10,11 @@
 // it does not apply.
 
 import "server-only";
-import { readFileSync, existsSync } from "fs";
+import { readFileSync, readdirSync, existsSync } from "fs";
 import path from "path";
-import { registerMethod } from "./registry";
+import { getMethod, methodOrigin, methodPackRoot, registerMethod } from "./registry";
+import { methodSource, registerMethodSource } from "./sources";
+import { speckitSource } from "./speckit/source";
 import { registerPackAgentRoot } from "@/lib/agent/subagents/roots";
 import type { MethodManifest } from "./install";
 
@@ -45,6 +47,7 @@ export function loadBuiltinDescriptor(): MethodManifest {
 /** Test-only: drop the cached descriptor. */
 export function __resetBuiltinDescriptorForTest(): void {
   cached = undefined;
+  cachedFlavors = undefined;
 }
 
 /** The running tree's revision, recorded in Provenance.version (FR-018) so a
@@ -59,17 +62,56 @@ export function builtinPackVersion(manifest: MethodManifest): string {
  *  Idempotent — re-registration is how a pack upgrade lands, and unit tests
  *  call it directly rather than booting instrumentation. */
 export async function registerBuiltinPack(): Promise<MethodManifest> {
-  const manifest = loadBuiltinDescriptor();
-  // Same calls a marketplace pack's install performs, with the pack root
-  // recorded so pack-relative `templates`/`agentsDir` resolve against the pack
-  // rather than against BOS's source tree.
-  registerMethod(manifest, builtinPackRoot());
-  registerBuiltinPackAgents(manifest);
-  return manifest;
+  registerBuiltinPackParts({ force: true });
+  return loadBuiltinDescriptor();
 }
 
-/** Register the built-in pack's AGENT ROOT — `architect`, `architect-reviewer`,
- *  `ui-designer`, `devil-s-advocate`.
+/** A pack's flavors (090): `flavors/<id>/method.json`, each a descriptor of its
+ *  own with its own root — its templates and skills are not the pack's. A
+ *  pack's named workflows share ONE descriptor (049), so a flavor whose phases
+ *  differ cannot be one of them; it is registered as a fork is, beside the
+ *  pack. Written for packs in general; installed packs call it when they ship
+ *  flavors of their own. */
+export function readPackFlavors(packRoot: string): Array<{ manifest: MethodManifest; root: string }> {
+  const dir = path.join(packRoot, "flavors");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && existsSync(path.join(dir, e.name, "method.json")))
+    .map((e) => {
+      const root = path.join(dir, e.name);
+      return { manifest: JSON.parse(readFileSync(path.join(root, "method.json"), "utf8")) as MethodManifest, root };
+    });
+}
+
+let cachedFlavors: Array<{ manifest: MethodManifest; root: string }> | undefined;
+
+/** Everything registering the built-in pack means, in one place: the vanilla
+ *  method, its flavors, its upstream source (Updates, 074) and its agent root.
+ *  The boot step and the repair path (`ensureBuiltinMethod`) both call this —
+ *  two functions for one registration, one of them doing half the job, is the
+ *  bug `registerBuiltinPackAgents`' note records. Without `force`, a part
+ *  already registered with its root is left as it is. */
+export function registerBuiltinPackParts(opts: { force?: boolean } = {}): void {
+  const manifest = loadBuiltinDescriptor();
+  const packRoot = builtinPackRoot();
+  // Registered BY THE BUILT-IN PACK, with its root: anything else holding a
+  // built-in id (a test's fixture — the registry refuses every installed pack
+  // and fork, S2) is replaced, never taken for the built-in.
+  const registered = (id: string) => !!getMethod(id) && !!methodPackRoot(id) && methodOrigin(id) === "builtin";
+  // With the pack root recorded, so pack-relative `templates` resolve against
+  // the pack rather than against BOS's source tree.
+  if (opts.force || !registered(manifest.id)) registerMethod(manifest, packRoot, undefined, "builtin");
+  cachedFlavors ??= readPackFlavors(packRoot);
+  // A flavor reads the pack's releases (091): its upstream content — the same
+  // commands, rendered for its homes — is staged under `flavors/<id>/` of each.
+  for (const f of cachedFlavors) if (opts.force || !registered(f.manifest.id)) registerMethod(f.manifest, f.root, manifest.id, "builtin");
+  if (opts.force || !methodSource(manifest.id)) registerMethodSource(manifest.id, speckitSource);
+  registerBuiltinPackAgents(manifest);
+}
+
+/** Register the built-in pack's AGENT ROOT, when it ships one. Since 089 it
+ *  does not: BOS's design roles serve every method, so they are seeded core
+ *  agents. Kept, because registering a pack means its method AND its agents.
  *
  *  SEPARATE, AND SYNCHRONOUS, so the repair path can do it too. Registering the
  *  pack used to happen in exactly one place — `registerBuiltinPack`, from

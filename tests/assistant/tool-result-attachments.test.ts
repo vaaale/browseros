@@ -36,8 +36,11 @@ import {
   saveConversationMessages,
 } from "../../src/lib/assistant/conversation-store";
 import * as vfs from "../../src/os/vfs";
+import { createSubAgent, setAgentCapabilities } from "../../src/lib/agent/subagents/store";
 
-const AGENT = "tool-attachment-test";
+// The calling agent, created per test: an id no agent has is refused by the
+// gateway (062 A-2) — it used to be allowed every server.
+let AGENT = "";
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -106,6 +109,9 @@ test.describe("a tool-returned image is persisted once and survives a reload", (
   test.beforeEach(async () => {
     server = await startMcpServer();
     env = useTestDataDir("tool-result-attachments");
+    AGENT = (await createSubAgent({ name: `attachments caller ${process.pid}`, description: "fixture", systemPrompt: "fixture", tools: [] })).id;
+    // 072: an agent reaches only the MCP servers its list names.
+    await setAgentCapabilities(AGENT, { mcp: ["imagery"] });
     writeFileSync(
       join(env.dir, "mcp-servers.json"),
       JSON.stringify([{ name: "imagery", transport: "http", endpoint: server.endpoint }]),
@@ -113,7 +119,7 @@ test.describe("a tool-returned image is persisted once and survives a reload", (
   });
 
   test.afterEach(async () => {
-    env.cleanup();
+    await env.cleanup();
     await server.close();
   });
 

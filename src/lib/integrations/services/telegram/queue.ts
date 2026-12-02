@@ -27,10 +27,9 @@ export interface QueuedSend {
   /** Bot API method name (e.g. "sendMessage", "sendPhoto"). */
   method: string;
   /**
-   * Request payload. For text methods this is the JSON body; for multipart
-   * methods (`sendPhoto`, `sendDocument`) it's the JSON metadata + a `filePath`
-   * pointing at a BOS VFS or absolute path — the worker rehydrates it into a
-   * FormData at flush time.
+   * Request payload — the JSON body. Only JSON sends are queued (text, and
+   * photos/documents by URL or file id); a multipart upload from a VFS path is
+   * never queued, because the file may be gone by retry time.
    */
   payload: Record<string, unknown>;
   /** Epoch-ms when this entry was queued. */

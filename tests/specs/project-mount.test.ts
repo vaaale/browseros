@@ -73,7 +73,7 @@ test("a project mounts at /Projects/<id>, rooted at the REPOSITORY", async () =>
     expect(names).toContain("openspec");
     expect(await vfs.readText("/Projects/fpsoffice/src/main.js")).toBe("// game\n");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -90,7 +90,7 @@ test("dot-prefixed project files are listed — they are source, not store inter
     expect(names).toContain(".gitignore");
     expect(await vfs.readText("/Projects/fpsoffice/.gitignore")).toBe("node_modules/\n");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -117,7 +117,7 @@ test("a write on a project branch lands in that REPOSITORY, and commits", async 
     // And it is a real branch in the real repository, not a loose directory.
     expect(git(repoRoot, ["branch", "--format=%(refname:short)"]).split("\n")).toContain("prj/testfixture-core");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -131,7 +131,7 @@ test("a write with NO active branch is refused", async () => {
     await remountSpecStores();
     await expect(vfs.writeText("/Projects/fpsoffice/src/level.js", "x")).rejects.toThrow(/feature/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -155,7 +155,7 @@ test("the retired /Specs/<project-id> prefix is REFUSED by name, and writes no d
     // reaches the repository.
     expect(existsSync(join(dir, "vfs", "Specs", "fpsoffice"))).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -190,7 +190,7 @@ test("the retired prefix is for PROJECTS only — BOS's own stores keep /Specs",
     // And a BOS-owned store never acquires a /Projects mount — one path per store.
     await expect(vfs.list("/Projects/user-specs")).rejects.toThrow();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -208,7 +208,7 @@ test("storeMountPath is the one resolver, and knows which prefix a store takes",
     // recorded one, never derived from the symlinked root.
     expect(storeContentPath(project)).toBe("/Projects/fpsoffice/openspec");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -225,7 +225,7 @@ test("a project whose specs are at the repository root has ONE path, not a neste
     expect(storeMountPath(project)).toBe("/Projects/rooted");
     expect(storeContentPath(project)).toBe("/Projects/rooted");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -245,7 +245,7 @@ test("mounting a project never commits the user's uncommitted work", async () =>
     expect(git(repoRoot, ["status", "--porcelain"])).toContain("wip.js");
     expect(readFileSync(join(repoRoot, "src", "wip.js"), "utf8")).toBe("// the user's own unsaved edit\n");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -275,6 +275,6 @@ test("deregistering a project removes BOTH of its mounts", async () => {
     });
     expect(specsEntries.map((e) => e.name)).not.toContain("fpsoffice");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

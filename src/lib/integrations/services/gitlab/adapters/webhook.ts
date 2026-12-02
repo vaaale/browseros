@@ -1,10 +1,13 @@
 import "server-only";
-import { timingSafeEqual } from "node:crypto";
 import type { NextRequest } from "next/server";
 import type { WebhookHandler } from "../../../webhooks/handler";
 import type { WebhookConfig, WebhookReceiveResult, WebhookSecrets } from "../../../webhooks/types";
 import { syncRoutingSecrets } from "../../../webhooks/routing-index";
+import { verifyEchoedSecret } from "../../../webhooks/verify";
+import { acceptedSecrets } from "../../../webhooks/accepted-secrets";
 import type { IntegrationEvent } from "../../../types";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { logger } from "@/lib/logging";
 
 // The inbound half of the GitLab integration: verify a delivery, decide
 // whether it is a NEW item, and project it down to a bounded payload.
@@ -13,12 +16,14 @@ import type { IntegrationEvent } from "../../../types";
 //
 // 1. VERIFICATION IS A PLAIN STRING MATCH, and "no token" means REJECT.
 //    GitLab's scheme is not HMAC: it echoes the configured secret verbatim in
-//    `X-Gitlab-Token`. The neighbouring Telegram handler returns `true` when
-//    no secret exists anywhere, because for Telegram that state only arises
-//    from a legacy config. For GitLab it is a NORMAL state — enable does not
-//    mint a token (ADR-1b), so every user passes through "enabled, no token"
-//    on their way to clicking Generate. Accept-all there would open the
-//    receiver to the internet for as long as the user takes to finish setup.
+//    `X-Gitlab-Token`, compared by the one echoed-secret verify
+//    (`verifyEchoedSecret`, webhooks/verify.ts) against the secrets accepted
+//    now — the primary, and the replaced one for the hour after a rotation
+//    (webhooks/accepted-secrets.ts). "No token" is a NORMAL state here —
+//    enable does not mint a token (ADR-1b), so every user passes through
+//    "enabled, no token" on their way to clicking Generate — and it rejects:
+//    accept-all would open the receiver to the internet for as long as the
+//    user takes to finish setup.
 //
 // 2. THE FILTER IS HALF THE LOOP PREVENTION (ADR-9, revised by R7). The triage
 //    agent writes back to the issue — comments and labels — and GitLab sends
@@ -79,8 +84,8 @@ export const GITLAB_ISSUE_NOTED = "issue-noted";
 
 interface GitLabWebhookExtras {
   /** sha256 of every token last written to the credentials index. Plural
-   *  because `verify()` accepts BOTH `primary` and the `previous` grace token,
-   *  so both must route; kept so teardown removes exactly the entries this
+   *  because `verify()` accepts BOTH `primary` and, for the hour after a
+   *  rotation, the `previous` token, so both must route; kept so teardown removes exactly the entries this
    *  handler created and nothing else. Not secret material — the index stores
    *  the same values in plaintext. */
   routingSecretHashes?: string[];
@@ -220,16 +225,6 @@ function projectNote(body: Record<string, unknown>): GitLabNoteProjection {
   };
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  // timingSafeEqual throws on unequal lengths; a length mismatch is already a
-  // definite non-match, and the length of the CONFIGURED secret is not a
-  // secret worth protecting.
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
-
 export class GitLabWebhookHandler implements WebhookHandler {
   async verify(input: {
     req: NextRequest;
@@ -237,26 +232,20 @@ export class GitLabWebhookHandler implements WebhookHandler {
     secrets: WebhookSecrets | null;
     config: WebhookConfig;
   }): Promise<boolean> {
-    // `previous` first so a delivery already in flight when the user rotated
-    // is still accepted (the rotation grace window).
-    const candidates = [input.secrets?.previous, input.secrets?.primary].filter(
-      (s): s is string => typeof s === "string" && s.length > 0,
-    );
-    // No token has been generated yet. Reject — see note 1 at the top.
-    if (candidates.length === 0) return false;
-    const provided = input.req.headers.get("x-gitlab-token") ?? "";
-    if (!provided) return false;
-    return candidates.some((expected) => timingSafeStringEqual(expected, provided));
+    // The one acceptance rule: the primary, and the replaced token for the
+    // hour after a rotation (a delivery already in flight, or the user still
+    // pasting the new token into GitLab). No token generated yet ⇒ reject —
+    // see note 1 at the top.
+    return verifyEchoedSecret({ provided: input.req.headers.get("x-gitlab-token"), secrets: input.secrets });
   }
 
   async receive(input: { req: NextRequest; body: string; config: WebhookConfig }): Promise<WebhookReceiveResult> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(input.body);
-    } catch {
+    const parsed = parseJsonOrUndefined(input.body);
+    if (parsed === undefined) {
       // Not JSON at all. Acknowledged with nothing emitted rather than 500 —
       // a provider that gets a 500 retries, and retrying a malformed body
-      // cannot succeed.
+      // cannot succeed. Logged, so it is not silent.
+      logger().warn("integrations.gitlab", "webhook body is not JSON — acknowledged, nothing emitted", { bytes: input.body.length });
       return { events: [] };
     }
     const body = asRecord(parsed);
@@ -315,7 +304,11 @@ export class GitLabWebhookHandler implements WebhookHandler {
     serviceId: string;
     config: WebhookConfig | undefined;
     secrets: WebhookSecrets;
+    reason: "rotated" | "previous-expired";
   }): Promise<void> {
+    // Both reasons are the same act here: route exactly what verify() now
+    // accepts — the new primary and the replaced one on a rotation, the
+    // primary alone once the replaced one's hour is over.
     // No config, or a disabled one, means the receiver 404s every delivery —
     // routing a token to a webhook that rejects it would only widen the index.
     if (!input.config) return;
@@ -381,8 +374,8 @@ export class GitLabWebhookHandler implements WebhookHandler {
   ): Promise<void> {
     const extras = (config.extras ?? {}) as GitLabWebhookExtras;
     const recordedHashes = Array.isArray(extras.routingSecretHashes) ? extras.routingSecretHashes : [];
-    // Same order as `verify()`'s candidate list, for one obvious reading.
-    const active = config.enabled ? [secrets?.previous, secrets?.primary] : [];
+    // Exactly what `verify()` accepts — the same rule, not a second reading of it.
+    const active = config.enabled ? acceptedSecrets(secrets) : [];
     const routingSecretHashes = await syncRoutingSecrets({
       service: GITLAB_ROUTING_SERVICE,
       secrets: active,

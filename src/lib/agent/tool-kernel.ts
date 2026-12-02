@@ -11,6 +11,9 @@
 // Settings → Tools value: total duration for request/response tools, idle
 // (silence) duration for streaming tools (readNdjsonStream).
 
+import { readConfigNamespace } from "@/lib/config/client";
+import { parseJsonOrUndefined, stringifyOrString } from "@/lib/safe-parse";
+
 const TIMEOUT_DEFAULT_MS = 600_000;
 const TIMEOUT_REFRESH_MS = 30_000;
 const TIMEOUT_MIN_SEC = 10;
@@ -22,20 +25,15 @@ let refreshInFlight: Promise<void> | null = null;
 
 async function refreshTimeout(): Promise<void> {
   try {
-    // GET /api/config returns every namespace: { schemas: [{ namespace,
-    // ...schema, values, secretsSet }] } — there is no ?namespace= filter
-    // (see src/app/api/config/route.ts), so pick the "tools" entry out.
-    const r = await fetch("/api/config");
-    const j = (await r.json()) as {
-      schemas?: { namespace: string; values?: Record<string, unknown> }[];
-    };
-    const tools = (j.schemas ?? []).find((s) => s.namespace === "tools");
-    const sec = tools?.values?.toolCallTimeoutSec;
+    const sec = (await readConfigNamespace("tools")).values.toolCallTimeoutSec;
     if (typeof sec === "number" && Number.isFinite(sec)) {
       cachedTimeoutMs = Math.min(TIMEOUT_MAX_SEC, Math.max(TIMEOUT_MIN_SEC, Math.round(sec))) * 1000;
     }
-  } catch {
-    /* keep previous value */
+  } catch (err) {
+    // Contained: tool calls keep the last timeout known (the default until one
+    // is read) rather than failing — said, so a setting that never applies
+    // can be traced; the next refresh tries again.
+    console.warn("[bos] could not read Settings → Tools' timeout; keeping", cachedTimeoutMs, "ms:", err);
   }
   cachedAt = Date.now();
 }
@@ -200,11 +198,7 @@ export async function runToolHandler(
     ]);
     if (typeof result === "string") return result;
     if (result === undefined || result === null) return "ok";
-    try {
-      return JSON.stringify(result);
-    } catch {
-      return String(result);
-    }
+    return stringifyOrString(result);
   } catch (e) {
     return toolError(tool, e instanceof Error ? e.message : String(e));
   } finally {
@@ -245,11 +239,9 @@ export async function fetchToolJson(
     const status = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
     return { ok: false, error: toolError(tool, detail ? `${status}: ${detail}` : status) };
   }
-  try {
-    return { ok: true, data: JSON.parse(text) as Record<string, unknown> };
-  } catch {
-    return { ok: false, error: toolError(tool, `invalid JSON in response body: ${bodySnippet(text)}`) };
-  }
+  const data = parseJsonOrUndefined(text);
+  if (data === undefined) return { ok: false, error: toolError(tool, `invalid JSON in response body: ${bodySnippet(text)}`) };
+  return { ok: true, data: data as Record<string, unknown> };
 }
 
 /** NDJSON stream consumer with an IDLE timeout: the deadline resets on every
@@ -277,7 +269,9 @@ export async function readNdjsonStream(
     timer = setTimeout(() => {
       idle = true;
       // Cancelling resolves the pending read() with { done: true }.
-      void reader.cancel().catch(() => {});
+      // A stream that already failed rejects its cancel; the idle error below
+      // is what the tool reports either way.
+      void reader.cancel().catch((err: unknown) => console.warn(`[bos] ${tool}: cancelling an idle stream failed:`, err));
     }, idleMs);
   };
   try {

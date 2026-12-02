@@ -60,6 +60,12 @@ writes one review per idle conversation per day into `Episodes/`. Each episode
 records what worked, what failed, corrections received, durable lesson
 candidates, and profile suggestions.
 
+A conversation too long for the model to read at once — a long backlog, or one
+turn full of large tool results — is reviewed in several parts, each sized to
+fit the model. A single tool result too large even for that is shown to the
+reviewer shortened in the middle, with a note saying how much was left out.
+Only the review sees it shortened: your conversation is never changed.
+
 The left pane lists episodes with filter chips: **All / Pending /
 Consolidated**. A *Pending* episode hasn't been through the slow loop yet; a
 *Consolidated* one has already been folded into topic memory. Click any episode

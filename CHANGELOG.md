@@ -1,5 +1,41 @@
 # Changelog
 
+## 2026-12-02 (v2.9)
+
+### Highlights
+
+- **Build Studio and method packs**: Use upstream spec-kit in registered projects or the BrowserOS flavor for BOS specs and apps. BMAD and OpenSpec offer native BrowserOS presets and schemas, with method-specific maps and setup.
+- **Multiple writable marketplaces**: Create or register more than one marketplace. Each app stays tied to the marketplace that owns it, including during branch work and promotion.
+- **Safer Git updates**: Repository conflicts offer **Prefer remote (theirs)** or optional background agent resolution, with progress and retry. The Bastion account page has one **Update source** action that preserves local commits and reports the branch and commit it fetched.
+- **Stronger isolation**: Per-user Bastion networks and server-side sessions, stricter app and tool permissions, and Marketplace consent tied to the commit you reviewed.
+
+### Added
+
+- Preview **Specs** reports compare changes with the specifications they affect. Promote checks reconciliation against the source and spec commits it is about to merge.
+- **App associations**: Pick defaults in Settings and use **Open with** for other compatible apps. Apps can also declare events they handle and receive files in an existing window.
+- **Conversation controls**: Edit and regenerate replies, keep partial replies, and continue app-owned conversations after closing and reopening their presentation. The composer can be resized.
+- **Streaming speech**: Playback can start before synthesis finishes. Preview voices, pick conversation-specific voices, and replay stored app replies.
+- **Workflows integration** for loops, run inputs, resumable executions, and interactive UI steps that wait for input.
+
+### Changed
+
+- A spec-kit · BOS app now stores numbered features in `items/<id>/specs/NNN-feature/`. OpenSpec apps can use their own `openspec/` directory. Build Studio displays each unit's own phases and artifacts.
+- Agents get only explicitly granted tools, deferred tools, skills, and MCP servers. An absent or empty list grants nothing. Method skills are scoped to the active work.
+- Compaction uses provider token counts where supported, includes attachment costs, and keeps the conversation within the selected model's budget.
+- Marketplace repository updates run through installed-item consent and reload. Git push uses the checked-out branch as the source and the configured remote branch as the destination.
+
+### Fixed
+
+- Pull reports untracked files that block integration without removing them. Confirmed force push refuses to replace a remote that moved after review.
+- Account source updates honor the selected remote's configured branch when no override is set. A container start is no longer presented as proof the new build is ready.
+- Supervisor exposes the required read-only startup state so self-heal can reconcile previews. Retired skill links no longer break production builds, and startup migrations cover linked writable marketplaces.
+- Rebuild dependencies removes the container before recreating its dependency volume. Scheduler jobs register before the scheduler starts, and closed Terminal windows no longer crash the page.
+- GitLab approvals are checked against configured approvers, Telegram auto-replies require an allow-listed sender and chat, and secrets are masked in logs and service settings.
+
+### Upgrade Notes
+
+- Back up persistent data and repositories. Upgrade the Bastion and BOS user image together; expect users to sign in again. See [the v2.9 release notes](RELEASE-NOTES.md) for the data migrations and integration checks.
+
 ## 2026-10-15
 
 ### Highlights

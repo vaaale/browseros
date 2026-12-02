@@ -1,5 +1,6 @@
 import { normalizeErrorMessage } from "./signature";
 import type { AgentRunEndedReason } from "@/lib/agent/subagents/types";
+import { stringifyOrString } from "@/lib/safe-parse";
 
 // Deterministic stuck-run detection (031-self-healing scope-add, FR-033,
 // design ADR-13).
@@ -103,11 +104,7 @@ function flattenInto(value: unknown, prefix: string, out: string[], depth: numbe
 }
 
 function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value) ?? "";
-  } catch {
-    return String(value);
-  }
+  return value === undefined ? "" : stringifyOrString(value);
 }
 
 /**

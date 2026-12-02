@@ -26,10 +26,10 @@ async function openAssistantOnFreshConversation(page: Page): Promise<void> {
   // The sandbox's headless desktop can be slow to launch a window after the
   // double-click below, so these timeouts are generous relative to a normal
   // dev environment — widen them here rather than tightening the assertions.
-  await page.getByText("Assistant", { exact: true }).first().dblclick({ timeout: 30000 });
-  const win = page.getByTestId("assistant-v2");
+  await page.getByTestId("dock-chat").click({ timeout: 30000 });
+  const win = page.getByTestId("window-chat").getByTestId("assistant-v2");
   await expect(win).toBeVisible({ timeout: 30000 });
-  await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 20000 });
+  await expect(page.getByTestId("window-chat").getByTestId("chat-textarea")).toBeVisible({ timeout: 20000 });
   // The Assistant app renders the all-agents conversation panel: every agent
   // with history gets its own "New <Agent> conversation" button, and an
   // un-renamed row is itself titled "New conversation (double-click to
@@ -164,13 +164,13 @@ test.describe.serial("Memory curation — soft budget + agent self-edit (028)", 
     test.setTimeout(120_000);
     await page.goto("/");
     await openAssistantOnFreshConversation(page);
-    await page.getByTestId("chat-textarea").fill(
+    await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(
       script([
         { text: "saving a note", tools: [{ name: "memory_save", args: { topic: TOPIC, content: "e2e-028 tool-wired note." } }] },
         { text: "Saved it." },
       ]),
     );
-    await page.getByTestId("chat-send-button").click();
+    await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
 
     await expect(page.getByTestId("tool-card").first()).toBeVisible({ timeout: 30000 });
     await expect(page.getByTestId("assistant-message").last()).toContainText("Saved it.", { timeout: 30000 });

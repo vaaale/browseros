@@ -1,28 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import path from "path";
-import { writeFileAtomic } from "@/os/atomic-write";
 import { serviceRegistry } from "@/core/service/ServiceRegistry";
+import { patchServiceConfig, readServiceConfig } from "@/core/service/service-config";
 import { supervisorEnabled } from "@/lib/devharness/supervisor";
+import { readJsonBody } from "@/lib/http/json-body";
 import { logger } from "@/lib/logging";
-import type { RuntimeState } from "@/core/service/types";
 
 export const dynamic = "force-dynamic";
 
-interface ConfigFileView {
-  name: string;
-  values: Record<string, unknown>;
-}
+// A thin delegate over src/core/service/service-config.ts: the service's config
+// files with its declared secrets masked, and the runtime state. A damaged file
+// is a 500 naming it.
 
-async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
-  try {
-    return JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
-// GET — list every <name>.json config file in the service's config directory
+// GET — every <name>.json config file in the service's config directory
 // (excluding runtime.json, which is manager-owned) plus the runtime state.
 export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
@@ -30,15 +19,7 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     const def = serviceRegistry().getService(id);
     if (!def) return NextResponse.json({ error: "unknown or not-installed service" }, { status: 404 });
 
-    const entries = await fs.readdir(def.configDirPath).catch(() => [] as string[]);
-    const configFiles: ConfigFileView[] = [];
-    for (const entry of entries) {
-      if (!entry.endsWith(".json") || entry === "runtime.json") continue;
-      const values = await readJsonSafe(path.join(def.configDirPath, entry));
-      if (values) configFiles.push({ name: entry.replace(/\.json$/, ""), values });
-    }
-
-    const runtime = (await readJsonSafe(path.join(def.configDirPath, "runtime.json"))) as RuntimeState | null;
+    const { configFiles, runtime } = await readServiceConfig(def);
 
     // A service's own port generally isn't reachable directly once BOS is
     // deployed behind a reverse proxy (only the Supervisor's public port is
@@ -58,11 +39,12 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
       // Always writable (035 FR-004): config is BOS-owned state under
       // dataDir()/system/config/<id>/, seeded from the item's defaults — never the
       // item's own folder. The old "read-only when from a marketplace" rule existed
-      // because installing used to COPY the item into user-apps, so a marketplace
+      // because installing used to COPY the item into the user's marketplace, so a marketplace
       // item's config sat in a read-only clone. Nothing is copied now. Kept in the
       // response so the client contract is unchanged.
       readOnly: false,
       configSchema: def.manifest.configSchema ?? null,
+      secretFields: def.manifest.secretFields ?? [],
       wsPath,
       httpPath,
     });
@@ -76,25 +58,22 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
 // `patch` into <configDirPath>/<file>.json directly, no Save button (FR-032).
 export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
+  const parsed = await readJsonBody(req);
+  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+  const { file, patch } = (parsed.body ?? {}) as { file?: string; patch?: Record<string, unknown> };
   try {
     const def = serviceRegistry().getService(id);
     if (!def) return NextResponse.json({ error: "unknown or not-installed service" }, { status: 404 });
 
-    const body = await req.json();
-    const { file, patch } = body as { file?: string; patch?: Record<string, unknown> };
     if (!file || !/^[a-zA-Z0-9._-]+$/.test(file) || file === "runtime") {
       return NextResponse.json({ error: "invalid or reserved config file name" }, { status: 400 });
     }
-    if (!patch || typeof patch !== "object") {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
       return NextResponse.json({ error: "patch object is required" }, { status: 400 });
     }
 
-    const filePath = path.join(def.configDirPath, `${file}.json`);
-    const current = (await readJsonSafe(filePath)) ?? {};
-    const next = { ...current, ...patch };
-    await writeFileAtomic(filePath, JSON.stringify(next, null, 2));
-
-    return NextResponse.json({ ok: true, values: next });
+    const { values, secretsSet } = await patchServiceConfig(def, file, patch);
+    return NextResponse.json({ ok: true, values, secretsSet });
   } catch (err) {
     logger().error("services.api", `PATCH /api/services/${id}/config failed`, err);
     return NextResponse.json({ error: (err as Error).message }, { status: 500 });

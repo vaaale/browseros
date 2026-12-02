@@ -49,7 +49,7 @@ store("user-specs");
 store("police-mcp");
 
 // user-apps on `main`, with NO master — exactly the user's layout.
-const APPS = join(env.dataDir, "user-apps");
+const APPS = join(env.dataDir, "user-marketplaces", "user-apps");
 mkdirSync(APPS, { recursive: true });
 git(APPS, ["init", "-q", "-b", "main"]);
 writeFileSync(join(APPS, "marketplace.json"), "{}\n");
@@ -73,8 +73,8 @@ test("a coupled branch is cut from the repo's REAL default, not a hardcoded mast
   git(APPS, ["checkout", "-q", "--detach", "HEAD"]);
   try {
     const branch = "bos/testfixture-detached-apps";
-    const dst = join(env.clones, "detached-apps", "user-apps");
-    await mountCoupled({ id: "user-apps", root: APPS, kind: "user-apps" }, dst, branch);
+    const dst = join(env.clones, "detached-apps", "user-marketplaces", "user-apps");
+    await mountCoupled({ id: "user-apps", root: APPS, kind: "marketplace" }, dst, branch);
     assert.ok(existsSync(join(dst, ".git")), "user-apps mounted");
     assert.equal(git(APPS, ["rev-parse", "--abbrev-ref", `${branch}`]), branch);
   } finally {

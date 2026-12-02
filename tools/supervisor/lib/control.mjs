@@ -19,9 +19,12 @@ import {
   provisionPreview,
 } from "./preview.mjs";
 import { promote } from "./promote.mjs";
+import { redeployBaseToHead } from "./base.mjs";
 import { startJob, getJob } from "./promote-jobs.mjs";
 import { pushNow } from "./push.mjs";
+import { relinkMovedItem } from "./data-migrations.mjs";
 import { provisionWorkspace, commitWorkspace, mergeWorkspace, discardWorkspace } from "./workspace.mjs";
+import { SERVICE_ANSWER_HEADERS, sandboxServiceHeaders } from "./service-sandbox.mjs";
 
 async function publicState() {
   const pick = async (v) =>
@@ -51,23 +54,71 @@ export function pinnedVersion(req) {
   return state.base;
 }
 
+/** A request body the client got wrong — answered with its status, never read
+ *  as an empty body. (Resolving `{}` for a body that is not JSON ran the
+ *  requested operation with DEFAULT arguments.) */
+class BodyError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Parse a collected body: empty is `{}`; anything else must be JSON. */
+function parseBody(b) {
+  if (!b) return {};
+  try {
+    return JSON.parse(b);
+  } catch (err) {
+    throw new BodyError(`invalid JSON body: ${err.message}`, 400);
+  }
+}
+
 function readBody(req) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let b = "";
     req.on("data", (c) => (b += c));
-    req.on("end", () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); } });
+    req.on("error", reject);
+    req.on("end", () => {
+      try {
+        resolve(parseBody(b));
+      } catch (err) {
+        reject(err);
+      }
+    });
   });
 }
 
-// Like readBody but caps the payload (log ingestion is the only large body we accept).
+// Like readBody but caps the payload (log ingestion is the only large body we
+// accept). An oversized body is refused (413) — it used to be dropped and
+// acknowledged as an empty batch.
 function readBodyCapped(req, maxBytes) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let b = "";
     let over = false;
     req.on("data", (c) => { if (over) return; b += c; if (b.length > maxBytes) { over = true; b = ""; } });
-    req.on("end", () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); } });
-    req.on("error", () => resolve({}));
+    req.on("error", reject);
+    req.on("end", () => {
+      if (over) return reject(new BodyError(`body larger than ${maxBytes} bytes`, 413));
+      try {
+        resolve(parseBody(b));
+      } catch (err) {
+        reject(err);
+      }
+    });
   });
+}
+
+/** Read a body for a handler, answering a client error itself. Returns
+ *  `undefined` when it already responded. */
+async function bodyOrRespond(res, read) {
+  try {
+    return await read();
+  } catch (err) {
+    if (!(err instanceof BodyError)) throw err;
+    sendJson(res, { ok: false, error: err.message }, err.status);
+    return undefined;
+  }
 }
 
 function sendJson(res, obj, status = 200, headers = {}) {
@@ -76,13 +127,15 @@ function sendJson(res, obj, status = 200, headers = {}) {
   res.end(body);
 }
 
-export function proxyTo(port, req, res, overridePath) {
+/** `answerHeaders`: what the relayed answer's headers become (default: the
+ *  upstream's, verbatim) — a service's answers are sandboxed through it. */
+export function proxyTo(port, req, res, overridePath, answerHeaders = (headers) => headers) {
   const up = http.request(
     { hostname: "127.0.0.1", port, path: overridePath ?? req.url, method: req.method, headers: req.headers },
-    (upRes) => { res.writeHead(upRes.statusCode || 502, upRes.headers); upRes.pipe(res); },
+    (upRes) => { res.writeHead(upRes.statusCode || 502, answerHeaders(upRes.headers)); upRes.pipe(res); },
   );
   up.on("error", (e) => {
-    if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/html" });
+    if (!res.headersSent) res.writeHead(502, answerHeaders({ "content-type": "text/html" }));
     res.end(
       `<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;background:#0f1117;color:#e8eaf0;padding:40px;line-height:1.6">` +
         `<h2>This BrowserOS version isn't responding</h2>` +
@@ -174,14 +227,16 @@ export async function proxyServiceUpgrade(serviceId, req, clientSocket, head) {
 // (e.g. WebDAV's PROPFIND/MKCOL/COPY/MOVE). `subPath` is the request path
 // with the `/__supervisor/services/<id>` prefix already stripped (plus the
 // original query string).
+//
+// Every answer is sandboxed (service-sandbox.mjs): this path is BOS's origin.
 export async function proxyServiceHttp(serviceId, subPath, req, res) {
   const port = await resolveServicePort(req, serviceId, "http");
   if (port == null) {
-    res.writeHead(502, { "Content-Type": "text/plain" });
+    res.writeHead(502, { "Content-Type": "text/plain", ...SERVICE_ANSWER_HEADERS });
     res.end(`Service "${serviceId}" is not running or not installed.`);
     return;
   }
-  proxyTo(port, req, res, subPath);
+  proxyTo(port, req, res, subPath, sandboxServiceHeaders);
 }
 
 export async function handleControl(req, res, sub) {
@@ -189,7 +244,8 @@ export async function handleControl(req, res, sub) {
 
   // --- central log store: ingestion (frontend + backend ship here) + reads (viewer) ---
   if (sub === "logs" && req.method === "POST") {
-    const payload = await readBodyCapped(req, 2 * 1024 * 1024);
+    const payload = await bodyOrRespond(res, () => readBodyCapped(req, 2 * 1024 * 1024));
+    if (payload === undefined) return;
     const records = payload && Array.isArray(payload.records) ? payload.records : (Array.isArray(payload) ? payload : []);
     await getLogStore().writeBatch(records, { stream: "frontend", ...(sessionId ? { sessionId } : {}) });
     return sendJson(res, { ok: true, n: Array.isArray(records) ? records.length : 0 });
@@ -201,6 +257,8 @@ export async function handleControl(req, res, sub) {
       session: q.get("session") || undefined,
       stream: q.get("stream") || undefined,
       level: q.get("level") || undefined,
+      component: q.get("component") || undefined,
+      conversation: q.get("conversation") || undefined,
       since: q.get("since") ? Number(q.get("since")) : undefined,
       limit: q.get("limit") ? Number(q.get("limit")) : undefined,
     });
@@ -253,10 +311,13 @@ export async function handleControl(req, res, sub) {
       const branch = new URL(req.url, "http://localhost").searchParams.get("branch") || undefined;
       return sendJson(res, await previewChanges(branch));
     }
+    // ANY background job's state (promote-jobs.mjs) — a promote's or a base
+    // redeploy's. The name predates redeploys and stays: the Supervisor does
+    // not hot-reload, so new BOS code can be polling an older Supervisor.
     if (sub === "promote-status") {
       const jobId = new URL(req.url, "http://localhost").searchParams.get("jobId") || "";
       const job = jobId && getJob(jobId);
-      if (!job) return sendJson(res, { ok: false, error: "unknown or expired promote job" }, 404);
+      if (!job) return sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
       if (job.status === "running") return sendJson(res, { ok: true, status: "running" });
       if (job.status === "done") return sendJson(res, { ok: true, status: "done", ...job.result });
       return sendJson(res, {
@@ -274,7 +335,8 @@ export async function handleControl(req, res, sub) {
     const sv = pinnedVersion(req);
     return sendJson(res, { ...st, serving: sv ? { role: sv.role, branch: await liveBranch(sv) } : null });
   }
-  const body = await readBody(req);
+  const body = await bodyOrRespond(res, () => readBody(req));
+  if (body === undefined) return;
   slog("info", `control:${sub}`, `${sub} requested`, { ...(sessionId ? { sessionId } : {}), ...(body && Object.keys(body).length ? { data: body } : {}) });
   const clearPin = { "Set-Cookie": `${PIN_COOKIE}=; Path=/; Max-Age=0` };
   try {
@@ -304,10 +366,10 @@ export async function handleControl(req, res, sub) {
       const branch = String(body.branch || "");
       if (!branch) return sendJson(res, { ok: false, error: "branch required" }, 400);
       const v = await beginPreview(branch);
-      // `dataDir` (the preview's data clone) is where the branch-coupled
-      // user-apps worktree is mounted (coupled-repos.mjs's coupledReposFor).
-      // BOS needs it to resolve an ITEM-owned spec store on this branch —
-      // `<dataDir>/user-apps/items/<id>/spec` — which lives in a different
+      // `dataDir` (the preview's data clone) is where the branch's marketplace
+      // worktree is mounted (coupled-repos.mjs's coupledReposFor). BOS needs it
+      // to resolve an ITEM-owned spec store on this branch —
+      // `<dataDir>/user-marketplaces/<m>/items/<id>/spec` — which lives in a different
       // repo from the `<worktree>/specs/<store>` mounts and so can't be
       // derived from `worktree`.
       // `baseWarning` rides along for the same reason `mountErrors` does: the
@@ -366,6 +428,16 @@ export async function handleControl(req, res, sub) {
       const jobId = startJob(() => promote(branch));
       return sendJson(res, { ok: true, jobId });
     }
+    // Base's checkout moved under it without a promote — a Settings →
+    // Repositories Pull of BrowserOS's own source — so make base SERVE that
+    // commit (base.mjs's redeployBaseToHead). Called by the browser, not by
+    // base's own Next process: this stops base, and must not stop the server
+    // that is still answering the request that asked for it. A rebuild takes
+    // minutes, so it is a background job, polled via "promote-status" like promote.
+    if (sub === "base/redeploy" && req.method === "POST") {
+      const jobId = startJob(() => redeployBaseToHead());
+      return sendJson(res, { ok: true, jobId });
+    }
     // stop = stop the preview server but KEEP worktree + branch (can resume
     // via /pin). Order matters: clear the pin (→ switch to base) BEFORE
     // killing the preview process, so the user is never routed to a dead
@@ -386,6 +458,16 @@ export async function handleControl(req, res, sub) {
       return sendJson(res, { ok: true, ...(warnings.length ? { warnings } : {}) }, 200, clearPin);
     }
     if (sub === "push" && req.method === "POST") return sendJson(res, { ok: true, ...(await pushNow()) });
+    // 071 FR-107: an item moved between the user's marketplaces — point the
+    // data clones' install links that still lead to its old folder at the new
+    // one. Both paths are checked to be inside the user's marketplaces.
+    if (sub === "items/relink" && req.method === "POST") {
+      try {
+        return sendJson(res, { ok: true, relinked: await relinkMovedItem(String(body.from || ""), String(body.to || "")) });
+      } catch (e) {
+        return sendJson(res, { ok: false, error: e?.message || String(e) }, 400);
+      }
+    }
 
     // --- project workspaces (053) ------------------------------------------
     //

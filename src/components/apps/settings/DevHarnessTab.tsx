@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DEFAULT_OPENCODE_OUTPUT_TOKENS } from "@/lib/devharness/limits";
 import { Loader2, PlugZap, Plug, Save, Check, KeyRound, Trash2, RefreshCw } from "lucide-react";
+import { responseError } from "@/lib/http/response-error";
+import { newestRequest } from "@/lib/newest-request";
+import { readConfigNamespace } from "@/lib/config/client";
+import { SettingsLoadFailure } from "./SettingsLoadFailure";
 
 // Mirrors src/lib/devharness/provider.ts's server-only types (that module can't
 // be imported from a client component).
@@ -83,7 +87,8 @@ function CredentialField({
 }: {
   label: string;
   hint: React.ReactNode;
-  isSet: boolean;
+  /** null: whether one is stored could not be read. */
+  isSet: boolean | null;
   onSave: (content: string) => Promise<void>;
   onClear: () => Promise<void>;
   disabled?: boolean;
@@ -91,16 +96,22 @@ function CredentialField({
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
 
   const doSave = async () => {
     if (!value.trim()) return;
     setBusy(true);
+    setFailure(null);
     try { await onSave(value.trim()); setValue(""); setDone(true); setTimeout(() => setDone(false), 3000); }
+    catch (err) { setFailure(`Not saved: ${(err as Error).message}`); }
     finally { setBusy(false); }
   };
   const doClear = async () => {
     setBusy(true);
-    try { await onClear(); setValue(""); } finally { setBusy(false); }
+    setFailure(null);
+    try { await onClear(); setValue(""); }
+    catch (err) { setFailure(`Not cleared: ${(err as Error).message}`); }
+    finally { setBusy(false); }
   };
 
   return (
@@ -108,7 +119,7 @@ function CredentialField({
       <div className="flex items-center gap-2">
         <span className="text-white/60">{label}</span>
         <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${isSet ? "bg-emerald-400/15 text-emerald-300" : "bg-white/10 text-white/40"}`}>
-          {isSet ? "SET" : "NOT SET"}
+          {isSet === null ? "UNKNOWN" : isSet ? "SET" : "NOT SET"}
         </span>
       </div>
       <p className="text-white/40">{hint}</p>
@@ -131,6 +142,7 @@ function CredentialField({
           </button>
         )}
       </div>
+      {failure && <p className="text-amber-300/80">{failure}</p>}
     </div>
   );
 }
@@ -195,13 +207,22 @@ export function DevHarnessTab() {
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
-  const fetchSeq = useRef(0);
+  const modelRequests = useRef(newestRequest());
+  // Why the settings, or which credentials are stored, could not be read —
+  // drawn instead of defaults that would read as the user's own (and that
+  // Save would then write over them), or of a NOT SET that is not known.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [credsError, setCredsError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  const loadCreds = () =>
-    fetch("/api/dev-harness/credentials")
-      .then((r) => r.json())
-      .then((d) => setCreds({ claudeSet: !!d.claudeSet, openCodeSet: !!d.openCodeSet, vertexServiceAccountSet: !!d.vertexServiceAccountSet }))
-      .catch(() => {});
+  const loadCreds = async () => {
+    const r = await fetch("/api/dev-harness/credentials");
+    if (!r.ok) throw new Error(await responseError(r));
+    const d = (await r.json()) as { claudeSet?: boolean; openCodeSet?: boolean; vertexServiceAccountSet?: boolean };
+    setCreds({ claudeSet: !!d.claudeSet, openCodeSet: !!d.openCodeSet, vertexServiceAccountSet: !!d.vertexServiceAccountSet });
+    setCredsError(null);
+  };
+  const refreshCreds = () => loadCreds().catch((err: Error) => setCredsError(err.message));
 
   // Which CLI's models are currently relevant — null when Claude's run mode is
   // an MCP mode (auth/model don't apply to an already-running remote harness).
@@ -223,21 +244,21 @@ export function DevHarnessTab() {
       setModelsError(null);
       return;
     }
-    const seq = ++fetchSeq.current;
+    const isNewest = modelRequests.current.begin();
     setModelsLoading(true);
     setModelsError(null);
     try {
       const res = await fetch(`/api/dev-harness/models?transport=${target}`);
       const data = (await res.json()) as { models?: string[]; error?: string };
-      if (seq !== fetchSeq.current) return; // stale response
+      if (!isNewest()) return;
       setAvailableModels(data.models ?? []);
       setModelsError(data.error ?? null);
     } catch (err) {
-      if (seq !== fetchSeq.current) return;
+      if (!isNewest()) return;
       setAvailableModels([]);
       setModelsError((err as Error).message);
     } finally {
-      if (seq === fetchSeq.current) setModelsLoading(false);
+      if (isNewest()) setModelsLoading(false);
     }
   }, []);
 
@@ -250,74 +271,65 @@ export function DevHarnessTab() {
   }, [activeModelTarget, fetchModels, v]);
 
   useEffect(() => {
-    fetch("/api/config")
-      .then((r) => r.json())
-      .then((d) => {
-        const s = (d.schemas ?? []).find((x: { namespace: string }) => x.namespace === "dev-harness");
-        const vals = (s?.values ?? {}) as Partial<Values>;
-        setV({
-          harness: (vals.harness as HarnessSelection) || "claude",
-          claudeRunMode: (vals.claudeRunMode as ClaudeRunMode) || "cli",
-          command: vals.command || "claude mcp serve",
-          url: vals.url || "",
-          claudeAuthMethod: (vals.claudeAuthMethod as ClaudeAuthMethod) || "credential-file",
-          claudeApiKey: vals.claudeApiKey || "",
-          claudeOAuthToken: vals.claudeOAuthToken || "",
-          claudeApiBaseUrl: vals.claudeApiBaseUrl || "",
-          claudeBedrockRegion: vals.claudeBedrockRegion || "",
-          claudeBedrockProfile: vals.claudeBedrockProfile || "",
-          claudeVertexProject: vals.claudeVertexProject || "",
-          claudeVertexRegion: vals.claudeVertexRegion || "",
-          claudeModel: vals.claudeModel || "",
-          opencodeAuthMethod: (vals.opencodeAuthMethod as OpenCodeAuthMethod) || "credential-file",
-          opencodeApiKey: vals.opencodeApiKey || "",
-          opencodeBaseUrl: vals.opencodeBaseUrl || "",
-          opencodeBedrockRegion: vals.opencodeBedrockRegion || "",
-          opencodeBedrockProfile: vals.opencodeBedrockProfile || "",
-          opencodeBedrockEndpoint: vals.opencodeBedrockEndpoint || "",
-          opencodeVertexProject: vals.opencodeVertexProject || "",
-          opencodeVertexLocation: vals.opencodeVertexLocation || "",
-          opencodeAzureResourceName: vals.opencodeAzureResourceName || "",
-          opencodeCustomProviderId: vals.opencodeCustomProviderId || "",
-          opencodeCustomNpmPackage: vals.opencodeCustomNpmPackage || "",
-          opencodeCustomModelId: vals.opencodeCustomModelId || "",
-          opencodeModel: vals.opencodeModel || "",
-          opencodeContextSize: typeof vals.opencodeContextSize === "number" ? vals.opencodeContextSize : undefined,
-          opencodeOutputSize: typeof vals.opencodeOutputSize === "number" ? vals.opencodeOutputSize : undefined,
-          cliTimeoutSec: typeof vals.cliTimeoutSec === "number" ? vals.cliTimeoutSec : 1000,
-        });
-        setSecretsSet((s?.secretsSet ?? {}) as Record<string, boolean>);
-      })
-      .catch(() => {});
-    void loadCreds();
+    void (async () => {
+      const s = await readConfigNamespace("dev-harness");
+      const vals = s.values as Partial<Values>;
+      setV({
+        harness: (vals.harness as HarnessSelection) || "claude",
+        claudeRunMode: (vals.claudeRunMode as ClaudeRunMode) || "cli",
+        command: vals.command || "claude mcp serve",
+        url: vals.url || "",
+        claudeAuthMethod: (vals.claudeAuthMethod as ClaudeAuthMethod) || "credential-file",
+        claudeApiKey: vals.claudeApiKey || "",
+        claudeOAuthToken: vals.claudeOAuthToken || "",
+        claudeApiBaseUrl: vals.claudeApiBaseUrl || "",
+        claudeBedrockRegion: vals.claudeBedrockRegion || "",
+        claudeBedrockProfile: vals.claudeBedrockProfile || "",
+        claudeVertexProject: vals.claudeVertexProject || "",
+        claudeVertexRegion: vals.claudeVertexRegion || "",
+        claudeModel: vals.claudeModel || "",
+        opencodeAuthMethod: (vals.opencodeAuthMethod as OpenCodeAuthMethod) || "credential-file",
+        opencodeApiKey: vals.opencodeApiKey || "",
+        opencodeBaseUrl: vals.opencodeBaseUrl || "",
+        opencodeBedrockRegion: vals.opencodeBedrockRegion || "",
+        opencodeBedrockProfile: vals.opencodeBedrockProfile || "",
+        opencodeBedrockEndpoint: vals.opencodeBedrockEndpoint || "",
+        opencodeVertexProject: vals.opencodeVertexProject || "",
+        opencodeVertexLocation: vals.opencodeVertexLocation || "",
+        opencodeAzureResourceName: vals.opencodeAzureResourceName || "",
+        opencodeCustomProviderId: vals.opencodeCustomProviderId || "",
+        opencodeCustomNpmPackage: vals.opencodeCustomNpmPackage || "",
+        opencodeCustomModelId: vals.opencodeCustomModelId || "",
+        opencodeModel: vals.opencodeModel || "",
+        opencodeContextSize: typeof vals.opencodeContextSize === "number" ? vals.opencodeContextSize : undefined,
+        opencodeOutputSize: typeof vals.opencodeOutputSize === "number" ? vals.opencodeOutputSize : undefined,
+        cliTimeoutSec: typeof vals.cliTimeoutSec === "number" ? vals.cliTimeoutSec : 1000,
+      });
+      setSecretsSet(s.secretsSet);
+    })().catch((err: Error) => setLoadError(err.message));
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loadCreds sets state only after its fetch resolves; the compiler cannot see past the call
+    loadCreds().catch((err: Error) => setCredsError(err.message));
   }, []);
 
-  const saveClaude = async (content: string) => {
-    await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ claude: content }) });
-    await loadCreds();
+  const postCredential = async (body: Record<string, unknown>) => {
+    const r = await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(await responseError(r));
+    await refreshCreds();
   };
-  const clearClaude = async () => {
-    await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clearClaude: true }) });
-    await loadCreds();
-  };
-  const saveOpenCode = async (content: string) => {
-    await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ openCode: content }) });
-    await loadCreds();
-  };
-  const clearOpenCode = async () => {
-    await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clearOpenCode: true }) });
-    await loadCreds();
-  };
-  const saveVertexServiceAccount = async (content: string) => {
-    await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vertexServiceAccount: content }) });
-    await loadCreds();
-  };
-  const clearVertexServiceAccount = async () => {
-    await fetch("/api/dev-harness/credentials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clearVertexServiceAccount: true }) });
-    await loadCreds();
-  };
+  const saveClaude = (content: string) => postCredential({ claude: content });
+  const clearClaude = () => postCredential({ clearClaude: true });
+  const saveOpenCode = (content: string) => postCredential({ openCode: content });
+  const clearOpenCode = () => postCredential({ clearOpenCode: true });
+  const saveVertexServiceAccount = (content: string) => postCredential({ vertexServiceAccount: content });
+  const clearVertexServiceAccount = () => postCredential({ clearVertexServiceAccount: true });
 
-  if (!v) return <p className="text-xs text-white/40">Loading…</p>;
+  if (!v) {
+    return loadError ? (
+      <SettingsLoadFailure title="Dev Harness" error={loadError} />
+    ) : (
+      <p className="text-xs text-white/40">Loading…</p>
+    );
+  }
 
   const set = (patch: Partial<Values>) => {
     setV({ ...v, ...patch });
@@ -325,18 +337,22 @@ export function DevHarnessTab() {
   };
 
   const persist = async () => {
-    await fetch("/api/config", {
+    const r = await fetch("/api/config", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ namespace: "dev-harness", values: v }),
     });
+    if (!r.ok) throw new Error(await responseError(r));
   };
 
   const save = async () => {
     setSaving(true);
+    setSaveError(null);
     try {
       await persist();
       setSaved(true);
+    } catch (err) {
+      setSaveError((err as Error).message);
     } finally {
       setSaving(false);
     }
@@ -372,9 +388,12 @@ export function DevHarnessTab() {
   return (
     <div className="max-w-xl space-y-4 text-xs">
       <p className="text-white/50">
-        Which coding agent runs <b>development</b> tasks (building apps, modifying BOS) and how it authenticates.
+        Which coding agent runs <b>development</b>{" "}tasks (building apps, modifying BOS) and how it authenticates.
         Both rows below keep their own settings independently — switching the harness never discards the other one&apos;s.
       </p>
+      {credsError && (
+        <p className="rounded bg-amber-400/10 px-3 py-2 text-amber-100">Could not read which credentials are stored: {credsError}</p>
+      )}
 
       <label className={rowLabelCls}>
         <span className="text-white/60">Dev Harness</span>
@@ -455,7 +474,7 @@ export function DevHarnessTab() {
                     <code>HOME</code> (owner-only, never logged).
                   </>
                 }
-                isSet={creds.claudeSet}
+                isSet={credsError ? null : creds.claudeSet}
                 onSave={saveClaude}
                 onClear={clearClaude}
                 disabled={!claudeEnabled}
@@ -484,7 +503,7 @@ export function DevHarnessTab() {
             {v.claudeAuthMethod === "oauth-token" && (
               <>
                 <p className="text-xs text-white/50">
-                  Run <code>claude setup-token</code> (requires a Claude subscription) on any machine with a browser — it walks
+                  Run <code>claude setup-token</code>{" "}(requires a Claude subscription) on any machine with a browser — it walks
                   you through OAuth once and prints a long-lived token. Unlike the credential file above, this is its own
                   separate OAuth grant, not a copy of an interactive session&apos;s rotating refresh token — so it keeps working
                   here even while you keep using <code>claude</code> normally on your own machine, and vice versa.
@@ -596,7 +615,7 @@ export function DevHarnessTab() {
                 dedicated harness <code>HOME</code> (owner-only, never logged).
               </>
             }
-            isSet={creds.openCodeSet}
+            isSet={credsError ? null : creds.openCodeSet}
             onSave={saveOpenCode}
             onClear={clearOpenCode}
             disabled={!opencodeEnabled}
@@ -644,7 +663,7 @@ export function DevHarnessTab() {
             <CredentialField
               label="Vertex service-account JSON"
               hint={<>Contents of a GCP service-account key JSON file. BOS writes it into the harness <code>HOME</code> and points <code>GOOGLE_APPLICATION_CREDENTIALS</code> at it when spawning — this and the fields below are environment variables, not part of a config file.</>}
-              isSet={creds.vertexServiceAccountSet}
+              isSet={credsError ? null : creds.vertexServiceAccountSet}
               onSave={saveVertexServiceAccount}
               onClear={clearVertexServiceAccount}
               disabled={!opencodeEnabled}
@@ -778,7 +797,7 @@ export function DevHarnessTab() {
 
       <p className="text-white/40">
         Want the active CLI to have an MCP server too? Check <b>&quot;Include in Dev Harness&quot;</b> on it under{" "}
-        <b>Settings → MCP Servers</b> — it&apos;s folded in automatically the next time this config is saved.
+        <b>Settings → MCP Servers</b>{" "}— it&apos;s folded in automatically the next time this config is saved.
       </p>
 
       <div className="flex items-center gap-2 pt-1">
@@ -790,6 +809,7 @@ export function DevHarnessTab() {
           {testing ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} />}
           Test
         </button>
+        {saveError && <span className="text-amber-300/80">Not saved: {saveError}</span>}
       </div>
 
       {test && (

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { behindBastion, PROOF_ENV } from "../../../bastion/src/gateway-contract.cjs";
 
 // All env-derived configuration in one place, so every module reads the same
 // resolved values instead of re-parsing process.env. Resolved once at import
@@ -26,15 +27,16 @@ export const RECONCILE_POLL_MS = Number(process.env.BOS_RECONCILE_POLL_MS || 2_0
 export const BASE_DEV = /^(1|true|yes)$/i.test(process.env.BOS_BASE_DEV || "");
 export const PIN_COOKIE = "bos_pin";
 
-// Items content repo (GitFS) — dataDir()/user-apps, the user's local
-// marketplace and the ONE install target for every item (apps included; there
-// is no separate apps repo). App candidates are git BRANCHES here (not
-// worktrees + a second server): the base BOS serves this repo's working tree,
-// so checking out the candidate branch makes the in-progress app visible
-// ("branch-live" preview), promote merges it to the base branch, discard
-// drops it. Orthogonal to the BOS-code preview flow and needs no extra
-// port/proxy.
-export const APPS_REPO = path.join(CANONICAL_DATA, "user-apps");
+// Behind the Bastion (multi-user), this container's front door admits only
+// loopback and the Bastion (front-door.mjs), and the Supervisor's own Next
+// servers listen on loopback alone. BASTION_PROOF is this container's proof
+// (bastion/src/gateway-contract.cjs) — "" for a container created without one.
+export const BEHIND_BASTION = behindBastion(process.env);
+export const BASTION_PROOF = process.env[PROOF_ENV] || "";
+
+// The user's own marketplaces (071) live under CANONICAL_DATA/user-marketplaces/
+// and are found by scanning that folder (./marketplaces.mjs) — there is no one
+// fixed apps repository to name here.
 
 // Container of external spec stores (018/020). Each store is mounted into a
 // preview worktree at `specs/<store>/` as a GIT WORKTREE of that store,
@@ -55,20 +57,28 @@ export const BUILD_TIMEOUT_MS = 600_000;
 
 // Memory ceiling for the DEV base server (MB of V8 old space); 0 disables.
 //
-// `next dev` retains roughly 0.8 MB per request with no plateau (measured:
-// 2.2 GB at boot, 7.1 GB after 4 minutes of light load, versus 130 MB / 249 MB
-// steady-state for `next start`). Capping V8's old space makes Next's own dev
-// memory guard fire — "⚠ Server is approaching the used memory threshold,
-// restarting…" — so it recycles gracefully instead of growing until the
-// kernel OOM-kills it.
+// On Next 16.2.9, `next dev` retained ~0.8 MB per PAGE render with no plateau,
+// and nothing per API request. The cause is upstream: React's dev-only Server
+// Components async-debug tracking kept every render's promises and stack
+// traces in a process-wide `pendingOperations` Map (react#36836,
+// next.js#99983). Next 16.4.2 bounds it: measured on the e2e rig, 2026-10-19,
+// post-GC (`npm run e2e:rig heap-report`), 790 KB per render on 16.2.9 and
+// 11 KB per render over 300 renders on 16.4.2. Production never had it;
+// deployments run `next start` (bastion: BOS_BASE_DEV=0).
+// Capping V8's old space makes Next's own dev memory guard fire — "⚠ Server is
+// approaching the used memory threshold, restarting…" — so it recycles instead
+// of growing until the kernel OOM-kills it.
 //
-// Two caveats, both measured:
+// Three caveats, all measured:
+//  - The guard compares UNCOLLECTED heap (used, garbage included) with 80% of
+//    the cap, so it can fire with much of that heap being garbage (1.29 GB used
+//    was 0.76 GB after a full GC).
 //  - This bounds the HEAP, not total RSS. About half the footprint lives
 //    outside V8's old space (other V8 spaces, code space, native/Turbopack
 //    allocations), so RSS lands at roughly 2x the cap. Size it at ~half the
 //    memory you are willing to give the dev server.
-//  - It is a BOUND, not a fix. What retains the memory in dev is still
-//    unexplained; production mode does not exhibit it at all.
+//  - It is a BOUND, not a fix. The fix was upstream (the 16.4 upgrade); the cap
+//    stays as the dev server's ceiling, not as a leak's recycler.
 export const DEV_MAX_OLD_SPACE_MB = Number(process.env.BOS_DEV_MAX_OLD_SPACE_MB ?? 2048);
 
 // Backoff schedule for restarting a base server that died on its own. Its

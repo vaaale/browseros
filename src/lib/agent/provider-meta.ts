@@ -1,5 +1,7 @@
 // Provider metadata shared by client (Settings UI) and server. No secrets here.
 
+import { parseUrlOrNull } from "@/lib/safe-parse";
+
 export type ProviderType = "anthropic" | "openai" | "openai-codex" | "openai-compatible" | "openai-responses";
 export type ProviderFamily = "anthropic" | "openai";
 
@@ -89,6 +91,17 @@ export const PROVIDERS: Record<ProviderType, ProviderMeta> = {
 
 export const PROVIDER_LIST: ProviderMeta[] = Object.values(PROVIDERS);
 
+/** Whether compaction counts a request with the provider's standard counting
+ *  endpoint (022 Amendment A, Clarify Q1): `auto` — count, and estimate if the
+ *  endpoint answers 404; `on` — always count, a 404 fails the turn; `off` —
+ *  never ask. Absent means `auto`. */
+export const TOKEN_COUNTING_MODES = ["auto", "on", "off"] as const;
+export type TokenCountingMode = (typeof TOKEN_COUNTING_MODES)[number];
+
+export function isTokenCountingMode(v: unknown): v is TokenCountingMode {
+  return typeof v === "string" && (TOKEN_COUNTING_MODES as readonly string[]).includes(v);
+}
+
 export function familyOf(provider: ProviderType): ProviderFamily {
   return PROVIDERS[provider]?.family ?? "openai";
 }
@@ -115,4 +128,35 @@ export function normalizeApiBase(rawBase: string): string {
     }
   }
   return base;
+}
+
+// ── Continuing a cut-off reply (spec 056 FR-012) ────────────────────────────
+//
+// One rule, used by the server (the model call) and the Settings form's
+// placeholder alike, so the two can never disagree. A reply cut at the output
+// budget is continued by an assistant prefill of the reply so far, which
+// OpenAI's own APIs cannot do; every other endpoint defaults to 3. The provider
+// TYPE cannot decide it alone: a local llama.cpp server configured as `openai`
+// does continue.
+
+export const DEFAULT_MAX_CONTINUATIONS = 3;
+
+/** OpenAI's own API: the codex / Responses provider types, an `openai`-family
+ *  provider with no base URL (the SDK's default host), or a host at
+ *  openai.com or Azure OpenAI (`*.openai.azure.com` — OpenAI's models and API).
+ *  Multi-vendor Azure AI Foundry hosts are not. */
+export function isOpenAIOwnApi(provider: ProviderType, baseUrl?: string): boolean {
+  if (provider === "openai-codex" || provider === "openai-responses") return true;
+  if (!baseUrl?.trim()) return familyOf(provider) === "openai";
+  const host = parseUrlOrNull(baseUrl.trim())?.hostname ?? "";
+  return host === "openai.com" || host.endsWith(".openai.com") || host.endsWith(".openai.azure.com");
+}
+
+export function defaultMaxContinuations(provider: ProviderType, baseUrl?: string): number {
+  return isOpenAIOwnApi(provider, baseUrl) ? 0 : DEFAULT_MAX_CONTINUATIONS;
+}
+
+/** The configured number, or the endpoint's default when unset. */
+export function resolveMaxContinuations(c: { provider: ProviderType; baseUrl?: string; maxContinuations?: number }): number {
+  return c.maxContinuations ?? defaultMaxContinuations(c.provider, c.baseUrl);
 }

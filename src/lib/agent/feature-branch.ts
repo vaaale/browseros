@@ -32,7 +32,7 @@ const ALL_PREFIXES: readonly BranchPrefix[] = [BRANCH_PREFIXES.bos, BRANCH_PREFI
  *  Widening that one with a Node dependency to save an import is the mistake
  *  AGENTS.md §1.3 (I) names explicitly. */
 export interface FeatureBranchGroup {
-  /** The git filesystem id — `bos-src`, `user-apps`, or a store/project id. */
+  /** The git filesystem id — `bos-src`, a marketplace id, or a store/project id. */
   repoId: string;
   /** What to show a human. */
   label: string;

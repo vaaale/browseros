@@ -246,6 +246,35 @@ test.describe("runDiagnostician failure handling", () => {
     }
   });
 
+  // The run's conversation was seeded with `.catch(() => undefined)`, so a
+  // failure launched the Diagnostician anyway — into a conversation without
+  // the self-heal marker that keeps a human-driven turn from re-entering it.
+  test("a conversation that cannot be prepared fails the case and launches nothing", async () => {
+    const root = useSelfHealTestRoot("diag-seed-fails");
+    try {
+      let launched = false;
+      diag._setAgentLayerForTests({
+        saveConversationMessages: async () => {
+          throw new Error("EACCES: permission denied");
+        },
+        runSubAgent: async () => {
+          launched = true;
+          throw new Error("must not run");
+        },
+      });
+      const record = await seedCase();
+      const outcome = await diag.runDiagnostician(record.id);
+      expect(launched).toBe(false);
+      expect(outcome.ok).toBe(false);
+      expect(outcome.error).toContain("EACCES");
+      const after = await getCase(record.id);
+      expect(after?.status).toBe("failed");
+      expect(after?.error).toContain("EACCES");
+    } finally {
+      await root.cleanup();
+    }
+  });
+
   test("an unknown case id is reported, not thrown", async () => {
     const root = useSelfHealTestRoot("diag-no-case");
     try {
@@ -514,8 +543,9 @@ test.describe("ownershipFacts (the d / d-bis input)", () => {
     const root = useSelfHealTestRoot("diag-ownership");
     try {
       const { mkdirSync, writeFileSync, symlinkSync } = await import("fs");
-      // A user-owned item: data/system/<id> → data/user-apps/items/<id>.
-      const owned = join(root.dir, "user-apps", "items", "okf-knowledge-base");
+      // A user-owned item: data/system/<id> → one of the user's marketplaces
+      // (071: data/user-marketplaces/<m>/items/<id>).
+      const owned = join(root.dir, "user-marketplaces", "user-apps", "items", "okf-knowledge-base");
       mkdirSync(join(owned, "app"), { recursive: true });
       writeFileSync(join(owned, "app", "index.html"), "<html></html>", "utf8");
       // A marketplace item: data/system/<id> → data/marketplace/<mkt>/items/<id>.
@@ -530,6 +560,7 @@ test.describe("ownershipFacts (the d / d-bis input)", () => {
       const facts = await diag.ownershipFacts();
       const byId = new Map(facts.map((f) => [f.id, f]));
       expect(byId.get("okf-knowledge-base")?.origin).toBe("local");
+      expect(byId.get("okf-knowledge-base")?.marketplaceId).toBe("user-apps");
       expect(byId.get("okf-knowledge-base")?.facets).toContain("app");
       expect(byId.get("okf-knowledge-base")?.installed).toBe(true);
       expect(byId.get("public-thing")?.origin).toBe("marketplace");

@@ -10,23 +10,35 @@ import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { useTestDataDir } from "../services/_test-env";
 import { ensureBuiltinMethod } from "../../src/lib/specs/method/resolve";
-import { methodPackRoot } from "../../src/lib/specs/method/registry";
+import { methodPackRoot, __resetMethodsForTest } from "../../src/lib/specs/method/registry";
+import { writeMethodPack, installPack } from "../../e2e/_fixtures/method-pack";
+import { installMethodPack } from "../../src/lib/specs/method/install";
 import {
   readPhaseInstructions, writePhaseInstructions, revertPhaseInstructions, defaultInstructionsRel,
 } from "../../src/lib/specs/method/instructions";
 
+// A pack whose `specify` phase declares its prompt file. No shipped pack does
+// since 091 — spec-kit · BOS's phases are run by skills, like every other
+// pack's — but a marketplace pack or a fork may, and its prompt is editable.
+async function installPromptPack(dir: string): Promise<void> {
+  __resetMethodsForTest();
+  const pack = writeMethodPack(dir, { packId: "fx", phaseInstructions: true });
+  installPack(dir, "fx");
+  await installMethodPack({ itemId: "fx", itemPath: pack.itemPath, facets: { plugin: false }, origin: "local" });
+}
+
 test("a pack's own prompt is read, and reported as the PACK's", async () => {
-  const { cleanup } = useTestDataDir("instr-pack");
+  const { dir, cleanup } = useTestDataDir("instr-pack");
   try {
-    ensureBuiltinMethod();
-    const i = await readPhaseInstructions("spec-kit", "plan");
+    await installPromptPack(dir);
+    const i = await readPhaseInstructions("fx", "specify");
     expect(i.source).toBe("pack");
     expect(i.edited).toBe(false);
     expect(i.undeclared).toBe(false);
-    expect(i.rel).toBe("templates/commands/plan.md");
-    expect(i.text, "the real shipped prompt").toContain("implementation planning workflow");
+    expect(i.rel).toBe("templates/commands/specify.md");
+    expect(i.text, "the pack's shipped prompt").toContain("Fixture specify prompt.");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -36,12 +48,12 @@ test("a phase the pack declares NO prompt for says so, and is still writable", a
   const { cleanup } = useTestDataDir("instr-undeclared");
   try {
     ensureBuiltinMethod();
-    const before = await readPhaseInstructions("spec-kit", "ui-design");
+    const before = await readPhaseInstructions("spec-kit-bos", "ui-design");
     expect(before.undeclared, "the pack declares nothing").toBe(true);
     expect(before.source).toBe("none");
     expect(before.text).toBe("");
 
-    const after = await writePhaseInstructions("spec-kit", "ui-design", "# UI Design\nProduce a mockup.\n");
+    const after = await writePhaseInstructions("spec-kit-bos", "ui-design", "# UI Design\nProduce a mockup.\n");
     expect(after.source).toBe("overlay");
     expect(after.edited).toBe(true);
     expect(after.text).toContain("Produce a mockup");
@@ -49,7 +61,7 @@ test("a phase the pack declares NO prompt for says so, and is still writable", a
     // the pack ships or later adds.
     expect(after.rel).toBe(defaultInstructionsRel("ui-design"));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -58,38 +70,38 @@ test("an edit NEVER touches the pack — it goes to the overlay", async () => {
   // that fails quietly, so it is asserted against the pack directory itself.
   const { dir, cleanup } = useTestDataDir("instr-not-in-pack");
   try {
-    ensureBuiltinMethod();
-    const packFile = join(methodPackRoot("spec-kit")!, "templates", "commands", "plan.md");
+    await installPromptPack(dir);
+    const packFile = join(methodPackRoot("fx")!, "templates", "commands", "specify.md");
     const original = readFileSync(packFile, "utf8");
 
-    await writePhaseInstructions("spec-kit", "plan", "MINE, not the pack's\n");
+    await writePhaseInstructions("fx", "specify", "MINE, not the pack's\n");
 
     expect(readFileSync(packFile, "utf8"), "the pack is untouched").toBe(original);
-    expect(existsSync(join(dir, "method-packs", "spec-kit", "templates", "commands", "plan.md")), "the overlay has it").toBe(true);
+    expect(existsSync(join(dir, "method-packs", "fx", "templates", "commands", "specify.md")), "the overlay has it").toBe(true);
 
-    const i = await readPhaseInstructions("spec-kit", "plan");
+    const i = await readPhaseInstructions("fx", "specify");
     expect(i.source, "and the overlay wins on read").toBe("overlay");
     expect(i.text).toContain("MINE");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("revert drops the user's copy and the pack's is in force again", async () => {
-  const { cleanup } = useTestDataDir("instr-revert");
+  const { dir, cleanup } = useTestDataDir("instr-revert");
   try {
-    ensureBuiltinMethod();
-    await writePhaseInstructions("spec-kit", "plan", "temporary\n");
-    expect((await readPhaseInstructions("spec-kit", "plan")).edited).toBe(true);
+    await installPromptPack(dir);
+    await writePhaseInstructions("fx", "specify", "temporary\n");
+    expect((await readPhaseInstructions("fx", "specify")).edited).toBe(true);
 
-    const reverted = await revertPhaseInstructions("spec-kit", "plan");
+    const reverted = await revertPhaseInstructions("fx", "specify");
     // Nothing is "restored" — the pack's copy was never touched, so resolution
     // simply falls through to it again.
     expect(reverted.source).toBe("pack");
     expect(reverted.edited).toBe(false);
-    expect(reverted.text).toContain("implementation planning workflow");
+    expect(reverted.text).toContain("Fixture specify prompt.");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -98,17 +110,17 @@ test("an unknown workflow or phase is refused by NAME, not answered with an empt
   try {
     ensureBuiltinMethod();
     await expect(readPhaseInstructions("no-such-pack", "plan")).rejects.toThrow(/no-such-pack/);
-    await expect(readPhaseInstructions("spec-kit", "no-such-phase")).rejects.toThrow(/no-such-phase/);
+    await expect(readPhaseInstructions("spec-kit-bos", "no-such-phase")).rejects.toThrow(/no-such-phase/);
     // An empty string would render as "this step has no instructions", which is a
     // different and wrong claim.
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("a rootless registration is repaired, not accepted as 'registered'", async () => {
   // Diagnosed from a real intermittent failure: `readPhaseInstructions` returned
-  // source "none" for a phase whose prompt the pack certainly ships.
+  // source "none" for a phase whose prompt the pack certainly shipped (then).
   //
   // `ensureBuiltinMethod` short-circuited on the descriptor being PRESENT. Any
   // caller that registers spec-kit without its pack root — several tests do, and
@@ -123,12 +135,13 @@ test("a rootless registration is repaired, not accepted as 'registered'", async 
 
     // Exactly what a careless registration looks like: descriptor, no root.
     registerMethod(loadBuiltinDescriptor());
-    expect(methodPackRoot("spec-kit"), "the state that used to be accepted").toBeUndefined();
+    expect(methodPackRoot("spec-kit-bos"), "the state that used to be accepted").toBeUndefined();
 
     ensureBuiltinMethod();
-    expect(methodPackRoot("spec-kit"), "repaired rather than short-circuited").toBeTruthy();
-    expect((await readPhaseInstructions("spec-kit", "plan")).source).toBe("pack");
+    expect(methodPackRoot("spec-kit-bos"), "repaired rather than short-circuited").toBeTruthy();
+    const { listMethodSkills } = await import("../../src/lib/agent/skills/method-skills");
+    expect((await listMethodSkills("spec-kit-bos")).map((x) => x.id), "and what is inside the pack resolves").toContain("speckit-bos-flavor");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

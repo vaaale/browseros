@@ -5,7 +5,7 @@ import { installItemLink, uninstallItemLink } from "./symlinkManager";
 import { itemLinkPath } from "@/system/items/installed";
 import { validateManifest, readServiceManifest } from "@/core/service/manifestValidator";
 import { serviceRegistry } from "@/core/service/ServiceRegistry";
-import { serviceToolBridge } from "@/lib/agent/service-tool-bridge";
+import { toolBridge } from "@/lib/agent/tool-bridge";
 import type { ServiceManifest } from "@/core/service/types";
 
 const COMPONENT = "services.installer";
@@ -17,7 +17,7 @@ const COMPONENT = "services.installer";
  * the symlink rolls it back so a bad install never lingers.
  *
  * `itemPath` is the item's real location — a marketplace clone under
- * dataDir()/marketplace/<mktId>/items/<id>/, or dataDir()/user-apps/items/<id>/.
+ * dataDir()/marketplace/<mktId>/items/<id>/, or dataDir()/user-marketplaces/<m>/items/<id>/.
  * It is NEVER copied (035 FR-001); the symlink points straight at it.
  */
 export async function installService(itemPath: string, serviceId?: string): Promise<ServiceManifest> {
@@ -57,20 +57,31 @@ export async function installService(itemPath: string, serviceId?: string): Prom
 
     return manifest;
   } catch (err) {
-    await uninstallItemLink(id).catch(() => {});
     logger().error(COMPONENT, "service.install-failed", err, { id, itemPath });
+    // The rollback failing must not replace the install's own error, but it
+    // leaves a link behind, so it is reported with its cause too.
+    try {
+      await uninstallItemLink(id);
+    } catch (rollbackErr) {
+      logger().error(COMPONENT, "service.install-rollback-failed: the item link stays", rollbackErr, { id });
+    }
     throw err;
   }
 }
 
 /**
- * Uninstall a service: stop it if running, remove the one symlink, drop it from
- * the registry. This NEVER touches the item's source, whether that is the user's
- * own repo or a marketplace clone, and it deliberately KEEPS
- * dataDir()/system/config/<id>/ so a reinstall preserves the user's settings
- * (035 FR-003/FR-004).
+ * Remove an item's SERVICE FACET: stop it if running, drop it from the
+ * registry and its tools from the agent. One step of THE uninstall
+ * (`uninstallItem`, src/system/items/uninstall.ts), never an uninstall of its
+ * own: the item link is removed by that function, after the item's consent is
+ * revoked (057 design §3.5) — this used to remove the link itself, before the
+ * revoke, and DELETE /api/services called it as a second uninstall that never
+ * unloaded the item's plugin or revoked its consent.
+ *
+ * It never touches the item's source, and it KEEPS dataDir()/system/config/<id>/
+ * so a reinstall preserves the user's settings (035 FR-003/FR-004).
  */
-export async function uninstallService(serviceId: string): Promise<void> {
+export async function removeServiceFacet(serviceId: string): Promise<void> {
   const registry = serviceRegistry();
 
   const { serviceManager } = await import("@/core/service/ServiceManager");
@@ -80,14 +91,13 @@ export async function uninstallService(serviceId: string): Promise<void> {
     await manager.stop(serviceId);
   }
 
-  await uninstallItemLink(serviceId);
   registry.unregisterInstalled(serviceId);
   // 039-service-tool-exposure: belt-and-suspenders — stop() above already
-  // unregisters a running service's tools, but this covers uninstalling an
-  // already-stopped service (which stop() never touches) so no stale tool
-  // ever survives an uninstall (FR-006). No-op if the service had none.
-  serviceToolBridge().unregisterServiceTools(serviceId);
+  // unregisters a running service's tools, but this covers an already-stopped
+  // service (which stop() never touches) so no stale tool ever survives an
+  // uninstall (FR-006). No-op if the service had none.
+  toolBridge().unregisterOwner({ kind: "service", id: serviceId });
   registry.emit({ type: "service:uninstalled", id: serviceId });
 
-  logger().info(COMPONENT, "service.uninstalled", { id: serviceId });
+  logger().info(COMPONENT, "service.removed", { id: serviceId });
 }

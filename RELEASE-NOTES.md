@@ -1,3 +1,63 @@
+# BrowserOS v2.9 Release Notes
+
+## Overview
+
+BrowserOS v2.9 gives Build Studio native spec workflows, lets you manage more than one writable marketplace, and makes source updates easier to verify. It also strengthens the isolation between accounts on shared Bastion deployments.
+
+## New Features
+
+### Build Studio and Specification Methods
+
+- **spec-kit** uses upstream v1.4.5 for registered repositories. **spec-kit · BOS** adds BrowserOS's UI design, design review, and test stages for BOS specs and apps.
+- **BMAD and OpenSpec** support their own runtime, project configuration, customization, and optional BrowserOS workflow. Build Studio shows the phases and artifacts for the method each spec uses.
+- Apps using spec-kit · BOS can have more than one numbered feature spec. A preview's **Specs** report shows how its changes relate to the affected specs, and Promote checks that the report covers the commits being merged.
+
+### Marketplaces and the Desktop
+
+- Use multiple writable marketplaces without moving all your apps into one repository. Build Studio and branch operations resolve an app's owning marketplace.
+- Choose default file handlers in **Settings → Associations**, pick another compatible app with **Open with**, and pass files to an app that's already open.
+- Resize the chat composer, edit a message and regenerate, keep a stopped reply, and reopen an app-owned conversation without losing its transcript. Voice can start playing while it is still being generated, and conversations can use different voices.
+
+## Improvements and Fixes
+
+- **Git conflicts:** After an automatic rebase hits a conflict, choose **Prefer remote (theirs)** to keep remote changes where Git can resolve the conflict, or choose a background agent. Non-conflicting local work is kept. Failed or timed-out agent sessions can be retried. Untracked files that block integration are reported by name, not removed.
+- **Source updates:** The Bastion account page has one **Update source** button. It preserves local commits, uses the selected remote's configured branch unless overridden, and reports the fetched commit and whether the checkout changed. Starting a container does not rebuild the Docker image or prove BrowserOS is ready.
+- **Startup and recovery:** Fixed startup failures from retired skill links, self-heal reconciliation running before the Supervisor was reachable, and dependency rebuilds trying to remove a volume still attached to a container.
+- **Assistant and app runtime:** Conversation writes are coordinated across processes, compaction accounts for attachment costs, and installed apps have narrower access to services, files, and tools.
+
+## Security and Compatibility
+
+- The Bastion puts each user container on a separate network and verifies requests to it. Server-side sessions apply account changes without waiting for an old session to expire.
+- Tool, skill, and MCP allowlists are explicit. Custom agents and marketplace agents that relied on empty lists to inherit access must now list the capabilities they need.
+- Marketplace consent applies only to the reviewed commit. If an item changes again, review the new revision before trusting it. Untrusted web content and external chat images are isolated from the desktop.
+- GitLab requires `/approve` from a configured approver. Telegram auto-replies require an allow-listed sender and chat. Existing Gmail push configurations need the audience and push service account set for verification.
+
+## Migration Guide
+
+### For Users
+
+1. Back up persistent data and local repositories before upgrading. On startup, the Supervisor migrates writable marketplaces to `data/user-marketplaces/<id>/` and moves existing spec-kit · BOS app specs into numbered feature folders. Update any scripts that refer to the old paths.
+2. Review custom agent permissions and method bindings. Agents working on BOS specs should use `spec-kit-bos` rather than vanilla `spec-kit`.
+3. In **Account → Source configuration**, choose **Automatic** or select your source remote explicitly. Clear an old **Branch override** if you want the remote's configured branch. `bos-default` tracks the deployment checkout, not the tip of your own remote.
+
+### For Bastion Admins
+
+1. Rebuild and redeploy **both** the Bastion and BOS user images. Updating an individual user's source does not install the new Account page or Bastion changes. Expect users to sign in again; existing source and data are preserved.
+2. Set `PUBLIC_URL` to the public HTTPS URL. Check Docker's available bridge address pools before enabling per-user networks on larger installations. See the [deployment guide](docs/dev/deployment.md) for details.
+3. Before publishing, tag the matching source, spec-store, and marketplace revisions. After publishing, pull the released system specs into the running BOS.
+
+## Marketplace (bos-marketplace)
+
+- **Workflows** adds loops, reusable run inputs, resumable runs, and interactive steps that pause for user input.
+- **BMAD and OpenSpec** add native BrowserOS presets and schemas. OpenSpec can be used for marketplace apps as well as registered repositories.
+- **Live Avatar** moves into the installed-app sandbox. **Higgs TTS** supports streamed speech. **Breakout** adds a new playable marketplace game.
+
+## Specs (user-specs and bos-system-specs)
+
+The maintained specs are organized by product area, with current requirements grouped under the specs that own them. Superseded material is archived, and post-migration follow-ups are recorded alongside their owning specs. The matching released system-spec revision should ship with this version.
+
+---
+
 # BrowserOS v2.8 Release Notes
 
 ## Overview

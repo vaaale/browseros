@@ -11,6 +11,12 @@ import { defineConfig, devices } from "@playwright/test";
 // never boots (see RIG_HOST).
 const BASE_URL = process.env.BOS_E2E_BASE_URL || "http://localhost:3100";
 
+const CHROME = { ...devices["Desktop Chrome"], channel: "chrome" };
+/** Specs whose state reaches every open tab — see the desktop-global project. */
+// 071-multiple-marketplaces: while it runs the rig has several marketplaces of
+// the user's, so every other spec's "new app" would stop to ask which.
+const DESKTOP_GLOBAL = /(035-conflict-resolution|061-app-voice|066-conversation-voices|067-prepare-turn|070-streamed-speech|071-multiple-marketplaces)\.spec\.ts$/;
+
 export default defineConfig({
   testDir: "./e2e",
   globalSetup: "./e2e/global-setup.ts",
@@ -31,12 +37,26 @@ export default defineConfig({
     screenshot: "only-on-failure",
     video: "retain-on-failure",
   },
-  // Playwright's BUNDLED Chromium, not the system channel: the Docker rig has
-  // no system Chrome, and a browser the rig installs is a browser the rig can
-  // guarantee. `npx playwright install chromium ffmpeg` is part of provisioning
-  // — a missing ffmpeg binary alone once produced 146 failures that read as
-  // product bugs, because video-on-failure makes every newPage need it.
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"], channel: "chrome" } }],
+  // The SYSTEM Chrome (`channel: "chrome"`), so the machine running the suite
+  // needs Google Chrome installed, plus Playwright's ffmpeg (`npx playwright
+  // install ffmpeg`): a missing ffmpeg binary alone once produced 146 failures
+  // that read as product bugs, because video-on-failure makes every newPage
+  // need it. Nothing in e2e/rig/ installs either. (This comment used to say the
+  // bundled Chromium, installed by provisioning; neither was ever true.)
+  projects: [
+    { name: "chromium", testIgnore: DESKTOP_GLOBAL, use: CHROME },
+    // A spec whose state takes over EVERY tab gets the desktop to itself: a
+    // live conflict session is pushed into each page that loads (ConflictLaunch,
+    // 035 FR-007/FR-024), which opened Build Studio over whatever the other
+    // worker was driving; 061's voice output and recording engine are global,
+    // so every other spec's chat replies were spoken into its recorder. After chromium, one test at a time — its beforeEach
+    // abandons every session. `dependencies` alone would skip it whenever an
+    // earlier test failed, so the rig runs it as its own pass with `--no-deps`
+    // (e2e/rig/passes.mjs; tests/specs/e2e-desktop-global.test.ts).
+    { name: "desktop-global", testMatch: DESKTOP_GLOBAL, dependencies: ["chromium"], workers: 1, use: CHROME,
+      // Its own: the rig's second pass would otherwise clear the first's.
+      outputDir: "test-results/desktop-global" },
+  ],
   // No `webServer`: the rig owns the instance's lifecycle (globalSetup /
   // globalTeardown). `reuseExistingServer: true` is what let a run adopt a
   // server it had not configured — see the spec.

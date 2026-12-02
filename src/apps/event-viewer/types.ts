@@ -13,17 +13,8 @@ export interface HeadlessHandlerView {
   ownerId: string;
 }
 
-export interface UiHandlerView {
-  handlerId: string;
-  displayName: string;
-  icon?: string;
-  description?: string;
-  isDefault: boolean;
-  ownerId: string;
-  launch?: { appId: string; componentHint?: string };
-}
-
+/** `GET /api/events/handlers`: the headless handlers, by the type they process (086: a
+ *  handler that opens an app is no registration — see /api/associations/events). */
 export interface HandlerGroup {
   headless: HeadlessHandlerView[];
-  ui: UiHandlerView[];
 }

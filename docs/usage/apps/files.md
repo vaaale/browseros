@@ -68,8 +68,10 @@ selection**: batch actions apply to every selected item at once, while the
 single‑item actions (**Open**, **Rename…**) are greyed out when more than one
 item is selected.
 
-- **Open** — open a file (in its handler app or the in‑app viewer) or enter a
-  folder. Single item only.
+- **Open** — open a file or enter a folder. Single item only. For a file, the
+  menu names the app it will use: your **default app** for that kind of file
+  (see [Associations](../settings/associations.md)), or **Files** — the viewer
+  built into this app — when you haven't chosen one.
 - **Rename…** — rename a single item.
 - **Copy** — duplicate the selection in the current folder, giving any name
   collision a non‑colliding suffix.
@@ -82,6 +84,12 @@ item is selected.
   zip** bundles a folder's entire contents (including nested subfolders) into
   a `.zip` and downloads that instead.
 - **Delete** — remove the selection (you'll be asked to confirm).
+
+- **Open with** — for a single file, every installed app that can open it, each
+  as **Open with \<App\>**. Picking one opens the file in that app **once**; it
+  does not change your default (the app Open would use carries a **default**
+  badge). **Open with Files** is always the last entry. Change your defaults in
+  [Settings → Associations](../settings/associations.md).
 
 With exactly one item selected, every entry is enabled and behaves as a
 one‑item operation.
@@ -115,13 +123,14 @@ menu instead of dragging.
 
 ## Viewing and editing files
 
-Double‑click a file to open it:
+Double‑click a file to open it in your **default app** for that kind of file
+(chosen in [Settings → Associations](../settings/associations.md)). Where you
+haven't chosen one, the file opens right here, as it always has:
 
 - **Text files** open in a simple editor. Edit the content and click **Save**
   (the button enables once you've made a change).
-- **Images** (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`) are shown as a
-  preview. From the preview you can choose **Set as wallpaper** to use the image
-  as your desktop background.
+- **Images** are shown as a preview. From the preview you can choose **Set as
+  wallpaper** to use the image as your desktop background.
 
 Close the viewer with the **✕** button to return to the folder.
 

@@ -1,117 +1,133 @@
 import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
-import { dataDir } from "@/os/data-dir";
+import { canonicalDataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { isSafeItemId } from "@/os/item-id";
+import { parseJson } from "@/os/json-file";
+import { enqueuePerKey } from "@/lib/agent/write-queue";
+import { itemDataDir } from "@/lib/bos-plugins/item-data";
 
 /**
  * Per-app persistent key/value store (028) — the thing behind the SDK `storage`
- * capability and the localStorage shim. One namespace file per app at
- * `data/app-storage/<appId>.json`; app-to-app isolation is the file boundary,
- * keyed on the app id the trusted parent broker supplies (never the sandboxed
- * iframe).
+ * capability and the localStorage shim. App-to-app isolation is the file
+ * boundary, keyed on the app id the trusted parent broker supplies (never the
+ * sandboxed iframe). An app's id is its item's id.
  *
- * WHY THIS IS A MODULE AND NOT FOUR LINES IN THE ROUTE: a key/value write here
- * is a read-modify-write of the WHOLE namespace file, so two writes that
- * overlap in time both start from the same snapshot and the second erases the
- * first. Atomicity does not help — each write is individually atomic and
- * complete, which is exactly how a key vanishes. The Agentic Text Editor writes
- * a document snapshot on a debounce and its custom-style registry on every
- * style edit, so an agent's style edit was silently lost whenever a document
- * write was in flight: the tool returned ok, the UI showed the style, and the
- * next reload had never heard of it.
+ * WHERE (057 FR-013a, design §3.7, ADR-7): `storage.json` in the item's own data
+ * directory, `<canonical data>/app-data/<id>/` — canonical, so what an app saves
+ * while a preview runs is not lost with the preview's discarded clone (it used
+ * to be per process, `dataDir()/app-storage/<id>.json`).
  *
- * So every mutation runs through `serialize`, which keeps ONE promise chain per
- * namespace file. Reads go through it too: a read that overtakes a queued write
- * answers with state that is about to be overwritten.
+ * THE LEGACY FILE STAYS, AS A MIRROR: `<canonical data>/app-storage/<id>.json`.
+ * Versions share canonical data — a 057 preview runs beside an older base, a
+ * promote is code-only, a discarded preview leaves its files behind — and an
+ * older base keeps writing the legacy file (its dataDir() IS canonical data).
+ * "Read the old file until the new one exists" would lose every such write the
+ * moment the new file existed. So every write goes to both files, and a read
+ * loads both: equal (or only one there) → that one; different → the later-
+ * modified one wins WHOLLY and is copied over the other. That is complete: new
+ * code keeps the two identical, so they differ only when an older BOS
+ * read-modify-wrote the legacy file after the last new-code write (starting
+ * from the mirrored state, so its file is a whole, newer store), or when a crash
+ * fell between the two writes (the newer file holds the write). The mirror is
+ * retired by a later spec, once no supported older version can share the data.
  *
- * In-process is the right scope. One BOS server owns one data root — a preview
- * or a branch clone has its own root and therefore its own queue, keyed on the
- * resolved path rather than the app id.
+ * WHY A QUEUE: a key/value write is a read-modify-write of the WHOLE store, so
+ * two writes that overlap both start from the same snapshot and the second
+ * erases the first — atomicity does not help. Every operation, reads included,
+ * runs on the PROCESS-WIDE write queue (enqueuePerKey, on globalThis): a
+ * module-level queue was one per module instance, and Next compiles route
+ * handlers into separate module graphs. Two processes (base and a preview) are
+ * still not ordered against each other (R-cross-process).
  */
 
 export type AppStore = Record<string, string>;
 
-/**
- * The namespace file for an app id, or null when the id could escape the
- * directory. Resolved per call: `dataDir()` is env-driven and changes at
- * runtime (branch clone, per-user container).
- */
-export function appStorageFile(appId: string): string | null {
-  const id = (appId || "").trim();
-  // Conservative filename charset; reject anything that could escape the dir.
-  if (!id || !/^[a-zA-Z0-9._-]+$/.test(id) || id === "." || id === "..") return null;
-  return path.join(dataDir(), "app-storage", `${id}.json`);
+export interface AppStorage {
+  /** The store, `app-data/<id>/storage.json`. */
+  readonly file: string;
+  read(): Promise<AppStore>;
+  get(key: string): Promise<string | null>;
+  keys(): Promise<string[]>;
+  set(key: string, value: string): Promise<void>;
+  remove(key: string): Promise<void>;
 }
 
-/** One promise chain per namespace file. */
-const queues = new Map<string, Promise<unknown>>();
-
-function serialize<T>(file: string, work: () => Promise<T>): Promise<T> {
-  const previous = queues.get(file) ?? Promise.resolve();
-  const run = previous.then(work);
-  // The chain must survive a failed operation — otherwise one rejected write
-  // poisons every later one for that app.
-  const settled: Promise<unknown> = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  queues.set(file, settled);
-  void settled.then(() => {
-    // Keep the map from growing one entry per app forever.
-    if (queues.get(file) === settled) queues.delete(file);
-  });
-  return run;
+interface StoreFile {
+  raw: string;
+  store: AppStore;
+  mtimeMs: number;
 }
 
-async function readStore(file: string): Promise<AppStore> {
+/** One file of the pair, or undefined when it is absent. Anything else — a
+ *  damaged file, a permission error — is a real failure: read as "no keys", the
+ *  next write would erase the namespace. */
+async function readOne(file: string): Promise<StoreFile | undefined> {
   let raw: string;
+  let mtimeMs: number;
   try {
-    raw = await fs.readFile(file, "utf8");
+    [raw, { mtimeMs }] = await Promise.all([fs.readFile(file, "utf8"), fs.stat(file)]);
   } catch (err) {
-    // An app that has never written anything has no file. Anything else — a
-    // permission error, a directory in its place — is a real failure, and
-    // reporting it as "no keys" would let the next write erase the namespace.
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw err;
   }
-  const parsed = JSON.parse(raw) as unknown;
+  const parsed = parseJson(raw, `app storage ${file}`);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`app storage at ${file} is not a key/value object`);
   }
-  return parsed as AppStore;
+  return { raw, store: parsed as AppStore, mtimeMs };
 }
 
-async function writeStore(file: string, store: AppStore): Promise<void> {
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await writeFileAtomic(file, JSON.stringify(store));
+/** The legacy mirror older versions write (see above) — the one place its
+ *  path is stated; uninstall's data deletion removes it too. */
+export function legacyAppStorageFile(appId: string): string {
+  if (!isSafeItemId(appId)) throw new Error(`"${appId}" is not a safe item id`);
+  return path.join(canonicalDataDir(), "app-storage", `${appId}.json`);
 }
 
-/** Every key an app holds — the localStorage shim's synchronous hydrate. */
-export function readAppStorage(file: string): Promise<AppStore> {
-  return serialize(file, () => readStore(file));
-}
+/** The handle for an app's store, or null when the id is not a safe item id
+ *  (it could escape the directory). Paths resolve per call — the data roots are
+ *  env-driven. */
+export function appStorage(appId: string): AppStorage | null {
+  const id = (appId || "").trim();
+  if (!isSafeItemId(id)) return null;
+  const store = path.join(itemDataDir(id), "storage.json");
+  const legacy = legacyAppStorageFile(id);
+  const queued = <T>(work: () => Promise<T>) => enqueuePerKey(`app-storage:${store}`, work);
 
-export function getAppStorageItem(file: string, key: string): Promise<string | null> {
-  return serialize(file, async () => (await readStore(file))[key] ?? null);
-}
+  const load = async (): Promise<AppStore> => {
+    const [current, older] = await Promise.all([readOne(store), readOne(legacy)]);
+    if (!current && !older) return {};
+    if (!current) return older!.store;
+    if (!older || current.raw === older.raw) return current.store;
+    // They differ: the later write wins wholly, and both files agree again.
+    const [winner, otherFile] = older.mtimeMs > current.mtimeMs ? [older, store] : [current, legacy];
+    await writeFileAtomic(otherFile, winner.raw);
+    return winner.store;
+  };
+  const save = async (next: AppStore): Promise<void> => {
+    const raw = JSON.stringify(next);
+    await writeFileAtomic(store, raw);
+    await writeFileAtomic(legacy, raw);
+  };
 
-export function appStorageKeys(file: string): Promise<string[]> {
-  return serialize(file, async () => Object.keys(await readStore(file)));
-}
-
-export function setAppStorageItem(file: string, key: string, value: string): Promise<void> {
-  return serialize(file, async () => {
-    const store = await readStore(file);
-    store[key] = value;
-    await writeStore(file, store);
-  });
-}
-
-export function removeAppStorageItem(file: string, key: string): Promise<void> {
-  return serialize(file, async () => {
-    const store = await readStore(file);
-    delete store[key];
-    await writeStore(file, store);
-  });
+  return {
+    file: store,
+    read: () => queued(load),
+    get: (key) => queued(async () => (await load())[key] ?? null),
+    keys: () => queued(async () => Object.keys(await load())),
+    set: (key, value) =>
+      queued(async () => {
+        const next = await load();
+        next[key] = value;
+        await save(next);
+      }),
+    remove: (key) =>
+      queued(async () => {
+        const next = await load();
+        delete next[key];
+        await save(next);
+      }),
+  };
 }

@@ -1,5 +1,14 @@
 # Assistant
 
+External images in chat Markdown load automatically through BOS, not directly from your browser.
+Only public HTTP(S) hosts and supported image types are allowed; local-network URLs and external
+SVGs do not load this way. BOS file attachments are unchanged. The image host still receives
+the request for the URL, including any tracking identifier it contains.
+
+Avatar mode uses the installed app for the voice engine. When upgrading
+Live Avatar from its older plugin-only version, update the item and approve
+its requested plugin capability. Without that grant, use audio-only output.
+
 The **Assistant** app is the chat where you talk to the BOS agent. It's the most
 important app in BOS — the assistant can operate the whole OS for you.
 

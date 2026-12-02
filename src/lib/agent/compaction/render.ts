@@ -1,6 +1,7 @@
-import type { ChatMessage } from "@/lib/assistant/messages";
+import type { Attachment, ChatMessage } from "@/lib/assistant/messages";
 import type { Block, Projection, Sidecar } from "./sidecar";
 import { buildToolNameIndex, findKeepPairsCutIndex, protectedTurnMessageIds } from "./turns";
+import { withoutStaleBlocks } from "./blocks";
 
 // Pure view transformation, native to ChatMessage[] (spec 022 FR-004..012,
 // redesigned). No I/O, no clocks, no randomness. Replaces the old view.ts:
@@ -18,6 +19,23 @@ export interface RenderConfig {
 
 const PLACEHOLDER_FULL = (name: string) => `<tool_result:${name}>output elided to save context — re-run the tool if the output is needed again</tool_result:${name}>`;
 const PLACEHOLDER_SHORT = (name: string) => `<tool_result:${name}>elided</tool_result:${name}>`;
+
+/** Each attachment as `<mime> <where it is>` — the VFS path the model can
+ *  open again, else its name. */
+export function describeAttachments(attachments: Attachment[]): string {
+  return attachments.map((a) => `${a.mimeType} ${a.vfsPath ?? a.name ?? "(unnamed)"}`).join("; ");
+}
+
+/** A tool result elided to `placeholder` — its content AND its attachments.
+ *  Replacing only the text kept every image a tool ever returned in every
+ *  request: compaction elided 476 results of c-mwavevbmqiiq and all 132 of
+ *  their images were still sent, until the provider refused the body (413).
+ *  The elided attachments are named, so the model can open one again. */
+export function elideToolResult(m: ChatMessage, placeholder: string): ChatMessage {
+  const { attachments, ...rest } = m;
+  if (!attachments?.length) return { ...rest, content: placeholder };
+  return { ...rest, content: `${placeholder}\n<attachments_elided>${describeAttachments(attachments)}</attachments_elided>` };
+}
 
 /** Layer 1: which tool-result messages get their content replaced, and with
  *  what text. Recomputed fresh every render — NOT persisted — so it can never
@@ -82,7 +100,10 @@ export interface RenderResult {
  *  simply dropped with zero trace), and placeholdering old tool results per
  *  Layer 1. Pure — same message array + same sidecar always yields the same
  *  output. */
-export function renderView(messages: ChatMessage[], sidecar: Sidecar, config: RenderConfig): RenderResult {
+export function renderView(messages: ChatMessage[], stored: Sidecar, config: RenderConfig): RenderResult {
+  // A summary of messages edited after it was written is not a summary of
+  // this transcript; its members render as they now are.
+  const sidecar = withoutStaleBlocks(stored, messages);
   const protectedIds = protectedTurnMessageIds(messages, config.unrecoverableTools, config.pinBudgetTokens);
   const placeholders = computeLayer1Placeholders(messages, config, sidecar.projections, protectedIds);
 
@@ -103,7 +124,7 @@ export function renderView(messages: ChatMessage[], sidecar: Sidecar, config: Re
     }
     const placeholder = placeholders.get(m.id);
     if (placeholder !== undefined) {
-      out.push({ ...m, content: placeholder });
+      out.push(elideToolResult(m, placeholder));
       clearedResults++;
       continue;
     }

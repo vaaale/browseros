@@ -62,7 +62,7 @@ test("the seeded skill exposes every reference to skill_load / skill_read_file",
       expect(body.trim()).toBe(readFileSync(`${SKILL_DIR}/references/${ref}`, "utf8").trim());
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -90,7 +90,7 @@ test("the gitlab-issue-agent's gate exposes skill_read_file, headless included",
     expect(headless.allow.has("skill_read_file"), "skill_read_file survives the headless gate").toBe(true);
     expect(tools.skill_read_file.execution, "because it is a server tool").toBe("server");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -243,7 +243,7 @@ test("R8: approve-spec.md is approval-1 — branch, real spec, mockup as a FILE,
   }
 
   // The method, run headless — the same one Build Studio runs.
-  expect(ref, "loads the spec-kit driver").toContain("spec-kit-driver");
+  expect(ref, "loads spec-kit · BOS's driver").toContain("speckit-bos-flavor");
   expect(ref, "writes the real spec").toContain("spec.md");
 
   // ADR-16 — the mockup is a file, not a live surface.
@@ -290,17 +290,25 @@ test("R8: approve-design.md is approval-2 — plan, tasks, dev_delegate, Needs R
   expect(ref, "no live UI surface in a headless run").not.toMatch(/ui_preview_/);
 });
 
-test("R8: notes.md disambiguates approval from feedback, and still self-terminates", () => {
+test("R8: notes.md routes approval and feedback — on BrowserOS's verdict, not the agent's reading — and still self-terminates", () => {
   const notes = readFileSync(`${SKILL_DIR}/references/notes.md`, "utf8");
 
-  // FR-027 — the semantic read the dispatcher deliberately does not make.
+  // Who approves is decided in code (triage/approval.ts): the `/approve`
+  // command from an Approver. The skill must not tell the agent to judge a
+  // comment's wording as approval — that is how a stranger's "lgtm" started a
+  // branch (tests/integrations/gitlab-triage-approval.test.ts).
   expect(notes, "approval advances").toMatch(/approval/i);
   expect(notes, "feedback revises and stays").toMatch(/feedback/i);
-  expect(notes, "and the agent says which it decided").toMatch(/state (your|the) (reading|interpretation)/i);
+  expect(notes, "the verdict is BrowserOS's").toMatch(/You do not decide this/);
+  expect(notes, "the command").toContain("`/approve`");
+  expect(notes, "from an Approver").toMatch(/Approvers/);
+  expect(notes, "no words list the agent would act on").not.toMatch(/"lgtm", "go ahead", "yes, proceed", "ship it"/);
+  expect(notes, "and the agent states the verdict").toMatch(/State the verdict/);
+  expect(notes, "never posts the command itself").toMatch(/Never write `\/approve` on a line of its own/);
   expect(notes, "approval-1 routes on").toContain("references/approve-spec.md");
   expect(notes, "approval-2 routes on").toContain("references/approve-design.md");
   expect(notes, "the new gate is a state it knows").toContain("Design Complete");
-  expect(notes, "feedback must not burn a feature number").toMatch(/do not create a branch|no branch/i);
+  expect(notes, "feedback must not burn a feature number").toMatch(/do not create a branch|no branch|do not try to create a branch/i);
 
   // R7's containment, unchanged. R8 widened what a resume MAY do; it must not
   // have widened when a resume happens at all.
@@ -357,6 +365,7 @@ test("R8: the agent's gate carries every tool the pipeline references, headless 
       "skill_load",
       "skill_read_file",
       "mcp_tool_call",
+      "speckit_script",
     ];
     for (const id of required) {
       expect(gate.allow.has(id), `${AGENT_ID} is allow-listed for ${id}`).toBe(true);
@@ -379,12 +388,19 @@ test("R8: the agent's gate carries every tool the pipeline references, headless 
       expect(headless.allow.has(id), `${id} must NOT be reachable headless`).toBe(false);
     }
 
-    // The two method skills the agent runs headless (§3.12).
+    // What the agent runs headless (§3.12): the spec-kit METHOD — which brings
+    // its driver skill (073: a method's skills are not listed one by one) —
+    // and two library skills.
     const skills = (agent as { skills?: string[] }).skills ?? [];
-    expect(skills, "the spec-kit driver").toContain("spec-kit-driver");
+    // BOS's flavor, named as such (091): an agent has no home, so a bare
+    // "spec-kit" is taken as written — vanilla, whose skills run upstream's bash
+    // scripts in a repository and know nothing of BOS's stores.
+    const { resolveRunSkill } = await import("../../src/lib/agent/skills/run-skills");
+    const driver = await resolveRunSkill("speckit-bos-flavor", { agentId: AGENT_ID });
+    expect(driver && "skill" in driver ? driver.method : driver, "the run reaches spec-kit · BOS's driver").toBe("spec-kit-bos");
     expect(skills, "the mockup craft").toContain("ui-designer-craft");
     expect(skills, "and the triage skill itself").toContain(SKILL_ID);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

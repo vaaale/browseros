@@ -158,6 +158,66 @@ test.describe("trigger events", () => {
     }
   });
 
+  // 031 FR-039: the payload's DECLARED trigger decides. Before, any payload
+  // naming a workflow was read as a timeout, so a loop-limit failure reached the
+  // Diagnostician as a TimeoutError.
+  const LOOP_LIMIT = {
+    trigger: "workflow-loop-limit",
+    workflowId: "h3",
+    workflowName: "H3 film",
+    runId: "run-1",
+    node: "qa",
+    maxRuns: 3,
+    returnedBy: "fix",
+    reason: "segment 9 still shows face drift",
+    runLog: "/Workflows/.runs/h3/run-1.json",
+  };
+
+  test("a workflow-loop-limit event is classified as such, with its loop detail (FR-004a, FR-039)", async () => {
+    const root = useSelfHealTestRoot("spine-trigger-loop-limit");
+    try {
+      root.writeConfig(ALL_ON);
+      intake._setSpineAgentHooksForTests({ diagnose: async () => ({ ok: false }) });
+      await registerSelfHealSpine();
+      const run = await executor();
+      await run(evt(SELF_HEAL_EVENTS.trigger, LOOP_LIMIT));
+
+      const [record] = await listCases();
+      expect(record.trigger).toBe("workflow-loop-limit");
+      expect(record.context.errorCode).toBe("LoopLimit");
+      expect(record.context.workflow).toEqual({
+        id: "h3",
+        node: "qa",
+        runId: "run-1",
+        maxRuns: 3,
+        returnedBy: "fix",
+        reason: "segment 9 still shows face drift",
+        runLog: "/Workflows/.runs/h3/run-1.json",
+      });
+    } finally {
+      await root.cleanup();
+    }
+  });
+
+  test("a fresh install opens a case for a loop-limit event; with the trigger off, none (US11)", async () => {
+    const root = useSelfHealTestRoot("spine-trigger-loop-limit-default");
+    try {
+      intake._setSpineAgentHooksForTests({ diagnose: async () => ({ ok: false }) });
+      await registerSelfHealSpine();
+      const run = await executor();
+      const on = (await run(evt(SELF_HEAL_EVENTS.trigger, LOOP_LIMIT))) as { result?: { action?: string } };
+      expect(on.result?.action).toBe("created");
+      expect(await listCases()).toHaveLength(1);
+
+      root.writeConfig({ "triggers.workflowLoopLimit": false });
+      const off = (await run(evt(SELF_HEAL_EVENTS.trigger, { ...LOOP_LIMIT, node: "fix" }))) as { result?: { action?: string } };
+      expect(off.result?.action).toBe("trigger-disabled");
+      expect(await listCases()).toHaveLength(1);
+    } finally {
+      await root.cleanup();
+    }
+  });
+
   test("the re-entrancy filter runs at the handler too", async () => {
     const root = useSelfHealTestRoot("spine-trigger-reentrancy");
     try {

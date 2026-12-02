@@ -2,7 +2,13 @@ import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { readJsonFile } from "@/os/json-file";
+import { orAbsent } from "@/os/path-exists";
+import { isPathInside } from "@/os/path-jail";
+import { logger } from "@/lib/logging";
 import { integrationsRoot } from "../../paths";
+import { IntegrationConfigError } from "../../errors";
+import { isTelegramChatId } from "./allowlist";
 
 // Per-chat rolling context store for the Telegram agent-routing feature.
 //
@@ -12,7 +18,15 @@ import { integrationsRoot } from "../../paths";
 //
 // botId is the bot's numeric Telegram id (from getMe.id) — that lets several
 // bots share the framework without their conversation contexts colliding.
-// chatId is the numeric chat id from the Update payload.
+// chatId is the numeric chat id from the Update payload, or what a caller of
+// `agent_route_message` named — an integer or an @username.
+//
+// Both ids become path segments, so both are checked here, where they do:
+// anything that is not a Telegram id is refused, and so is any file that would
+// land outside this store. The chat id was joined in unchecked, and
+// `agent_route_message {chatId: "../../../../system/credentials-index"}` wrote
+// over the file the Bastion routes webhooks by
+// (tests/integrations/telegram-chat-context-jail.test.ts).
 //
 // Retention:
 //   - Each chat file keeps at most MAX_MESSAGES_PER_CHAT recent turns.
@@ -43,12 +57,29 @@ function contextRoot(): string {
   return path.join(integrationsRoot(), "telegram", "context");
 }
 
+/** A bot's namespace: its numeric id, or "default" before getMe has run. */
+const BOT_ID = /^(?:\d{1,20}|default)$/;
+
 function botDir(botId: string): string {
+  if (!BOT_ID.test(botId)) {
+    throw new IntegrationConfigError(`"${botId}" is not a Telegram bot id`, { integrationId: "telegram" });
+  }
   return path.join(contextRoot(), botId);
 }
 
 function chatFile(botId: string, chatId: string): string {
-  return path.join(botDir(botId), `${chatId}.json`);
+  if (!isTelegramChatId(chatId)) {
+    throw new IntegrationConfigError(
+      `"${chatId}" is not a Telegram chat id — use the chat's numeric id or its @username`,
+      { integrationId: "telegram" },
+    );
+  }
+  const dir = botDir(botId);
+  const file = path.join(dir, `${chatId}.json`);
+  if (!isPathInside(dir, file)) {
+    throw new IntegrationConfigError(`chat id "${chatId}" leaves the chat-context store`, { integrationId: "telegram" });
+  }
+  return file;
 }
 
 // One mutex per (botId, chatId) so concurrent updates from webhook + long-poll
@@ -71,22 +102,20 @@ async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 async function readChatFile(botId: string, chatId: string): Promise<ChatContextFile | null> {
-  try {
-    const raw = await fs.readFile(chatFile(botId, chatId), "utf8");
-    const parsed = JSON.parse(raw) as Partial<ChatContextFile>;
-    if (!parsed || !Array.isArray(parsed.messages)) return null;
-    return {
-      chatId: String(parsed.chatId ?? chatId),
-      messages: parsed.messages.filter(
-        (m): m is ContextMessage =>
-          !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string",
-      ),
-      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
-    };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
-  }
+  // Absent is a new chat; a damaged file is an error naming it, never "no
+  // context" — the next append would write over it.
+  const parsed = (await readJsonFile(chatFile(botId, chatId), `Telegram chat context ${botId}/${chatId}`)) as
+    | Partial<ChatContextFile>
+    | undefined;
+  if (!parsed || !Array.isArray(parsed.messages)) return null;
+  return {
+    chatId: String(parsed.chatId ?? chatId),
+    messages: parsed.messages.filter(
+      (m): m is ContextMessage =>
+        !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string",
+    ),
+    updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+  };
 }
 
 async function writeChatFile(botId: string, file: ChatContextFile): Promise<void> {
@@ -96,32 +125,24 @@ async function writeChatFile(botId: string, file: ChatContextFile): Promise<void
 
 /**
  * LRU sweep: if the bot's directory exceeds MAX_CHATS_PER_BOT files, delete
- * the oldest by updatedAt. Silent on failures — an eviction miss just means
- * we hold slightly more state than the cap; nothing incorrect happens.
+ * the oldest by modification time. A file that vanished meanwhile (another
+ * sweep) is simply gone; any other failure is thrown to the caller.
  */
 async function evictIfNeeded(botId: string): Promise<void> {
-  let entries: string[];
-  try {
-    entries = await fs.readdir(botDir(botId));
-  } catch {
-    return;
-  }
+  const dir = botDir(botId);
+  const entries = await orAbsent(fs.readdir(dir));
+  if (!entries) return;
   const jsonFiles = entries.filter((n) => n.endsWith(".json"));
   if (jsonFiles.length <= MAX_CHATS_PER_BOT) return;
-  const stats = await Promise.all(
-    jsonFiles.map(async (name) => {
-      try {
-        const st = await fs.stat(path.join(botDir(botId), name));
-        return { name, mtimeMs: st.mtimeMs };
-      } catch {
-        return { name, mtimeMs: 0 };
-      }
-    }),
-  );
+  const stats: Array<{ name: string; mtimeMs: number }> = [];
+  for (const name of jsonFiles) {
+    const st = await orAbsent(fs.stat(path.join(dir, name)));
+    if (st) stats.push({ name, mtimeMs: st.mtimeMs });
+  }
   stats.sort((a, b) => a.mtimeMs - b.mtimeMs);
   const surplus = stats.length - MAX_CHATS_PER_BOT;
-  for (const s of stats.slice(0, surplus)) {
-    await fs.unlink(path.join(botDir(botId), s.name)).catch(() => {});
+  for (const s of stats.slice(0, Math.max(0, surplus))) {
+    await orAbsent(fs.unlink(path.join(dir, s.name)));
   }
 }
 
@@ -162,18 +183,13 @@ export async function appendMessage(
       updatedAt: message.timestamp,
     };
     await writeChatFile(botId, next);
-    // Best-effort LRU pass. Errors are swallowed inside evictIfNeeded so a
-    // partial sweep never fails the write path.
-    await evictIfNeeded(botId).catch(() => {});
+    // The LRU pass is a deliberate containment: the turn is already saved, and
+    // a failed sweep only means the store holds more chats than its cap until
+    // the next one. Logged with its cause, not swallowed.
+    try {
+      await evictIfNeeded(botId);
+    } catch (err) {
+      logger().error("integrations.telegram.context-cache", "chat-context eviction failed", err, { botId });
+    }
   });
-}
-
-/** Wipe a single chat's context — used by the "reset conversation" UI action. */
-export async function clearChatContext(botId: string, chatId: string): Promise<void> {
-  await fs.unlink(chatFile(botId, chatId)).catch(() => {});
-}
-
-/** Wipe every chat context for a bot — used when the bot is disconnected. */
-export async function clearBotContext(botId: string): Promise<void> {
-  await fs.rm(botDir(botId), { recursive: true, force: true }).catch(() => {});
 }

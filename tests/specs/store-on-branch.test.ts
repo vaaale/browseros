@@ -45,7 +45,8 @@ function layOutStores(dataDir: string): void {
     git(root, ["add", "-A"]);
     git(root, ["commit", "-q", "-m", "init"]);
   }
-  const apps = join(dataDir, "user-apps");
+  // 071: the item lives in one of the user's marketplaces, user-marketplaces/own.
+  const apps = join(dataDir, "user-marketplaces", "own");
   mkdirSync(join(apps, "items", "agentic-text-editor", "spec"), { recursive: true });
   git(apps, ["init", "-q", "-b", "master"]);
   writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ items: [] }, null, 2));
@@ -71,10 +72,11 @@ test("a marketplace branch is on the ITEM — not user-specs, not a registered r
   try {
     layOutStores(dataDir);
     const branch = "bos/testfixture-agentic-editor-v4";
-    scope(dataDir, branch, { kind: "marketplace-item", itemId: "agentic-text-editor" });
+    // 071: a marketplace branch names the marketplace it couples.
+    scope(dataDir, branch, { kind: "marketplace-item", marketplaceId: "own", itemId: "agentic-text-editor" });
     expect(onBranch(await specTree(branch))).toEqual(["item-agentic-text-editor"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -88,7 +90,7 @@ test("a bos-core branch is on user-specs — and NOT on a registered repository"
     // shows it. police-mcp is not, and showing it there is the reported bug.
     expect(onBranch(await specTree(branch))).toEqual(["user-specs"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -100,7 +102,7 @@ test("a repository branch is on THAT repository only", async () => {
     scope(dataDir, branch, { kind: "repository", repoId: "police-mcp" });
     expect(onBranch(await specTree(branch))).toEqual(["police-mcp"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 

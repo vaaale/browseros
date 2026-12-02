@@ -36,9 +36,9 @@ function setupTest(label: string) {
   resetServiceSingletons();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       resetServiceSingletons();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -83,7 +83,7 @@ test.describe("Anthropic plugin marketplace (.claude-plugin/marketplace.json)", 
       // Frontmatter description, surrounding quotes stripped.
       expect(bs.description).toBe("You MUST use this before any creative work.");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -108,7 +108,7 @@ test.describe("Anthropic plugin marketplace (.claude-plugin/marketplace.json)", 
       expect(item?.skill?.path).toBe("plugins/pack/skills/deep-focus");
       expect(item?.skill?.version).toBe("1.2.3");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -136,7 +136,7 @@ test.describe("Anthropic plugin marketplace (.claude-plugin/marketplace.json)", 
       expect(entry!.items.map((i) => i.id)).toEqual(["listed"]);
       expect(entry!.items[0].skill?.version).toBe("2.0.0");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -165,7 +165,7 @@ test.describe("Anthropic plugin marketplace (.claude-plugin/marketplace.json)", 
       const entry = (await listCatalog()).find((m) => m.id === "mixed-market");
       expect(entry!.items.map((i) => i.id)).toEqual(["safe"]);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });

@@ -4,49 +4,35 @@ import { strict as assert } from "node:assert";
 // Server-only stub must be loaded before any module that imports it.
 // Playwright test runner loads modules via its own TS transpiler; we mock
 // server-only via module alias in the config.
+import { redactSecrets, redactUrlCredentials } from "../../tools/supervisor/redact.cjs";
 import {
-  _sanitizeUrl,
-  _redactSensitiveStrings,
   _throwIfSensitive,
   _CONSOLE_LEVELS_SET,
   _LEVEL_ORDER,
   type GitLogEntry,
 } from "../../src/lib/gitops/logging";
 
+// git-ops.log is redacted by the one log redaction (tools/supervisor/redact.cjs);
+// these pin what it does to the shapes git work produces. The file record
+// itself: tests/gitops/remote-url-credentials.test.ts.
 test.describe("GitLogger URL sanitization", () => {
-  test("strips credentials from URLs with user:pass@", () => {
-    expect(_sanitizeUrl("https://user:pass@github.com/x/y.git")).toBe(
-      "https://****@github.com/x/y.git",
-    );
+  test("masks the userinfo of a URL — user:pass@ and a bare token@ alike", () => {
+    expect(redactUrlCredentials("https://user:pass@github.com/x/y.git")).toBe("https://***@github.com/x/y.git");
+    expect(redactUrlCredentials("http://admin:secret123@gitlab.com/repo.git")).toBe("http://***@gitlab.com/repo.git");
+    expect(redactUrlCredentials("https://tok3n@github.com/x/y.git")).toBe("https://***@github.com/x/y.git");
   });
 
-  test("strips credentials from HTTP URLs", () => {
-    expect(_sanitizeUrl("http://admin:secret123@gitlab.com/repo.git")).toBe(
-      "http://****@gitlab.com/repo.git",
-    );
-  });
-
-  test("leaves clean URLs unchanged", () => {
-    expect(_sanitizeUrl("https://github.com/x/y.git")).toBe(
-      "https://github.com/x/y.git",
-    );
-  });
-
-  test("leaves SSH URLs unchanged", () => {
-    expect(_sanitizeUrl("git@github.com:user/repo.git")).toBe(
-      "git@github.com:user/repo.git",
-    );
-  });
-
-  test("leaves non-URL strings unchanged", () => {
-    expect(_sanitizeUrl("hello world")).toBe("hello world");
+  test("leaves clean URLs, scp-like SSH remotes and plain text unchanged", () => {
+    expect(redactUrlCredentials("https://github.com/x/y.git")).toBe("https://github.com/x/y.git");
+    expect(redactUrlCredentials("git@github.com:user/repo.git")).toBe("git@github.com:user/repo.git");
+    expect(redactUrlCredentials("hello world")).toBe("hello world");
   });
 });
 
 test.describe("GitLogger sensitive data redaction", () => {
   test("redacts sensitive keys in flat objects", () => {
-    const result = _redactSensitiveStrings({ token: "abc123", name: "test" }) as Record<string, unknown>;
-    expect(result.token).toBe("[REDACTED]");
+    const result = redactSecrets({ token: "abc123", name: "test" }) as Record<string, unknown>;
+    expect(result.token).toBe("[redacted]");
     expect(result.name).toBe("test");
   });
 
@@ -58,31 +44,19 @@ test.describe("GitLogger sensitive data redaction", () => {
       passphrase: "pass",
       secret: "sec",
     };
-    const result = _redactSensitiveStrings(sensitive) as Record<string, unknown>;
+    const result = redactSecrets(sensitive) as Record<string, unknown>;
     for (const key of Object.keys(sensitive)) {
-      expect(result[key]).toBe("[REDACTED]");
+      expect(result[key]).toBe("[redacted]");
     }
   });
 
-  test("sanitizes URLs in nested objects", () => {
-    const result = _redactSensitiveStrings({
-      url: "https://user:pass@host.com/repo.git",
-    }) as Record<string, unknown>;
-    expect(result.url).toBe("https://****@host.com/repo.git");
-  });
-
-  test("handles arrays", () => {
-    const result = _redactSensitiveStrings([
-      "https://user:pass@host.com",
-      "plain text",
-    ]) as string[];
-    expect(result[0]).toBe("https://****@host.com");
-    expect(result[1]).toBe("plain text");
+  test("sanitizes URLs in nested objects and arrays", () => {
+    expect((redactSecrets({ url: "https://user:pass@host.com/repo.git" }) as Record<string, unknown>).url).toBe("https://***@host.com/repo.git");
+    expect(redactSecrets(["https://user:pass@host.com", "plain text"])).toEqual(["https://***@host.com", "plain text"]);
   });
 
   test("handles non-string, non-object values", () => {
-    const result = _redactSensitiveStrings(42) as number;
-    expect(result).toBe(42);
+    expect(redactSecrets(42)).toBe(42);
   });
 });
 

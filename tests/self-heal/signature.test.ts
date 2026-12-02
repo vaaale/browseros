@@ -136,6 +136,20 @@ test.describe("computeFailureSignature", () => {
     expect(sig.label).toBe("bos_app_launch drops the file param");
   });
 
+  // 031 FR-004a: one case per looping node of a workflow per window, however
+  // the reviewer's reason text varies from run to run.
+  test("a workflow loop limit dedupes on workflow + node, not on the reason text", () => {
+    const base = { trigger: "workflow-loop-limit" as const, errorCode: "LoopLimit" };
+    const a = computeFailureSignature({ ...base, errorMessage: "qa: segment 9 face drift", workflow: { id: "h3", node: "qa", maxRuns: 3 } });
+    const b = computeFailureSignature({ ...base, errorMessage: "qa: twisted torso at 00:07", workflow: { id: "h3", node: "qa", maxRuns: 3 } });
+    const c = computeFailureSignature({ ...base, errorMessage: "qa: segment 9 face drift", workflow: { id: "h3", node: "fix", maxRuns: 3 } });
+    expect(a.toolName).toBe("workflow:h3");
+    expect(a.errorCategory).toBe("loop_limit");
+    expect(a.dedupeKey).toBe(b.dedupeKey);
+    expect(a.dedupeKey).not.toBe(c.dedupeKey);
+    expect(a.label).toBe("workflow h3: qa hit its run limit (3)");
+  });
+
   test("a workflow timeout derives its tool name from the workflow id", () => {
     const sig = computeFailureSignature({
       trigger: "workflow-timeout",

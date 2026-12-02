@@ -1,10 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertCircle, Bell, Bot, ExternalLink, Save } from "lucide-react";
+import { AlertCircle, Bell, Bot, ExternalLink, Save, ShieldCheck } from "lucide-react";
 import { useOSStore } from "@/store/os-provider";
 import { DEFAULT_TRIAGE_AGENT_ID } from "@/lib/integrations/services/gitlab/manifest";
 import { GITLAB_TERMINAL_STATUS_LABEL } from "@/lib/integrations/services/gitlab/labels";
+import { GITLAB_APPROVAL_COMMAND, normalizeApprovers } from "@/lib/integrations/services/gitlab/triage/approval";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // The "Workflow" card: which agent acts on a new issue.
 //
@@ -19,6 +21,12 @@ import { GITLAB_TERMINAL_STATUS_LABEL } from "@/lib/integrations/services/gitlab
 // the webhook's own config — the same shape Telegram uses for its router's
 // agent. `triage/dispatch.ts` reads it on every dispatch, so a change takes
 // effect on the next issue with no restart.
+//
+// And WHO MAY APPROVE: `config.approvers`, the GitLab usernames whose
+// `/approve` comment moves an issue past a gate (triage/approval.ts). Integration
+// state, not a Settings config namespace — those are readable and writable by
+// the assistant's config tools, and an agent must not be able to add an
+// approver. Saved in the same PATCH as the agent.
 
 interface SubAgentSummary {
   id: string;
@@ -27,7 +35,12 @@ interface SubAgentSummary {
 }
 
 interface IntegrationDetailResponse {
-  state?: { services?: { webhooks?: { config?: { triageAgentId?: unknown } } } };
+  state?: { services?: { webhooks?: { config?: { triageAgentId?: unknown; approvers?: unknown } } } };
+}
+
+/** "alex, @bob  carol" → ["alex", "bob", "carol"]. */
+function parseApprovers(text: string): string[] {
+  return normalizeApprovers(text.split(/[\s,]+/));
 }
 
 /** The Event Viewer is the authoritative handler-toggle surface — there is no
@@ -41,12 +54,9 @@ const EVENTS_APP_ID = "event-viewer";
  *  way. */
 async function errorFrom(res: Response): Promise<string> {
   const body = (await res.text()).trim();
-  try {
-    const parsed = JSON.parse(body) as { error?: unknown };
-    if (typeof parsed.error === "string" && parsed.error) return parsed.error;
-  } catch {
-    return body ? `HTTP ${res.status}: ${body.slice(0, 200)}` : `HTTP ${res.status}`;
-  }
+  const parsed = parseJsonOrUndefined(body) as { error?: unknown } | null | undefined;
+  if (parsed === undefined) return body ? `HTTP ${res.status}: ${body.slice(0, 200)}` : `HTTP ${res.status}`;
+  if (parsed && typeof parsed.error === "string" && parsed.error) return parsed.error;
   return `HTTP ${res.status}`;
 }
 
@@ -59,6 +69,8 @@ export function GitLabWorkflowSection({ onChange }: GitLabWorkflowSectionProps) 
   const [agents, setAgents] = useState<SubAgentSummary[]>([]);
   const [agentId, setAgentId] = useState(DEFAULT_TRIAGE_AGENT_ID);
   const [initial, setInitial] = useState(DEFAULT_TRIAGE_AGENT_ID);
+  const [approversText, setApproversText] = useState("");
+  const [initialApprovers, setInitialApprovers] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>();
@@ -73,8 +85,12 @@ export function GitLabWorkflowSection({ onChange }: GitLabWorkflowSectionProps) 
         fetch("/api/integrations/gitlab"),
         fetch("/api/subagents"),
       ]);
+      if (!detailRes.ok) throw new Error(await errorFrom(detailRes));
       const detail = (await detailRes.json()) as IntegrationDetailResponse;
       const agentBody = (await agentsRes.json()) as { subAgents?: SubAgentSummary[] };
+      const approvers = normalizeApprovers(detail.state?.services?.webhooks?.config?.approvers).join(", ");
+      setApproversText(approvers);
+      setInitialApprovers(approvers);
       const stored = detail.state?.services?.webhooks?.config?.triageAgentId;
       const next = typeof stored === "string" && stored.trim() ? stored.trim() : DEFAULT_TRIAGE_AGENT_ID;
       setAgentId(next);
@@ -100,10 +116,13 @@ export function GitLabWorkflowSection({ onChange }: GitLabWorkflowSectionProps) 
       const res = await fetch("/api/integrations/gitlab", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ services: { webhooks: { config: { triageAgentId: agentId } } } }),
+        body: JSON.stringify({ services: { webhooks: { config: { triageAgentId: agentId, approvers: parseApprovers(approversText) } } } }),
       });
       if (!res.ok) throw new Error(await errorFrom(res));
       setInitial(agentId);
+      const saved = parseApprovers(approversText).join(", ");
+      setApproversText(saved);
+      setInitialApprovers(saved);
       setNotice("Saved.");
       await onChange?.();
     } catch (e) {
@@ -111,7 +130,7 @@ export function GitLabWorkflowSection({ onChange }: GitLabWorkflowSectionProps) 
     } finally {
       setBusy(false);
     }
-  }, [agentId, onChange]);
+  }, [agentId, approversText, onChange]);
 
   // The seeded agent may not be in the list yet on a very fresh deployment
   // (seeding happens at boot), and the user may have deleted or renamed
@@ -119,7 +138,8 @@ export function GitLabWorkflowSection({ onChange }: GitLabWorkflowSectionProps) 
   // stored value rather than silently snapping to the first option — a picker
   // that lies about what will run is worse than one that shows a warning.
   const known = agents.some((a) => a.id === agentId);
-  const dirty = agentId !== initial;
+  const approverList = parseApprovers(approversText);
+  const dirty = agentId !== initial || approverList.join(", ") !== initialApprovers;
 
   return (
     <section data-testid="gitlab-workflow-section" className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
@@ -164,6 +184,35 @@ export function GitLabWorkflowSection({ onChange }: GitLabWorkflowSectionProps) 
             <span>
               No agent called <code>{agentId}</code> is installed, so new issues will fail to dispatch. Pick one that
               exists, or create it in Settings → Agents.
+            </span>
+          </div>
+        )}
+
+        <label className="block space-y-1 text-[11px]">
+          <span className="inline-flex items-center gap-1.5 text-white/60">
+            <ShieldCheck size={12} className="text-white/50" /> Approvers
+          </span>
+          <input
+            data-testid="gitlab-approvers"
+            value={approversText}
+            disabled={loading || busy}
+            onChange={(e) => setApproversText(e.target.value)}
+            placeholder="GitLab usernames, comma-separated"
+            className="w-full rounded border border-white/10 bg-black/20 px-2 py-1 text-[11px] text-white/80 disabled:opacity-50"
+          />
+          <span className="block leading-relaxed text-white/50">
+            An issue moves past a gate — its feature branch is created, its implementation delegated — only when one
+            of these GitLab users comments <code>{GITLAB_APPROVAL_COMMAND}</code>. Anyone else&apos;s comment, whatever
+            it says, is feedback. Save with the button above.
+          </span>
+        </label>
+
+        {!loading && approverList.length === 0 && (
+          <div className="flex items-start gap-2 rounded border border-amber-400/30 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+            <AlertCircle size={12} className="mt-0.5 shrink-0" />
+            <span>
+              No Approvers, so no comment can approve: the agent triages and drafts, and stops at every gate. Add your
+              GitLab username. (Connecting GitLab under Git providers fills it in, if Approvers was never set.)
             </span>
           </div>
         )}

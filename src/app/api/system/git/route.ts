@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { status, createFeatureBranch, stageFiles } from "@/lib/system/git";
-import { supervisorNextChanges } from "@/lib/devharness/supervisor";
+import { candidateOf, supervisorNextChanges } from "@/lib/devharness/supervisor";
 
 export const dynamic = "force-dynamic";
 
@@ -12,9 +12,8 @@ export async function GET(req: NextRequest) {
     // surfaces that so the assistant doesn't conclude "nothing changed".
     const base = await status();
     const branch = req.nextUrl.searchParams.get("branch") || undefined;
-    const sup = await supervisorNextChanges(branch).catch(() => null);
-    const candidate = sup && sup.ok && sup.candidate ? sup.candidate : null;
-    return NextResponse.json({ ...base, candidate });
+    // `call()` never rejects: an absent or failing Supervisor is null, logged.
+    return NextResponse.json({ ...base, ...candidateOf(await supervisorNextChanges(branch)) });
   } catch (err) {
     return NextResponse.json({ error: (err as Error).message }, { status: 500 });
   }

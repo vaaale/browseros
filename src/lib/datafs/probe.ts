@@ -1,7 +1,6 @@
 import "server-only";
 import { promises as fs } from "node:fs";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as exec } from "@/lib/process";
 import path from "node:path";
 import { dataDir, dataClonesDir, cloneSource } from "@/os/data-dir";
 
@@ -31,7 +30,6 @@ import { dataDir, dataClonesDir, cloneSource } from "@/os/data-dir";
 // measuring from /app/data, reported "hardlink: no" and Settings hid the
 // method that was already in use. See tests/datafs/probe-clone-source.test.ts.
 
-const exec = promisify(execFile);
 
 export type IsolationMethod = "snapshot" | "reflink" | "hardlink" | "copy";
 
@@ -203,8 +201,9 @@ export async function detectDataFsCapabilities(force = false): Promise<DataFsCap
   // Offered backends (best-first). Native CoW snapshot (zfs/btrfs) needs the
   // data dir to be a dedicated dataset/subvolume + privileges, and the sparse
   // app-level overlay needs a read-through resolver — both are recognized here
-  // (see the zfs/btrfs flags) but not yet provisioned by the clone layer
-  // (lib/datafs/clone.ts), so they are not offered as selectable methods yet.
+  // (see the zfs/btrfs flags) but not yet provisioned by the Supervisor's
+  // clone (provisionClone, tools/supervisor/lib/worktree.mjs), so they are not
+  // offered as selectable methods yet.
   const methods: IsolationMethod[] = [];
   if (reflink) methods.push("reflink");
   if (hardlink) methods.push("hardlink");

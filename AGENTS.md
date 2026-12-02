@@ -60,7 +60,10 @@ Banned as "fixes": periodic restarts or recycling to survive a leak, retry loops
 a broken call, `--no-verify`, feature flags that route around a bug, fallback paths that
 hide a failure, and above all **swallowed exceptions**.
 
-- **`.catch(() => {})` and bare `catch {}` are banned outright — do not write them.**
+- **`.catch(() => {})`, bare `catch {}`, and a `catch` that never binds its error are
+  banned outright — do not write them.** For the common expected answers (file absent,
+  not JSON, not a URL, bad request body) use the one helper each has —
+  `docs/dev/design-heuristics.md` § "A `catch` names what it expects".
   `eslint.config.mjs` enforces this via `no-restricted-syntax`, with a `BASELINE` list
   of the files that already violated it when the rule landed. **Never add a file to
   `BASELINE`** — that is the one move the rule exists to prevent. Note that baselined
@@ -100,7 +103,7 @@ apply them as written, not as slogans.
 |---|---|
 | **S**ingle responsibility | One module, one reason to change. API routes under `src/app/api/**/route.ts` are **thin delegates** — validation and dispatch only; the logic belongs in a `src/lib/<area>/` module that is testable without a `NextRequest`. A route that grew business logic is a refactor, not a precedent. |
 | **O**pen/closed | Extend through the registries that exist; don't add a branch to a switch. New settings tab → a `ConfigRegistration` in `src/lib/config/registry.ts`. New installable content → a **facet** of the Item model + a case in the one shared scanner. New built‑in app → a self‑describing folder under `src/apps/<id>/`, auto‑discovered. New tool → the one registry in `src/lib/assistant/registry.ts`. If extending cleanly requires a second registry, you have found a design bug — report it, don't fork the mechanism. |
-| **L**iskov substitution | Two implementations behind one contract must be honestly interchangeable. `src/lib/dev/spec-fs.ts` and `src/os/fs/spec-fs.ts` are separate implementations of the same branch‑coupled routing and `writable` gate, and **must be kept in sync**; a divergence there is a security hole, not a quirk. |
+| **L**iskov substitution | Two implementations behind one contract must be honestly interchangeable. `src/lib/dev/spec-fs.ts` and `src/os/fs/spec-fs.ts` are the two doors into a spec store; their branch routing, `writable` gate and Project rule live ONCE, in `src/lib/specs/branch-route.ts`, which both call — and `tests/specs/spec-doors-contract.test.ts` runs the same cases through both. Never re-state a rule in either door; a divergence there is a security hole, not a quirk. |
 | **I**nterface segregation | Keep the narrow, framework‑free contracts narrow. `src/os/types.ts` and the `*/types.ts` files are importable from both server and client **on purpose** — never widen one with a Node or React dependency to save an import. |
 | **D**ependency inversion | Depend on seams, not concretions. Server‑only code sits behind API routes and is reached over `fetch`; model calls go through seams that tests replace (`_setAgentLayerForTests`, `_setDiagnosticianRunnersForTests`, `_setSpineAgentHooksForTests`). **If something is hard to test, that is a design signal — fix the design, don't widen the test harness.** |
 
@@ -111,9 +114,20 @@ Alongside SOLID:
   path is the failure mode this codebase has been burned by most.
 - **Atomic writes everywhere under `data/`** — `writeFileAtomic` (temp + rename). This
   is the contract that makes DataFS hardlink isolation and crash‑safety work.
-- **`data/` schema changes must be backward‑compatible.** The Supervisor shares one
-  canonical `data/` across versions and promote is code‑only, so older code may read
-  your new data. Migrate forward‑compatibly.
+- **`data/` layout changes migrate forward — no backward‑compatibility shims, for
+  now.** BOS has one user, so a change to `data/` need not stay readable by older
+  code (071 waived it). What is NOT waived: existing data is migrated to the new
+  layout — canonical data, every data clone and worktree — by one migration under
+  `tools/migrate/`, run by the Supervisor at startup; BOS run without one fails its
+  layout boot step on the old layout, naming the command, and loads no item code
+  rather than half‑read it. The Supervisor still shares one canonical
+  `data/` across versions, so a branch that predates the migration breaks until it
+  is updated from base. Restore the old rule before BOS has a second user.
+- **An allow-list names what it permits; nothing named is nothing permitted.** Every
+  agent capability list (`tools`, `deferredTools`, `skills`, `mcp`) is read through
+  `listPermits` / `filterPermitted` (`src/lib/agent/agent-permissions.ts`): an absent or
+  empty list permits nothing, for every kind of agent (072). A default that should grant
+  something is written into the list, never read out of its absence.
 - **Don't duplicate; don't abstract prematurely.** Two call sites is a pattern, not yet
   an abstraction; three is. But copy‑pasting a *policy* — a gate, a path resolution, a
   validation — is never acceptable at any count.
@@ -196,6 +210,20 @@ the third is the one people forget:
 text hunks — it does not handle modify/delete or one‑sided adds, so after any such merge,
 diff against `claude` and expect leftovers to resolve by hand.
 
+**A release covers every repository BOS ships, not only its source.** The same version
+tag goes on each, and each is pushed to its remotes (`origin`, and GitHub where it has
+one):
+
+- **BOS's source:** `main`, as above.
+- **The spec stores:** `user-specs` is the master copy of BOS's specs. Tag its default branch
+  with the release version and push it. `bos-system-specs` is the released copy, on the same
+  origin. After the release, **pull it** so the running BOS reads the released specs.
+- **The user's marketplaces:** tag each one's default branch with the release version and
+  push it.
+
+Tagging the spec stores and the marketplaces is the step most often forgotten: a release
+whose source is tagged and whose specs are not cannot be rebuilt from its specs.
+
 ---
 
 ## 3. Testing
@@ -230,16 +258,23 @@ none may address the deployment it is running inside.**
 inherited origin. Without it, `npm run test:unit` run inside a live BOS creates
 **real** `bos/*` branches, worktrees and data clones through the running
 Supervisor — 18 fixture-named branches and their full data-dir clones were
-found on a production box this way. Sandbox every ambient path a test can
-resolve, not just the one you are thinking about.
+found on a production box this way. It also puts the checkout's root in
+`GIT_CEILING_DIRECTORIES`: test data dirs live inside the checkout, and a git command
+in one that never became its own repo once committed a developer's whole working tree
+into BOS. Sandbox every ambient path a test can resolve, not just the one you are
+thinking about.
 `tests/_no-external-network.cjs` is preloaded into every worker and fails any
 non‑loopback egress (loopback stays open deliberately: tests spawn real local HTTP
-servers and talk to the docker socket). This is a correctness gate, not hygiene: nothing
-in `src/` short‑circuits a model call when no provider is configured
-(`src/lib/agent/llm.ts` sends the request with the api key `"MISSING"`), so a test
+servers and talk to the docker socket). This is a correctness gate, not hygiene: outside
+the e2e rig, nothing in `src/` short‑circuits a model call when no provider is configured
+(`src/lib/agent/model-call/transport.ts` sends the request with the api key `"MISSING"`), so a test
 reaching `runSubAgent` makes a **real, billable** request to whatever the machine happens
-to be pointed at. **If a test needs a model run, stub the seam.** Never widen the guard;
+to be pointed at. (Under `BOS_E2E_SCRIPTED=1`, which the rig sets, an unscripted call
+with no key and no base URL is refused as `e2e-unscripted` before any request.) **If a test needs a model run, stub the seam.** Never widen the guard;
 `BOS_TEST_ALLOW_NETWORK=1` is for a one‑off local run, not for committed tests.
+Beside it, `tests/_streamed-model-calls.cjs` refuses any model request that does not
+stream (constitution II), and the unit config's teardown fails the run on one — so a
+model call outside `src/lib/agent/model-call/` fails the suite (spec 056).
 
 **Determinism.** The suite is `fullyParallel` and Playwright reuses worker processes
 across files, so: no absolute wall‑clock assertions (those belong in `tests/benchmarks/`,
@@ -301,16 +336,36 @@ A built‑in app is a self‑describing folder `src/apps/<id>/` (`manifest.ts` +
 generated lists). Apps are served as an iframe by `src/app/apps/[...slug]/route.ts`.
 
 An **installed** app is one facet of an **Item** — a folder with optional facets `app/`,
-`services/`, `plugin/`, `hooks/`, `config/`, `spec/`, `doc/`. Installing creates **one
+`services/`, `plugin/`, `config/`, `spec/`, `doc/`. (The spec facet is the folder holding the
+item's `spec-store.json`, else `spec/`: an OpenSpec app keeps its specs in `openspec/` —
+`src/system/items/spec-folder.ts`, 087; under spec-kit · BOS an app is upstream's project of
+numbered features, `specs/NNN-feature/` — 092.) Installing creates **one
 symlink**, `data/system/<id>` → the item wherever it lives (a marketplace clone or
-`data/user-apps/items/<id>/`); it copies nothing, uninstalling is one `rm`, and facets
+one of the user's own marketplaces, `data/user-marketplaces/<m>/items/<id>/`); it copies nothing, uninstalling is one `rm`, and facets
 are found by a depth‑2 scan through that link via the single shared scanner
-`src/system/items/installed.ts` (035‑install‑by‑symlink).
+`src/system/items/installed.ts` (035‑install‑by‑symlink). The one exception is an
+item's **agents**: they are copied into `data/agents/` (agents stay locally editable),
+and the one uninstall (`src/system/items/uninstall.ts`) removes every copy the user
+did not edit (057).
 
-`data/user-apps/` is the user's own private marketplace — the same layout as any
-marketplace clone (`marketplace.json` + `items/<id>/`), so one repo can serve as either.
-BOS maintains that manifest **by merge only, never by regeneration**
-(034‑user‑apps‑marketplace‑parity).
+An item's `plugin/` runs **inside BOS** with the item SDK it is handed —
+`registerHooks` (its hook sets, in the one plugin registry), `sdk.data`, `sdk.vfs`,
+`sdk.events` for its own app — bound to that item, after the user's **consent** for a
+marketplace item that ships server code. A contract, not a sandbox: see
+[item plugins](docs/dev/plugins/item-plugins.md).
+
+The user's **own** marketplaces are every git repo under `data/user-marketplaces/<id>/`
+(071) — the same layout as any marketplace clone (`marketplace.json` + `items/<id>/`),
+so one repo can serve as either. They are found **by listing**
+(`src/lib/marketplace/writable.ts`; the Supervisor's copy is
+`tools/supervisor/lib/marketplaces.mjs`), all trusted, and **no id is special** — there
+is no default; when a new item's marketplace cannot be derived, the user is asked (the
+branch card, Build Studio, an issue comment). An item id names one item across all of
+them, so an existing item's marketplace is always derived from where it lives, and a
+`marketplace-item` branch scope records its `marketplaceId`. BOS maintains each manifest
+**by merge only, never by regeneration** (034). Moving an item between them is the one
+lifecycle op `moveItem` (`src/system/items/move.ts`), which runs on the live repos — the
+one exception to "everything lands on a feature branch", because a move changes no code.
 
 > There must be exactly **one** install mechanism. When adding a new installable content
 > type, extend the facet model (a new facet directory + a case in the shared scanner) —
@@ -329,11 +384,14 @@ tools). **Default to a server tool.** A frontend tool is dispatched to an attach
 browser, so `headlessGate` strips it from every headless run — declare one only for
 work that genuinely needs a browser (a window, the wallpaper, a preview). **All
 `file_*` tools are server tools; a VFS tool is never a frontend tool** — see
-[file tools](docs/dev/file-tools/file-tools.md). Interception via `hooks.ts`. UI is
+[file tools](docs/dev/file-tools/file-tools.md). Interception via `hooks.ts`: every
+hook set — BOS's own and each item's — is chosen per run by its **scope** (conversation
+owner × run kind) in the one selection function, `selectRunHooks` (`run-hooks.ts`), for
+chat, delegations and headless runs alike (057). UI is
 `src/components/agent/v2/`. Instructions =
 active agent + memory + skills (`instructions.ts`). Design/plan:
 `docs/plans/2026-07-11-assistant-v2-server-runs.md`. CopilotKit is retired from the chat
-path and remains only as a markdown renderer.
+path and remains only as UI components (the markdown renderer, the A2UI renderer).
 
 Delegation has two mutually exclusive mechanisms — `dev_delegate` (hardcodes
 `contentOnly: false`, so a BOS‑source worktree) for `bos-core`/`builtin-app` work, and
@@ -401,9 +459,17 @@ is a pure organizational folder with no git‑activation of its own.
 
 **Spec frameworks are method packs** (045/046): the pipeline is *data* — phases,
 sections, leaf markers, artifact order — and spec‑kit ships as one pack at
-`seed/method-packs/spec-kit/` (descriptor + templates + its four process agents + the
-driver skill), mounted at `/Methods/spec-kit/templates`. **`.specify/` no longer exists
-in the source tree.**
+`seed/method-packs/spec-kit/`. Since 090 its root is **upstream spec-kit v1.4.5**
+(vanilla: its commands rendered as skills, its `.specify/` runtime, its extensions as
+modules — for registered repositories, updated from upstream's tags), and
+`flavors/bos/` is **`spec-kit-bos`** ("spec-kit · BOS", 091), BOS's own pipeline for BOS's
+specs and apps: upstream's commands rendered for BOS's homes, BOS's preset and extension
+(UI design, design, review, test), the adapter `speckit-bos-flavor`, and the
+`speckit_script` tool for upstream's scripts. A bare
+`spec-kit` binding resolves to the flavor for where the work lands (an agent's `methods:`
+is taken as written: an agent working on BOS's specs names `spec-kit-bos`); see
+[method packs](docs/dev/method-packs.md) → "A method's flavors". **BOS's source tree
+has no `.specify/` of its own.**
 
 A pack's pipeline is changed in one of two ways (051):
 
@@ -448,9 +514,10 @@ The code is the source of truth; these pages explain it. `docs/usage/` is for en
 [built‑in](docs/dev/apps/built-in-apps.md) · [installed](docs/dev/apps/installed-apps.md) ·
 [marketplace app](docs/dev/apps/marketplace-app.md) ·
 [Files app: multi-select & DnD](docs/dev/apps/files.md) ·
-[file handlers](docs/dev/apps/file-handlers.md) ·
+[app associations](docs/dev/apps/associations.md) ·
 [service daemons](docs/dev/apps/services.md) ·
-[plugin pipeline](docs/dev/plugins/plugin-pipeline.md)
+[plugin pipeline](docs/dev/plugins/plugin-pipeline.md) ·
+[item plugins: the item SDK, hook sets, consent, the app ↔ plugin channel](docs/dev/plugins/item-plugins.md)
 
 **Assistant** — [overview](docs/dev/assistant/overview.md) ·
 [actions & tools](docs/dev/assistant/actions-and-tools.md) ·
@@ -488,9 +555,9 @@ The code is the source of truth; these pages explain it. `docs/usage/` is for en
 [deployment](docs/dev/deployment.md) ·
 [external git repos](docs/git-external-repos.md)
 
-**UI** — [style guide](docs/dev/guides/style-guide.md) ·
-[features & components guide](docs/dev/guides/features-and-components.md) ·
-[design system](docs/dev/style-guide/README.md)
+**UI** — [style guide](docs/dev/guides/style-guide.md) — the palette, the component
+recipes, and the two checklists (§8 a screen, §8a a mockup) ·
+[features & components guide](docs/dev/guides/features-and-components.md)
 
 **Plans** (design records for in‑flight work) — `docs/plans/`.
 **User‑facing docs** — [`docs/usage/`](docs/usage/introduction.md), index at
@@ -512,14 +579,17 @@ The code is the source of truth; these pages explain it. `docs/usage/` is for en
 | Sub‑agents / delegation | `src/lib/agent/subagents/` + `src/lib/assistant/inner-loop.ts`, `delegation-gate.ts` |
 | Build Studio app | `src/apps/build-studio/` |
 | Spec server logic | `src/lib/specs/` (`stores.ts`, `store-git.ts`, `seed.ts`, `projects.ts`, `pipeline.ts`, `create.ts`) |
-| Spec filesystems | `src/lib/dev/spec-fs.ts` (Build Studio) **and** `src/os/fs/spec-fs.ts` (VFS `/Specs/`) — keep in sync |
+| Spec filesystems | `src/lib/dev/spec-fs.ts` (Build Studio) **and** `src/os/fs/spec-fs.ts` (VFS `/Specs/`), both routed and gated by `src/lib/specs/branch-route.ts` |
 | Spec API / store config | `src/app/api/specs/route.ts` · `src/os/specs-dir.ts` |
 | Build Studio agent | seeded from `seed/agents/` |
-| Driver skill + 4 process agents | pack content under `seed/method-packs/spec-kit/` — agents discovered from the pack root in place. A pack's skills follow the ITEM rule: an INSTALLED pack's are symlinked through `data/system/<id>` (035 — install copies nothing), and only the BUILT-IN pack's are copied into `data/skills/`, because it lives in the checkout and `data/` is shared across versions. See `bundledAssets.ts` |
+| spec-kit's skills and driver | `seed/method-packs/spec-kit/` (vanilla: `skills/speckit-*`, adapter `speckit-bos`; source/rendering `src/lib/specs/method/speckit/`) and `flavors/bos/` (spec-kit · BOS: adapter `speckit-bos-flavor`, BOS's preset and extension, `speckit_script` in `src/lib/specs/method/speckit/bos-scripts.ts`). BOS's design roles are core agents (089). A pack's skills are read IN PLACE from `<packRoot>/skills/` and are not library skills (073): a run gets a method from its conversation's work context or the agent's `methods:` — `src/lib/agent/skills/run-skills.ts` (`selectRunSkills`) |
 | Item install | `src/system/items/installed.ts`, `src/system/marketplace/install/symlinkManager.ts` |
+| The user's marketplaces | `src/lib/marketplace/writable.ts` (+ `writable-admin.ts` add/remove) · move: `src/system/items/move.ts` · migration: `tools/migrate/071-user-marketplaces.mjs` |
+| Which scope a new branch gets | `src/lib/agent/start-feature-branch.ts` (`resolveBranchScope`, `startFeatureBranch`) — every branch creator goes through it |
 | Dev harness | `src/lib/devharness/`, `src/lib/dev/repo-fs.ts` |
 | Project workspaces | `tools/supervisor/lib/workspace.mjs` · `src/lib/specs/project-fs.ts` |
 | Events | `src/lib/events/` + `src/apps/event-viewer/` |
+| Starting a process | `src/lib/process/` (`execFile`, `start`, `runOnServerExit`): the only way server code starts one; lint refuses `child_process` elsewhere in `src/` (058) |
 
 ---
 

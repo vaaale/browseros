@@ -52,13 +52,17 @@ const BMAD: MethodDescriptor = {
   roles: {},
 };
 
+/** The user's marketplace (071: `user-marketplaces/<id>`, in base and mounted
+ *  at the same place in the branch's data clone). */
+const MARKETPLACE = "own";
+
 function initUserApps(root: string, branch?: string): string {
-  const apps = join(root, "user-apps");
+  const apps = join(root, "user-marketplaces", MARKETPLACE);
   mkdirSync(apps, { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
   writeFileSync(
     join(apps, "marketplace.json"),
-    JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [] }, null, 2),
+    JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [] }, null, 2),
   );
   git(apps, ["add", "-A"]);
   git(apps, ["commit", "-q", "-m", "init"]);
@@ -123,7 +127,7 @@ test("create an app under BMAD on a branch, then keep working on it", async () =
   mkdirSync(join(worktree, "specs"), { recursive: true });
   const clone = join(dataDir, "preview-data");
   initUserApps(clone, BRANCH);
-  await setBranchScope(BRANCH, { kind: "marketplace-item", itemId: "follow-the-money" });
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: "follow-the-money" });
   const restoreSupervisor = stubSupervisor(worktree, clone);
   const restoreBranch = stubActiveBranch(BRANCH);
 
@@ -139,7 +143,7 @@ test("create an app under BMAD on a branch, then keep working on it", async () =
     expect(created, `creation must not error: ${created}`).not.toMatch(/^Error:/);
     expect(created, "and it says which method it bound").toContain("bmad");
 
-    const specDir = join(clone, "user-apps", "items", "follow-the-money", "spec");
+    const specDir = join(clone, "user-marketplaces", MARKETPLACE, "items", "follow-the-money", "spec");
     expect(existsSync(join(specDir, "product-brief.md")), "BMAD's leaf marker, not spec.md").toBe(true);
     expect(existsSync(join(specDir, "spec.md")), "the default method's marker must NOT be what was written").toBe(false);
     expect(
@@ -187,12 +191,12 @@ test("create an app under BMAD on a branch, then keep working on it", async () =
     expect(group!.liveBranch).toBe(BRANCH);
 
     // 6. And none of it leaked into base, which has not promoted anything.
-    expect(existsSync(join(dataDir, "user-apps", "items", "follow-the-money"))).toBe(false);
+    expect(existsSync(join(dataDir, "user-marketplaces", MARKETPLACE, "items", "follow-the-money"))).toBe(false);
     expect((await specTree()).some((g) => g.path === "item-follow-the-money")).toBe(false);
   } finally {
     restoreBranch();
     restoreSupervisor();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -224,8 +228,10 @@ test("creating the app on an unattributed marketplace branch attributes it", asy
   mkdirSync(join(worktree, "specs"), { recursive: true });
   const clone = join(dataDir, "preview-data");
   initUserApps(clone, BRANCH);
-  // EXACTLY what the box holds: the kind, and nothing else.
-  await setBranchScope(BRANCH, { kind: "marketplace-item" });
+  // EXACTLY what the box holds: the kind, and no item. 071: a marketplace
+  // branch always names its marketplace (required, chosen at creation), so the
+  // unattributed state is the kind + marketplace, still without an itemId.
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: MARKETPLACE });
   const restoreSupervisor = stubSupervisor(worktree, clone);
   const restoreBranch = stubActiveBranch(BRANCH);
 
@@ -238,12 +244,13 @@ test("creating the app on an unattributed marketplace branch attributes it", asy
     const { getBranchScope } = await import("../../src/lib/specs/branch-scope");
     expect(await getBranchScope(BRANCH), "the branch now knows which item it is for").toEqual({
       kind: "marketplace-item",
+      marketplaceId: MARKETPLACE,
       itemId: "follow-the-money",
     });
 
     const group = (await specTree(BRANCH)).find((g) => g.path === "item-follow-the-money");
     expect(group?.liveBranch, "so the row can say it is being worked on").toBe(BRANCH);
-    // And ONLY that row — the other eleven items share the same user-apps repo
+    // And ONLY that row — the other eleven items share the same marketplace repo
     // and must not all claim the branch.
     expect((await specTree(BRANCH)).filter((g) => g.liveBranch).map((g) => g.path)).toEqual([
       "item-follow-the-money",
@@ -251,6 +258,6 @@ test("creating the app on an unattributed marketplace branch attributes it", asy
   } finally {
     restoreBranch();
     restoreSupervisor();
-    cleanup();
+    await cleanup();
   }
 });

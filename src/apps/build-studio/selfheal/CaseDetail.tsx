@@ -80,7 +80,7 @@ function ActionArea({ record, onChanged }: { record: HealingCase; onChanged: () 
         </div>
         <p className="text-[11px] leading-snug text-white/60">
           The bug looks like it is in <code className="font-mono text-[10px] text-amber-200">{record.appId ?? "a marketplace app"}</code>, which
-          you do not maintain — there is no copy of it in your own <code className="font-mono text-[10px]">user-apps</code> marketplace, so
+          you do not maintain — it is not in any of your own marketplaces, so
           BrowserOS will not modify it. Report it upstream, or clone the item into your marketplace and re-report to
           have it fixed here.
         </p>

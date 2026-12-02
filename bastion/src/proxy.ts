@@ -5,19 +5,27 @@ import type { IncomingMessage, Server } from "http";
 import type { Socket } from "net";
 import type { Config } from "./config";
 import {
-  verifySession,
-  verifySessionToken,
+  authenticate,
+  authenticateToken,
+  authenticateProxyTicket,
+  mintProxyTicket,
   sessionTokenFromCookieHeader,
-  clearSession,
-  shouldRefreshSession,
-  sessionSetCookie,
+  clearSessionCookie,
+  refreshedSessionCookie,
 } from "./sessions";
+import type { Session } from "./sessions";
 import { getOrProvision, touchInstance, getInstanceState } from "./lifecycle";
-import { containerName } from "./docker";
+import { containerOrigin } from "./docker";
 import { resolveCredential } from "./credential-routing";
 // Webhook secret-header extraction lives in its own dependency-free module so
 // the provider header list is testable without this file's proxy/docker deps.
 import { parseWebhookSecret } from "./webhook-secret-header";
+import { withoutBastionCookies } from "./bastion-cookies";
+import { proofFor } from "./bastion-proof";
+import {
+  AUTH_ROLE_HEADER, AUTH_SCOPE_HEADER, BROWSER_PROXY_SCOPE, PROOF_HEADER, PROXY_PREFIX, PROXY_TICKET_HEADER, PROXY_TICKET_PREFIX,
+  isBrowserProxyGet, isProxyTicket, resolveRequestPath, secretMayReach,
+} from "./gateway-contract.cjs";
 
 /** The subset of a request both transports share: an Express `Request` and a
  *  bare `IncomingMessage` (what `server.on("upgrade")` hands us) alike. Header
@@ -42,29 +50,66 @@ interface RefreshReq {
 // Bastion asserts. This is the same "gateway verifies, origin trusts an
 // injected header" pattern any JWT-terminating reverse proxy uses (e.g. an
 // Envoy/Istio JWT filter injecting `X-User-*` downstream) — it's what lets
-// this generalize to future per-role requirements (Bastion already carries a
-// real `isAdmin` claim in SessionPayload, see sessions.ts, currently checked
-// only inside Bastion's own admin router; propagating it further is the same
-// mechanism, just one more header) without changing the shape of the design.
+// this generalize to future per-role requirements (Bastion already knows each
+// session's `isAdmin`, re-read from the user store on every request — see
+// sessions.ts — and checked inside Bastion's own admin router; propagating it
+// further is the same mechanism, just one more header) without changing the
+// shape of the design.
 //
 // `x-bos-auth-scope` is exactly one of:
-//   "session"        — a verified browser session (SessionPayload.username)
+//   "session"        — a verified browser session (Session.username)
+//   "browser-proxy"  — a signed ticket restricted to proxy GET requests
 //   "secret:<service>" — a headless request routed by a per-service secret
 //                        that was never validated as a session at all
-// `x-bos-auth-role` is currently only ever "admin" (from SessionPayload's
-// isAdmin), set alongside "session" — never set for the secret path, since
-// per-service secrets carry no role claim today (see service-secrets.ts).
+// `x-bos-auth-role` is currently only ever "admin" (Session.isAdmin, from the
+// user store at the time of the request), set alongside "session" — never set
+// for the secret path, since per-service secrets carry no role claim today
+// (see service-secrets.ts).
 //
 // Both are STRIPPED from every inbound request before this middleware makes
 // its own routing decision, then set authoritatively below — a client can
 // never forge either by sending them directly, since whatever it sends is
 // discarded first.
-const AUTH_SCOPE_HEADER = "x-bos-auth-scope";
-const AUTH_ROLE_HEADER = "x-bos-auth-role";
-
 function stripClaimHeaders(req: HeaderCarrier): void {
   delete req.headers[AUTH_SCOPE_HEADER];
   delete req.headers[AUTH_ROLE_HEADER];
+  delete req.headers[PROXY_TICKET_HEADER];
+}
+
+/** Make a request's headers fit to forward into `username`'s container — the
+ *  ONE place this is decided, for HTTP (routeToUser) and WebSocket upgrades
+ *  (dispatchUpgrade) alike, since http-proxy forwards `req.headers` as they
+ *  stand on both paths:
+ *   - the Bastion's own cookies are removed (bastion-cookies.ts): the session
+ *     JWT must never reach code running in a user's container;
+ *   - `x-bos-username` is asserted, replacing anything the client sent;
+ *   - the container's Bastion proof is asserted, replacing anything the client
+ *     sent (gateway-contract.cjs) — its front door refuses a non-loopback
+ *     request without it. */
+function prepareForContainer(req: HeaderCarrier, username: string, cfg: Config): void {
+  const cookie = withoutBastionCookies(req.headers.cookie);
+  if (cookie === undefined) delete req.headers.cookie;
+  else req.headers.cookie = cookie;
+  req.headers["x-bos-username"] = username;
+  req.headers[PROOF_HEADER] = proofFor(username, cfg);
+}
+
+/** Confine a request routed by `service`'s secret to that service's own surface
+ *  (secretMayReach, gateway-contract.cjs — the one declaration, which the
+ *  container's front door enforces again). False when the path is outside it.
+ *  Otherwise the request is re-addressed to the path as the container resolves
+ *  it, so what is forwarded is exactly what was judged: `req.url`, and
+ *  Express's `originalUrl`, which http-proxy-middleware forwards in its place. */
+function confineToSecretScope(req: HeaderCarrier & { url?: string; originalUrl?: string }, service: string): boolean {
+  const { pathname, search } = resolveRequestPath(req.url);
+  if (!secretMayReach(service, pathname)) return false;
+  req.url = pathname + search;
+  if (req.originalUrl !== undefined) req.originalUrl = req.url;
+  return true;
+}
+
+function secretOutOfScope(service: string): { error: string } {
+  return { error: `A secret of service "${service}" may reach only that service's own routes.` };
 }
 
 // ── Headless Basic-auth credential routing (034-secrets-authentication) ───────
@@ -254,7 +299,7 @@ export function createBosProxy(cfg: Config): BosProxy {
 
   function getProxy(username: string): ProxyRequestHandler {
     if (!proxyMap.has(username)) {
-      const target = `http://${containerName(username)}:8090`;
+      const target = containerOrigin(username);
       proxyMap.set(username, createProxyMiddleware({
         target,
         changeOrigin: true,
@@ -273,11 +318,6 @@ export function createBosProxy(cfg: Config): BosProxy {
         // container.
         ws: false,
         on: {
-          proxyReq: (proxyReq) => {
-            // Inject the authenticated username so BOS can surface it in the
-            // session endpoint (used by the toolbar "My profile" link).
-            proxyReq.setHeader("x-bos-username", username);
-          },
           proxyRes: (proxyRes, req) => {
             // Rolling session: append the refreshed cookie to the upstream
             // response so an active user's session never expires. Injecting via
@@ -325,6 +365,7 @@ export function createBosProxy(cfg: Config): BosProxy {
     // it, which is strictly more useful than a bastion-level 503.
     if (state?.status === "running" || state?.status === "unhealthy") {
       touchInstance(username);
+      prepareForContainer(req, username, cfg);
       getProxy(username)(req, res, next);
       return;
     }
@@ -362,6 +403,11 @@ export function createBosProxy(cfg: Config): BosProxy {
           res.status(401).end();
           return;
         }
+        // A service secret reaches its own service's routes and nothing else.
+        if (!confineToSecretScope(req, resolved.service)) {
+          res.status(403).json(secretOutOfScope(resolved.service));
+          return;
+        }
         // Rewrite so the target container's own authoritative service-secrets
         // check (unchanged — FR-007) sees a Bearer credential; Bastion itself
         // never authenticates the request, only routes it.
@@ -375,11 +421,16 @@ export function createBosProxy(cfg: Config): BosProxy {
         req.headers[AUTH_SCOPE_HEADER] = `secret:${resolved.service}`;
         routeToUser(resolved.username, req, res, next);
       })
-      .catch((err: Error) => {
-        console.error("[bastion] credential routing failed:", err.stack ?? err.message);
-        res.setHeader("WWW-Authenticate", 'Basic realm="BrowserOS"');
-        res.status(401).end();
-      });
+      .catch((err: Error) => credentialRoutingFailed("credential routing", err, res));
+  }
+
+  /** The Bastion could not route a presented secret — its failure, not the
+   *  client's: 503 (a webhook provider retries; a headless client is not told
+   *  its credential is wrong), with the cause in the log, never in the answer. */
+  function credentialRoutingFailed(what: string, err: Error, res: Response): void {
+    console.error(`[bastion] ${what} failed:`, err.stack ?? err.message);
+    if (res.headersSent) return;
+    res.status(503).json({ error: "The Bastion could not route this credential — try again later" });
   }
 
   // A webhook delivery routed by its provider's secret header. Unlike
@@ -397,13 +448,15 @@ export function createBosProxy(cfg: Config): BosProxy {
           res.status(401).end();
           return;
         }
+        // A webhook secret reaches its provider's receiver route only.
+        if (!confineToSecretScope(req, resolved.service)) {
+          res.status(403).json(secretOutOfScope(resolved.service));
+          return;
+        }
         req.headers[AUTH_SCOPE_HEADER] = `secret:${resolved.service}`;
         routeToUser(resolved.username, req, res, next);
       })
-      .catch((err: Error) => {
-        console.error("[bastion] webhook credential routing failed:", err.stack ?? err.message);
-        res.status(401).end();
-      });
+      .catch((err: Error) => credentialRoutingFailed("webhook credential routing", err, res));
   }
 
   // ── WebSocket upgrades ──────────────────────────────────────────────────
@@ -451,10 +504,7 @@ export function createBosProxy(cfg: Config): BosProxy {
       return;
     }
     touchInstance(username);
-    // The HTTP path injects this via the `proxyReq` hook, which http-proxy
-    // does NOT emit for upgrades (it emits `proxyReqWs`). Setting it on the
-    // request's own headers covers both, since those are what get forwarded.
-    req.headers["x-bos-username"] = username;
+    prepareForContainer(req, username, cfg);
     getProxy(username).upgrade(req, socket, head);
   }
 
@@ -463,7 +513,7 @@ export function createBosProxy(cfg: Config): BosProxy {
     // on the HTTP path — an upgrade request is no more trustworthy.
     stripClaimHeaders(req);
 
-    const session = verifySessionToken(sessionTokenFromCookieHeader(req.headers.cookie), cfg);
+    const session = await authenticateToken(sessionTokenFromCookieHeader(req.headers.cookie));
     if (session) {
       req.headers[AUTH_SCOPE_HEADER] = "session";
       if (session.isAdmin) req.headers[AUTH_ROLE_HEADER] = "admin";
@@ -486,12 +536,17 @@ export function createBosProxy(cfg: Config): BosProxy {
     try {
       resolved = await resolveCredential(secret, cfg.volumeBase);
     } catch (err) {
+      // The Bastion's failure, not the client's credential: 503, as on HTTP.
       console.error("[bastion] upgrade credential routing failed:", (err as Error).stack ?? (err as Error).message);
-      denyUnauthenticated(socket);
+      denyUpgrade(socket, 503, "Service Unavailable");
       return;
     }
     if (!resolved) {
       denyUnauthenticated(socket);
+      return;
+    }
+    if (!confineToSecretScope(req, resolved.service)) {
+      denyUpgrade(socket, 403, "Forbidden");
       return;
     }
     req.headers.authorization = `Bearer ${secret}`;
@@ -513,7 +568,40 @@ export function createBosProxy(cfg: Config): BosProxy {
 
   const middleware: RequestHandler = (req, res, next) => {
     stripClaimHeaders(req);
-    const session = verifySession(req, cfg);
+    authenticate(req).then((session) => route(session, req, res, next)).catch(next);
+  };
+
+  function route(session: Session | null, req: Request, res: Response, next: NextFunction): void {
+    const { pathname, search } = resolveRequestPath(req.url);
+    if (pathname.startsWith(PROXY_TICKET_PREFIX)) {
+      const suffix = pathname.slice(PROXY_TICKET_PREFIX.length);
+      const separator = suffix.indexOf("/");
+      if (separator < 1) {
+        res.status(401).end();
+        return;
+      }
+      const ticket = suffix.slice(0, separator);
+      if (!isProxyTicket(ticket)) {
+        res.status(401).end();
+        return;
+      }
+      const target = PROXY_PREFIX + suffix.slice(separator + 1);
+      if (!isBrowserProxyGet(req.method, target)) {
+        res.status(403).end();
+        return;
+      }
+      authenticateProxyTicket(ticket).then((username) => {
+        if (!username) {
+          res.status(401).end();
+          return;
+        }
+        req.url = req.originalUrl = target + search;
+        req.headers[AUTH_SCOPE_HEADER] = BROWSER_PROXY_SCOPE;
+        req.headers[PROXY_TICKET_HEADER] = ticket;
+        routeToUser(username, req, res, next);
+      }).catch(next);
+      return;
+    }
     if (!session) {
       const basicSecret = parseBasicAuthSecret(req);
       if (basicSecret) {
@@ -552,7 +640,7 @@ export function createBosProxy(cfg: Config): BosProxy {
         return;
       }
 
-      clearSession(res);
+      clearSessionCookie(req, res, cfg);
       // Route through the auth /login endpoint so it can check bootstrap state
       // and redirect to /app/setup (first run) or /app/login as appropriate.
       res.redirect("/login");
@@ -561,20 +649,29 @@ export function createBosProxy(cfg: Config): BosProxy {
 
     // Rolling session: any authenticated request past the refresh threshold
     // re-issues the cookie, so an active user is never logged out mid-work.
-    // Stash it for the proxyRes hook (the reliable path for proxied responses);
-    // bastion-generated responses below set it directly on res.
-    const refreshCookie = shouldRefreshSession(session) ? sessionSetCookie(session, cfg) : undefined;
+    // The re-issued cookie names the same server-side session and carries no
+    // authority: a user deleted meanwhile never got this far (authenticate()
+    // re-reads the user store). Stash it for the proxyRes hook (the reliable
+    // path for proxied responses); bastion-generated responses below set it
+    // directly on res.
+    const refreshCookie = refreshedSessionCookie(req, session);
+    if (isBrowserProxyGet(req.method, pathname)) {
+      if (refreshCookie) res.setHeader("Set-Cookie", refreshCookie);
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      res.redirect(`${PROXY_TICKET_PREFIX}${mintProxyTicket(session)}/${pathname.slice(PROXY_PREFIX.length)}${search}`);
+      return;
+    }
 
     // A verified session — assert the "session" scope claim, plus "admin" if
-    // SessionPayload.isAdmin is set (already a real, working claim inside
-    // Bastion's own admin router, sessions.ts/routers/admin.ts — this is the
-    // same claim, propagated one hop further for any container-side surface
-    // that needs it later).
+    // the user store says the user is one now (the same answer Bastion's own
+    // admin router gets, propagated one hop further for any container-side
+    // surface that needs it).
     req.headers[AUTH_SCOPE_HEADER] = "session";
     if (session.isAdmin) req.headers[AUTH_ROLE_HEADER] = "admin";
 
     routeToUser(session.username, req, res, next, refreshCookie);
-  };
+  }
 
   const proxy = middleware as BosProxy;
   proxy.upgrade = attachUpgrade;

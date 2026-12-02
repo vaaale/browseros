@@ -4,12 +4,14 @@ import { useEffect, useRef, useState } from "react";
 import { CheckCircle, XCircle, Loader2 } from "lucide-react";
 import type { SetupOperation, Step4Values, MarketplaceRow, OperationStatus } from "./wizard-types";
 import type { ProviderType } from "@/lib/agent/provider-meta";
+import type { ReasoningEffort } from "@/lib/agent/reasoning";
 
 interface Props {
   provider: ProviderType;
   model: string;
   baseUrl: string;
   apiKey: string;
+  reasoningEffort: ReasoningEffort;
   repos: Step4Values;
   marketplaces: MarketplaceRow[];
   onComplete: () => void;
@@ -36,14 +38,16 @@ function buildOperations(repos: Step4Values, marketplaces: MarketplaceRow[]): Se
     ops.push({ id: "bos-source", label: "Set up BOS Source remote", status: "pending" });
   }
   ops.push({ id: "bos-specs", label: "Set up BOS Specifications", status: "pending" });
-  ops.push({ id: "user-apps", label: "Set up User Apps", status: "pending" });
+  for (const m of repos.marketplaces) {
+    ops.push({ id: `own:${m.id}`, label: m.mode === "clone" ? `Clone your marketplace ${m.id}` : `Create your marketplace ${m.id}`, status: "pending" });
+  }
   for (const m of marketplaces.filter((r) => r.checked && r.url)) {
     ops.push({ id: `mp:${m.url}`, label: `Add marketplace: ${m.name}`, status: "pending" });
   }
   return ops;
 }
 
-export function Step6SettingUp({ provider, model, baseUrl, apiKey, repos, marketplaces, onComplete }: Props) {
+export function Step6SettingUp({ provider, model, baseUrl, apiKey, reasoningEffort, repos, marketplaces, onComplete }: Props) {
   const [ops, setOps] = useState<SetupOperation[]>(() => buildOperations(repos, marketplaces));
   const started = useRef(false);
 
@@ -65,20 +69,10 @@ export function Step6SettingUp({ provider, model, baseUrl, apiKey, repos, market
     started.current = true;
 
     void (async () => {
-      // Parallel phase: AI provider + repo operations
+      // Parallel phase: the repositories. Before the AI provider is saved:
+      // credentials end the first run (src/lib/system/first-run.ts), and the
+      // system specs' clone is a first-run-only step.
       await Promise.all([
-        run("ai-provider", async () => {
-          const r = await fetch("/api/config", {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              namespace: "ai-provider",
-              values: { provider, model, baseUrl, ...(apiKey ? { apiKey } : {}) },
-            }),
-          });
-          if (!r.ok) throw new Error((await r.json() as { error?: string }).error ?? "Failed");
-        }),
-
         repos.bosSource.url
           ? run("bos-source", async () => {
               const r = await fetch("/api/git-remotes", {
@@ -114,18 +108,36 @@ export function Step6SettingUp({ provider, model, baseUrl, apiKey, repos, market
           }
         }),
 
-        run("user-apps", async () => {
+      ]);
+
+      await run("ai-provider", async () => {
+        const r = await fetch("/api/config", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            namespace: "ai-provider",
+            values: { provider, model, baseUrl, reasoningEffort, ...(apiKey ? { apiKey } : {}) },
+          }),
+        });
+        if (!r.ok) throw new Error((await r.json() as { error?: string }).error ?? "Failed");
+      });
+
+      // Sequential: the user's own marketplaces. One at a time, because each
+      // add checks its item ids against the ones already added (071 FR-075) —
+      // two in parallel could both pass that check with the same item.
+      for (const m of repos.marketplaces) {
+        await run(`own:${m.id}`, async () => {
           const r = await fetch("/api/system/setup/repos", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ op: "user-apps", url: repos.userApps.url, branch: repos.userApps.branch }),
+            body: JSON.stringify({ op: "marketplace", id: m.id, ...(m.mode === "clone" ? { url: m.url, branch: m.branch } : {}) }),
           });
           if (!r.ok) {
             const d = await r.json() as { error?: string };
             throw new Error(d.error ?? "Failed");
           }
-        }),
-      ]);
+        });
+      }
 
       // Sequential phase: marketplace adds
       for (const m of marketplaces.filter((r) => r.checked && r.url)) {

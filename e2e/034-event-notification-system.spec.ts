@@ -7,7 +7,7 @@ import type { Page } from "@playwright/test";
 // data dir; the suite is written to be non-destructive").
 //
 // Self-cleaning (FR-030): every test unregisters any handler and clears any
-// preference it created. Events themselves have NO delete/purge API by
+// association it created. Events themselves have NO delete/purge API by
 // design (FR-002/the spec's "indefinite retention, never auto-pruned") — the
 // achievable, spec-compliant cleanup for an event is marking it READ so it
 // never lingers as unread noise in the bell/inbox; tests do this either as
@@ -35,8 +35,9 @@ async function unregisterHandler(page: Page, handlerId: string, ownerId: string)
   await page.request.post("/api/events/unregister", { data: { handlerId, ownerId } }).catch(() => {});
 }
 
-async function clearPreference(page: Page, eventType: string) {
-  await page.request.post("/api/events/preference", { data: { eventType, preferredHandlerId: null } }).catch(() => {});
+/** Clear the user's event associations (086) — a test that sets one must not leave it behind. */
+async function clearEventAssociations(page: Page) {
+  await page.request.patch("/api/config", { data: { namespace: "app-associations", values: { events: {} } } });
 }
 
 async function openEventViewer(page: Page) {
@@ -45,6 +46,11 @@ async function openEventViewer(page: Page) {
 }
 
 test.describe("Event & Notification System (034)", () => {
+  // One at a time: the bell test's "Mark all as read" is GLOBAL, and run beside
+  // the others it marked their events read mid-test — a row they were about to
+  // click left the unread list under them.
+  test.describe.configure({ mode: "serial" });
+
   test("US1: emitting an event shows it unread with correct metadata; clicking marks it read and moves it to historical", async ({ page }) => {
     const type = `com.bos.e2e-test.viewed-${uniqueSuffix()}`;
     const emitted = await emitTestEvent(page, type, `E2E viewer test ${uniqueSuffix()}`);
@@ -58,11 +64,11 @@ test.describe("Event & Notification System (034)", () => {
       await expect(row).toContainText("processed"); // no headless handlers registered for this type → immediate
 
       await row.click();
-      // No UI handler registered for this type → the generic detail view opens
-      // inside the viewer (FR-017), and the row leaves the unread list.
+      // Nothing is set for this type (086) → the detail view opens inside the
+      // viewer and says why, and the row leaves the unread list.
       await expect(page.getByTestId("event-detail")).toBeVisible();
       await expect(page.getByTestId("event-detail")).toContainText(type);
-      await expect(page.getByTestId("event-detail")).toContainText("No UI handler is registered");
+      await expect(page.getByTestId("event-detail")).toContainText("Opened here because nothing is set for");
 
       await page.getByRole("button", { name: "Back to events" }).click();
       await expect(page.getByTestId(`event-row-${emitted.id}`)).toBeHidden();
@@ -75,23 +81,46 @@ test.describe("Event & Notification System (034)", () => {
   });
 
   test("US1: bell count reflects unread state and 'Mark all as read' clears it", async ({ page }) => {
+    // The count is GLOBAL and other specs emit events while this one runs, so
+    // nothing here assumes this test's event is the only one: it is counted
+    // while unread, and "Mark all as read" answers with what is left unread at
+    // that instant — none, whatever else had piled up (40, in a full run).
     const type = `com.bos.e2e-test.bell-${uniqueSuffix()}`;
-    const before = await page.request.get("/api/events/count").then((r) => r.json());
     const emitted = await emitTestEvent(page, type, "E2E bell test");
     try {
-      await expect
-        .poll(async () => (await page.request.get("/api/events/count").then((r) => r.json())).unreadTotal)
-        .toBe(before.unreadTotal + 1);
+      const own = async () => ((await page.request.get(`/api/events/${emitted.id}`).then((r) => r.json())) as { read?: string }).read;
+      expect(await own()).toBe("unread");
+      expect((await page.request.get("/api/events/count").then((r) => r.json())).unreadTotal).toBeGreaterThanOrEqual(1);
 
       await openEventViewer(page);
+      const answered = page.waitForResponse((r) => r.url().includes("/api/events/read?all=1") && r.request().method() === "POST");
       await page.getByTestId("mark-all-read").click();
-
-      await expect
-        .poll(async () => (await page.request.get("/api/events/count").then((r) => r.json())).unreadTotal)
-        .toBe(before.unreadTotal);
+      const result = (await (await answered).json()) as { marked: number; unreadTotal: number };
+      expect(result.marked).toBeGreaterThanOrEqual(1);
+      expect(result.unreadTotal).toBe(0);
+      expect(await own()).toBe("read");
     } finally {
       await markRead(page, emitted.id);
     }
+  });
+
+  // A request the viewer could not make says so, with the server's reason —
+  // it used to read a refused list as an empty one ("no events") and ignore a
+  // refused "Mark all as read" outright (found triaging the suite for 058).
+  const refuse = (message: string) => ({ status: 500, contentType: "application/json", body: JSON.stringify({ error: message }) });
+
+  test("a list the viewer cannot load is an error with its cause, not an empty list", async ({ page }) => {
+    await page.route("**/api/events?read=unread*", (route) => route.fulfill(refuse("the event store is unreadable")));
+    await openEventViewer(page);
+    await expect(page.getByTestId("event-viewer-error")).toContainText("the event store is unreadable");
+    await expect(page.getByTestId("events-empty")).toHaveCount(0);
+  });
+
+  test("a refused 'Mark all as read' says so", async ({ page }) => {
+    await openEventViewer(page);
+    await page.route("**/api/events/read?all=1", (route) => route.fulfill(refuse("read state is locked")));
+    await page.getByTestId("mark-all-read").click();
+    await expect(page.getByTestId("event-viewer-error")).toContainText("read state is locked");
   });
 
   test("US3: a headless handler acknowledging transitions the event to processed", async ({ page }) => {
@@ -125,96 +154,73 @@ test.describe("Event & Notification System (034)", () => {
     }
   });
 
-  test("US5: clicking an event with exactly one UI handler launches that app", async ({ page }) => {
-    const type = `com.bos.html-viewer.e2e-${uniqueSuffix()}`;
-    const handlerId = `e2e-ui-${uniqueSuffix()}`;
-    await page.request.post("/api/events/register", {
-      data: {
-        handlerId,
-        eventType: type,
-        mode: "ui",
-        ownerId: "html-viewer",
-        displayName: "Open in HTML Viewer",
-        launch: { appId: "html-viewer" },
-      },
-    });
-    const emitted = await emitTestEvent(page, type, "E2E UI handler test");
+  // 086: opening an event is an association, like opening a file. With none set, a
+  // click shows the event's own detail view — which lists every app that can handle
+  // it (the built-in Assistant handles all of them) — and nothing launches.
+  test("US5: clicking an event with no association opens its detail view, listing the apps that can handle it", async ({ page }) => {
+    const type = `com.bos.e2e-open-${uniqueSuffix()}.thing`;
+    const emitted = await emitTestEvent(page, type, "E2E open test");
     try {
       await openEventViewer(page);
       await page.getByTestId(`event-row-${emitted.id}`).click();
 
-      await expect(page.getByTestId("window-html-viewer")).toBeVisible();
-      // Marked read as part of the click flow — verify via the API rather
-      // than the (now-hidden, singleton-focused-elsewhere) row.
+      await expect(page.getByTestId("event-detail")).toBeVisible();
+      await expect(page.getByTestId("event-opened-here")).toContainText(type);
+      await expect(page.getByTestId("event-open-with-list").locator('[data-testid="event-open-with-row"][data-app="chat"]')).toBeVisible();
+      // Marked read as part of the click flow.
       await expect
-        .poll(async () => {
-          const full = await page.request.get(`/api/events/${encodeURIComponent(emitted.id)}`).then((r) => r.json());
-          return full.read;
-        })
+        .poll(async () => (await page.request.get(`/api/events/${encodeURIComponent(emitted.id)}`).then((r) => r.json())).read)
         .toBe("read");
     } finally {
       await markRead(page, emitted.id);
-      await unregisterHandler(page, handlerId, "html-viewer");
     }
   });
 
-  test("US6: two UI handlers prompt a selection dialog; 'always use' sets a default that skips the dialog next time", async ({ page }) => {
-    const type = `com.bos.html-viewer.e2e-ambiguous-${uniqueSuffix()}`;
-    const handlerA = `e2e-ui-a-${uniqueSuffix()}`;
-    const handlerB = `e2e-ui-b-${uniqueSuffix()}`;
-    await page.request.post("/api/events/register", {
-      data: {
-        handlerId: handlerA,
-        eventType: type,
-        mode: "ui",
-        ownerId: "html-viewer",
-        displayName: "Handler A",
-        launch: { appId: "html-viewer" },
-      },
-    });
-    await page.request.post("/api/events/register", {
-      data: {
-        handlerId: handlerB,
-        eventType: type,
-        mode: "ui",
-        ownerId: "html-viewer",
-        displayName: "Handler B",
-        launch: { appId: "html-viewer" },
-      },
-    });
-    const first = await emitTestEvent(page, type, "E2E ambiguity test 1");
-    const second = await emitTestEvent(page, type, "E2E ambiguity test 2");
+  test("US6: right-click lists every app that can handle the event, and Open names what it will do", async ({ page }) => {
+    const type = `com.bos.e2e-menu-${uniqueSuffix()}.thing`;
+    const emitted = await emitTestEvent(page, type, "E2E menu test");
     try {
       await openEventViewer(page);
-      await page.getByTestId(`event-row-${first.id}`).click();
+      await page.getByTestId(`event-row-${emitted.id}`).click({ button: "right" });
 
-      const dialog = page.getByTestId("handler-dialog");
-      await expect(dialog).toBeVisible();
-      await page.getByTestId(`handler-option-${handlerA}`).click();
-      await page.locator('label:has-text("Always")').click();
-      await page.getByTestId("handler-dialog-confirm").click();
-      await expect(dialog).toBeHidden();
-      const launchedWindow = page.getByTestId("window-html-viewer");
-      await expect(launchedWindow).toBeVisible();
-      // Close it — it overlaps the Event Viewer window and would otherwise
-      // intercept the next click.
-      await launchedWindow.getByRole("button", { name: "Close" }).click();
-      await expect(launchedWindow).toBeHidden();
-
-      // Second event of the same type should now resolve directly (default set).
-      await page.getByTestId(`event-row-${second.id}`).click();
-      await expect(dialog).toBeHidden();
-      await expect(page.getByTestId("window-html-viewer")).toBeVisible();
+      const menu = page.getByTestId("event-context-menu");
+      await expect(menu).toBeVisible();
+      await expect(menu.getByTestId("event-menu-open-app")).toHaveText("Event Viewer");
+      await expect(menu.locator('[data-testid="event-open-with"][data-app="chat"]')).toContainText("Ask the assistant about this event");
+      // Mark read works from the menu, and picking nothing changed nothing.
+      await menu.getByTestId("event-menu-mark-read").click();
+      await expect
+        .poll(async () => (await page.request.get(`/api/events/${encodeURIComponent(emitted.id)}`).then((r) => r.json())).read)
+        .toBe("read");
     } finally {
-      await markRead(page, first.id);
-      await markRead(page, second.id);
-      await clearPreference(page, type);
-      await unregisterHandler(page, handlerA, "html-viewer");
-      await unregisterHandler(page, handlerB, "html-viewer");
+      await markRead(page, emitted.id);
     }
   });
 
-  test("US7: Configuration tab lists handlers; disabling a headless handler stops it from blocking completion", async ({ page }) => {
+  test("US6b: Settings → Associations → Events lists the type, and a choice made there is what Open uses", async ({ page }) => {
+    const type = `com.bos.e2e-assoc-${uniqueSuffix()}.thing`;
+    const emitted = await emitTestEvent(page, type, "E2E association test");
+    try {
+      await page.getByTestId("dock-settings").click();
+      await page.getByRole("button", { name: "Associations", exact: true }).click();
+      await page.getByTestId("associations-section-events").click();
+      // Seen, declared by no one: listed, marked undeclared.
+      const row = page.getByTestId(`event-row-assoc-${type}`);
+      await expect(row).toBeVisible();
+      await expect(row).toContainText("undeclared");
+      await page.getByTestId(`event-assoc-${type}`).selectOption("chat");
+
+      await expect
+        .poll(async () => (await page.request.get("/api/associations/events").then((r) => r.json())).associations[type])
+        .toBe("chat");
+      await expect(row).toContainText("own association");
+    } finally {
+      await clearEventAssociations(page);
+      await markRead(page, emitted.id);
+    }
+  });
+
+  test("US7: Processing tab lists handlers; disabling a headless handler stops it from blocking completion", async ({ page }) => {
     const ownerId = `e2e-core-${uniqueSuffix()}`;
     const type = `com.bos.${ownerId}.configurable.thing`;
     const handlerId = `handler-${uniqueSuffix()}`;
@@ -223,8 +229,10 @@ test.describe("Event & Notification System (034)", () => {
     });
     try {
       await openEventViewer(page);
-      await page.getByRole("button", { name: "Configuration" }).click();
+      await page.getByTestId("tab-processing").click();
       await expect(page.getByTestId(`config-group-${type}`)).toBeVisible();
+      // The UI-handler half moved to Settings → Associations; a link says so.
+      await expect(page.getByTestId("processing-settings-link")).toBeVisible();
 
       const toggle = page.getByTestId(`toggle-${handlerId}`);
       await toggle.click(); // disable

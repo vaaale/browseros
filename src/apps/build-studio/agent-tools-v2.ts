@@ -14,9 +14,9 @@ export function buildStudioSurfaceTools(opts: {
   onOpen: (path: string) => Promise<string>;
   onHighlight: (anchor: string) => string | Promise<string>;
   onRefresh: () => void;
-  // The real feature branch (if any) a write to `path` should land on — same
-  // rule as spec-fs writes elsewhere (only non-empty for a user-specs path).
-  getBranch: (path: string) => string;
+  // This window's conversation. The server runs the tests on ITS active
+  // branch (005 FR-012) — a request never names the branch it runs on.
+  getConversationId: () => string | undefined;
 }): SurfaceTool[] {
   return [
     {
@@ -90,11 +90,11 @@ export function buildStudioSurfaceTools(opts: {
         const p = String(featurePath ?? "").trim();
         if (!p) return "No featurePath provided.";
         try {
-          const branch = opts.getBranch(p);
+          const conversationId = opts.getConversationId();
           const res = await fetch("/api/specs/run-tests", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ featurePath: p, ...(branch ? { branch } : {}) }),
+            body: JSON.stringify({ featurePath: p, ...(conversationId ? { conversationId } : {}) }),
           }).then((r) => r.json());
           opts.onRefresh();
           if (res.error) return `Error: ${res.error}`;

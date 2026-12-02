@@ -41,9 +41,10 @@ unit's tests live:
 | repo-rooted (`testRoot: "repo"`) | `e2e/<feature-id>.spec.ts` in BOS's checkout | BOS's `playwright.config.ts` | BOS |
 | **item** (`owner: "item"`) | `e2e/<item-id>.spec.ts` **inside the item** | the item's own `playwright.config.ts` | the item dir |
 
-An item's unit id is the **item's own id**, not a trailing feature folder — an
-item's spec is flat (`item-<id>/spec.md`), so there is no feature segment to
-take one from.
+An item's unit id is the **item's own id**, not a trailing feature folder: an
+app's e2e is the app's own (`items/<id>/e2e/<id>.spec.ts`), whichever of its
+features asks — an app of features (`item-<id>/<NNN-slug>`, 092) runs the same
+suite as an app that is one spec (`item-<id>`).
 
 If the item has e2e specs but no config beside them, the tool says so and points
 at this layout. It does **not** generate one into BOS's checkout: that is the
@@ -59,7 +60,7 @@ pointing at the **Supervisor's** origin — `httpPath`
 | `desktop.spec.ts` | desktop renders; **no hydration mismatch** (the SSR/CSR baseline) |
 | `no-uncommanded-run.spec.ts` | reopening a chat never resumes an in‑flight turn (`trimToSettledTail`) |
 | `card-collapse.spec.ts` | event cards auto‑collapse (timers live outside React) |
-| _(removed)_ `app-candidate.spec.ts`, `app-candidate-live.spec.ts` | Covered the retired GitFS app candidate; user-apps preview/promote/discard is now part of the feature-branch coupling tests |
+| _(removed)_ `app-candidate.spec.ts`, `app-candidate-live.spec.ts` | Covered the retired GitFS app candidate; a marketplace's preview/promote/discard is now part of the feature-branch coupling tests |
 | `app-project-live.spec.ts` | project‑app build + serve |
 
 Treat these as **regression baselines** — when you change the shell, chat
@@ -72,8 +73,6 @@ behavior.
 
 - After a code change: `npx tsc --noEmit` and `npm run lint`; for behavior changes,
   add/extend an e2e spec and run `npm run test:e2e`.
-- The repo‑scoped `run_command` dev tool allows exactly `typecheck` / `lint` /
-  `build` / `e2e` (`src/lib/dev/run-command.ts`).
 
 ---
 
@@ -84,5 +83,5 @@ candidate (states `testing` → `verified` | `tests-failed`, with a captured rep
 surfaced in the Versions UI). Today the Supervisor health‑gates a candidate only
 (`building` → `ready` | `failed`); it does **not** run e2e as a gated stage, and the
 `tests-failed` state referenced by the UI is never produced. The e2e suite exists
-and is run **manually / by the agent**, not auto‑run on promote. See
-`specs/discrepancies.md`.
+and is run **manually / by the agent**, not auto‑run on promote. See the
+Candidate Verification owner spec.

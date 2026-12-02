@@ -22,7 +22,7 @@ import type { ConflictSession } from "@/lib/gitops/sessions/types";
 //
 // These are the WHOLE access mechanism the conflict-resolution agent gets, and
 // they work identically for every managed repo — BOS source, a spec store,
-// user-apps, a VFS mount. Nothing here branches on `repoKind`; the per-repo
+// a marketplace, a VFS mount. Nothing here branches on `repoKind`; the per-repo
 // variation lives entirely in the session's `WorkContext` (FR-003/FR-004).
 //
 // Why not extend `run_command`'s sandbox: that is a container with only

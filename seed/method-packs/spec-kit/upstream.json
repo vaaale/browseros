@@ -1,0 +1,55 @@
+{
+  "repository": "https://github.com/github/spec-kit",
+  "version": "1.4.5",
+  "modules": {
+    "core": {
+      "skills": [
+        "speckit-analyze",
+        "speckit-checklist",
+        "speckit-clarify",
+        "speckit-constitution",
+        "speckit-converge",
+        "speckit-implement",
+        "speckit-plan",
+        "speckit-specify",
+        "speckit-tasks"
+      ]
+    },
+    "git": {
+      "skills": [
+        "speckit-git-feature",
+        "speckit-git-validate",
+        "speckit-git-remote",
+        "speckit-git-initialize",
+        "speckit-git-commit"
+      ]
+    },
+    "github": {
+      "skills": [
+        "speckit-github-taskstoissues"
+      ]
+    },
+    "bug": {
+      "skills": [
+        "speckit-bug-assess",
+        "speckit-bug-fix",
+        "speckit-bug-test"
+      ]
+    },
+    "assess": {
+      "skills": [
+        "speckit-assess-intake",
+        "speckit-assess-research",
+        "speckit-assess-define",
+        "speckit-assess-shape",
+        "speckit-assess-decide"
+      ]
+    },
+    "agent-context": {
+      "skills": [
+        "speckit-agent-context-update"
+      ]
+    }
+  },
+  "importedBy": "tools/speckit/vendor.ts, from /tmp/speckit-research/spec-kit"
+}

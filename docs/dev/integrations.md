@@ -9,9 +9,10 @@ Every integration exposes:
 - **Adapter(s)** — server-only classes that implement the service's methods
   (Gmail `messages_list`, `messages_send`, …). Each method is scope-gated via
   the base adapter's `withScope`.
-- **Assistant tools** — one assistant tool per adapter method, auto-
-  registered by `IntegrationActions.tsx` and gated by the user's effective
-  scope set.
+- **Assistant tools** — one server tool per adapter method, built from the
+  method descriptors in `src/lib/assistant/tools/server/integrations.ts` and
+  invoked in-process. Visibility follows the capabilities registry; every call
+  is scope-checked by the adapter's `withScope`.
 - **Settings UI** — the Integrations tab in Settings (list → detail → per-
   service config) drives connect / disconnect / scope overrides.
 - **Notifications** — adapters can emit `IntegrationEvent`s (e.g. Gmail's
@@ -40,6 +41,39 @@ a new adapter method or service.
 > has run — and revokes it on disable/delete. Skipping this produces a 401 the
 > handler's own `verify()` never sees. Handlers whose provider *signs* instead
 > (Gmail) must not register anything.
+>
+> **A webhook is live only with its verification configured.** `verify()`
+> answers `false` — never `true` — when the thing it checks against is missing:
+> Telegram with no secret anywhere, Gmail without both `extras.audience` and
+> `extras.pushServiceAccount` (a Google signature alone does not identify the
+> sender — any service account can mint an ID token for any audience). Both
+> log what to configure, and Gmail's `onEnable` refuses, naming the missing
+> fields, before it asks Gmail to push
+> (`tests/integrations/webhook-verification-required.test.ts`).
+>
+> **`verify()` refusing and `verify()` failing are two answers.** `false` is a
+> refused delivery — the receiver answers `401`. A `verify()` that THROWS
+> could not decide (Gmail unable to reach Google's tokeninfo endpoint, or
+> Google answering 5xx): the receiver logs it with its cause under
+> `integrations.webhooks` and answers `503` with code `verify_failed`, so the
+> provider retries instead of being told its credentials are wrong. A handler
+> therefore throws on a failure to check and returns `false` only for a
+> request it checked and refused
+> (`tests/integrations/webhook-verify-failure.test.ts`).
+>
+> **Which secrets are accepted is one rule, not each handler's.** Rotate
+> demotes the old primary to `previous`; `acceptedSecrets`
+> (`src/lib/integrations/webhooks/accepted-secrets.ts`) accepts it for
+> `PREVIOUS_SECRET_GRACE_MS` — one hour — after `rotatedAt`, then refuses it.
+> An echoed-secret handler verifies with `verifyEchoedSecret`
+> (`webhooks/verify.ts`), which reads that rule and REJECTS when no secret
+> exists (Telegram's handler used to accept everything then), and routes
+> exactly `acceptedSecrets`. The integrations daemon's tick retires an expired
+> `previous` (`retireExpiredPreviousSecrets`): the handler's `onSecretsRotated`
+> (`reason: "previous-expired"`) first, so the routing index drops its hash,
+> then the store. A handler that registers its secret with the provider
+> (Telegram's `setWebhook`) re-registers on `reason: "rotated"`, or the
+> provider keeps echoing the replaced secret until it is refused.
 
 ## Directory layout
 
@@ -56,7 +90,8 @@ src/lib/integrations/
 ├── adapters/base.ts               # ServiceAdapter (withScope, authedFetch)
 ├── actions/
 │   ├── types.ts                   # AdapterMethodMeta (framework-free)
-│   ├── dispatcher.ts              # actionNameFor + invokeAdapterMethod (client)
+│   ├── dispatcher.ts              # actionNameFor — tool naming (framework-free)
+│   ├── invoke-server.ts           # invokeAdapterMethodDirect — THE invoke (server-only)
 │   └── adapter-registry.ts        # server-side (integrationId, serviceId) → adapter
 ├── notifications/store.ts         # append-only inbox + badge counter
 └── services/gsuite/
@@ -74,7 +109,7 @@ src/app/api/integrations/
 │   ├── client-secret/route.ts            # upload client_secrets.json
 │   ├── disconnect/route.ts               # POST clear tokens
 │   └── services/[serviceId]/
-│       ├── invoke/route.ts               # POST call adapter method
+│       ├── invoke/route.ts               # POST call adapter method (items use it; delegates to invokeAdapterMethodDirect)
 │       └── poll/route.ts                 # POST trigger pollOnce
 ├── oauth/{start,callback}/route.ts
 ├── notifications/route.ts                # GET items / POST mark-all-read
@@ -184,8 +219,9 @@ explain to the user what needs to happen.
    (keyed by the same snake_case tool id).
 4. Add a capability id (`<serviceId>_<object>_<verb>`) to the per-service
    group in `capabilities-registry.ts`.
-5. `npx tsc --noEmit`. The client dispatcher and server invoke route will
-   pick the method up automatically.
+5. `npx tsc --noEmit`. The assistant tool (built from the descriptor list) and
+   the invoke route (through `invokeAdapterMethodDirect`) pick the method up
+   automatically.
 
 ## Adding a new service (same integration)
 
@@ -194,12 +230,13 @@ explain to the user what needs to happen.
    `ServiceAdapter` and declare its own `<SVC>_METHODS`.
 3. Call `registerAdapter(integrationId, serviceId, { createAdapter, methods })`
    at the bottom of the adapter file (side-effect registration). Also add a
-   side-effect import for the new adapter file to
-   `actions/adapter-registry.ts` so it loads whenever the registry does.
+   side-effect import for the new adapter file to the service barrel
+   (`services/<id>/index.ts`) — never to `actions/adapter-registry.ts`, which
+   must not import adapters (an import cycle there fails at load time).
 4. Add per-method capability ids to the Integrations group.
-5. Add matching per-method wiring to `IntegrationActions.tsx` (a new
-   descriptor list + hook the descriptors into `GsuiteMethodAction` /
-   the analogous cross-service action component).
+5. Add a `buildTools(<SVC>_METHOD_DESCRIPTORS, { integrationId, serviceId, … })`
+   line to `src/lib/assistant/tools/server/integrations.ts` so the assistant
+   gets the service's tools.
 
 ## Drive smoke test (Phase 3)
 
@@ -264,9 +301,17 @@ services in one integration works without any framework changes.
 - `adapters/bot.ts` — `TelegramBotAdapter` + `TELEGRAM_BOT_METHODS`
   (`messages_send`, `chats_pin_message`, `bot_answer_callback`, `agent_route_message`, …).
 - `adapters/bot-webhook.ts` — Telegram-specific `WebhookHandler`. Verifies the
-  `X-Telegram-Bot-Api-Secret-Token` header, translates the raw Update into an
-  `IntegrationEvent`, calls `setWebhook`/`deleteWebhook` on enable/disable, and
-  keeps the Bastion routing index in step via `syncRoutingSecrets`.
+  `X-Telegram-Bot-Api-Secret-Token` header (`verifyEchoedSecret`, refusing
+  everything while no secret exists; the previous secret only for the hour
+  after a rotation), translates the raw Update into an `IntegrationEvent`, calls
+  `setWebhook`/`deleteWebhook` on enable/disable, and keeps the Bastion routing
+  index in step via `syncRoutingSecrets`. `onSecretsRotated` (reason
+  `"rotated"`) calls `setWebhook` again with the new secret (a user-typed
+  `secretToken` stays the effective one) and moves the routing entry to it —
+  Telegram echoes only the secret it was last given, so without this every
+  delivery was refused once the replaced secret's hour was over
+  (`tests/integrations/telegram-webhook-rotation.test.ts`). A rotation while
+  the webhook is off calls nothing: `setWebhook` would turn polling off.
 - `agent-router.ts` + `context-cache.ts` — auto-reply pipeline (see §Telegram agent routing).
 
 ### User service — module map (MTProto via gramjs)
@@ -336,6 +381,17 @@ Secrets live in the shared `data/integrations/secrets.json`, encrypted:
 `telegram:bot_token`, `telegram:user_api_id`, `telegram:user_api_hash`,
 `telegram:user_session`.
 
+**The encrypted store** (`src/lib/integrations/secrets/store.ts`) is written
+owner-only from its first byte (`writeFileAtomic(…, { mode: 0o600 })`). No file
+is no secrets; a file that is not JSON or not a version-1 store is an **error**
+naming it — read as empty, the next save wrote its one entry over every
+credential (`tests/integrations/secrets-store-damaged.test.ts`). Its values are
+redacted from every log by value (`SecretsStore.secretValues`, read by
+`src/lib/config/secret-values.ts`): each string whose key's name marks a secret,
+plus the plain names its writers use (`keyData`, `value`, `verifier`, `primary`,
+`previous`) — scopes, client ids and URLs are kept. A new writer that keeps a
+secret under another plain name adds it to `SECRET_NAMES` there.
+
 ### UI components
 
 - `src/components/apps/settings/integrations/TelegramDetailView.tsx` — top-level
@@ -346,8 +402,6 @@ Secrets live in the shared `data/integrations/secrets.json`, encrypted:
   agent auto-reply configuration.
 - `src/components/apps/settings/integrations/TelegramQueueSection.tsx` — offline
   send queue viewer + flush controls.
-- `src/components/settings/TelegramWebhookConfig.tsx` — Telegram-flavoured
-  webhook config (secret_token, allowed_updates checkboxes).
 - `src/components/integrations/TelegramInlineKeyboard.tsx` — presentational
   component that renders a Bot API `reply_markup.inline_keyboard` as clickable
   buttons; caller supplies `onCallback(data, text)` to relay to
@@ -355,38 +409,35 @@ Secrets live in the shared `data/integrations/secrets.json`, encrypted:
 
 ### Examples
 
-**Bot: send a message from a skill**
+Every adapter method is reached through the one invoke,
+`invokeAdapterMethodDirect` (`src/lib/integrations/actions/invoke-server.ts`):
 
-```ts
-// Skill code calls the assistant with a specific action.
-await invokeAdapterMethod("telegram", "bot", "messages_send", {
-  chatId: "@ops_team",
-  text: "Deploy is green ✅",
-});
-```
+- **The assistant** calls it as a tool named `<serviceId>_<method>` — e.g.
+  `bot_messages_send` with `{ chatId: "@ops_team", text: "Deploy is green ✅" }`.
+  Only the services listed in `src/lib/assistant/tools/server/integrations.ts`
+  are tools; the Telegram `user` service is not one of them.
+- **Server code** calls it directly:
 
-**User: read the latest 100 messages from Alice and search them**
+  ```ts
+  await invokeAdapterMethodDirect({
+    integrationId: "telegram", serviceId: "user", method: "user_mute_chat",
+    args: { chatId: "-1001234567890", hours: 2 },
+  });
+  ```
 
-```ts
-await invokeAdapterMethod("telegram", "user", "user_get_chat_history", {
-  chatId: "@alice",
-  limit: 100,
-});
-const results = await invokeAdapterMethod("telegram", "user", "user_search_messages", {
-  query: "budget review",
-  chatId: "@alice",
-});
-// results.results is IndexedMessage[] sorted newest-first.
-```
+- **An item** (e.g. a service daemon) POSTs to the invoke route:
 
-**User: mute a noisy group for two hours**
-
-```ts
-await invokeAdapterMethod("telegram", "user", "user_mute_chat", {
-  chatId: "-1001234567890",
-  hours: 2,
-});
-```
+  ```js
+  const res = await fetch(`${bosOrigin}/api/integrations/telegram/services/user/invoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ method: "user_search_messages", args: { query: "budget review", chatId: "@alice" } }),
+  });
+  // 200 { result } — result.results is IndexedMessage[] sorted newest-first.
+  // 4xx/5xx { error: { code, message, scope? } }: unknown_service / no_adapter /
+  // unknown_method → 404, scope_disabled → 403, auth_failed → 401,
+  // config_invalid → 400.
+  ```
 
 ## Telegram agent routing
 
@@ -402,6 +453,8 @@ Telegram update  ──▶  pollOnce / webhook.receive
                             │        └──▶ agent-router.routeUpdate(update)
                             │                    │
                             │                    ├─ readState → agentConfig
+                            │                    ├─ allow-list: sender / chat listed? (else: no run, no reply, refusedSenders)
+                            │                    ├─ refuse a `type: claude` agent
                             │                    ├─ context-cache: append user turn
                             │                    ├─ runSubAgent(agent, task)
                             │                    ├─ sendMessage (via telegramFetch)
@@ -415,6 +468,15 @@ and the per-chat rolling context at `context-cache.ts` (JSON files at
 `data/integrations/telegram/context/<botId>/<chatId>.json`, capped at 20
 turns per chat and 100 chats per bot with LRU eviction).
 
+Both ids become path segments, so the store accepts only what Telegram
+accepts — a numeric chat id or an `@username` (`isTelegramChatId`,
+`allowlist.ts`), a numeric bot id or `default` — and refuses a file that would
+land outside its own directory. `agent_route_message` refuses any other chat
+id with `config_invalid` (400) before the agent runs: its `chatId` once
+reached the store unchecked, and `"../../../../system/credentials-index"`
+overwrote the Bastion's routing index
+(`tests/integrations/telegram-chat-context-jail.test.ts`).
+
 **Configuration** — the bot service's `config.agentConfig` object:
 
 | Field             | Type                        | Default        | Meaning                                                                                         |
@@ -423,7 +485,26 @@ turns per chat and 100 chats per bot with LRU eviction).
 | `agentId`         | string                      | `""`           | Sub-agent folder id under `data/agents/`. Must exist in the sub-agent store.                     |
 | `mode`            | `"auto_reply" \| "manual"`  | `"auto_reply"` | Only `auto_reply` posts back automatically; `manual` is a no-op reserved for future review UI.   |
 | `contextDepth`    | number                      | `10`           | Prior turns injected into each prompt. Clamped to `[1, 50]`.                                     |
-| `fallbackMessage` | string                      | `""`           | Sent verbatim on router error (agent missing / crashed). Empty means stay silent.                |
+| `fallbackMessage` | string                      | `""`           | Sent verbatim on router error (agent missing / crashed / a `claude` agent). Empty means stay silent. Never sent to a refused sender. |
+| `allowedUserIds`  | string[] (numeric ids)      | `[]`           | Telegram user ids (`message.from.id`) whose messages are routed.                                 |
+| `allowedChatIds`  | string[] (numeric ids)      | `[]`           | Chat ids (`message.chat.id`) in which every message is routed, whoever sent it — the only way a channel post (no `from`) is admitted. |
+
+**The allow-list.** A bot is public, so the router answers only listed senders;
+both lists empty or absent routes **nobody** (the 072 rule — see
+[design heuristics](design-heuristics.md#an-allow-list-names-what-it-permits-nothing-named-is-nothing-permitted)).
+The rules — what a valid id is, who is permitted — live once, framework-free, in
+`services/telegram/allowlist.ts`, which the router and the Settings card both
+read. Only numeric ids count: a @username can be renamed and later claimed by
+someone else. A refused message runs nothing and gets no reply (not even
+`fallbackMessage`); the router logs its sender at `info` — never the text — and
+keeps it in `config.refusedSenders` (newest first, ten at most, one per sender),
+which the card lists with an **Allow** button. The check runs before the agent
+is looked up, so a stranger cannot even learn whether one is configured.
+
+**No `claude` agent from Telegram.** A `type: claude` agent is Claude Code on
+BOS's own source; the router refuses it (logged as a warning, `fallbackMessage`
+sent to the listed sender) and `agent_route_message` answers `config_invalid`
+(400). The card does not offer one.
 
 Edit via **Settings → Integrations → Telegram → Agent auto-reply** (the
 `TelegramBotAgentConfig` component). The section renders only after the bot
@@ -433,7 +514,14 @@ is connected.
 adapter action (parameters: `chatId`, `text`, optional `agentId`,
 `contextDepth`), so the assistant can drive the router directly for testing
 or for one-off routed messages. Reply is posted back to the chat and both
-turns are recorded in the context store.
+turns are recorded in the context store. Its caller is inside BOS (the
+assistant, an item over the invoke route), not a Telegram sender, so the
+allow-list does not apply to it; the `claude` refusal does.
+
+**Tests** — `tests/integrations/telegram-agent-allowlist.test.ts` drives both
+inbound paths (the scheduler's `runJobOnce` → `pollOnce`, and the webhook
+receiver route) with the model seam `_setAgentRouterLayerForTests` in place of
+`runSubAgent`; `tests/integrations/_telegram-fixture.ts` is the stand-in Bot API.
 
 **Failure modes** — `routeUpdate` never throws. Configuration errors, agent
 lookup misses, and sub-agent crashes are logged under the

@@ -17,7 +17,6 @@ import {
   childrenFromLive,
   parseArgs,
 } from "../../src/components/agent/v2/ToolCardSummary";
-import { encodeMcpUi } from "../../src/lib/mcp/ui";
 import { encodeNested } from "../../src/lib/agent/nested-events";
 
 test.describe("FR-012 — header action summary", () => {
@@ -61,8 +60,8 @@ test.describe("FR-013 — structured key–value arg rows", () => {
 });
 
 test.describe("FR-014 — Output content-type precedence", () => {
-  test("MCP-UI marker wins (highest precedence)", () => {
-    expect(detectOutputMode(encodeMcpUi({ html: "<b>hi</b>" }))).toBe("mcp-ui");
+  test("app metadata takes precedence over JSON output", () => {
+    expect(detectOutputMode('{"count":1}', { html: "<b>hi</b>" })).toBe("mcp-ui");
   });
 
   test("nested-delegation marker → nested", () => {

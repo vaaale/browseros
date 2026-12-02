@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import {
   abandonSession,
   answerDecision,
@@ -59,12 +60,9 @@ export async function PATCH(req: NextRequest) {
   const id = req.nextUrl.searchParams.get("id");
   if (!id) return err("MISSING_PARAMS", "id query param is required.");
 
-  let body: Record<string, unknown>;
-  try {
-    body = await req.json();
-  } catch {
-    return err("INVALID_BODY", "Request body must be JSON.");
-  }
+  const bodyResult = await readJsonBody<Record<string, unknown>>(req);
+  if (!bodyResult.ok) return err("INVALID_BODY", bodyResult.error);
+  const body: Record<string, unknown> = bodyResult.body;
 
   const session = await getSession(id);
   if (!session) return err("SESSION_NOT_FOUND", `No conflict session "${id}".`, 404);

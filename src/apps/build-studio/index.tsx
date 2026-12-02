@@ -21,18 +21,22 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import type { PipelinePhase, Specification, SpecTreeNode } from "@/lib/specs/types";
-import type { MethodSummary } from "@/lib/specs/method/types";
+import type { Specification, SpecTreeNode } from "@/lib/specs/types";
+import { canBindTo, type MethodSummary } from "@/lib/specs/method/types";
+import type { StoreKind } from "@/lib/specs/store-kind";
 import { AssistantChatV2 } from "@/components/agent/v2/AssistantChatV2";
 import { ResizeHandle } from "@/components/apps/ResizeHandle";
 import { registerAppSurfaceTools } from "@/lib/assistant/client/surface-tools";
 import { useActiveConversation, selectConversationById } from "@/lib/agent/conversations";
 import type { AppProps } from "@/components/apps/types";
 import { buildStudioSurfaceTools } from "./agent-tools-v2";
-import { containerMenuKind, featureIdOf, findBranchInTree, findInTree, offBranchHint, storeIdOf } from "./tree-helpers";
+import { containerMenuKind, featureIdOf, findBranchInTree, findInTree, offBranchHint, storeIdOf, workContextOf } from "./tree-helpers";
+import { setChatWorkContext } from "@/lib/assistant/client/work-context";
 import { BRANCH_REQUIRED } from "@/lib/specs/error-codes";
 import { resolveCentreMode } from "./centre-mode";
 import { WorkflowCanvas } from "./workflow/WorkflowCanvas";
+import { PhaseGraph } from "./PhaseGraph";
+import { AppTargetPill } from "./AppTargetPill";
 import { suggestFeatureBranchName } from "@/lib/agent/feature-branch";
 import { createAndActivateFeatureBranch } from "@/lib/agent/create-feature-branch";
 import { BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
@@ -43,6 +47,11 @@ import { MethodPicker } from "./MethodPicker";
 import { SelfHealPane } from "./selfheal/SelfHealPane";
 import { findActiveConflictSession } from "./conflict/useConflictSession";
 import type { ConflictSession } from "@/lib/gitops/sessions/types";
+import { readLocal, writeLocal } from "@/lib/browser-storage";
+import { responseError } from "@/lib/http/response-error";
+import { newestRequest } from "@/lib/newest-request";
+import { readConfigNamespace } from "@/lib/config/client";
+import { DEEP_LINK_HIGHLIGHT } from "@/components/ui/deep-link-highlight";
 
 /** The one refusal whose message is written for an AGENT: it tells the caller
  *  to use `dev_branch_request`, a tool a person does not have, to do what the
@@ -65,6 +74,8 @@ function refusalMessage(res: { code?: unknown; error?: unknown }, fallback: stri
 
 const LEFT_W_KEY = "bos.buildStudio.leftWidth";
 const RIGHT_W_KEY = "bos.buildStudio.rightWidth";
+/** The banner's text for a failed tree load — a later load clears only this. */
+const TREE_LOAD_ERROR = "Could not load specs";
 
 // Must match the left ResizeHandle's own `min` (below) — the right pane's
 // viewport-aware max (FR-006/007) is computed against this floor, not the
@@ -80,7 +91,7 @@ const CENTER_MIN_FLOOR = 160;
 
 function readStoredWidth(key: string, fallback: number): number {
   if (typeof window === "undefined") return fallback;
-  const v = Number(window.localStorage.getItem(key));
+  const v = Number(readLocal(key));
   return Number.isFinite(v) && v > 0 ? v : fallback;
 }
 
@@ -142,17 +153,6 @@ function filterTreeNodes(nodes: SpecTreeNode[], query: string, specByPath: Map<s
   return out;
 }
 
-function phaseClass(state: PipelinePhase["state"]): string {
-  if (state === "done") return "border-emerald-500/30 bg-emerald-500/15 text-emerald-300";
-  if (state === "pending") return "border-amber-500/30 bg-amber-500/10 text-amber-300";
-  // `blocked` must not look like `na`. They mean opposite things to a user:
-  // `na` is "this step does not apply here", `blocked` is "this step applies
-  // and is unreachable until a prerequisite completes". Rendering both as
-  // dimmed grey hides real work from whoever is looking for what to do next.
-  if (state === "blocked") return "border-rose-500/30 bg-rose-500/10 text-rose-300/80";
-  return "border-white/10 bg-white/5 text-white/30";
-}
-
 // A store group's type — System/User specs are core, Marketplace is a whole
 // cloned spec store, Item is one installed item's own bundled spec (spec/
 // facet, discovered from item-stores.ts). Distinct colors per kind.
@@ -183,7 +183,7 @@ const OWNER_BADGE_CLASS: Record<string, string> = {
  *  One per item, NOT one lump "a marketplace item": the coupling is identical
  *  whichever item it is, so the distinction looked cosmetic — but `itemId` is
  *  the only thing that can tell the item being worked on from the others sharing
- *  user-apps, and a branch created without it can never be shown against its
+ *  a marketplace, and a branch created without it can never be shown against its
  *  item. Items are deliberately not repositories, so /api/repositories cannot
  *  list them; the spec tree already in hand can.
  *
@@ -196,7 +196,7 @@ function itemScopeChoices(tree: SpecTreeNode[]): Array<{ id: string; label: stri
     .map((g) => ({
       id: `marketplace-item:${g.path}`,
       label: g.label ?? g.name,
-      hint: "branches BOS's source and user-apps",
+      hint: `branches BOS's source and ${g.marketplaceId ?? "its marketplace"}`,
     }));
 }
 
@@ -249,39 +249,29 @@ function extractHeadingAnchors(markdown: string): Set<string> {
 }
 
 // Utility classes applied to every element in a highlighted section (the
-// heading + its body content). Added/removed imperatively via classList
-// rather than through React state, since the "section" a heading owns isn't
-// a node in the react-markdown tree — it's a run of flat DOM siblings.
-const HIGHLIGHT_CLASSES = ["bg-amber-400/15", "-mx-2", "rounded", "px-2", "transition-colors", "duration-300"];
-
-/** Renders the phases the SERVER resolved, in the order it sent them.
- *
- *  `stateLabels` comes from the active descriptor: 047 displays `pending` as
- *  "Available" without renaming the state, so the label is looked up rather
- *  than assumed (design.md §3.5). The chip text stays the phase label; the
- *  state name appears in the tooltip. */
-function PhaseStrip({ phases, stateLabels }: { phases: PipelinePhase[]; stateLabels?: Record<string, string> }) {
-  return (
-    <div className="flex flex-wrap gap-1">
-      {phases.map((p) => (
-        <span
-          key={p.id}
-          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${phaseClass(p.state)}`}
-          title={`${p.id}: ${stateLabels?.[p.state] ?? p.state}`}
-        >
-          {p.label ?? p.id}
-        </span>
-      ))}
-    </div>
-  );
-}
+// heading + its body content) — BOS's one deep-link tint. Added/removed
+// imperatively via classList rather than through React state, since the
+// "section" a heading owns isn't a node in the react-markdown tree — it's a run
+// of flat DOM siblings.
+const HIGHLIGHT_CLASSES = DEEP_LINK_HIGHLIGHT;
 
 const warnWorkflows = (err: unknown) =>
   console.warn("[build-studio] could not load workflows", err);
 
 export default function BuildStudioApp({ windowId, params }: AppProps) {
   const [buildStudioAgent, setBuildStudioAgent] = useState("build-studio");
+  // Whether Settings → Build Studio's agent has been read (or could not be —
+  // that is reported, and the default stands). The chat waits for it: before,
+  // a message sent while the read was in flight ran as "build-studio" whatever
+  // the user had chosen.
+  const [agentResolved, setAgentResolved] = useState(false);
   const [tree, setTree] = useState<SpecTreeNode[]>([]);
+  /** The user's own marketplaces (071) — one sidebar heading each, including
+   *  one with no items yet (its heading is where "New app" lives). */
+  const [marketplaces, setMarketplaces] = useState<Array<{ id: string; label: string; itemCount: number }>>([]);
+  /** Told apart from "none": the no-marketplace hint must not flash before the
+   *  first answer. */
+  const [marketplacesLoaded, setMarketplacesLoaded] = useState(false);
   const [specs, setSpecs] = useState<Specification[]>([]);
   // 045 FR-014: the active method descriptor's client-safe summary. Supplies
   // the state LABELS the phase strip names states with — 047 shows `pending`
@@ -366,7 +356,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   // correct about the requirement, and a dead end in a REGISTERED repository,
   // where there is no other way to make a feature branch: the only branch UI is
   // the assistant chat's selector, and it is about BOS's own branches.
-  type BranchScopeChoice = { scope: "bos-core" | "marketplace-item" | "repository"; scopeId?: string };
+  type BranchScopeChoice = { scope: "bos-core" | "marketplace-item" | "repository"; scopeId?: string; marketplaceId?: string };
   const [branchPrompt, setBranchPrompt] = useState<
     { suggestion: string; run: () => void; fixedScope?: BranchScopeChoice } | null
   >(null);
@@ -395,7 +385,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
           // coupling is the same whichever item it is, so this looked like a
           // distinction without a difference — but `itemId` is the only thing
           // that can tell the item being worked on from the ten others sharing
-          // user-apps, so a branch created without it can never be shown
+          // a marketplace, so a branch created without it can never be shown
           // against its item. Read off the tree already in hand; items are
           // deliberately not repositories, so /api/repositories cannot list
           // them.
@@ -439,9 +429,23 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   /** Hoisted so callbacks can depend on a plain value: an optional-chain
    *  expression in a dependency array defeats the React Compiler's memoisation. */
   const convId = conv?.id;
+  /** Every spec read and write names this window's CONVERSATION, never a
+   *  branch: the server resolves the conversation's active branch itself
+   *  (005 FR-012) and refuses a branch a request names. A ref, for the
+   *  callbacks below that must not re-create on every conversation change. */
+  const convIdRef = useRef(convId);
+  useEffect(() => { convIdRef.current = convId; }, [convId]);
   const userBranch = conv?.activeFeatureBranch ?? "";
   const userBranchRef = useRef(userBranch);
   useEffect(() => { userBranchRef.current = userBranch; }, [userBranch]);
+  // 073 — the chat works where the user is looking: its store, and the Project
+  // the selection is in. Sent with each run start, so the run (and its
+  // delegations) get the method that governs it; nothing selected, nothing sent.
+  useEffect(() => {
+    if (!convId) return;
+    const where = activeFeature || activePath;
+    setChatWorkContext(convId, where ? workContextOf(tree, where) : undefined);
+  }, [convId, activeFeature, activePath, tree]);
   /** The project a `prj/*` active branch belongs to, read off the tree that is
    *  already loaded — no new state, no round trip. Empty for a `bos/*` branch,
    *  which belongs to BrowserOS and needs no attribution. */
@@ -480,9 +484,16 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   useEffect(() => {
     if (sessionIdParam || conflictSessionId) return;
     let alive = true;
-    void findActiveConflictSession().then((s) => {
-      if (alive && s) setConflictSessionId(s.id);
-    });
+    void findActiveConflictSession()
+      .then((s) => {
+        if (alive && s) setConflictSessionId(s.id);
+      })
+      .catch((err: unknown) => {
+        // The restore is a convenience on load (the session's own event
+        // re-opens the pane too) — but a failure to look is reported, not
+        // read as "no active conflict".
+        console.error("[build-studio] could not look for an active conflict session:", err);
+      });
     return () => {
       alive = false;
     };
@@ -494,14 +505,18 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   useEffect(() => {
     if (!conflictSessionId) return;
     let alive = true;
-    void fetch(`/api/gitops/sessions?id=${encodeURIComponent(conflictSessionId)}`)
-      .then((r) => r.json())
-      .then((d: { session?: ConflictSession }) => {
-        if (!alive || !d.session) return;
-        setConflictAgentId(d.session.agentId);
-        void selectConversationById(d.session.conversationId);
-      })
-      .catch(() => {});
+    void (async () => {
+      const r = await fetch(`/api/gitops/sessions?id=${encodeURIComponent(conflictSessionId)}`);
+      if (!r.ok) throw new Error(await responseError(r));
+      const d = (await r.json()) as { session?: ConflictSession };
+      if (!alive || !d.session) return;
+      setConflictAgentId(d.session.agentId);
+      await selectConversationById(d.session.conversationId);
+    })().catch((err: Error) => {
+      // The pane still shows the session; only the chat is not on its
+      // conversation — which the user must be told, or they talk to another.
+      if (alive) setError(`Could not open the conflict session's conversation in the chat: ${err.message}`);
+    });
     return () => {
       alive = false;
     };
@@ -554,7 +569,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
 
   // 051 — the installed workflows, for the tree's own section. Counts come from
   // the server, which derives the graph; the tree only displays them.
-  type WorkflowRow = { id: string; label: string; phases: number; links: number; gates: number; owned?: { from: string } };
+  type WorkflowRow = { id: string; label: string; phases: number; links: number; gates: number; owned?: { from: string }; storeKinds?: StoreKind[] };
   const [workflows, setWorkflows] = useState<WorkflowRow[]>([]);
   const fetchWorkflows = useCallback(async (): Promise<WorkflowRow[]> => {
     const d = (await (await fetch("/api/workflows")).json()) as { workflows?: WorkflowRow[] };
@@ -603,23 +618,15 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     }
   }, []);
 
-  // user-apps items have no activation state of their own any more: their
-  // content lives in `data/user-apps`, a branch-coupled repo mounted on the
+  // The user's own items have no activation state of their own any more: their
+  // content lives in their marketplace, a branch-coupled repo mounted on the
   // active feature branch, so an item is editable exactly when a feature
   // branch is selected — the SAME condition as user-specs (see `canEdit`).
   // The old per-item Activate/Promote/Discard menu drove the Supervisor's
   // global app-candidate branch, which is retired.
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LEFT_W_KEY, String(leftWidth));
-    } catch {}
-  }, [leftWidth]);
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(RIGHT_W_KEY, String(rightWidth));
-    } catch {}
-  }, [rightWidth]);
+  useEffect(() => writeLocal(LEFT_W_KEY, String(leftWidth)), [leftWidth]);
+  useEffect(() => writeLocal(RIGHT_W_KEY, String(rightWidth)), [rightWidth]);
 
   // Scroll the active file into view whenever it changes.
   useEffect(() => {
@@ -636,23 +643,38 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   // setTree() doesn't sync treeRef until the next render/effect commits.
   // openArtifactForAgent (below) needs the actual fetched value in hand to
   // retry a branch lookup against it in the same tick.
+  //
+  // Only the newest request applies its answer: the tree is fetched on mount
+  // (twice under dev's StrictMode) and again on every branch switch, and an
+  // older answer landing last would put back the tree of the branch the user
+  // just left (057 T059; e2e/037 "an older tree answer…").
+  const treeRequests = useRef(newestRequest());
   const refreshTree = useCallback(async (): Promise<SpecTreeNode[]> => {
     setReloadToken((n) => n + 1);
+    const isNewest = treeRequests.current.begin();
     try {
-      // Send the active feature branch: the ITEM-store part of the tree is read
-      // from that branch's coupled user-apps worktree, which is where its writes
-      // go. Without it the sidebar shows base's stale copy.
-      const branch = userBranchRef.current;
-      const r = await fetch(`/api/specs${branch ? `?branch=${encodeURIComponent(branch)}` : ""}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      // Send the conversation: the server reads the ITEM-store part of the tree
+      // from its active branch's coupled marketplace worktree, which is where its
+      // writes go. Without it the sidebar shows base's stale copy.
+      const conversationId = convIdRef.current;
+      const r = await fetch(`/api/specs${conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : ""}`);
+      if (!r.ok) throw new Error(await responseError(r));
       const res = (await r.json()) as SpecsResponse;
+      if (!isNewest()) return res.tree ?? [];
       setTree(res.tree ?? []);
+      // The headings: every marketplace of the user's, empty ones included.
+      const m = await fetch("/api/marketplace/writable");
+      if (!m.ok) throw new Error(await responseError(m));
+      setMarketplaces(((await m.json()) as { marketplaces: Array<{ id: string; label: string; itemCount: number }> }).marketplaces);
+      setMarketplacesLoaded(true);
       setSpecs(res.specs ?? []);
       setMethod(res.method);
-      setError(""); // clear any stale load error (e.g. from a cold-start miss) on success
+      // A success clears the tree's own earlier failure (a cold-start miss),
+      // never another one still on the banner.
+      setError((e) => (e.startsWith(TREE_LOAD_ERROR) ? "" : e));
       return res.tree ?? [];
-    } catch {
-      setError("Could not load specs.");
+    } catch (err) {
+      if (isNewest()) setError(`${TREE_LOAD_ERROR}: ${(err as Error).message}`);
       return treeRef.current;
     }
   }, []);
@@ -679,11 +701,17 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     loadTree();
   }, [userBranch, loadTree]);
 
+  // Settings → Build Studio's agent. This read /api/config/build-studio, which
+  // never existed — the configured agent never applied (057 T059).
   useEffect(() => {
-    fetch("/api/config/build-studio")
-      .then((r) => r.json())
-      .then((d) => { if (typeof d.agent === "string" && d.agent) setBuildStudioAgent(d.agent); })
-      .catch(() => {});
+    void (async () => {
+      const { values } = await readConfigNamespace("build-studio");
+      if (typeof values.agent === "string" && values.agent) setBuildStudioAgent(values.agent);
+    })()
+      .catch((err: Error) =>
+        setError(`Could not read which agent Build Studio's chat uses, so it uses "build-studio": ${err.message}`),
+      )
+      .finally(() => setAgentResolved(true));
   }, []);
 
   useEffect(() => {
@@ -772,25 +800,31 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     const key = `${activeBranch ? `${activePath}@${activeBranch}` : activePath}#${reloadToken}`;
     let alive = true;
     const params = new URLSearchParams({ path: activePath });
+    // A draft row names its branch (a read-only `git show`); the live copy is
+    // the conversation's branch, which the server resolves.
     if (activeBranch) params.set("branch", activeBranch);
-    else if (liveBranch) params.set("liveBranch", liveBranch);
+    else if (liveBranch && convId) params.set("conversationId", convId);
     fetch(`/api/specs?${params}`)
-      .then((r) => r.json())
-      .then((res: { content?: string }) => {
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await responseError(r));
+        return (await r.json()) as { content?: string };
+      })
+      .then((res) => {
         if (!alive) return;
         setContent(res.content ?? `Could not load "${activePath}".`);
         setLoadedKey(key);
         setEditing(false);
       })
-      .catch(() => {
+      .catch((err: Error) => {
         if (!alive) return;
-        setContent(`Could not load "${activePath}".`);
+        // openArtifactForAgent reads this prefix as "the load failed".
+        setContent(`Could not load "${activePath}": ${err.message}`);
         setLoadedKey(key);
       });
     return () => {
       alive = false;
     };
-  }, [activePath, activeBranch, liveBranch, reloadToken]);
+  }, [activePath, activeBranch, liveBranch, convId, reloadToken]);
 
   const toggle = useCallback((key: string) => {
     setCollapsed((prev) => {
@@ -951,14 +985,12 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     setSaving(true);
     setError("");
     try {
-      // liveBranch is read directly from this window's own embedded chat
-      // conversation on every render (useActiveConversation) — always fresh,
-      // no staleness to guard against the way the old per-Project session
-      // lookup needed to.
+      // The write lands on this window's conversation's active branch, which
+      // the server resolves from the conversation id.
       const r = await fetch("/api/specs", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: activePath, content: draft, ...(liveBranch ? { branch: liveBranch } : {}) }),
+        body: JSON.stringify({ path: activePath, content: draft, ...(convId ? { conversationId: convId } : {}) }),
       });
       const res = await r.json();
       if (!r.ok) throw new Error(res.error || "Save failed");
@@ -970,28 +1002,20 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     } finally {
       setSaving(false);
     }
-  }, [activePath, draft, liveBranch, loadTree]);
+  }, [activePath, draft, convId, loadTree]);
 
   // --- File actions: rename / delete / history --------------------------
   // A non-writable store's file gets no menu at all (openFileMenu bails out
   // before ever calling setMenu — right-clicking a system spec does
   // nothing). EVERY writable store — user-specs and item-owned alike — needs
-  // this window's own live branch (userBranchRef) set, since both are
-  // branch-coupled repos that commit onto the active feature branch.
-
-  /** The real feature branch (if any) a write to `path` should land on —
-   *  non-empty for any WRITABLE store (user-specs and item-owned alike, both
-   *  branch-coupled); empty for bos-system-specs, which is never writable, so
-   *  irrelevant. */
-  function liveBranchForPath(path: string): string {
-    const group = treeRef.current.find((g) => g.path === storeIdOf(path));
-    return group?.writable ? userBranchRef.current : "";
-  }
+  // this window's conversation to have an active branch, since both are
+  // branch-coupled repos that commit onto it; the server resolves it from the
+  // conversation id each request carries.
 
   const renameFileAction = useCallback(
     (node: SpecTreeNode) => {
       const dir = node.path.split("/").slice(0, -1).join("/");
-      const branch = liveBranchForPath(node.path);
+      const conversationId = convIdRef.current;
       setDialogError("");
       setPromptDialog({
         title: "Rename file",
@@ -1005,7 +1029,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
             const r = await fetch("/api/specs", {
               method: "PATCH",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ path: node.path, to, ...(branch ? { branch } : {}) }),
+              body: JSON.stringify({ path: node.path, to, ...(conversationId ? { conversationId } : {}) }),
             });
             const res = await r.json();
             if (!r.ok) throw new Error(res.error || "Rename failed.");
@@ -1068,7 +1092,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
 
   const deleteFileAction = useCallback(
     (node: SpecTreeNode) => {
-      const branch = liveBranchForPath(node.path);
+      const conversationId = convIdRef.current;
       setDialogError("");
       setConfirmDialog({
         title: `Delete "${node.name}"?`,
@@ -1080,7 +1104,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
           setDialogError("");
           try {
             const params = new URLSearchParams({ path: node.path });
-            if (branch) params.set("branch", branch);
+            if (conversationId) params.set("conversationId", conversationId);
             const r = await fetch(`/api/specs?${params}`, { method: "DELETE" });
             const res = await r.json();
             if (!r.ok) throw new Error(refusalMessage(res, "Delete failed."));
@@ -1114,7 +1138,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         const r = await fetch("/api/specs", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ...body, branch: userBranchRef.current || undefined }),
+          body: JSON.stringify({ ...body, conversationId: convIdRef.current }),
         });
         const d = (await r.json()) as Record<string, unknown>;
         if (!r.ok) {
@@ -1171,7 +1195,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
 
   /** Adopt a marketplace item's spec (028: "Adopt hands off to Build Studio").
    *  The Marketplace app launches this window with `params.adopt`; the fork is
-   *  a new user-apps item written on a feature branch, so it goes through
+   *  a new item in one of the user's marketplaces, written on a feature branch, so it goes through
    *  withFeatureBranch exactly like "New app" — asking for a branch at the
    *  point of the action rather than refusing for want of one. The Marketplace
    *  has no conversation, and therefore no branch, of its own to send. */
@@ -1196,7 +1220,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
             const r = await fetch("/api/marketplace", {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ op: "adopt-spec", id: marketplaceId, itemId, branch: userBranchRef.current || undefined }),
+              body: JSON.stringify({ op: "adopt-spec", id: marketplaceId, itemId, conversationId: convIdRef.current }),
             });
             const d = (await r.json()) as { adopted?: { specPath?: string }; error?: string };
             if (!r.ok || !d.adopted?.specPath) {
@@ -1277,7 +1301,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
               ]
             : []),
           {
-            label: `New ${unit}…`,
+            label: items ? `New app in ${label}…` : `New ${unit}…`,
             // ENABLED with no branch. An item store never needs one; everything
             // else elicits one when the action is taken.
             onSelect: () => {
@@ -1295,7 +1319,9 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
                   confirmLabel: "Continue",
                   initialValue: "",
                   choiceLabel: "Method",
-                  choices: workflows.map((w) => ({
+                  // Only methods an app can be bound to (087), by the rule
+                  // the binding gate refuses by — never one it would refuse.
+                  choices: workflows.filter((w) => canBindTo(w, "item")).map((w) => ({
                     id: w.id,
                     label: w.label,
                     hint: `${w.phases} phase${w.phases === 1 ? "" : "s"}`,
@@ -1305,14 +1331,14 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
                     setPromptDialog(null);
                     // The app's NAME is the branch suggestion — "Follow the
                     // Money" proposes bos/follow-money, editable in the next
-                    // step. A new app lives in user-apps and nowhere else, so
-                    // the scope is declared rather than asked.
+                    // step. The heading that was right-clicked is the
+                    // marketplace (071): declared, never asked.
                     withFeatureBranch(
                       name,
                       () => {
                         void lifecycleOp({ op: "create-project", store: group.name, name: name.trim(), workflow });
                       },
-                      { scope: "marketplace-item" },
+                      { scope: "marketplace-item", marketplaceId: group.name },
                     );
                   },
                 });
@@ -1484,7 +1510,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
   // registered against this window's id so they're available to any run while
   // this window is open, regardless of which chat pane started it (013-build-
   // studio-agentic V2 surface-tools registry).
-  // highlightSection and liveBranchForPath only read refs inside their own handler
+  // highlightSection and getConversationId only read refs inside their own handler
   // bodies, once actually invoked later by the run loop; buildStudioSurfaceTools
   // just stores the reference here (declarations + handlers) — it never calls
   // them during this render.
@@ -1495,7 +1521,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         onOpen: openArtifactForAgent,
         onHighlight: highlightSection,
         onRefresh: loadTree,
-        getBranch: liveBranchForPath,
+        getConversationId: () => convIdRef.current,
       }),
     [openArtifactForAgent, highlightSection, loadTree],
   );
@@ -1541,7 +1567,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
     const spec = node.type === "feature" ? specByPath.get(node.path) : undefined;
     // No container node has a git-activation menu any more: Projects are pure
     // organizational folders, and an item-owned group's synthetic feature node
-    // used to drive user-apps' app-candidate branch, which is retired. Both
+    // used to drive the old app-candidate branch, which is retired. Both
     // user-specs and item stores now commit onto the chat's active feature
     // branch, so activation state is that branch — shown once, in the chat's
     // "Active feature branch" dropdown, not per-node.
@@ -1599,6 +1625,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         <button
           data-key={nodeKey}
           data-node-type={node.type}
+          aria-expanded={!isCollapsed}
           onClick={() => {
             if (node.type === "feature") setActiveFeature(node.path);
             toggle(nodeKey);
@@ -1639,9 +1666,9 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
               {node.branch}
             </span>
           )}
-          {/* An item store IS on a branch — the live, writable user-apps
+          {/* An item store IS on a branch — the live, writable marketplace
               worktree its edits go to — and said so nowhere. With branch
-              coupling scoped, a marketplace change branches user-apps and
+              coupling scoped, a marketplace change branches that marketplace and
               NOTHING else, so this is the only row that can report it.
               Emerald, not the sky of `branch` above: that badge means
               "someone else's draft, read-only", this one means "you are
@@ -1666,11 +1693,12 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         {bindable && bindableWritable && projectBindingHonoured(node) && (
           <MethodPicker
             storeId={node.type === "feature" ? node.path : storeIdOf(node.path)}
+            storeKind={node.type === "feature" ? "item" : tree.find((g) => g.path === storeIdOf(node.path))?.storeKind}
             projectId={node.type === "project" ? node.path.split("/").pop() : undefined}
             current={node.method}
             inherited={!node.methodBound}
             writable={bindableWritable}
-            branch={userBranch || undefined}
+            conversationId={convId}
             onChanged={() => void refreshTree()}
           />
         )}
@@ -1732,6 +1760,15 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       h6: heading(6),
     };
   }, []);
+
+  // A NEW app whose marketplace is not yet decided — adopting a spec, which no
+  // heading determines (071, mockup screen 4) — with more than one to choose
+  // from: the branch dialog's one choice list is the marketplaces.
+  const askMarketplace =
+    branchPrompt?.fixedScope?.scope === "marketplace-item" &&
+    !branchPrompt.fixedScope.marketplaceId &&
+    !branchPrompt.fixedScope.scopeId &&
+    marketplaces.length > 1;
 
   return (
     <div ref={setRootRef} className="flex h-full text-sm" data-theme="dark">
@@ -1865,10 +1902,11 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
                         {group.writable && (
                           <MethodPicker
                             storeId={group.name}
+                            storeKind={group.storeKind}
                             current={group.method ?? method?.id}
                             inherited={!group.methodBound}
                             writable={!!group.writable}
-                            branch={userBranch || undefined}
+                            conversationId={convId}
                             onChanged={() => void refreshTree()}
                           />
                         )}
@@ -1906,54 +1944,60 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
                     </div>
                   );
                 })}
-              {/* Every item in the user's own user-apps/items/ (an app/ facet,
-                  plus any item that already has a spec/ facet) gets its own
-                  store (item-stores.ts) — one group per item, even before it
-                  has a spec written and even before it's installed. Grouped
-                  here under one "User Apps" heading instead of a separate
-                  top-level category per item, since to the user they're all
-                  just "my apps", not independent stores. */}
-              {(() => {
-                // Shown even with no items yet: this heading is the only place
-                // "New app" lives, so hiding it while user-apps is empty left a
-                // fresh user no way to create a first app here.
-                const itemGroups = tree.filter((group) => group.owner === "item");
+              {/* Every item in one of the user's own marketplaces (071) gets
+                  its own store (item-stores.ts) — one group per item, even
+                  before it has a spec written and even before it's installed.
+                  Grouped under one heading PER MARKETPLACE (the store's
+                  `marketplaceId`) rather than a top-level category per item:
+                  to the user they are "my apps in <that marketplace>". */}
+              {marketplaces.map((mk) => {
+                // Shown even with no items yet: the heading is the only place
+                // "New app" lives, so hiding an empty marketplace left no way
+                // to create a first app in it.
+                const itemGroups = tree.filter((group) => group.owner === "item" && group.marketplaceId === mk.id);
                 const rawChildren = itemGroups.flatMap((group) => group.children ?? []);
                 const children = isSearchingTree ? filterTreeNodes(rawChildren, treeQuery, specByPath) : rawChildren;
                 if (isSearchingTree && children.length === 0) return null;
-                // 049 T012: the marketplace STORE has no node of its own —
-                // listStores() yields item-<id> stores, not the repo that holds
-                // them — so this heading is synthetic, and it is the only row
-                // where "New app" belongs. It mirrors the single place
-                // lifecycle.ts synthesises the same store server-side; `050`
-                // makes a marketplace a real store and closes both seams.
+                // The marketplace STORE has no node of its own — listStores()
+                // yields item-<id> stores, not the repo that holds them — so
+                // this heading is built here, addressed by the marketplace's id;
+                // lifecycle.ts resolves the same id to the same store.
                 const marketplaceRow: SpecTreeNode = {
                   type: "group",
-                  name: "user-apps",
-                  path: "user-apps",
-                  label: "User Apps",
+                  name: mk.id,
+                  path: mk.id,
+                  label: mk.label,
                   writable: true,
                   projectUnit: "items",
                   bindingScope: "project",
                 };
                 return (
-                  <div className="mb-1.5">
+                  <div key={mk.id} className="mb-1.5" data-testid={`marketplace-heading-${mk.id}`}>
                     <div
                       onContextMenu={(e) => openStoreMenu(e, marketplaceRow)}
                       className="flex items-center gap-1.5 px-2 pb-0.5 pt-1 text-[10px] font-semibold uppercase tracking-wide text-white/35"
                     >
-                      <span className="truncate">User Apps</span>
+                      <span className="truncate">{mk.label}</span>
                     </div>
                     {children.map((node) => renderNode(node, 0, isSearchingTree))}
                   </div>
                 );
-              })()}
+              })}
+              {/* No marketplace at all: no heading, so no "New app" — say where
+                  one comes from, as the branch card does, rather than show
+                  nothing (the "User Apps" heading was always drawn so a first
+                  app could be created; this is that promise with none to draw). */}
+              {marketplacesLoaded && marketplaces.length === 0 && !isSearchingTree && (
+                <p data-testid="no-marketplace" className="px-2 pb-1 pt-1 text-[11px] leading-snug text-white/35">
+                  No marketplace of your own to create apps in. Add one in Settings → Repositories (Add repository → Marketplace).
+                </p>
+              )}
             </>
           )}
         </div>
       </nav>
 
-      <ResizeHandle getWidth={() => leftWidth} setWidth={setLeftWidth} min={160} max={420} />
+      <ResizeHandle getSize={() => leftWidth} setSize={setLeftWidth} min={160} max={420} />
 
       {/* Center: ONE resolved mode (centre-mode.ts), never a chain of booleans
           that each have to remember to exclude the others. */}
@@ -1985,6 +2029,8 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <WorkflowCanvas
               workflowId={centre.workflowId}
+              branch={userBranch}
+              conversationId={convId}
               onClose={() => { setWorkflowId(""); reloadWorkflows(); }}
               onOpen={(id) => { setWorkflowId(id); reloadWorkflows(); }}
             />
@@ -1993,11 +2039,23 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {activeSpec && (
           <div className="flex flex-col gap-1.5 border-b border-white/10 px-4 py-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <span className="text-xs font-semibold text-white/80">{activeSpec.title}</span>
-              <span className="text-[10px] text-white/35">{activeSpec.id}</span>
+              <span className="truncate text-[10px] text-white/35">{activeSpec.id}</span>
+              {activeSpec.appTarget?.mismatch && <AppTargetPill mismatch={activeSpec.appTarget.mismatch} />}
             </div>
-            <PhaseStrip phases={activeSpec.phases} stateLabels={method?.stateLabels} />
+            {activeSpec.phasesError ? (
+              // Its own workflow could not be resolved (085): say why, rather
+              // than an empty strip that reads as "nothing started".
+              <span className="text-[10px] text-amber-200/80">{activeSpec.phasesError}</span>
+            ) : (
+              <PhaseGraph
+                phases={activeSpec.phases}
+                stateLabels={activeSpec.stateLabels}
+                graph={activeSpec.graph}
+                onOpen={(path) => openFile(path, activeSpec.branch ?? "")}
+              />
+            )}
           </div>
         )}
         <div ref={viewerRef} onClick={onViewerClick} className={`min-h-0 flex-1 overflow-auto ${isHtmlPath && !editing ? "" : "p-5"}`}>
@@ -2074,13 +2132,18 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       )}
       </div>
 
-      <ResizeHandle getWidth={() => rightWidth} setWidth={setRightWidth} min={RIGHT_MIN_W} max={rightMaxWidth} invert />
+      <ResizeHandle getSize={() => rightWidth} setSize={setRightWidth} min={RIGHT_MIN_W} max={rightMaxWidth} invert />
 
       {/* Right (resizable): the Build Studio agent chat with its own (build-studio)
           conversation list. The agent drives this app via surface tools —
           declarations ride on each run start; handlers are dispatched back to
           this mounted surface by the server run loop. */}
       <aside style={{ width: rightWidth }} className="flex shrink-0 flex-col border-l border-white/10">
+        {!agentResolved && !showConflictPane ? (
+          <div data-testid="build-studio-chat-loading" className="flex flex-1 items-center justify-center text-xs text-white/40">
+            Loading the chat…
+          </div>
+        ) : (
         <AssistantChatV2
           // While a conflict session owns the centre, this SAME chat becomes
           // the agent↔user channel for it (FR-007a): pointing it at the
@@ -2095,6 +2158,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
               : "Describe a feature to build, or ask me to refine the selected spec."
           }
         />
+        )}
       </aside>
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
@@ -2107,8 +2171,12 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
           confirmLabel="Start"
           busy={dialogBusy}
           error={dialogError}
-          choiceLabel={branchPrompt.fixedScope ? undefined : "This work is on"}
-          choices={branchPrompt.fixedScope ? undefined : scopeChoices}
+          choiceLabel={askMarketplace ? "Create it in" : branchPrompt.fixedScope ? undefined : "This work is on"}
+          choices={
+            askMarketplace
+              ? marketplaces.map((m) => ({ id: `marketplace:${m.id}`, label: m.label, hint: `branches BOS's source and ${m.id}` }))
+              : branchPrompt.fixedScope ? undefined : scopeChoices
+          }
           onConfirm={async (name, choiceId) => {
             setDialogBusy(true);
             setDialogError("");
@@ -2119,7 +2187,9 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
               // is built from real repositories and real items with no parallel
               // lookup. The route accepts the store id (`item-<id>`) or the
               // bare one, so the tree's own path can be passed straight through.
-              const scope = branchPrompt.fixedScope
+              const scope = askMarketplace && choiceId?.startsWith("marketplace:")
+                ? { ...branchPrompt.fixedScope!, marketplaceId: choiceId.slice("marketplace:".length) }
+                : branchPrompt.fixedScope
                 ? branchPrompt.fixedScope
                 : choiceId?.startsWith("repository:")
                 ? { scope: "repository" as const, scopeId: choiceId.slice("repository:".length) }
@@ -2193,6 +2263,7 @@ export default function BuildStudioApp({ windowId, params }: AppProps) {
       {historyPath && (
         <HistoryDialog
           path={historyPath}
+          conversationId={convId}
           onClose={() => setHistoryPath("")}
           onRestored={() => {
             loadTree();

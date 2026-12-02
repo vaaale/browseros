@@ -1,6 +1,6 @@
 import "server-only";
 import path from "node:path";
-import { dataDir } from "@/os/data-dir";
+import { canonicalDataDir } from "@/os/data-dir";
 import type { LogRecord } from "@/lib/logging/models/log-models";
 
 // Shared layout helpers for the LOCAL (no-Supervisor dev) store, mirroring the
@@ -10,9 +10,8 @@ import type { LogRecord } from "@/lib/logging/models/log-models";
 const MAX_LINE_BYTES = 64 * 1024;
 
 export function logsDir(): string {
-  // Prefer canonical data (shared across versions); fall back to this version's data.
-  const canonical = process.env.BOS_CANONICAL_DATA?.trim();
-  return path.join(canonical || dataDir(), "logs");
+  // Canonical data (shared across versions; this version's own outside the Supervisor).
+  return path.join(canonicalDataDir(), "logs");
 }
 
 export function safeName(name: string): string {
@@ -32,8 +31,11 @@ export function recordLine(rec: LogRecord): string {
   let line: string;
   try {
     line = JSON.stringify(rec);
-  } catch {
-    line = JSON.stringify({ ts: rec.ts, level: "warn", stream: rec.stream, component: rec.component, msg: "[unserializable log record]" });
+  } catch (err) {
+    // A record JSON cannot represent (a cycle, a BigInt — TypeErrors) is
+    // replaced by a marker so the line is still written; anything else is a bug.
+    if (!(err instanceof TypeError)) throw err;
+    line = JSON.stringify({ ts: rec.ts, level: "warn", stream: rec.stream, component: rec.component, msg: `[unserializable log record: ${err.message}]` });
   }
   if (Buffer.byteLength(line) > MAX_LINE_BYTES) line = line.slice(0, MAX_LINE_BYTES);
   return line + "\n";

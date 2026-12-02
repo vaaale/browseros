@@ -2,12 +2,13 @@ import path from "path";
 import { execFileSync } from "child_process";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { test, expect } from "./fixtures";
-import { rigRoot } from "./rig/env.mjs";
+import { rigRoot, suiteDataDir } from "./rig/env.mjs";
+import { e2eMarketplace } from "./_fixtures/marketplace";
 
 // A fresh user, local-only repositories, adopting a spec from a marketplace.
 //
-// REPRODUCTION (2026-10-15, production, user "swon" — user-specs and user-apps
-// both initialised empty, no remote):
+// REPRODUCTION (2026-10-15, production, user "swon" — user-specs and the
+// user's marketplace both initialised empty, no remote):
 //
 //   1. Marketplace → "Adopt spec" on Falling Blocks wrote
 //      user-specs/falling-blocks/ — at the store ROOT, with no project.json —
@@ -20,8 +21,10 @@ import { rigRoot } from "./rig/env.mjs";
 //   3. With no feature branch selected, the user-specs badge read "not on this
 //      branch".
 //
-// Adopting now forks the spec into a new user-apps item, on a feature branch,
-// and hands off to Build Studio to ask for that branch.
+// Adopting now forks the spec into a new item of the user's own marketplace,
+// on a feature branch, and hands off to Build Studio to ask for that branch.
+// (071: one heading per marketplace of the user's, so "USER APPS" is now the
+// heading of the rig's marketplace.)
 //
 //   npm run e2e:rig run -- e2e/adopt-spec.spec.ts
 
@@ -79,14 +82,18 @@ test.describe("Adopting a marketplace spec, as a fresh user", () => {
     rmSync(MARKET_REPO, { recursive: true, force: true });
   });
 
-  test("USER APPS is shown — with New app — before the user has any apps", async ({ page }) => {
-    // Red only when user-apps has no items, which is how a fresh rig starts;
-    // a parallel spec that installs one makes this pass vacuously, never fail.
+  test("a marketplace's heading is shown — with New app — before the user has any apps in it", async ({ page }) => {
+    // Red only when the marketplace has no items, which is how a fresh rig's
+    // starts; a parallel spec that installs one makes this pass vacuously,
+    // never fail.
+    const marketplace = e2eMarketplace(suiteDataDir(process.env));
     const win = await openBuildStudio(page);
-    const heading = win.getByText("User Apps", { exact: true });
+    // The heading row (it carries the context menu), whatever the label says.
+    const heading = win.getByTestId(`marketplace-heading-${marketplace.id}`).locator(":scope > div").first();
     await expect(heading).toBeVisible({ timeout: 20_000 });
     await heading.click({ button: "right" });
-    await expect(page.getByText("New app…", { exact: true })).toBeVisible();
+    // 071: the item names its marketplace — "New app in <label>…".
+    await expect(page.getByText(/^New app in .+…$/)).toBeVisible();
   });
 
   test("with no feature branch selected, the user-specs badge says so", async ({ page }) => {

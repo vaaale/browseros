@@ -11,6 +11,7 @@
 
 import type { VfsEntry } from "@/os/types";
 import { parentOf } from "./selection";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 /** The custom MIME a Files row drag carries. */
 export const VFS_DND_MIME = "application/x-bos-vfs-paths";
@@ -30,15 +31,12 @@ export function encodeDragPayload(payload: DragPayload): string {
 /** Parse a drag payload; null when the string is absent, malformed, or empty. */
 export function decodeDragPayload(raw: string): DragPayload | null {
   if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<DragPayload>;
-    if (!parsed || typeof parsed.sourceCwd !== "string" || !Array.isArray(parsed.paths)) return null;
-    const paths = parsed.paths.filter((p): p is string => typeof p === "string" && p.length > 0);
-    if (paths.length === 0) return null;
-    return { paths, sourceCwd: parsed.sourceCwd };
-  } catch {
-    return null;
-  }
+  // Not JSON: a drag from somewhere else (another app, the OS) — not ours.
+  const parsed = parseJsonOrUndefined(raw) as Partial<DragPayload> | null | undefined;
+  if (!parsed || typeof parsed.sourceCwd !== "string" || !Array.isArray(parsed.paths)) return null;
+  const paths = parsed.paths.filter((p): p is string => typeof p === "string" && p.length > 0);
+  if (paths.length === 0) return null;
+  return { paths, sourceCwd: parsed.sourceCwd };
 }
 
 /** The minimal surface both a DOM DataTransfer and a test double expose. */

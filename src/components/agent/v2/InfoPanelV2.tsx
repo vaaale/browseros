@@ -7,9 +7,7 @@ import { classifyToolState, DISCOVERY_TOOL_IDS, type ToolState } from "@/lib/age
 import { useChatSelector } from "@/lib/assistant/client/chat-store";
 // The CLIENT-SAFE deriveRevealedIds (framework-free, zero imports, reads the
 // persisted ChatMessage[] shape) — the exact function agent-loop.ts calls, so
-// the panel's colours cannot diverge from the run's gate. NOT the same-named
-// export in src/lib/agent/tool-gate.ts, which is `import "server-only"` and
-// reads the in-memory model-prompt shape instead (042 design risk 1).
+// the panel's colours cannot diverge from the run's gate (042 design risk 1).
 import { deriveRevealedIds } from "@/lib/assistant/messages";
 import type { Skill } from "@/lib/agent/skills/store";
 import type { McpServerConfig } from "@/lib/mcp/types";
@@ -36,16 +34,21 @@ interface AgentCaps {
   deferredTools: string[];
 }
 
-const NO_CAPS: AgentCaps = { skills: [], mcp: [], tools: [], deferredTools: [] };
-
 export function InfoPanelV2({ agentId, conversationId }: { agentId?: string; conversationId?: string }) {
   const [tab, setTab] = useState<Tab>("tools");
   const [caps, setCaps] = useState<AgentCaps | null>(null);
+  /** Why the agent's capabilities could not be loaded. Showing NO_CAPS instead
+   *  read as "this agent has no tools", which was never true. */
+  const [capsError, setCapsError] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/assistant/agent")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
+        setCapsError(null);
         const agent = (d.agents ?? []).find((a: { id: string }) => a.id === agentId);
         setCaps({
           skills: agent?.skills ?? [],
@@ -54,7 +57,7 @@ export function InfoPanelV2({ agentId, conversationId }: { agentId?: string; con
           deferredTools: agent?.deferredTools ?? [],
         });
       })
-      .catch(() => setCaps(NO_CAPS));
+      .catch((err: unknown) => setCapsError((err as Error).message));
   }, [agentId]);
 
   return (
@@ -71,15 +74,16 @@ export function InfoPanelV2({ agentId, conversationId }: { agentId?: string; con
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-2 text-xs">
-        {tab === "tools" && (
+        {capsError && <p className="mb-2 text-red-400">Could not load this agent&apos;s capabilities: {capsError}</p>}
+        {!capsError && tab === "tools" && (
           <ToolsTab
             tools={caps?.tools ?? null}
             deferredTools={caps?.deferredTools ?? null}
             conversationId={conversationId ?? ""}
           />
         )}
-        {tab === "skills" && <SkillsTab allowed={caps?.skills} />}
-        {tab === "mcp" && <McpTab allowed={caps?.mcp} />}
+        {!capsError && tab === "skills" && <SkillsTab allowed={caps?.skills} />}
+        {!capsError && tab === "mcp" && <McpTab allowed={caps?.mcp} />}
       </div>
     </div>
   );
@@ -172,9 +176,17 @@ function ToolsTab({
 
 function SkillsTab({ allowed }: { allowed?: string[] }) {
   const [skills, setSkills] = useState<Skill[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    fetch("/api/skills").then((r) => r.json()).then((d) => setSkills(d.skills ?? [])).catch(() => setSkills([]));
+    fetch("/api/skills")
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((d) => setSkills(d.skills ?? []))
+      .catch((err: unknown) => setError((err as Error).message));
   }, []);
+  if (error) return <p className="text-red-400">Could not load skills: {error}</p>;
   if (!skills) return <p className="text-white/40">Loading…</p>;
   const shown = skills.filter((s) => allows(allowed, s.id));
   if (shown.length === 0) return <p className="text-white/40">No skills available to this agent.</p>;
@@ -195,7 +207,10 @@ function SkillsTab({ allowed }: { allowed?: string[] }) {
 
 function McpTab({ allowed }: { allowed?: string[] }) {
   const [servers, setServers] = useState<McpServerConfig[] | null>(null);
-  const [status, setStatus] = useState<Record<string, "checking" | "connected" | "disconnected">>({});
+  const [error, setError] = useState<string | null>(null);
+  // "unknown": the probe request itself failed — not the same as the server
+  // being disconnected.
+  const [status, setStatus] = useState<Record<string, "checking" | "connected" | "disconnected" | "unknown">>({});
 
   const probe = useCallback(async (list: McpServerConfig[]) => {
     for (const s of list) {
@@ -203,24 +218,29 @@ function McpTab({ allowed }: { allowed?: string[] }) {
       try {
         const res = await fetch(`/api/mcp?probe=${encodeURIComponent(s.name)}`).then((r) => r.json());
         setStatus((st) => ({ ...st, [s.name]: res.result?.ok ? "connected" : "disconnected" }));
-      } catch {
-        setStatus((st) => ({ ...st, [s.name]: "disconnected" }));
+      } catch (err) {
+        console.error(`[info-panel] could not probe MCP server ${s.name}:`, err);
+        setStatus((st) => ({ ...st, [s.name]: "unknown" }));
       }
     }
   }, []);
 
   useEffect(() => {
     fetch("/api/mcp")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         const all: McpServerConfig[] = d.servers ?? [];
         const shown = all.filter((s) => allows(allowed, s.name) || allows(allowed, s.endpoint ?? ""));
         setServers(shown);
         probe(shown);
       })
-      .catch(() => setServers([]));
+      .catch((err: unknown) => setError((err as Error).message));
   }, [probe, allowed]);
 
+  if (error) return <p className="text-red-400">Could not load MCP servers: {error}</p>;
   if (!servers) return <p className="text-white/40">Loading…</p>;
   if (servers.length === 0) return <p className="text-white/40">No MCP servers available to this agent.</p>;
   return (

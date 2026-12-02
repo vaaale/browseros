@@ -15,9 +15,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { makeSupervisorEnv, makeSpecStore, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, makeSpecStore, makeMarketplace, git } from "./_data-helpers.mjs";
 
 const env = makeSupervisorEnv("branch-scope-");
+makeMarketplace(env.dataDir, "user-apps");
 const { coupledReposFor, listSpecStores, mountedSpecStoresIn } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
 initLogStore(env.dataDir);
@@ -55,15 +56,15 @@ test("the read-only system store is NEVER branched, under any scope", async () =
   assert.equal(all.find((s) => s.id === "bos-system-specs").writable, false);
 
   scopes({ "bos/testfixture-x": { kind: "bos-core" } });
-  for (const scope of [{ kind: "bos-core" }, { kind: "marketplace-item", itemId: "i" }]) {
+  for (const scope of [{ kind: "bos-core" }, { kind: "marketplace-item", itemId: "i", marketplaceId: "user-apps" }]) {
     scopes({ "bos/testfixture-x": scope });
     const repos = await coupledReposFor(join(env.dataDir, "wt"), env.dataDir, "bos/testfixture-x");
     assert.ok(!ids(repos).includes("bos-system-specs"), `${scope.kind} must not branch the system store`);
   }
 });
 
-test("a MARKETPLACE change branches user-apps, and nothing of the user's", async () => {
-  scopes({ "bos/testfixture-app": { kind: "marketplace-item", itemId: "agentic-text-editor" } });
+test("a MARKETPLACE change branches its marketplace, and nothing of the user's", async () => {
+  scopes({ "bos/testfixture-app": { kind: "marketplace-item", itemId: "agentic-text-editor", marketplaceId: "user-apps" } });
   const repos = await coupledReposFor(join(env.dataDir, "wt"), env.dataDir, "bos/testfixture-app");
   assert.deepEqual(ids(repos), ["user-apps"]);
 });
@@ -82,18 +83,18 @@ test("work in ONE registered repository branches that repository only", async ()
   assert.deepEqual(ids(repos), ["police-mcp"]);
 });
 
-test("an UNSCOPED branch gets BOS's own repos — never a registered repository", async () => {
+test("an UNSCOPED branch gets user-specs only — never a registered repository, never a marketplace nobody chose", async () => {
   // A branch created before scoping existed keeps working, and the reported
   // damage is still fixed for it: the damage was never in the BOS-owned repos.
   scopes({});
   const repos = await coupledReposFor(join(env.dataDir, "wt"), env.dataDir, "bos/testfixture-legacy");
-  assert.deepEqual(ids(repos), ["user-apps", "user-specs"]);
+  assert.deepEqual(ids(repos), ["user-specs"]);
   assert.ok(!ids(repos).includes("police-mcp"));
   assert.ok(!ids(repos).includes("bos-system-specs"));
 });
 
 test("the reported bug, end to end: a marketplace change no longer touches five repos", async () => {
-  scopes({ "bos/testfixture-agentic-editor-appearance": { kind: "marketplace-item", itemId: "agentic-text-editor" } });
+  scopes({ "bos/testfixture-agentic-editor-appearance": { kind: "marketplace-item", itemId: "agentic-text-editor", marketplaceId: "user-apps" } });
   const repos = await coupledReposFor(join(env.dataDir, "wt"), env.dataDir, "bos/testfixture-agentic-editor-appearance");
   assert.deepEqual(ids(repos), ["user-apps"], "one repo, not five");
 });

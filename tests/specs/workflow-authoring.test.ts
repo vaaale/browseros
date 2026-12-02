@@ -20,7 +20,7 @@ import type { UserWorkflow } from "../../src/lib/specs/method/user-workflows";
 /** Fork spec-kit into `lean`, and hand back its current rev. */
 async function forked(): Promise<{ rev: number }> {
   ensureBuiltinMethod();
-  const wf = await forkWorkflow("spec-kit", "lean", "Lean");
+  const wf = await forkWorkflow("spec-kit-bos", "lean", "Lean");
   return { rev: wf.rev };
 }
 
@@ -45,7 +45,7 @@ async function withFork(name: string, body: (rev: number) => Promise<void>): Pro
     await body(rev);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 }
 
@@ -57,14 +57,14 @@ test("a PACK's workflow is refused, and the refusal says to fork", async () => {
   const { cleanup } = useTestDataDir("wa-pack");
   try {
     ensureBuiltinMethod();
-    const err = await applyWorkflowEdit("spec-kit", { op: "setOptional", id: "clarify", optional: false }, 1)
+    const err = await applyWorkflowEdit("spec-kit-bos", { op: "setOptional", id: "clarify", optional: false }, 1)
       .then(() => null, (e: unknown) => e as WorkflowEditRefused);
     expect(err?.code).toBe("not-yours");
     expect(err?.message, "names the route, because a refusal with no way forward is just a wall").toContain("Fork it");
-    expect(getMethod("spec-kit")?.phases.find((p) => p.id === "clarify")?.optional, "untouched").toBe(true);
+    expect(getMethod("spec-kit-bos")?.phases.find((p) => p.id === "clarify")?.optional, "untouched").toBe(true);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -78,7 +78,7 @@ test("a workflow that does not exist is refused as such, not as 'not yours'", as
     expect(err?.message).toContain('no workflow called "ghost"');
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -205,11 +205,13 @@ test("renamePhase rewrites every reference, including a NESTED dependsOn", async
 test("renamePhase does NOT move the instructions path", async () => {
   // The overlay is keyed by that path. Deriving it from the id would orphan
   // every prompt edit the user had already made to this phase.
-  await withFork("wa-rename-instructions", async (rev) => {
-    const before = (await readUserWorkflow("lean"))!.descriptor.phases.find((p) => p.id === "plan")?.instructions;
-    expect(before, "spec-kit declares one for plan").toBeTruthy();
+  await withFork("wa-rename-instructions", async () => {
+    // spec-kit · BOS's phases are run by skills (091); a fork may declare a prompt.
+    const rev = await reshape((wf) => {
+      wf.descriptor.phases.find((p) => p.id === "plan")!.instructions = "instructions/plan.md";
+    });
     const r = await applyWorkflowEdit("lean", { op: "renamePhase", id: "plan", to: "blueprint" }, rev);
-    expect(r.workflow.descriptor.phases.find((p) => p.id === "blueprint")?.instructions).toBe(before);
+    expect(r.workflow.descriptor.phases.find((p) => p.id === "blueprint")?.instructions).toBe("instructions/plan.md");
   });
 });
 

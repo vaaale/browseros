@@ -327,7 +327,7 @@ test.describe("scope-class routing", () => {
       const record = await getCase(caseId);
       expect(record?.scopeClass).toBe("d");
       expect(record?.status).toBe("notified");
-      expect(record?.timeline.some((t) => (t.note ?? "").includes("not present in data/user-apps"))).toBe(true);
+      expect(record?.timeline.some((t) => (t.note ?? "").includes("not in any of your marketplaces"))).toBe(true);
     } finally {
       await root.cleanup();
     }

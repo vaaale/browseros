@@ -31,8 +31,41 @@ frame). Two shapes are supported:
 - **Project** — a multi‑file TypeScript/React project that BOS **bundles** at
   install time. Use this for anything non‑trivial (components, state, real UI).
 
+An app can ship its own **images, fonts and other binary files** next to its code;
+they are installed exactly as written. An app may hold at most **500 files**, each
+at most **4 MiB**, and **32 MiB** in total. An install that goes over a limit is
+refused with a message naming the file (or the total) — nothing is left out
+silently.
+
 Apps can call BOS's own same‑origin APIs (for example, to read and write your
 files), so an app can integrate with the rest of the OS.
+
+---
+
+## Which marketplace it goes in
+
+Every app you build lives in one of **your marketplaces** — git repositories of
+your own apps, which you add in
+[Settings → Repositories](../settings/repositories.md#your-marketplaces). Before
+it builds, the assistant starts a feature branch for the app, and shows a card in
+the chat to confirm it:
+
+- **Changing an app you already have** — it goes where the app already lives. The
+  card says which marketplace that is; there is nothing to choose.
+- **A new app, one marketplace** — it goes there.
+- **A new app, several marketplaces** — the card asks **Create it in** with one row
+  per marketplace (and how many apps each holds). Pick one and create the branch.
+  If you already said which in your request ("build it in my team marketplace"),
+  that one is pre-selected.
+- **No marketplace yet** — the card says so and points you to Settings →
+  Repositories to add one first.
+
+In Build Studio, right-click a marketplace's heading and choose **New app in
+<marketplace>…** — the heading you chose is the answer.
+
+An app's marketplace is fixed by where it lives. To put it somewhere else later,
+**move** it — from the Marketplace app's **Move to…**, or by asking the assistant
+(see [moving an app](../tutorials/marketplace.md#11-moving-an-app-to-another-of-your-marketplaces)).
 
 ---
 
@@ -53,7 +86,11 @@ From **Settings → Apps** (or by asking the assistant):
 - **Uninstall** — remove the app; reinstall it from the Marketplace to get it back.
 - **Purge** — delete its files permanently (only for apps you authored).
 
-Apps you build are **versioned** in your own marketplace repository, so they are
+If an uninstall fails, or completes but hit a problem along the way (for example,
+the app's background service could not be stopped), Settings → Apps says so in a
+notice above the list.
+
+Apps you build are **versioned** in the marketplace repository they live in, so they are
 durable, portable content separate from the OS itself. Installing an app never
 copies it: BOS records the install as a single link to wherever the app already
 lives, so an app from a marketplace stays owned by that marketplace and updates

@@ -3,7 +3,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AutoSaveStatus } from "./AutoSaveStatus";
 import { useAutoSave } from "./hooks/useAutoSave";
+import { responseError } from "@/lib/http/response-error";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
 import { ToolGroupList, type GroupMeta } from "./tools/ToolGroupList";
+import type { ToolGroupOrigin } from "@/lib/agent/tool-groups";
 
 interface Capability {
   id: string;
@@ -31,7 +34,7 @@ interface EffectiveGroup extends GroupMeta {
   sourceDescription: string;
   sourceAliases: string[];
   overridden: boolean;
-  origin: "builtin" | "service";
+  origin: ToolGroupOrigin;
 }
 
 const MAX_FIND_RESULTS_MIN = 5;
@@ -57,6 +60,10 @@ function clampInt(n: number, min: number, max: number, fallback: number): number
 // here rewrites what the LLM sees for that tool across every agent. Deferred
 // visibility has no registry-wide concept — it's edited per agent in
 // Settings → Agents → [agent] → Tools.
+// Stable keyOf functions: a new one each render would remake the save queue.
+const descriptionKey = (p: { id: string }) => p.id;
+const groupKey = (p: { groupId: string }) => p.groupId;
+
 export function ToolsTab() {
   const [catalog, setCatalog] = useState<Capability[]>([]);
   // Description-only view (id → override description). The
@@ -69,34 +76,50 @@ export function ToolsTab() {
   const [toolCallTimeoutSec, setToolCallTimeoutSec] = useState<number>(TOOL_TIMEOUT_DEFAULT);
   const [maxAgentSteps, setMaxAgentSteps] = useState<number>(MAX_AGENT_STEPS_DEFAULT);
 
+  // Why a part of the page could not be read, per part — each still loads on
+  // its own, and none is drawn from defaults the next save would write.
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const [limitsLoaded, setLimitsLoaded] = useState(false);
+  const [limitsSaveError, setLimitsSaveError] = useState<string | null>(null);
+
   const load = useCallback(async () => {
+    const errors: string[] = [];
     try {
-      const res = (await fetch("/api/tool-descriptions").then((r) => r.json())) as Payload;
+      const r = await fetch("/api/tool-descriptions");
+      if (!r.ok) throw new Error(await responseError(r));
+      const res = (await r.json()) as Payload;
       setCatalog(res.catalog ?? []);
       setOverrides(descriptionMap(res.overrides ?? {}));
-    } catch { /* keep previous state */ }
+    } catch (err) {
+      errors.push(`the tool descriptions: ${(err as Error).message}`);
+    }
     try {
-      const res = (await fetch("/api/tool-groups").then((r) => r.json())) as { groups?: EffectiveGroup[] };
+      const r = await fetch("/api/tool-groups");
+      if (!r.ok) throw new Error(await responseError(r));
+      const res = (await r.json()) as { groups?: EffectiveGroup[] };
       setGroups(res.groups ?? []);
-    } catch { /* keep previous state */ }
+    } catch (err) {
+      errors.push(`the tool groups: ${(err as Error).message}`);
+    }
     try {
-      const res = (await fetch("/api/config").then((r) => r.json())) as {
-        schemas?: { namespace: string; values?: Record<string, unknown> }[];
-      };
-      const tools = (res.schemas ?? []).find((s) => s.namespace === "tools");
-      const v = tools?.values?.maxFindResults;
+      const tools = await readConfigNamespace("tools");
+      const v = tools.values.maxFindResults;
       if (typeof v === "number" && Number.isFinite(v)) {
         setMaxFindResults(clampInt(v, MAX_FIND_RESULTS_MIN, MAX_FIND_RESULTS_MAX, MAX_FIND_RESULTS_DEFAULT));
       }
-      const t = tools?.values?.toolCallTimeoutSec;
+      const t = tools.values.toolCallTimeoutSec;
       if (typeof t === "number" && Number.isFinite(t)) {
         setToolCallTimeoutSec(clampInt(t, TOOL_TIMEOUT_MIN, TOOL_TIMEOUT_MAX, TOOL_TIMEOUT_DEFAULT));
       }
-      const s = tools?.values?.maxAgentSteps;
+      const s = tools.values.maxAgentSteps;
       if (typeof s === "number" && Number.isFinite(s)) {
         setMaxAgentSteps(clampInt(s, MAX_AGENT_STEPS_MIN, MAX_AGENT_STEPS_MAX, MAX_AGENT_STEPS_DEFAULT));
       }
-    } catch { /* keep previous value */ }
+      setLimitsLoaded(true);
+    } catch (err) {
+      errors.push(`the limits: ${(err as Error).message}`);
+    }
+    setLoadErrors(errors);
   }, []);
 
   useEffect(() => {
@@ -107,16 +130,16 @@ export function ToolsTab() {
   // Persists tools-namespace values and notifies listeners (e.g. the tool
   // kernel's timeout cache) that a tools config value changed.
   const saveToolsValue = useCallback(async (values: Record<string, number>) => {
+    setLimitsSaveError(null);
     try {
-      await fetch("/api/config", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ namespace: "tools", values }),
-      });
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("bos:tools-config-updated"));
-      }
-    } catch { /* silently keep local state */ }
+      await writeConfigNamespace("tools", values);
+    } catch (err) {
+      setLimitsSaveError((err as Error).message);
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("bos:tools-config-updated"));
+    }
   }, []);
 
   const saveMaxFindResults = useCallback(async (value: number) => {
@@ -143,10 +166,7 @@ export function ToolsTab() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(body?.error || `Failed to save (${res.status})`);
-    }
+    if (!res.ok) throw new Error(await responseError(res));
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("bos:tool-descriptions-updated"));
     }
@@ -162,7 +182,8 @@ export function ToolsTab() {
     });
   }, [patchServer]);
 
-  const save = useAutoSave<{ id: string; description: string }>(saveDescription);
+  // Keyed: two tools' descriptions edited in a row are two saves, never one.
+  const save = useAutoSave<{ id: string; description: string }>(saveDescription, { keyOf: descriptionKey });
 
   const saveGroup = useCallback(async (patch: { groupId: string; description?: string; aliases?: string[] }) => {
     const res = await fetch("/api/tool-groups", {
@@ -170,10 +191,7 @@ export function ToolsTab() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(body?.error || `Failed to save (${res.status})`);
-    }
+    if (!res.ok) throw new Error(await responseError(res));
     setGroups((prev) =>
       prev.map((g) =>
         g.id !== patch.groupId
@@ -187,7 +205,7 @@ export function ToolsTab() {
       ),
     );
   }, []);
-  const groupSave = useAutoSave<{ groupId: string; description?: string; aliases?: string[] }>(saveGroup);
+  const groupSave = useAutoSave<{ groupId: string; description?: string; aliases?: string[] }>(saveGroup, { keyOf: groupKey });
 
   // The filter matches ids, descriptions and group aliases, and auto-expands
   // whatever it matched — collapsing 20+ groups otherwise makes finding one
@@ -218,9 +236,20 @@ export function ToolsTab() {
         <p className="text-[11px] text-white/50">
           Rewrite what the LLM sees for any tool. Per-agent deferred visibility is edited in Settings → Agents.
         </p>
-        <AutoSaveStatus status={groupSave.status === "saving" || groupSave.status === "error" ? groupSave.status : save.status} />
+        {groupSave.status === "saving" || groupSave.status === "error" ? (
+          <AutoSaveStatus status={groupSave.status} error={groupSave.error} />
+        ) : (
+          <AutoSaveStatus status={save.status} error={save.error} />
+        )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        {loadErrors.length > 0 && (
+          <p role="alert" className="mb-3 rounded bg-red-500/10 px-3 py-2 text-[11px] text-red-300">
+            Could not load {loadErrors.join("; ")}
+          </p>
+        )}
+        {limitsSaveError && <p className="mb-2 text-[11px] text-amber-300/80">Not saved: {limitsSaveError}</p>}
+        {limitsLoaded && (
         <div className="mb-3 flex flex-col gap-2 rounded-md border border-white/10 bg-white/[0.03] p-2.5">
           <label className="flex items-center gap-2 text-[11px] text-white/80">
             <span className="min-w-0 flex-1">
@@ -280,6 +309,7 @@ export function ToolsTab() {
             />
           </label>
         </div>
+        )}
         <label className="mb-2 flex items-center gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5">
           <span className="text-[10px] uppercase tracking-wide text-white/40">Filter</span>
           <input
@@ -302,7 +332,7 @@ export function ToolsTab() {
           items={visibleCatalog}
           groups={groups}
           forceOpen={forceOpen}
-          emptyMessage={catalog.length === 0 ? "Loading…" : "No tools match that filter."}
+          emptyMessage={catalog.length === 0 ? (loadErrors.length > 0 ? "No tools to show." : "Loading…") : "No tools match that filter."}
           renderGroupDetail={(group) => {
             const full = groups.find((g) => g.id === group.id);
             return full ? <GroupRow key={`${full.id}:${full.description}`} group={full} onSave={groupSave.save} /> : null;
@@ -424,7 +454,7 @@ function GroupRow({
     <div className="mb-2 rounded border border-white/10 bg-white/[0.02] p-2">
       <div className="mb-1 flex items-center justify-between gap-2">
         <span className="text-[10px] uppercase tracking-wide text-white/40">
-          Group description {group.origin === "service" && <span className="text-violet-300/70">· from item</span>}
+          Group description {group.origin !== "builtin" && <span className="text-violet-300/70">· from item</span>}
         </span>
         {group.overridden && (
           <button

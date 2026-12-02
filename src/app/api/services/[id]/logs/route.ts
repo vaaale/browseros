@@ -30,8 +30,10 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
       } finally {
         await handle.close();
       }
-    } catch {
-      content = "";
+    } catch (err) {
+      // No log yet (the service has never written one) is an empty log; a log
+      // that cannot be read is an error.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
 
     return NextResponse.json({ content });

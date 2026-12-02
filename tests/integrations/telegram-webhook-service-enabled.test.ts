@@ -51,9 +51,9 @@ function setup(label: string) {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- useTestDataDir is a test helper (temp-dir setup), not a React hook
   const { cleanup } = useTestDataDir(label);
   _resetKeyCache();
-  return () => {
+  return async () => {
     _resetKeyCache();
-    cleanup();
+    await cleanup();
   };
 }
 
@@ -83,7 +83,7 @@ test.describe("Telegram bot — service-level enabled is independent of its webh
       expect((await readWebhookConfig("telegram", "bot"))?.enabled).toBe(false);
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 });

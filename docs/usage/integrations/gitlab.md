@@ -45,9 +45,12 @@ else on this page:
 4. Save. GitLab's own **Test → Issues events** button is a good first check: BOS
    answers `200` and the delivery shows up in the **Events** app.
 
-If you ever need to replace the token, **Rotate secret** again — deliveries
-still carrying the previous one keep working for a short grace window, so an
-in-flight retry is not dropped. Paste the new one into GitLab when convenient.
+If you ever need to replace the token, **Rotate secret** again and paste the
+new one into GitLab. Deliveries still carrying the previous token keep working
+for **one hour** after the rotation, so an in-flight retry is not dropped and
+you have time to update GitLab; after that hour the previous token is refused
+and no longer routed — which is the point when you rotate because a token
+leaked.
 
 > **Rotate secret is what makes deliveries reach you.** On a shared,
 > multi-user BrowserOS the token is also how the front door knows which
@@ -126,13 +129,41 @@ tells you whether anything is expected of you.
 
 | Label | What your comment does |
 |---|---|
-| `Fix Proposed` | A proposed fix has been posted (Bug). **Approve it** and the agent creates a feature branch and writes the real spec. **Ask for changes** and it revises and stays here. |
+| `Fix Proposed` | A proposed fix has been posted (Bug). **Approve it** (an Approver comments `/approve`) and the agent creates a feature branch and writes the real spec. **Ask for changes** and it revises and stays here. |
 | `Spec Drafted` | The same, for `Feature` / `Improvement`: a draft spec has been posted. |
-| `Design Complete` | The real spec (and mockup and design) are on the branch. **Approve** and the agent plans, tasks, and implements. **Ask for changes** and it revises the design and stays here. |
+| `Design Complete` | The real spec (and mockup and design) are on the branch. **Approve** (`/approve`) and the agent plans, tasks, and implements. **Ask for changes** and it posts the revised design and stays here; your next `/approve` writes it to the branch and continues. |
 | **`Needs Review`** | **The implementation is finished and the preview is healthy.** Check it, then **promote** — that is yours to do, always. |
 
 **Side states** — `Needs Input` (blocked, the agent asked you a question) and
 `Failed` (it hit something it could not work around; the comment says what).
+
+### Who can approve: the Approvers, with `/approve`
+
+On a public project anyone can comment on your issues, and anyone can write
+"approved" into one. So the agent does **not** decide what an approval is —
+BrowserOS does, before the agent runs:
+
+- An approval is a comment whose **first line is `/approve`** (anything after it
+  is your direction for the step, e.g. `/approve — call it log-filter`).
+- It counts only when its author is one of the **Approvers**: Settings →
+  Integrations → GitLab → **Workflow → Approvers**, GitLab usernames,
+  comma-separated.
+- **Default:** when you connect GitLab under **Git providers**, the account you
+  connect becomes the one Approver — if you have never set the list. With the
+  list empty, nothing approves: the agent triages and drafts, and stops at every
+  gate.
+
+Anything else — "lgtm", "go ahead", a stranger's `/approve` — is feedback: the
+agent revises in a comment and stays at the gate (and, if it reads like an
+approval, tells you an Approver approves with `/approve`).
+
+What the agent can do follows from that, in BrowserOS's code rather than in its
+instructions: on a new issue, and on any comment that is not an approval, it has
+your GitLab MCP server and its skill — it can read, comment and label, and
+nothing else on your machine. Only a run started by an Approver's `/approve` can
+create the branch, write the spec, and delegate the implementation. It never has
+a shell, memory, the web or a browser. And it cannot post `/approve` itself —
+your GitLab token is usually yours, so that would approve its own work.
 
 ### The two approval gates
 
@@ -140,20 +171,19 @@ This is the shape of the whole thing, and it is worth knowing before you use it:
 
 1. The agent posts a **draft** — a proposed fix, or a draft spec — as a comment,
    and stops. Nothing has been written to the repository yet.
-2. You **approve** in a comment. Now it creates the issue's feature branch —
+2. You **approve** — comment `/approve`. Now it creates the issue's feature branch —
    ordinary numbering, `bos/<NNN>-<slug>`, the next number in the spec project —
    writes the **real** `spec.md` (plus `mockup.html` and `design.md` if the
    feature has a UI), attaches them to the issue, and stops at
    `Design Complete`.
-3. You **approve the design**. It writes `plan.md` and `tasks.md`, hands the
+3. You **approve the design** — `/approve` again. It writes `plan.md` and `tasks.md`, hands the
    implementation to the Developer on the same branch, and stops at
    `Needs Review`.
 4. You **promote**. The agent never does.
 
-At either gate the agent has to read your comment as *approval* or *as a request
-for changes*, and it says which reading it chose in its reply — so a misread
-costs you one comment to correct. If you are being brief, "approved" and "please
-change X" are the two phrasings it never gets wrong.
+At either gate, `/approve` from an Approver is the only thing that moves the
+issue on; every other comment is read as a request for changes or a remark. The
+agent opens its reply with which it was.
 
 You can open **Build Studio** on the branch at any point and see the whole spec
 tree, the mockup and the design — the branch artifacts are the real thing; the
@@ -164,8 +194,8 @@ issue comments are the view of them.
 On the **issue** it comments and it labels; that is all. It will not close your
 issue and will not open a merge request.
 
-On the **branch** — and only after you have approved — it writes spec artifacts
-and delegates an implementation.
+On the **branch** — and only in a run an Approver's `/approve` started — it
+writes spec artifacts and delegates an implementation.
 
 **It never promotes and never merges.** There is no tool in its reach that
 could. `Needs Review` is where it stops and you take over. This boundary is
@@ -188,12 +218,14 @@ carries on from exactly where it paused — it does not start over or repeat its
 earlier comments.
 
 **It is waiting at a gate (`Spec Drafted` / `Fix Proposed` / `Design Complete` /
-`Needs Review`).** Your comment is read as approval or as a request for changes.
-Approve and it advances (see "The two approval gates" above). Ask for changes —
-"the proposed fix misses the batch path", "the spec should cover imports too" —
-and it revises, posts the new version as a fresh comment, and stays at the same
-label so you can look again. Reply as many times as you like. A request for
-changes never creates a branch, so revising costs you nothing but a comment.
+`Needs Review`).** An Approver's `/approve` advances it (see "Who can approve"
+above). Any other comment is a request for changes — "the proposed fix misses
+the batch path", "the spec should cover imports too" — and it revises, posts the
+new version as a fresh comment, and stays at the same label so you can look
+again. Reply as many times as you like. A request for changes never creates a
+branch, so revising costs you nothing but a comment. At `Design Complete` and
+`Needs Review` the revision is posted as a proposal; `/approve` puts it on the
+branch.
 
 When you are satisfied at `Needs Review`, **you** promote and close the issue;
 the agent never will.
@@ -242,6 +274,8 @@ handlers can subscribe at once; each acts independently.
 | **401** even though you just pasted a freshly rotated token | On a shared deployment, a delivery is routed to your account by its token; a version of BrowserOS from before this was fixed never registered GitLab tokens for routing, so every delivery was turned away at the front door | Update BrowserOS, then **Rotate secret** once and paste the new token into GitLab. Rotating is what registers it. |
 | GitLab reports **404** | The webhook is disabled | Enable it in the panel. (A disabled and an unknown webhook answer identically, on purpose — a stranger probing the URL learns nothing.) |
 | The event appears but the issue is untouched | The triage handler is off | Events → Configuration → enable `gitlab-issue-triage`. |
+| You approved and the agent only revised ("not an approval") | The comment was not `/approve` on its first line, or you are not in **Approvers** | Settings → Integrations → GitLab → Workflow → Approvers: add your GitLab username, then comment `/approve`. |
+| A `GitLab triage failed` event says **`run_error`** naming a **Claude Code agent** | The Workflow card points triage at a Claude Code agent, whose tools BrowserOS cannot limit to the triage set | Pick a local agent (the seeded Gitlab Issue Agent is one). |
 | A `GitLab triage failed` event says **`no_output`** | The run produced no tool calls at all — it ended with nothing recorded | Open the agent (Settings → Agents) and check it has usable tools; an empty MCP allowlist leaves it with nothing to call. |
 | A `GitLab triage failed` event says **`mcp_not_attempted`** | The agent did work, but never tried a GitLab MCP call — so GitLab itself is not implicated | Add the GitLab server to the agent's **mcp** allowlist, and check the `gitlab-issue-triage` skill is available to it. |
 | A `GitLab triage failed` event says **`mcp_rejected`** | The agent *did* call GitLab and every call came back an error | Read the event's `cause` — it quotes what the server said verbatim (e.g. `401 Unauthorized`) — and fix that: usually an expired token or a server missing from the allowlist. |

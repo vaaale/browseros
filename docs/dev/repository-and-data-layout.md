@@ -15,7 +15,7 @@ data/specs/  (BOS_SPECS_ROOT)    External spec stores — GITIGNORED, not tracke
                                  seeded/synced from seed/spec-store/; edited as SOURCE via the
                                  Developer agent. Organized into Projects (037) — a "bos" Project
                                  holds the NNN-feature specs (e.g. bos/000-browseros-core/); the
-                                 store root itself still holds overview.md, discrepancies.md, and
+                                 store root itself still holds overview.md and
                                  .specify/memory/constitution.md, outside any Project.
   user-specs/                    User-owned, writable store (own git repo); backs the
                                  Documents/Specs VFS mount (027 SpecFS). Also organized into
@@ -67,23 +67,27 @@ src/
     agent/                      CopilotKit wiring + *Actions.tsx + renderers
   lib/
     os-client.ts                Client fetch helpers: fsClient, settingsClient
-    net.ts                      fetchText(), isBlockedHost() (SSRF guard)
+    net.ts                      fetchText()/fetchResource() (web_fetch's local path)
+    ssrf/                       fetchPublic() + isPrivateAddress() (THE SSRF guard)
     mime.ts, proxy-path.ts, proxy-rewrite.ts   Web-browser proxy helpers
     config/                     Pluggable config system: types, registry, store
-    plugins/                    Agent-run hook pipeline: registry.ts, loader.ts, settings.ts,
-                                types.ts, monitor.ts, validator.ts
+    plugins/                    Agent-run hook pipeline: registry.ts, settings.ts, types.ts,
+                                legacy-config.ts (the guard itself is assistant/hooks.ts)
     marketplace/                 schema.ts, client.ts — marketplace manifest + install glue
                                 (apps, skills, specs, services, server plugins)
-    apps/                       store.ts (install/uninstall/restore/purge), build.ts (esbuild)
+    apps/                       store.ts (install/uninstall/purge), build.ts (esbuild),
+                                item-files.ts (item file content + limits)
+    process/                    THE way server code starts a process (058): index.ts
+                                (execFile, start, runOnServerExit), connection.ts, the
+                                helper process-helper.mjs. Lint refuses child_process elsewhere
     gitfs/store.ts              Thin git layer for the content repo
-    datafs/                     clone.ts (preview clone backends), probe.ts (fs capabilities)
+    datafs/                     probe.ts (fs capabilities; the clone itself is the Supervisor's)
     devharness/                 harness-config.ts (cli: claude|opencode, or mcp),
                                 supervisor.ts (client)
     docs/store.ts               Read-only reader of the project docs/ trees (usage + dev)
     system/git.ts               Scoped git helper (branch/add/status)
-    dev/repo-fs.ts              Repo-scoped source FS (jailed; local dev sub-agents)
-    dev/run-command.ts          Allowlisted command runner (typecheck/lint/build)
-    mcp/                        client.ts, store.ts, types.ts, ui.ts
+    dev/repo-fs.ts              Repo-scoped source reader (read-only, jailed, refuses data/)
+    mcp/                        client.ts, stdio-transport.ts, store.ts, types.ts, ui.ts
     automation/playwright-mcp.ts   Managed Playwright MCP server config
     playwright/probe.ts         Shared "is a browser available?" probe
     workflows/                  types, store, runner, validate, generate, install, template
@@ -91,9 +95,13 @@ src/
       config.ts                 CORE_POLICY (always-on) + DEFAULT_PERSONALITY
       instructions.ts           composeInstructions(): policy + agent + memory + skills
       provider.ts, provider-meta.ts   AI provider config + metadata; familyOf()
-      llm.ts                    Provider-agnostic complete() + runToolLoop()
-      openai-chat-adapter.ts    Forces OpenAI Chat Completions (not Responses)
-      runtime.ts                CopilotRuntime options (wires MCP servers)
+      sampling.ts               what a run samples with; SAMPLING_CAPABILITY per provider (060)
+      reasoning.ts              reasoning effort (065): four levels, REASONING_CAPABILITY per
+                                provider, and the sampling Anthropic refuses alongside it
+      model-call/               THE model call (056): callModel(), one streaming adapter per
+                                provider API, transport, named failures, continuation
+      llm.ts                    complete() + runToolLoop() on callModel
+      embeddings/               THE embeddings call (065): embedTexts(), typed errors
       tool-manifest.ts          Curated tool list shown in the Tools panel
       conversations.ts          VFS-backed thread + message store (keyed by agentId)
       conversations-sanitize.ts trimToSettledTail() (never resume an in-flight turn)
@@ -116,60 +124,149 @@ data/                           ALL runtime state (gitignored) — see below
 | `data/specs/` | External spec stores (`BOS_SPECS_ROOT`, 027), each organized into Projects (037-project-layer, `<store>/<project-id>/...` — pure organizational folders, no git-activation of their own). `bos-system-specs/` (**read-only, unconditionally**, seeded from `seed/spec-store/`) + `user-specs/` (writable only on a real `bos/*` feature branch — the same one used for BOS's own source; backs the `Documents/Specs` SpecFS mount). `.worktrees/<storeId>/<branch>` holds `os/fs/spec-fs.ts`'s self-provisioned 020 feature-branch worktrees (used when the Supervisor isn't running). |
 | `data/settings.json` | OS settings (wallpaper, accent, theme). |
 | `data/config/<ns>.json` | Generic per‑namespace config (e.g. `dev-harness`, `browser-automation`, `datafs`, `assistant`, `build-studio`). `plugins.json` holds the hook-pipeline's active set + order + per-plugin config. |
-| `data/user-apps/` | The user's own private **marketplace** repo (002-service-daemons, 034) — the same layout as any marketplace clone: `marketplace.json` + `items/<id>/`. BOS ensures it's a git repo (`ensureRepo()` at boot, a no-op if the user already cloned their own remote) and maintains `marketplace.json` by merge, but never populates or deletes item content. Each `items/<id>/` is a service/app item source (`services/`, `config/`, optional `app/`/`spec/`/`doc/`/`hooks/`); `dataDir()/system/*` symlinks point at `items/<id>/…` once installed. Keyed internally as `LOCAL_MARKETPLACE_ID = "user-apps"` — a location, not the repo's identity. |
-| `data/system/<item-id>` | **The** installed-state record (035): one symlink per item, pointing at the item wherever it lives (`data/marketplace/<mktId>/items/<id>` or `data/user-apps/items/<id>`). Facets are found by a depth-2 scan through it — `<id>/app/`, `<id>/services/service.json`, `<id>/plugin/bos-plugin.json`, `<id>/spec/`, `<id>/hooks/`. Uninstalling is one `rm`. Installing copies nothing. |
-| `data/system/config/<item-id>/` | BOS-owned mutable state for an item: its `config/` defaults seeded at install, plus what BOS and the item write at runtime (`runtime.json`, `capabilities.json`). Survives uninstall, so a reinstall keeps the user's settings. The one permitted copy — config must never live inside a read-only marketplace clone. |
-| `data/config/<id>/` | Symlink to a service item's `config/` dir; holds its user-editable config file(s) plus a manager-owned `runtime.json` (actual bound port/host). |
-| `data/marketplace/<mktId>/items/<itemId>/` | Marketplace item clones (source for `installMarketplaceItem`/`installServerPlugin`, left in place after uninstall for re-install). |
+| `data/user-marketplaces/<id>/` | The user's **own** marketplaces (071) — every one a git repo with the same layout as any marketplace clone: `marketplace.json` + `items/<id>/`. The folder **is** the registration: discovered by listing this directory (`listWritableMarketplaces`, `src/lib/marketplace/writable.ts`), created and deleted only by Settings → Repositories or the setup wizard. BOS maintains each `marketplace.json` by merge, but never populates or deletes item content. Each `items/<id>/` is an item source (`services/`, `config/`, optional `app/`/`plugin/`/`spec/`/`doc/`); `dataDir()/system/*` symlinks point at `items/<id>` once installed. See [Your marketplaces](#your-marketplaces-datauser-marketplaces-071). |
+| `data/system/<item-id>` | **The** installed-state record (035): one symlink per item, pointing at the item wherever it lives (`data/marketplace/<mktId>/items/<id>` or `data/user-marketplaces/<mktId>/items/<id>`). Facets are found by a depth-2 scan through it (`readItemFacets`, `src/system/items/installed.ts`) — `<id>/app/`, `<id>/services/service.json`, `<id>/plugin/bos-plugin.json`, `<id>/spec/`, `<id>/docs/`, `<id>/method/method.json`. Removing the link is one `rm`, done by the one uninstall (`uninstallItem`). Installing copies nothing but the agents the item brings (into `data/agents/`, removed again by its uninstall unless the user edited them). |
+| `data/system/.method-pack-opt-ins.json` | The user's consent for items whose code (a plugin, a service, or a method pack's executable `tools`) comes from a marketplace other than their own (057 FR-005a, `src/system/items/origin-opt-in.ts`): a JSON list of **item** ids. Recorded by the Marketplace install's consent dialog (`trust: true`), revoked by uninstall; read by the plugin loader, the method-pack registration and the service manager. The name predates 057 (method packs had it first) and is kept so an older BOS still reads it. Per process, beside the install links: a consent given in a preview stays with that preview's install. |
+| `data/system/.plugin-opt-ins-grandfathered` | Marker of the one-time boot pass (`plugin-consent-grandfather`) that recorded consent for every marketplace plugin or service item installed before 057. Written only after every record succeeded; absent → the pass runs again on the next boot. |
+| `data/system/config/<item-id>/` | BOS-owned mutable state for an item: its `config/` defaults seeded at install (never a `runtime.json`), its user-editable service config file(s), plus what BOS writes at runtime — `capabilities.json`, and `runtime.json` (the port/host the service is bound to, present **only while it is bound**; the Supervisor routes the service's traffic by it). Survives uninstall, so a reinstall keeps the user's settings. The one permitted copy — config must never live inside a read-only marketplace clone. |
+| `data/marketplace/<mktId>/items/<itemId>/` | Marketplace item clones (source for `installMarketplaceItem`, left in place after uninstall for re-install). |
+| `data/app-data/<item-id>/` | **Canonical data** (`canonicalDataDir()`, so it survives a discarded preview): an item's own data directory — what its plugin writes through `sdk.data` (`src/lib/bos-plugins/item-data.ts`), plus two entries BOS's stores own: `storage.json` (the app `storage` capability, `src/lib/apps/app-storage.ts`) and `conversations/` (reserved for 058). Never inside the item. Kept by uninstall; deleted by the uninstall dialog's "Also delete data". |
+| `data/app-storage/<item-id>.json` | **Canonical data.** The legacy location of an app's key/value storage, kept as a **mirror** of `app-data/<id>/storage.json`: every write goes to both, because older BOS versions sharing canonical data still read and write this file; a read loads both, and when they differ the later one wins wholly. Deleted with `app-data/<id>/` by "Also delete data". |
 | `data/logs/services/<id>.log` | Service worker stdout/stderr, tailed by the Settings log viewer. |
-| `data/provider.json` | AI provider config incl. the API key — **masked** in API responses. |
+| `data/provider.json` | AI provider config incl. the API key — **masked** in API responses. Optional `maxContinuations` (056; absent = the endpoint's default). |
 | `data/mcp-servers.json` | Chat MCP servers. |
 | `data/memory/USER.md`, `data/memory/MEMORY.md` | Curated memory surfaces. |
 | `data/skills/<id>/SKILL.md` (+ `scripts/`, `references/`) or `data/skills/<id>.md` | Skill library. `.usage.json` sidecar + `.archive/`. |
-| `data/agents/<id>/AGENT.md` | Agent definitions — sub‑agents AND the assistant's personality agents. |
+| `data/agents/<id>/AGENT.md` | Agent definitions — sub‑agents AND the assistant's personality agents, and the agents installed items bring (copied in with an `.installed-from.json` provenance record; an item's agent may be `visibility: item`). |
+| `data/agents/<id>/.permissions.json` | An installed item's agent only (068): the permissions the USER changed — per field (`tools`, `skills`, `mcp`, `deferredTools`) the ids added to and removed from the item's defaults. Applied over the item's `AGENT.md` by the agent store's one composition, excluded from the copy's content hash, kept by an update, removed by the uninstall. Absent when the user changed nothing; written atomically; an older BOS ignores it (the agent runs on its item's defaults there). |
 
-> **Schema compatibility:** because the Supervisor shares one canonical `data/`
-> across versions and promote is code‑only, on‑disk `data/` schema changes MUST stay
-> backward‑compatible (a future rollback would run prior code against the same store).
+> **Schema compatibility:** `data/` layout changes migrate **forward**, with no
+> backward‑compatibility shims — waived for now, while BOS has one user (071). What
+> is not waived: existing data is migrated to the new layout by one migration under
+> `tools/migrate/`, canonical data, every data clone and worktree included. Restore
+> the old rule (older code must still read new data) before BOS has a second user.
+> See [design heuristics](./design-heuristics.md#data-layout-changes-migrate-forward).
 
 ---
 
-## User apps (`data/user-apps/`, 002-service-daemons)
+## Your marketplaces (`data/user-marketplaces/`, 071)
 
-The user's **own** private **marketplace** — a GitFS repo with exactly the same
-shape as the central one, so the same repository can serve as either
-(`034-user-apps-marketplace-parity`):
+The user's **own** marketplaces — as many as they like, each a GitFS repo with
+exactly the same shape as any published one, so the same repository can serve as
+either (`034-user-apps-marketplace-parity`):
 
 ```
-data/user-apps/
-├── marketplace.json          ← BOS-maintained, by MERGE (see below)
-└── items/<id>/               ← services/, config/, optional app/ spec/ doc/ hooks/
+data/user-marketplaces/
+├── alex-apps/                ← id = folder name, fixed for life
+│   ├── .git/
+│   ├── marketplace.json      ← BOS-maintained, by MERGE (see below)
+│   └── items/<id>/           ← services/, config/, optional app/ plugin/ doc/, and its specs:
+│       └── specs/            ←   spec-kit · BOS: spec-store.json + NNN-feature/ folders (092)
+└── team-apps/
+    └── …
 ```
 
-BOS runs `ensureRepo()` on it at boot (a no-op if the user already cloned their
-own remote there) and never populates or deletes item content. Installing an item
-only ever creates symlinks under `dataDir()/system/`; uninstalling only ever
-removes them. This is the ONE install target for every item, **apps included** —
-assistant-built apps land at `items/<id>/app/`, there is no separate apps repo
-(see [Installed apps](./apps/installed-apps.md)).
+**An app's specs (087, 092).** The folder holding the item's `spec-store.json` (else
+`spec/`). Under spec-kit · BOS an app is upstream's project: `specs/NNN-feature/`, one
+folder per feature. A folder holding `spec.md` directly is one spec (another method's
+app). `tools/migrate/092-speckit-apps.mjs` moved each spec-kit app's one spec from
+`spec/` to `specs/001-<app>/`, in every checkout of the user's marketplaces (canonical
+data and each data clone's, committed in each), including marketplaces registered
+by symlink. It updates corresponding catalog paths without changing versions or
+other item metadata. The Supervisor runs it at startup, and
+BOS's boot refuses an app left unmigrated, naming the command:
 
-**BOS does maintain `marketplace.json`**, which reverses the earlier "never write
-generated artifacts here" rule. It writes only that one file, only by
+```
+node tools/migrate/092-speckit-apps.mjs [canonicalData] [clonesDir]
+```
+
+**The folder is the registration.** There is no list beside it: a marketplace is
+any directory under `user-marketplaces/` whose name is one safe path segment
+(the item-id rule) — **or a link to one**: a developer who keeps their items in a
+checkout of their own links it in (`user-marketplaces/mine -> ../../my-checkout`),
+and it is as much theirs as a folder. One resolver reads it — `src/lib/marketplace/writable.ts`
+(`listWritableMarketplaces`, `getWritableMarketplace`, `marketplaceOfItem`,
+`marketplaceChoices`) — and the Supervisor, which cannot import BOS, carries the
+same rule in `tools/supervisor/lib/marketplaces.mjs`. Both are held to one fixture
+(`tests/fixtures/user-marketplaces.mjs`) by their own contract tests; change one
+and the other's test is where you find out. A directory without `.git` is still
+**listed**, with an `error` — a marketplace that silently vanished from every list
+would read as data loss; so is a link that leads nowhere, with the reason — but
+only a repository can hold items.
+
+**No id is special.** There is no "default" marketplace and no code path that
+names one: `tests/marketplace/no-user-apps-literal.test.ts` fails on a hardcoded
+marketplace path anywhere in `src/`, `tools/supervisor/` or `seed/`. The id is at
+once the folder name, the GitFS id, the tag remote configs are stored under, and a
+branch scope's `marketplaceId`, which is why it can never be renamed. The name you
+see everywhere comes from the repo's own `marketplace.json`.
+
+**Item ids are unique across all of them.** `installItem` refuses an id that
+already exists in another of the user's marketplaces, and adding a marketplace
+whose item ids clash is refused. That is what lets *an item's marketplace be
+wherever it lives* (`marketplaceOfItem`): no tool asks "which marketplace?" for an
+existing item.
+
+BOS never creates a marketplace on its own — only when the user adds one
+(Settings → Repositories, the setup wizard; `addWritableMarketplace` /
+`removeWritableMarketplace` in `src/lib/marketplace/writable-admin.ts`) — and never
+populates or deletes item content. Installing an item only ever creates a symlink
+under `dataDir()/system/`; uninstalling only ever removes it. A marketplace is the
+install target for every item the user authors, **apps included** — an
+assistant-built app lands at `items/<id>/app/` in the marketplace its feature
+branch is tied to (see [Installed apps](./apps/installed-apps.md)).
+
+**BOS does maintain each `marketplace.json`**, which reverses the earlier "never
+write generated artifacts here" rule. It writes only that one file, only by
 reconciliation — add entries for new `items/` directories, prune entries whose
 directory is gone, never touch a field it did not author — and only when the
 serialized result actually differs from what is on disk, so reading the catalog
 never dirties the repo. Regeneration is forbidden: curated `tags`, `icon`,
 descriptions, non-standard entrypoints (`items/x/app/dist`) and plugin facets
-(`voiceEngine`, `runtime: "plugin-served"`) exist only in the manifest.
+(`voiceEngine`, `runtime: "plugin-served"`) exist only in the manifest. A
+marketplace with no manifest yet is named after its id. Registering a read-only
+marketplace whose manifest id matches one of the user's is rejected as a
+duplicate, and the other way round. Each marketplace shows up as its own row in
+Settings → Repositories. See [Service Daemons](./apps/services.md).
 
-`LOCAL_MARKETPLACE_ID = "user-apps"` is the internal key for *this slot*,
-identified by **location**, not the repo's identity — the displayed name and id
-come from its own `marketplace.json`. A fresh, uninitialised repo is named
-`<username>-marketplace` from the bastion-injected `x-bos-username`, which is why
-that happens lazily on the first catalog read rather than at boot. Registering a
-remote whose manifest id matches the local one is rejected as a duplicate. The
-slot shows up as its own entry in Settings → Versions. See
-[Service Daemons](./apps/services.md).
+### The 071 migration (`data/user-apps` → `data/user-marketplaces/user-apps`)
+
+Before 071 there was exactly one local marketplace, `data/user-apps/`. It is moved
+once, **keeping its id** `user-apps` (so its remote configs keep resolving), by
+`tools/migrate/071-user-marketplaces.mjs` — plain Node, no BOS imports, every step
+idempotent on its own:
+
+1. canonical `data/user-apps` → `data/user-marketplaces/user-apps` — a **link**
+   (`data/user-apps -> ../../bos-marketplace`, a checkout kept elsewhere) is moved
+   as a link to the same target, made absolute, never deleted;
+2. the same in every data clone (`BOS_DATA_CLONES/bos/<branch>`) — a mounted branch
+   worktree is moved and then `git worktree repair`ed, so open branches keep working;
+   a clone's link to canonical's old place is re-made pointing at the new one;
+3. every install link (`system/<id>`) that pointed into the old path, in canonical
+   data and every clone, is rewritten (`relinkItems`, absolute stays absolute);
+4. every `marketplace-item` scope in `data/system/branch-scopes.json` gets
+   `marketplaceId: "user-apps"`;
+5. a code worktree's stale `data/user-apps` convenience link is removed.
+
+It refuses, naming both paths, when both the old and the new folder exist.
+
+**Who runs it.** The Supervisor, first thing at startup, before anything reads the
+data it moves (`runDataMigrations`, `tools/supervisor/lib/data-migrations.mjs`) —
+it owns canonical data, the clones and the worktrees. When it moved anything it
+also logs every open `bos/*` branch whose **code** predates 071: that branch's
+preview still looks for `data/user-apps`, so its apps do not load there until the
+branch is updated from base (accepted, not shimmed). BOS run **without** a
+Supervisor does not migrate: its first boot step, `user-marketplaces-layout`
+(`src/lib/boot/steps.ts`), fails on a legacy `data/user-apps` and names the
+command, and every step that loads item code (method packs, plugin consent, item
+plugins, the service registry) is skipped with it as the reason. Run
+
+```
+node tools/migrate/071-user-marketplaces.mjs [canonicalData] [clonesDir] [worktreesDir]
+```
+
+from the BOS checkout (defaults: `BOS_DATA_DIR` or `./data`, `BOS_DATA_CLONES` or
+`./bos-data-clones`, `BOS_WORKTREES` or `./bos-worktrees`), then start BOS again.
 
 ---
 
@@ -202,7 +299,7 @@ Three shapes, one rule — **`repoRoot` is the nearest ancestor holding `.git`**
 | Store | `root` | `repoRoot` |
 |---|---|---|
 | `user-specs` | the repo itself | the same directory |
-| an item | `user-apps/items/<id>/spec` | the shared `user-apps` repo |
+| an item | `user-marketplaces/<m>/items/<id>/spec` (or the folder holding its `spec-store.json`, 087) | its marketplace's repo `user-marketplaces/<m>` |
 | a project | `<repo>/openspec` | `<repo>` |
 
 **The walk up is bounded to one level** (`MAX_REPO_WALK_UP`). Unbounded, it
@@ -237,6 +334,11 @@ with the repository rather than being guessed from where a directory sits.
 
 An **absent** `kind` keeps today's behaviour exactly (a directory-scanned store
 is `user-specs`), so no existing store changes meaning and there is no migration.
+
+Registration itself writes only `arbitrary` since 071: a marketplace the user
+adds is one of their own marketplaces under `user-marketplaces/`, not a spec
+store (see [Marketplaces are not registered here](#marketplaces-are-not-registered-here)).
+`marketplace` stays a readable kind for the store-kind rules.
 
 Kind decides binding scope and what a Project is — see `src/lib/specs/store-kind.ts`
 and 049's table. **Kind and ownership are different axes**: only
@@ -281,6 +383,22 @@ agreement by running the Supervisor's own `listSpecStores()` in a child process
 (its `SPECS_ROOT` is read at module load, so it has to be a real process) and
 comparing the result to `listStores()` on one fixture.
 
+**They also agree on what counts as "not there".** Both answer an absence —
+`ENOENT`/`ENOTDIR`: no specs root yet, no manifest, no `.git`, a dangling link —
+as "not a store", and **throw** on everything else (`isAbsence` in each). Both
+used to read every failure as "no stores", so a specs root BOS could not read
+(permissions — e.g. after a `docker exec` as root) made every store vanish from
+Build Studio and Settings → Repositories, and made a promote couple no spec
+store at all, i.e. promote a feature without merging its specs. The Supervisor
+merely logged it. Pinned by `tests/specs/stores-read-errors.test.ts` and
+`tests/supervisor/spec-store-discovery-errors.test.mjs`.
+
+The two startup-hygiene passes that list stores — `pruneAllCoupledWorktrees` and
+`reconcileWorkspaces` — contain the failure on purpose: they log it and
+reconcile nothing that boot (no workspace is reclaimed on the strength of a
+listing that failed), because a Supervisor that will not start cannot be
+repaired from the UI. Every path that *depends* on the answer lets it throw.
+
 **A mount is the store's REPO, not the store.** For most stores they are the same
 directory. For a registered repository they are not, so the mount is the whole
 project and `resolveInStore` descends by
@@ -290,7 +408,8 @@ Supervisor — one less thing the two sides have to agree about.
 
 ### Every write needs a feature branch — creating a folder included
 
-`prepareWrite` (`src/lib/dev/spec-fs.ts`) has no exemptions. A Project manifest
+`prepareStoreWrite` (`src/lib/specs/branch-route.ts` — the one write preparation
+both spec doors call) has no exemptions. A Project manifest
 used to be one, so that making an empty folder did not require picking a branch.
 That was defensible while every store was BOS's own and became wrong the moment
 050 admitted the user's repositories, where the write is a commit on their
@@ -317,23 +436,23 @@ A failed registration rolls back in reverse and leaves nothing: partial
 registration is worse than failure, because it looks like success *and* blocks
 the retry.
 
-### One writable marketplace
+### Marketplaces are not registered here
 
-`user-apps` only. `LOCAL_MARKETPLACE_ID` is singular through
-`marketplace/client.ts` (18 call sites), `item-stores.ts` scans one directory by
-design, and — the real cost — `user-apps` is **branch-coupled** (038): `spec-fs`
-resolves `<previewDataDir>/user-apps` so an item's spec travels with its app's
-code onto a feature branch. A second writable marketplace needs that same
-coupling, which is Supervisor worktree machinery rather than a loop over a list.
-
-Deferred until *sharing* is the need. Organising a large collection does not
-justify it.
+A marketplace of the user's is added through the same Settings → Repositories
+dialog (Kind = Marketplace) but is **not** a spec store and has no
+`spec-store.json`: it is a repository under `user-marketplaces/<id>/`
+([above](#your-marketplaces-datauser-marketplaces-071)), its stores are its
+items, and the route hands it to `addWritableMarketplace` instead of
+`registerRepository`. Both paths share one duplicate-remote check,
+`ownerOfRemote` (`src/lib/specs/remote-owner.ts`), which matches a URL against
+every remote of the user's marketplaces, the registered read-only marketplaces
+and the spec stores — so a repository cannot be added twice under two kinds.
 
 ## Environment variables
 
 | Var | Effect | Default |
 |---|---|---|
-| `BOS_DATA_DIR` | Runtime‑state root (includes installed items under `user-apps/` + `system/`) | `<cwd>/data` |
+| `BOS_DATA_DIR` | Runtime‑state root (includes the user's marketplaces under `user-marketplaces/` and install links under `system/`) | `<cwd>/data` |
 | `BOS_SPECS_ROOT` | Spec-store container root. The Supervisor sets it explicitly per version (020): previews → `<worktree>/specs` (store worktrees on the feature branch), base → the canonical root | `<dataDir>/specs` |
 | `BOS_SPECS_SEED` | `0` disables store seeding (set by the Supervisor for previews — seeding is base's job) | — |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | Seed the default provider | — |

@@ -23,6 +23,7 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
+import { freshModule } from "../services/_fresh-module";
 import { decideSeedAction, seedRev } from "../../src/lib/agent/seed-sync";
 
 test("decision table: only a stamped, unedited copy is ever written to", () => {
@@ -73,13 +74,11 @@ test("the hash covers a skill's assets, not just SKILL.md", () => {
 // directory at module scope, so each case needs a genuinely fresh module —
 // dropping it from the require cache gives one that also picks up this test's
 // BOS_DATA_DIR. seed/ itself is BOS source, driven as-is.
-/* eslint-disable @typescript-eslint/no-require-imports */
 const AGENT_STORE = "../../src/lib/agent/subagents/store";
 const SKILL_STORE = "../../src/lib/agent/skills/store";
 
 function reload<T>(mod: string): T {
-  delete require.cache[require.resolve(mod)];
-  return require(mod) as T;
+  return freshModule<T>(require.resolve(mod));
 }
 const agentStore = () => reload<typeof import("../../src/lib/agent/subagents/store")>(AGENT_STORE);
 const skillStore = () => reload<typeof import("../../src/lib/agent/skills/store")>(SKILL_STORE);
@@ -114,7 +113,7 @@ test("an untouched seeded agent is refreshed when the shipped copy changes", asy
     // from the seed; historically the backfill migration supplied it.
     expect(readFileSync(live, "utf8")).toContain("tools: [");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -130,7 +129,7 @@ test("a locally edited seeded agent is never overwritten", async () => {
     await agentStore().listSubAgents();
     expect(readFileSync(live, "utf8")).toContain("MY OWN PROMPT");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -150,7 +149,7 @@ test("an untouched agent dropped from seed/ is archived, not deleted", async () 
     expect(existsSync(join(dir, "agents", ".archive", "retired-agent", "AGENT.md"))).toBe(true);
     expect(existsSync(gone)).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -166,7 +165,7 @@ test("an agent the user created is left alone when it isn't in seed/", async () 
 
     expect((await agentStore().listSubAgents()).some((a) => a.id === "my-agent")).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -210,7 +209,7 @@ test("EVERY seeded agent and skill lands with a stamp that matches its bytes on 
     await skillStore().listSkills();
     expect(checked.map((k) => readFileSync(join(dir, k, ".seed-rev"), "utf8"))).toEqual(before);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -225,17 +224,11 @@ test("a seeded skill lands stamped, with its reference documents", async () => {
     // so they survived build-studio becoming pack-owned in 046.
     expect(readFileSync(join(dir, "skills", "bos-domain", "references", "target-marketplace-item.md"), "utf8")).toContain("docs/` facet");
 
-    // spec-kit-driver is a PACK skill since 046 and reconciles by the
-    // bundled-asset provenance contract, NOT by `.seed-rev`. Asserting a stamp
-    // on it would pass only while the relocation was incomplete — this
-    // asymmetry is the feature's known shape (agents discovered, skills
-    // copied), so pin it rather than leaving the old assertion to fail
-    // confusingly. It is named for its METHOD: each pack ships its own driver,
-    // and the generic routing lives in the agent's prompt.
-    expect(existsSync(join(dir, "skills", "spec-kit-driver", ".seed-rev")), "a pack skill carries no seed stamp").toBe(false);
-    expect(existsSync(join(dir, "skills", "spec-kit-driver", ".installed-from.json")), "it carries provenance instead").toBe(true);
+    // spec-kit-driver is a METHOD skill: since 073 it is read in place from
+    // the built-in pack and never seeded into the library at all.
+    expect(existsSync(join(dir, "skills", "spec-kit-driver")), "a method skill is not in the library").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -243,12 +236,14 @@ test("a locally edited skill is never overwritten by re-seeding", async () => {
   const { dir, cleanup } = useTestDataDir("seed-sync-skill-local");
   try {
     await skillStore().listSkills();
-    const live = join(dir, "skills", "spec-kit-driver", "SKILL.md");
-    writeFileSync(live, "---\nname: Spec Kit Driver\n---\nMY OWN SKILL BODY\n");
+    // A seeded library skill (spec-kit-driver was the example until 073 took
+    // method skills out of the library).
+    const live = join(dir, "skills", "bos-domain", "SKILL.md");
+    writeFileSync(live, "---\nname: BOS Domain\n---\nMY OWN SKILL BODY\n");
 
     await skillStore().listSkills();
     expect(readFileSync(live, "utf8")).toContain("MY OWN SKILL BODY");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

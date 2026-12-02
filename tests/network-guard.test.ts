@@ -6,8 +6,8 @@
 // the `test:unit` npm script, which is exactly the kind of thing that gets
 // dropped by an unrelated edit to package.json without anyone noticing. It is
 // load-bearing: nothing in src/ short-circuits a model call when no provider
-// is configured (src/lib/agent/llm.ts sends the request with the api key
-// "MISSING"), so with the guard gone, any test that reaches runSubAgent
+// is configured (src/lib/agent/model-call/transport.ts sends the request with the
+// api key "MISSING"), so with the guard gone, any test that reaches runSubAgent
 // silently starts talking to a real provider again — a developer's LAN LLM
 // server or the live Anthropic API — and the suite goes back to passing or
 // timing out based on how fast that external service answers.

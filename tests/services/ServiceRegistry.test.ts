@@ -6,7 +6,8 @@
 import "./_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
-import { mkdirSync, writeFileSync, symlinkSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync, symlinkSync } from "fs";
+import { execFileSync } from "child_process";
 import { ServiceRegistry } from "../../src/core/service/ServiceRegistry";
 import type { ServiceManifest, ServiceRegistryEvent } from "../../src/core/service/types";
 import { useTestDataDir } from "./_test-env";
@@ -15,11 +16,17 @@ function manifestJson(id: string, extra: Partial<ServiceManifest> = {}): string 
   return JSON.stringify({ id, name: id, version: "1.0.0", entry: "index.js", ...extra });
 }
 
-/** Lays out dataDir()/user-apps/items/<id>/services/service.json and, when
- *  `install` is true, the ONE install symlink dataDir()/system/<id> -> the item
- *  (035-install-by-symlink). There is no per-facet link farm. */
-function createSourceItem(dataDir: string, id: string, opts: { install?: boolean; manifestOverride?: string } = {}): void {
-  const itemDir = join(dataDir, "user-apps", "items", id);
+/** Lays out `<id>/services/service.json` in one of the user's marketplaces
+ *  (`dataDir()/user-marketplaces/<marketplace>/items/`, a git repo — 071) and,
+ *  when `install` is true, the ONE install symlink dataDir()/system/<id> -> the
+ *  item (035-install-by-symlink). There is no per-facet link farm. */
+function createSourceItem(dataDir: string, id: string, opts: { install?: boolean; manifestOverride?: string; marketplace?: string } = {}): void {
+  const marketplace = join(dataDir, "user-marketplaces", opts.marketplace ?? "user-apps");
+  if (!existsSync(join(marketplace, ".git"))) {
+    mkdirSync(marketplace, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: marketplace });
+  }
+  const itemDir = join(marketplace, "items", id);
   const servicesDir = join(itemDir, "services");
   mkdirSync(servicesDir, { recursive: true });
   writeFileSync(join(servicesDir, "service.json"), opts.manifestOverride ?? manifestJson(id));
@@ -41,7 +48,22 @@ test.describe("initialize / discoverServices", () => {
       await registry.initialize();
       expect(registry.getSourceServices().map((s) => s.id)).toEqual(["svc-a"]);
     } finally {
-      cleanup();
+      await cleanup();
+    }
+  });
+
+  // 071: the scan read ONE hardcoded `user-apps/items` — a service in any other
+  // marketplace of the user's was never offered.
+  test("discovers services from EVERY one of the user's marketplaces", async () => {
+    const { dir, cleanup } = useTestDataDir("registry-discover-own-marketplaces");
+    try {
+      createSourceItem(dir, "svc-a", { marketplace: "alex-apps" });
+      createSourceItem(dir, "svc-b", { marketplace: "team-apps" });
+      const registry = new ServiceRegistry();
+      await registry.initialize();
+      expect(registry.getSourceServices().map((s) => s.id).sort()).toEqual(["svc-a", "svc-b"]);
+    } finally {
+      await cleanup();
     }
   });
 
@@ -58,7 +80,7 @@ test.describe("initialize / discoverServices", () => {
       await registry.initialize();
       expect(registry.getSourceServices().map((s) => s.id)).toEqual(["svc-b"]);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -72,7 +94,7 @@ test.describe("initialize / discoverServices", () => {
       await registry.initialize(); // should be a no-op
       expect(registry.getSourceServices().map((s) => s.id)).toEqual(["svc-a"]);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 });
@@ -87,7 +109,7 @@ test.describe("getSourceServices / getAllServices / getService", () => {
       await registry.discoverServices();
       expect(registry.getSourceServices().map((s) => s.id)).toEqual(["svc-source-only"]);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -105,7 +127,7 @@ test.describe("getSourceServices / getAllServices / getService", () => {
       expect(byId["svc-installed"].state).toBe("stopped");
       expect(byId["svc-source-only"].installed).toBe(false);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -118,7 +140,7 @@ test.describe("getSourceServices / getAllServices / getService", () => {
       expect(registry.getService("svc-installed")?.id).toBe("svc-installed");
       expect(registry.getService("does-not-exist")).toBeUndefined();
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -127,7 +149,7 @@ test.describe("getSourceServices / getAllServices / getService", () => {
     try {
       // An installed item whose services/service.json is unparseable. Installed
       // state is the system/<id> link, so build the item then link it (035).
-      const itemDir = join(dir, "user-apps", "items", "svc-broken");
+      const itemDir = join(dir, "user-marketplaces", "user-apps", "items", "svc-broken");
       mkdirSync(join(itemDir, "services"), { recursive: true });
       writeFileSync(join(itemDir, "services", "service.json"), "{ not valid json");
       mkdirSync(join(dir, "system"), { recursive: true });
@@ -137,7 +159,7 @@ test.describe("getSourceServices / getAllServices / getService", () => {
       expect(registry.getService("svc-broken")?.state).toBe("corrupted");
       expect(registry.getService("svc-broken")?.corruptedReason).toBeTruthy();
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 });
@@ -206,6 +228,25 @@ test.describe("setState / setWorker / setBound / incrementRestart / resetRestart
     expect(registry.getService("svc-x")?.boundPort).toBe(4000);
     expect(registry.getService("svc-x")?.boundHost).toBe("127.0.0.1");
     expect(events).toContainEqual({ type: "service:bound", id: "svc-x", port: 4000, host: "127.0.0.1" });
+  });
+
+  test("clearBound forgets the port and emits service:unbound — Settings → Services drops the address it shows", () => {
+    const registry = registryWithService();
+    registry.setBound("svc-x", 4000, "127.0.0.1");
+    const events: ServiceRegistryEvent[] = [];
+    registry.on((e) => events.push(e));
+    registry.clearBound("svc-x");
+    expect(registry.getService("svc-x")?.boundPort).toBeNull();
+    expect(registry.getService("svc-x")?.boundHost).toBeNull();
+    expect(events).toEqual([{ type: "service:unbound", id: "svc-x" }]);
+  });
+
+  test("clearBound on a service bound to nothing is silent", () => {
+    const registry = registryWithService();
+    const events: ServiceRegistryEvent[] = [];
+    registry.on((e) => events.push(e));
+    registry.clearBound("svc-x");
+    expect(events).toEqual([]);
   });
 
   test("incrementRestart increments and returns the running count", () => {

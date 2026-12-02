@@ -4,8 +4,12 @@ import path from "path";
 import { getRegistration } from "@/lib/config/registry";
 import { dataDir } from "@/os/data-dir";
 import { getSourceRepoRoot } from "@/lib/gitops/filesystems";
-import { resolveHarnessSelection, normalizeOpenCodeProvider, openCodeModelProviderId } from "./provider";
+import { resolveHarnessSelection, normalizeOpenCodeProvider, openCodeModel } from "./provider";
 import type { McpServerConfig } from "@/lib/mcp/types";
+import { orAbsent } from "@/os/path-exists";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+// The rule that decides a value is a secret by its key's name (004 FR-005).
+import { secretStrings } from "../../../tools/supervisor/redact.cjs";
 
 // ── Harness credential storage (010/026) ────────────────────────────────────
 // Claude Code and OpenCode read their auth from files under $HOME. In a
@@ -44,6 +48,29 @@ function vertexServiceAccountPath(): string {
 
 export function getVertexServiceAccountPath(): string {
   return vertexServiceAccountPath();
+}
+
+/** The pasted credential files — what the log's redaction of held secrets
+ *  stamps to know they changed (the CLIs rewrite them too: a refreshed token). */
+export function harnessCredentialFiles(): string[] {
+  return [claudeCredsPath(), openCodeAuthPath(), vertexServiceAccountPath()];
+}
+
+/** The secret values the pasted credential files hold, for the log's
+ *  redaction of held secrets (src/lib/config/secret-values.ts); never written
+ *  anywhere. In a JSON file, every string whose key's name marks it a secret
+ *  (`accessToken`, `refreshToken`, `private_key`, …) and OpenCode's plain
+ *  `key`; a file that is not JSON is credential material whole. */
+export async function harnessCredentialSecrets(): Promise<string[]> {
+  const out: string[] = [];
+  for (const file of harnessCredentialFiles()) {
+    const raw = await orAbsent(fs.promises.readFile(file, "utf8"));
+    if (raw === undefined || !raw.trim()) continue;
+    const parsed = parseJsonOrUndefined(raw);
+    if (parsed === undefined) out.push(raw.trim());
+    else out.push(...secretStrings(parsed, ["key"]));
+  }
+  return out;
 }
 
 export function hasClaudeCreds(): boolean {
@@ -126,7 +153,7 @@ export function clearVertexServiceAccount(): void {
  * files by generate-config.ts) — so local dev with a real ~/.claude and no
  * BOS-side customization at all keeps working unaffected (029-settings-dev-harness).
  */
-export function harnessCredentialEnv(): Record<string, string> {
+function harnessCredentialEnv(): Record<string, string> {
   if (!hasClaudeCreds() && !hasOpenCodeAuth() && !hasGeneratedHarnessConfig()) return {};
   const home = harnessHome();
   return {
@@ -134,6 +161,27 @@ export function harnessCredentialEnv(): Record<string, string> {
     XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_DATA_HOME: path.join(home, ".local", "share"),
   };
+}
+
+// Claude Code's auth and routing variables. BOS's own server environment
+// carries some of them for BOS's own use (.env seeds the Anthropic provider
+// with ANTHROPIC_API_KEY, and run-dev-supervisor.sh exports .env), and Claude
+// Code ranks an ambient ANTHROPIC_API_KEY above the CLAUDE_CODE_OAUTH_TOKEN the
+// generated settings.json supplies — so the token set in Settings was never used.
+const CLAUDE_AUTH_ENV = /^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/;
+
+/**
+ * The environment to spawn a headless harness CLI with. When Settings → Dev
+ * Harness configures the harness, its auth comes from those settings alone, so
+ * the server's own Claude auth variables are not inherited; with no Dev
+ * Harness customization the ambient environment passes through unchanged.
+ */
+export function harnessProcessEnv(): NodeJS.ProcessEnv {
+  const managed = harnessCredentialEnv();
+  if (Object.keys(managed).length === 0) return { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...managed };
+  for (const key of Object.keys(env)) if (CLAUDE_AUTH_ENV.test(key)) delete env[key];
+  return env;
 }
 
 // How the developer sub-agent is run (Settings → Dev Harness):
@@ -169,20 +217,27 @@ export async function getHarnessConfig(): Promise<HarnessConfig> {
   const timeoutMs = (typeof v.cliTimeoutSec === "number" ? v.cliTimeoutSec : CLI_TIMEOUT_SEC_FALLBACK) * 1000;
 
   if (harness === "opencode") {
-    // The `--model` CLI flag must be provider-qualified ("<providerId>/<model>"),
-    // same as opencode.json's own `model` field (generate-config.ts) — a bare
-    // model id (e.g. "Qwen3.8-27B") can't be resolved to a provider by OpenCode
-    // and fails at request time with a generic "Unexpected server error".
-    const providerId = openCodeModelProviderId(normalizeOpenCodeProvider(v));
-    const model = opencodeModel && providerId ? `${providerId}/${opencodeModel}` : opencodeModel || undefined;
+    // The `--model` CLI flag must be provider-qualified exactly once
+    // ("<providerId>/<model>"), same as opencode.json's own `model` field
+    // (generate-config.ts) — a bare or doubly-qualified id can't be resolved
+    // by OpenCode and fails at request time with a generic "Unexpected server error".
+    const model = openCodeModel(normalizeOpenCodeProvider(v), opencodeModel)?.qualified;
     return { mode: "cli", tool: "opencode", cwd, model, timeoutMs };
   }
   // harness === "claude"
   if (claudeRunMode === "cli") return { mode: "cli", tool: "claude", cwd, model: claudeModel || undefined, timeoutMs };
   if (claudeRunMode === "stdio") {
+    // A stdio server starts from the MCP SDK's minimal default environment (no
+    // ANTHROPIC_* is inherited), so only the harness HOME needs adding.
     return {
       mode: "mcp",
-      server: { name: "dev-harness", transport: "stdio", endpoint: (typeof v.command === "string" && v.command.trim()) || "claude mcp serve", cwd },
+      server: {
+        name: "dev-harness",
+        transport: "stdio",
+        endpoint: (typeof v.command === "string" && v.command.trim()) || "claude mcp serve",
+        cwd,
+        env: harnessCredentialEnv(),
+      },
     };
   }
   return { mode: "mcp", server: { name: "dev-harness", transport: claudeRunMode, endpoint: (v.url as string) || "" } };

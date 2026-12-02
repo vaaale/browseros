@@ -2,7 +2,14 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useOSStore } from "@/store/os-provider";
-import type { AppManifest } from "@/os/types";
+import type { AppCapability, AppManifest } from "@/os/types";
+import { CAPABILITY_LABELS, capabilitiesIn } from "@/components/apps/capability-labels";
+import { PLUGIN_USES, isPluginUse, type PluginUse } from "@/lib/bos-plugins/types";
+import { PluginConsentDialog } from "@/components/apps/PluginConsentDialog";
+import { ModulePicker, type PickerModule } from "@/components/apps/ModulePicker";
+import { MoveItemDialog } from "@/components/apps/MoveItemDialog";
+import { UninstallItemDialog, type UninstallOutcome } from "@/components/apps/UninstallItemDialog";
+import { describeItemUpdate, type ItemUpdateResult } from "@/system/items/update-summary";
 
 // Marketplace app (028): browse registered marketplaces and their items, add a
 // marketplace by git URL, sync/remove, and ADOPT a spec (fork into the user spec
@@ -25,7 +32,7 @@ interface Item {
   serverPlugin?: { version: string };
   /** 045 FR-012: a spec-framework pack. An item can be method-ONLY, so it has
    *  to count as installable or no Install button renders. */
-  method?: { id: string; version: string; modules?: { id: string; label?: string; default?: boolean; requiresConfig?: boolean }[] };
+  method?: { id: string; version: string; modules?: PickerModule[] };
 }
 
 /** Does this item ship a BOS plugin (voice engine, integration or server plugin)?
@@ -34,11 +41,6 @@ function hasPluginFacet(item: Item): boolean {
   return !!(item.voiceEngine || item.integration || item.serverPlugin);
 }
 
-/** The local marketplace slot: the repo at dataDir()/user-apps/, which has the
- *  same layout as any registered clone (034). This id keys the SLOT by location,
- *  not the repo's identity — the section title comes from its own manifest. */
-const LOCAL_MARKETPLACE_ID = "user-apps";
-
 interface Catalog {
   id: string;
   name: string;
@@ -46,32 +48,90 @@ interface Catalog {
   lastSynced: string | null;
   items: Item[];
   error?: string;
+  /** One of the user's OWN marketplaces (071) — told by the server, never
+   *  decided here from an id: it has Rescan, not Sync, and is removed in
+   *  Settings → Repositories, not here. */
+  writable?: boolean;
 }
 
 const API = "/api/marketplace";
-const SKILLS_API = "/api/skills";
-const SERVICES_API = "/api/services";
 
-async function fetchSkillIds(): Promise<Set<string>> {
-  try {
-    const r = await fetch(SKILLS_API);
-    if (!r.ok) return new Set();
-    const d = (await r.json()) as { skills?: Array<{ id: string }> };
-    return new Set((d.skills ?? []).map((s) => s.id));
-  } catch {
-    return new Set();
+/** A failed op, keeping the server's answer: its `code` is what the consent
+ *  dialog keys on (057 FR-005a). */
+class OpError extends Error {
+  constructor(
+    message: string,
+    readonly body: Record<string, unknown>,
+  ) {
+    super(message);
   }
 }
 
+const CONSENT_REQUIRED = "plugin-consent-required";
+
+/** What the consent dialog asks about: an install, or a sync that would change
+ *  the code of items the user consented to. */
+type ConsentAsk =
+  | {
+      kind: "install";
+      marketplaceId: string;
+      marketplaceName: string;
+      commit: string;
+      item: Item;
+      modules?: string[];
+      /** Its server code — empty when it ships none and is asked about only for `capabilities`. */
+      ships: string[];
+      uses: PluginUse[];
+      /** What its app asks for, which "Trust and install" grants (035). */
+      capabilities: AppCapability[];
+    }
+  | { kind: "sync"; marketplaceId: string; marketplaceName: string; commit: string; items: { itemId: string; itemName: string; addsUses: PluginUse[] }[] };
+
+/** The server's declared uses, kept to the ones this client can name. */
+const usesIn = (v: unknown): PluginUse[] => (Array.isArray(v) ? v.filter(isPluginUse) : []);
+
+/** A use's consent sentence, its term in bold (065, mockup screen 1). */
+function UseConsent({ use }: { use: PluginUse }) {
+  const { consent, term } = PLUGIN_USES[use];
+  const at = consent.indexOf(term);
+  return (
+    <>
+      {consent.slice(0, at)}
+      <b className="text-white/80">{term}</b>
+      {consent.slice(at + term.length)}
+    </>
+  );
+}
+
+/** The code an item ships, as the consent dialog names it: a plugin and a
+ *  service run inside BOS's process; a method's tools are programs agents run
+ *  with run_command. */
+function shipsText(ships: string[]): string {
+  const parts = [
+    ships.includes("plugin") ? "a plugin" : "",
+    ships.includes("service") ? "a service" : "",
+    ships.includes("tools") ? "executable tools" : "",
+  ].filter(Boolean);
+  return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : (parts[0] ?? "code");
+}
+const SKILLS_API = "/api/skills";
+const SERVICES_API = "/api/services";
+
+// These throw rather than answering an empty set: "could not ask" read as
+// "nothing installed", so every installed skill and service was offered for
+// install again. The callers show the error.
+async function fetchSkillIds(): Promise<Set<string>> {
+  const r = await fetch(SKILLS_API);
+  if (!r.ok) throw new Error(`Could not list installed skills (HTTP ${r.status})`);
+  const d = (await r.json()) as { skills?: Array<{ id: string }> };
+  return new Set((d.skills ?? []).map((s) => s.id));
+}
+
 async function fetchInstalledServiceIds(): Promise<Set<string>> {
-  try {
-    const r = await fetch(SERVICES_API);
-    if (!r.ok) return new Set();
-    const d = (await r.json()) as { services?: Array<{ id: string; installed?: boolean }> };
-    return new Set((d.services ?? []).filter((s) => s.installed).map((s) => s.id));
-  } catch {
-    return new Set();
-  }
+  const r = await fetch(SERVICES_API);
+  if (!r.ok) throw new Error(`Could not list installed services (HTTP ${r.status})`);
+  const d = (await r.json()) as { services?: Array<{ id: string; installed?: boolean }> };
+  return new Set((d.services ?? []).filter((s) => s.installed).map((s) => s.id));
 }
 
 export default function MarketplaceApp() {
@@ -95,6 +155,9 @@ export default function MarketplaceApp() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [consent, setConsent] = useState<ConsentAsk | null>(null);
+  /** A method pack's module choice, before the install (075). */
+  const [picking, setPicking] = useState<{ marketplaceId: string; item: Item; selected?: string[] } | null>(null);
 
   const refresh = useCallback(async () => {
     const [catalogRes, skillIds, serviceIds] = await Promise.all([
@@ -122,7 +185,9 @@ export default function MarketplaceApp() {
         setInstalledSkillIds(skillIds);
         setInstalledServiceIds(serviceIds);
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (alive) setError(`Could not load the marketplace: ${(err as Error).message}`);
+      });
     return () => { alive = false; };
   }, []);
 
@@ -157,54 +222,45 @@ export default function MarketplaceApp() {
       body: JSON.stringify(body),
     });
     const d = (await r.json()) as Record<string, unknown>;
-    if (!r.ok) throw new Error((d.error as string) || "Request failed");
+    if (!r.ok) throw new OpError((d.error as string) || "Request failed", d);
     return d;
   }, []);
+
+  const marketplaceName = useCallback((id: string) => catalog.find((m) => m.id === id)?.name ?? id, [catalog]);
 
   /** An item is one thing, even when it bundles several installable facets
    *  (e.g. the Terminal item ships both an app and a service) — one click
    *  installs everything the item offers. Adopting a spec stays a separate
    *  action (it forks a copy for editing, not a running install). */
   const installItem = useCallback(
-    async (marketplaceId: string, item: Item) => {
-      // 045 FR-013 — a method pack carrying a `plugin/` facet is SERVER CODE.
-      // "Install a spec framework" reads far lighter to a user than "run this
-      // author's code in my BOS process", and the catalog row looks identical
-      // either way. Confirm before installing, naming what actually happens.
+    async (marketplaceId: string, item: Item, opts: { commit?: string; modules?: string[] } = {}) => {
+      // Whether an item's server code may run is the SERVER's decision (057
+      // FR-005a): an install that needs the user's consent answers 409
+      // `plugin-consent-required`, the consent dialog asks, and "Trust and
+      // install" sends back the commit the server described. The app holds no copy of the
+      // policy. (It used to `window.confirm` for method packs alone, and nothing
+      // recorded the answer.)
       //
-      // Distinct from FR-013a's origin gate, which the SERVER enforces and
-      // which no UI can satisfy: that one refuses outright without a recorded
-      // per-pack opt-in. This is informed consent for the case the gate
-      // permits — a pack from the user's own user-apps.
       // 048 T012 / FR-006 — module selection, mirroring BMAD's own installer:
       // BMM is selected by default and needs config; BMB and CIS are not. Asked
-      // BEFORE the code warning, so a user who declines the modules never sees
-      // a trust prompt for an install they were not going to do.
-      let modules: string[] | undefined;
+      // BEFORE the consent, so a user who declines the modules never sees a
+      // trust prompt for an install they were not going to do; a trusted repeat
+      // reuses the answer.
+      const modules = opts.modules;
       const declared = item.method?.modules ?? [];
-      if (declared.length > 0) {
-        const defaults = declared.filter((m) => m.default !== false).map((m) => m.id);
-        const answer = window.prompt(
-          `"${item.name}" ships ${declared.length} modules. Which do you want?\n\n` +
-            declared
-              .map((m) => `  ${m.id}${m.label ? ` — ${m.label}` : ""}${m.requiresConfig ? "  (needs configuration)" : ""}`)
-              .join("\n") +
-            `\n\nComma-separated. You can change this later by reinstalling.`,
-          defaults.join(", "),
-        );
-        if (answer === null) return; // cancelled
-        modules = answer.split(",").map((s) => s.trim()).filter(Boolean);
+      if (!opts.commit && declared.length > 0 && modules === undefined) {
+        // 075: a dialog of checkbox cards (ModulePicker), pre-filled with the
+        // stored selection on a reinstall. Its Install comes back here with
+        // `modules` set.
+        let selected: string[] | undefined;
+        if (item.method) {
+          const r = await fetch(`/api/methods/modules?pack=${encodeURIComponent(item.method.id)}`);
+          if (r.ok) selected = ((await r.json()) as { selected?: string[] }).selected;
+        }
+        setPicking({ marketplaceId, item, selected });
+        return;
       }
 
-      if (item.method && hasPluginFacet(item)) {
-        const ok = window.confirm(
-          `"${item.name}" is a spec-method pack that also ships a plugin — server-side code that runs inside your BOS process, ` +
-            `not just templates and prompts.\n\n` +
-            `It can do anything your BOS can do. Install it only if you trust its source.\n\n` +
-            `Install "${item.name}"?`,
-        );
-        if (!ok) return;
-      }
       setBusy(true);
       setError(null);
       setNotice(null);
@@ -215,7 +271,13 @@ export default function MarketplaceApp() {
         // `item.method` must be in this condition too, or no install op is
         // ever issued for a method-only pack even once the button renders.
         if (item.app || item.services || item.method || hasPluginFacet(item)) {
-          const d = await rawOp({ op: "install-item", id: marketplaceId, itemId: item.id, ...(modules ? { modules } : {}) });
+          const d = await rawOp({
+            op: "install-item",
+            id: marketplaceId,
+            itemId: item.id,
+            ...(modules ? { modules } : {}),
+            ...(opts.commit ? { trust: true, commit: opts.commit } : {}),
+          });
           const installed = d.installed as { app?: AppManifest; serviceId?: string; pluginId?: string } | undefined;
           if (installed?.app) registerApp(installed.app);
           if (item.app) installedKinds.push("app");
@@ -237,37 +299,93 @@ export default function MarketplaceApp() {
           `Installed "${item.name}"${installedKinds.length > 1 ? ` (${installedKinds.join(" + ")})` : ""} — ` +
             (onlyMethod
               ? "pick it from the Method dropdown on a store or project in Build Studio."
-              : "find it on your desktop, or manage it in Settings → Plugins → Services."),
+              : "find it on your desktop, or manage it in Settings → Services."),
         );
       } catch (e) {
+        if (e instanceof OpError && e.body.code === CONSENT_REQUIRED && typeof e.body.commit === "string") {
+          const ships = Array.isArray(e.body.ships) ? (e.body.ships as string[]) : [];
+          const uses = usesIn(e.body.uses);
+          const capabilities = capabilitiesIn(e.body.capabilities);
+          setConsent({ kind: "install", marketplaceId, marketplaceName: marketplaceName(marketplaceId), commit: e.body.commit, item, modules, ships, uses, capabilities });
+          return;
+        }
         setError((e as Error).message);
       } finally {
         setBusy(false);
       }
     },
-    [rawOp, refresh, registerApp],
+    [rawOp, refresh, registerApp, marketplaceName],
   );
 
-  /** Uninstall whatever the item installed — the mirror of installItem. One op,
-   *  because the server dispatches on the INSTALLED facets rather than on what a
-   *  manifest currently claims. */
-  const uninstallItem = useCallback(
-    async (item: Item) => {
+  /** Sync a marketplace. A sync that would change the code of an item the user
+   *  consented to answers 409 and asks first (057 Q-10); "Trust and update"
+   *  repeats it with the commit described by the question. */
+  const syncMarketplace = useCallback(
+    async (marketplaceId: string, commit?: string) => {
       setBusy(true);
       setError(null);
       setNotice(null);
+      const name = marketplaceName(marketplaceId);
       try {
-        await rawOp({ op: "uninstall-item", itemId: item.id });
-        unregisterApp(item.id);
+        const d = await rawOp({ op: "sync", id: marketplaceId, ...(commit ? { trust: true, commit } : {}) });
         await refresh();
-        setNotice(`Uninstalled "${item.name}".`);
+        // What the item update did (src/system/items/update.ts): new code
+        // that failed to load, and (068 A-1) agents the user edited, which
+        // wait for their decision in Settings → Agents — in the one wording a
+        // Pull of one of the user's marketplaces uses too.
+        const attention = describeItemUpdate({
+          reloaded: Array.isArray(d.reloaded) ? (d.reloaded as string[]) : [],
+          reloadFailures: Array.isArray(d.reloadFailures) ? (d.reloadFailures as ItemUpdateResult["reloadFailures"]) : [],
+          assets: Array.isArray(d.assets) ? (d.assets as ItemUpdateResult["assets"]) : [],
+        });
+        setNotice(attention ? `Synced ${name}. ${attention}` : `Synced ${name}`);
       } catch (e) {
+        if (e instanceof OpError && e.body.code === CONSENT_REQUIRED && typeof e.body.commit === "string") {
+          const items = Array.isArray(e.body.items)
+            ? (e.body.items as { itemId: string; itemName: string; addsUses?: unknown }[]).map((i) => ({ ...i, addsUses: usesIn(i.addsUses) }))
+            : [];
+          setConsent({ kind: "sync", marketplaceId, marketplaceName: name, commit: e.body.commit, items });
+          return;
+        }
         setError((e as Error).message);
       } finally {
         setBusy(false);
       }
     },
-    [rawOp, refresh, unregisterApp],
+    [rawOp, refresh, marketplaceName],
+  );
+
+  const confirmConsent = useCallback(() => {
+    const ask = consent;
+    setConsent(null);
+    if (!ask) return;
+    if (ask.kind === "install") void installItem(ask.marketplaceId, ask.item, { commit: ask.commit, modules: ask.modules });
+    else void syncMarketplace(ask.marketplaceId, ask.commit);
+  }, [consent, installItem, syncMarketplace]);
+
+  /** The item whose uninstall is being confirmed (UninstallItemDialog — the
+   *  one op, which dispatches on the INSTALLED facets rather than on what a
+   *  manifest currently claims). */
+  const [uninstalling, setUninstalling] = useState<Item | null>(null);
+  /** "Move to…" (071): an item of the user's, and the marketplace it is in. */
+  const [moving, setMoving] = useState<{ item: Item; from: string } | null>(null);
+  /** Moving only means something with more than one marketplace of one's own. */
+  const ownMarketplaces = catalog.filter((c) => c.writable && !c.error);
+
+  /** The uninstall happened: refresh, and say what it reported. */
+  const uninstalled = useCallback(
+    async (item: Item, outcome: UninstallOutcome) => {
+      setUninstalling(null);
+      setError(null);
+      unregisterApp(item.id);
+      await refresh();
+      const kept = outcome.keptAgents.length ? ` Kept the agents you edited: ${outcome.keptAgents.map((a) => a.name).join(", ")}.` : "";
+      setNotice(`Uninstalled "${item.name}".${kept}`);
+      // The uninstall completed, but something did not shut down cleanly
+      // (e.g. the plugin's deactivate() threw) — say so rather than hide it.
+      if (outcome.warnings.length) setError(`Uninstalled "${item.name}", but: ${outcome.warnings.join("; ")}`);
+    },
+    [refresh, unregisterApp],
   );
 
   const toggleCollapsed = useCallback((id: string) => {
@@ -329,7 +447,7 @@ export default function MarketplaceApp() {
               count={items.length}
               active={selectedRepo === mk.id}
               hasError={!!mk.error}
-              local={mk.id === LOCAL_MARKETPLACE_ID}
+              local={!!mk.writable}
               onClick={() => selectRepo(mk.id)}
             />
           ))}
@@ -405,12 +523,12 @@ export default function MarketplaceApp() {
               <div className="flex shrink-0 gap-2" onClick={(e) => e.stopPropagation()}>
                 <button
                   disabled={busy}
-                  onClick={() => void op({ op: "sync", id: mk.id }, () => setNotice(`Synced ${mk.name}`))}
+                  onClick={() => void syncMarketplace(mk.id)}
                   className="rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20 disabled:opacity-40"
                 >
-                  {mk.id === LOCAL_MARKETPLACE_ID ? "Rescan" : "Sync"}
+                  {mk.writable ? "Rescan" : "Sync"}
                 </button>
-                {mk.id !== LOCAL_MARKETPLACE_ID && (
+                {!mk.writable && (
                   <button
                     disabled={busy}
                     onClick={() => void op({ op: "remove", id: mk.id })}
@@ -471,7 +589,7 @@ export default function MarketplaceApp() {
                         <button
                           disabled={busy}
                           // Adopting forks the spec into a new item of the user's
-                          // own (user-apps), written on a feature branch — so it
+                          // own (in one of their marketplaces), written on a feature branch — so it
                           // hands off to Build Studio (028), which owns the branch
                           // prompt. The nonce makes a repeat click a new request.
                           onClick={() =>
@@ -496,10 +614,20 @@ export default function MarketplaceApp() {
                       {installed && (
                         <button
                           disabled={busy}
-                          onClick={() => void uninstallItem(item)}
+                          onClick={() => setUninstalling(item)}
                           className="rounded bg-white/10 px-2 py-1 text-xs font-medium hover:bg-red-500/30 disabled:opacity-40"
                         >
                           Uninstall
+                        </button>
+                      )}
+                      {mk.writable && ownMarketplaces.length > 1 && (
+                        <button
+                          disabled={busy}
+                          onClick={() => setMoving({ item, from: mk.id })}
+                          data-testid={`marketplace-move-${item.id}`}
+                          className="rounded bg-white/10 px-2 py-1 text-xs font-medium hover:bg-white/20 disabled:opacity-40"
+                        >
+                          Move to…
                         </button>
                       )}
                     </div>
@@ -514,6 +642,123 @@ export default function MarketplaceApp() {
         })}
       </div>
       </div>
+      {picking && (
+        <ModulePicker
+          itemName={picking.item.name}
+          modules={picking.item.method?.modules ?? []}
+          selected={picking.selected}
+          onCancel={() => setPicking(null)}
+          onConfirm={(ids) => {
+            const { marketplaceId, item } = picking;
+            setPicking(null);
+            void installItem(marketplaceId, item, { modules: ids });
+          }}
+        />
+      )}
+      {consent?.kind === "install" && (
+        <PluginConsentDialog
+          title={consent.ships.length > 0 ? `${consent.item.name} runs code inside BOS` : `${consent.item.name} asks for access to BOS`}
+          confirmLabel="Trust and install"
+          busy={busy}
+          onConfirm={confirmConsent}
+          onCancel={() => setConsent(null)}
+          note={
+            <>
+              Install it only if you trust its source. BOS records your answer for {consent.item.name}. Uninstalling it forgets the
+              answer, so a reinstall asks again.
+            </>
+          }
+        >
+          {consent.ships.length > 0 ? (
+            <>
+              It ships <b className="text-white/80">{shipsText(consent.ships)}</b> — server-side code that runs inside your BOS process
+              with the same access BOS has: your files, your settings, your model provider. It comes from the marketplace{" "}
+              <b className="text-white/80">{consent.marketplaceName}</b>, not from your own apps.
+              {consent.ships.includes("tools") && (
+                <span className="mt-2 block" data-testid="consent-tools">
+                  Its method puts <b className="text-white/80">programs on the PATH</b> of every command an agent runs for work that
+                  method governs.
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              It comes from the marketplace <b className="text-white/80">{consent.marketplaceName}</b>, not from your own apps.
+            </>
+          )}
+          {consent.uses.map((use) => (
+            <span key={use} className="mt-2 block">
+              It also <UseConsent use={use} />
+            </span>
+          ))}
+          {consent.capabilities.length > 0 && (
+            <span className="mt-2 block" data-testid="consent-capabilities">
+              Its app asks to:
+              {consent.capabilities.map((cap) => (
+                <span key={cap} className="mt-1 block pl-3">
+                  <b className="text-white/80">{CAPABILITY_LABELS[cap].label}</b> — {CAPABILITY_LABELS[cap].description}
+                </span>
+              ))}
+              <span className="mt-1 block">
+                Trust and install grants these. You can revoke any of them later in Settings → Apps.
+              </span>
+            </span>
+          )}
+        </PluginConsentDialog>
+      )}
+      {consent?.kind === "sync" && (
+        <PluginConsentDialog
+          title={`${consent.marketplaceName} updates code that runs inside BOS`}
+          confirmLabel="Trust and update"
+          busy={busy}
+          onConfirm={confirmConsent}
+          onCancel={() => setConsent(null)}
+          note={<>Update only if you trust the new version&apos;s source. Cancel keeps the version you have.</>}
+        >
+          This sync changes the server code of{" "}
+          {consent.items.map((i, n) => (
+            <span key={i.itemId}>
+              {n > 0 && ", "}
+              <b className="text-white/80">{i.itemName}</b>
+            </span>
+          ))}
+          . That code runs inside your BOS process with the same access BOS has, and the new version starts at once.
+          {consent.items.flatMap((i) =>
+            i.addsUses.map((use) => (
+              <span key={`${i.itemId}:${use}`} className="mt-2 block">
+                <b className="text-white/80">{i.itemName}</b> now also <UseConsent use={use} />
+              </span>
+            )),
+          )}
+        </PluginConsentDialog>
+      )}
+      {moving && (
+        <MoveItemDialog
+          itemId={moving.item.id}
+          name={moving.item.name}
+          targets={ownMarketplaces.filter((m) => m.id !== moving.from).map((m) => ({ id: m.id, label: m.name }))}
+          onClose={() => setMoving(null)}
+          onMoved={(outcome) => {
+            setMoving(null);
+            if (outcome.ok) {
+              setError(null);
+              setNotice(outcome.message);
+            } else {
+              setNotice(null);
+              setError(outcome.message);
+            }
+            void refresh();
+          }}
+        />
+      )}
+      {uninstalling && (
+        <UninstallItemDialog
+          itemId={uninstalling.id}
+          name={uninstalling.name}
+          onClose={() => setUninstalling(null)}
+          onUninstalled={(outcome) => void uninstalled(uninstalling, outcome)}
+        />
+      )}
     </div>
   );
 }

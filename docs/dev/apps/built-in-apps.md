@@ -39,7 +39,7 @@ folder with a manifest" model as installed apps.
 
 | id | name | icon | order | singleton | notes |
 |---|---|---|---|---|---|
-| `files` | Files | `Folder` | 10 | no | VFS browser/editor; multi‑select, whole‑selection context menu, drag‑and‑drop move/copy (incl. cross‑window) → [files.md](./files.md); image preview; set‑wallpaper; "Open with" → [file-handlers.md](./file-handlers.md) |
+| `files` | Files | `Folder` | 10 | no | VFS browser/editor; multi‑select, whole‑selection context menu, drag‑and‑drop move/copy (incl. cross‑window) → [files.md](./files.md); image preview; set‑wallpaper; "Open with" → [associations.md](./associations.md) |
 | `browser` | Browser | `Globe` | 20 | no | proxy web view |
 | `chat` | **Assistant** | `Bot` | 30 | yes | the CopilotKit chat |
 | `memory` | Memory | `Brain` | 40 | yes | user profile + agent memory editor |
@@ -52,12 +52,16 @@ folder with a manifest" model as installed apps.
 
 ---
 
-## Declaring file-type handlers (`fileHandlers`)
+## Declaring what an app handles and emits
 
-A manifest can declare which MIME types the app can **render** and/or **edit**.
-The OS's file-handler registry derives "which apps open this type?" from every
-installed app's declarations, so the Files app's "Open with" menu and its
-double-click behavior pick the app up with **no core code change**:
+A manifest declares which files the app can **render** and/or **edit**, which
+events it handles, which it emits, and whether it takes opens while running. The
+registries derive "which apps open this?" from every installed app's declarations
+on each request, so the Files app's "Open with" and Settings → Associations pick
+the app up with **no core code change**. One reader judges them all
+(`src/lib/associations/declarations.ts`): a bad declaration fails install — or,
+for a built-in, `tests/associations/builtin-manifests.test.ts` — naming the file
+and field.
 
 ```typescript
 const manifest: AppManifest = {
@@ -65,32 +69,44 @@ const manifest: AppManifest = {
   // …
   fileHandlers: [
     {
-      type: "text/html",              // exact base type, or a family prefix ("image/")
+      type: "text/html",              // a MIME type, a family ("image/*") or an extension (".ipynb")
       capabilities: ["render"],       // "render" (preview) and/or "edit"
       label: "Web View",              // shown as "Open with Web View"; defaults to `name`
-      default: true,                  // initial selected handler for the type
-      paramShape: { url: "raw", title: "basename" },
+      paramShape: { url: "raw", title: "basename", mime: true },
     },
   ],
+  eventHandlers: [{ id: "open", type: "com.bos.x.done", displayName: "Open it" }],
+  emits: [{ type: "com.bos.x.done", displayName: "X is done", file: "path" }],
+  opensInRunningWindow: true,
 };
 ```
 
-- **`type`** — matched against the file's base MIME type (parameters stripped on
-  both sides) from the map in `src/os/file-handlers.ts`. A trailing slash makes
-  it a family prefix: `image/` covers `image/png`, `image/webp`, ….
-- **`capabilities`** — only a **render**-capable handler can be the *selected*
-  (double-click) handler for a type; an edit-only handler is still offered in
-  "Open with" as a one-shot choice.
-- **`default`** — the selected handler until the user picks another from
-  "Open with"; their choice persists in `data/system/file-handlers.json`.
+- **`type`** — a MIME type (`text/html`), a MIME family (`image/*`) or an
+  extension (`.ipynb`). A file matches a type through its own type **or any type
+  it is a kind of**: a `text/plain` handler handles markdown, Python and HTML,
+  because the shared-mime-info database says they are kinds of text. BOS defines
+  no categories of its own.
+- **`capabilities`** — only a **render**-capable app can be the user's choice for
+  *Open* in Settings → Associations; an edit-only app is still listed in
+  "Open with".
+- **No `default`.** An app says what it *can* handle, never what it should be the
+  default for (086): the user chooses in Settings → Associations. A `default` key
+  fails the read, saying so.
 - **`paramShape`** — which optional contract fields to include in the launch.
   `url: "raw"` applies to **built-in handlers only** (an iframe app's `src` is
-  always its own `manifest.url`).
+  always its own `manifest.url`); `mime: true` hands the file's resolved MIME type.
+- **`eventHandlers[].type`** — an event type, a namespace (`a.b.*`) or `*`.
+- **`emits`** — the event types the app emits (`file` names the payload field
+  that holds a VFS path). Lets Settings list a type before one has been emitted.
+- **`opensInRunningWindow`** — the app can be handed a file or event while it is
+  running: BOS gives its most recently focused window the open (`__bos.onOpen` for an
+  installed app, `useOnOpen(windowId, cb)` for a built-in) instead of launching
+  another — see [associations.md](./associations.md#an-open-that-reaches-a-running-app-opensinrunningwindow).
 
-The same field works verbatim in an installed app's `app.json`. What the OS
-hands your app when the user opens a file with it — and what your app owes in
-return — is the **open-file launch contract**: see
-[file-handlers.md](./file-handlers.md).
+The same fields work verbatim in an installed app's `app.json`; a service's
+`service.json` and a plugin's `bos-plugin.json` take `emits`. What the OS hands
+your app when the user opens a file with it — and what your app owes in return —
+is the **open-file launch contract**: see [associations.md](./associations.md).
 
 ---
 

@@ -26,11 +26,7 @@ export interface PlaywrightCapabilities {
 }
 
 function hasPackage(name: string): boolean {
-  try {
-    return fs.existsSync(path.join(process.cwd(), "node_modules", name, "package.json"));
-  } catch {
-    return false;
-  }
+  return fs.existsSync(path.join(process.cwd(), "node_modules", name, "package.json"));
 }
 
 function browsersDir(): string {
@@ -73,22 +69,27 @@ function candidateBinaries(root: string): string[] {
 }
 
 function chromiumExecutablePath(dir: string): string | undefined {
+  let entries: string[];
   try {
-    // Numeric sort, newest first — lexicographic ordering would rank a future
-    // "chromium-999"-style name above "chromium-1228".
-    const builds = fs
-      .readdirSync(dir)
-      .filter((name) => /^chromium-\d+$/.test(name))
-      .sort((a, b) => Number(b.slice("chromium-".length)) - Number(a.slice("chromium-".length)));
-    for (const build of builds) {
-      for (const c of candidateBinaries(path.join(dir, build))) {
-        if (fs.existsSync(c)) return c;
-      }
-    }
-    return undefined;
-  } catch {
-    return undefined;
+    entries = fs.readdirSync(dir);
+  } catch (err) {
+    // No browsers directory at all: no browser. Any other failure to look is
+    // reported by the probe, not mistaken for "not installed".
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw err;
   }
+  // Numeric sort, newest first — lexicographic ordering would rank a future
+  // "chromium-999"-style name above "chromium-1228".
+  const builds = entries
+    .filter((name) => /^chromium-\d+$/.test(name))
+    .sort((a, b) => Number(b.slice("chromium-".length)) - Number(a.slice("chromium-".length)));
+  for (const build of builds) {
+    for (const c of candidateBinaries(path.join(dir, build))) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return undefined;
 }
 
 // Chrome CHANNEL installs (`npx playwright install chrome`) land at the OS

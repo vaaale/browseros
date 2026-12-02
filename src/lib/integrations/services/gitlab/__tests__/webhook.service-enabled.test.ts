@@ -44,9 +44,9 @@ function setup(label: string) {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- useTestDataDir is a test helper (temp-dir setup), not a React hook
   const { cleanup } = useTestDataDir(label);
   _resetKeyCache();
-  return () => {
+  return async () => {
     _resetKeyCache();
-    cleanup();
+    await cleanup();
   };
 }
 
@@ -84,7 +84,7 @@ test.describe("GitLab webhook — service-level enabled flag", () => {
         dot: "green",
       });
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -102,7 +102,7 @@ test.describe("GitLab webhook — service-level enabled flag", () => {
         dot: "amber",
       });
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -117,7 +117,7 @@ test.describe("GitLab webhook — service-level enabled flag", () => {
       expect(state.services[SERVICE]?.enabled).toBe(true);
       expect((await readWebhookConfig(INTEGRATION, SERVICE))?.enabled).toBe(true);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });

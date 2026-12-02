@@ -1,10 +1,16 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { serviceRegistry } from "@/core/service/ServiceRegistry";
-import { installService, uninstallService } from "@/system/marketplace/install/serviceInstaller";
 import { logger } from "@/lib/logging";
 import { toServiceStatusView } from "@/core/service/types";
 
 export const dynamic = "force-dynamic";
+
+// GET only. A service is one facet of an item, installed and uninstalled with
+// the item — POST /api/marketplace (install-item, uninstall-item), the one
+// install and the one uninstall (057 FR-005c). This route used to install and
+// uninstall services too: a second path that linked an item without the
+// install's consent dialog, and left an uninstalled item's plugin running and
+// its consent on record.
 
 export async function GET() {
   try {
@@ -15,31 +21,5 @@ export async function GET() {
   } catch (err) {
     logger().error("services.api", "GET /api/services failed", err);
     return NextResponse.json({ services: [], error: (err as Error).message }, { status: 500 });
-  }
-}
-
-export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const { itemPath, serviceId } = body as { itemPath?: string; serviceId?: string };
-    if (!itemPath) return NextResponse.json({ error: "itemPath is required" }, { status: 400 });
-    const manifest = await installService(itemPath, serviceId);
-    return NextResponse.json({ ok: true, manifest });
-  } catch (err) {
-    logger().error("services.api", "POST /api/services failed", err);
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
-  }
-}
-
-export async function DELETE(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const { serviceId } = body as { serviceId?: string };
-    if (!serviceId) return NextResponse.json({ error: "serviceId is required" }, { status: 400 });
-    await uninstallService(serviceId);
-    return NextResponse.json({ ok: true });
-  } catch (err) {
-    logger().error("services.api", "DELETE /api/services failed", err);
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
   }
 }

@@ -65,7 +65,7 @@ const MESSAGES = [
 ];
 const TOTAL_EVENTS = 4;
 
-let env: { dir: string; cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 
 test.beforeEach(async () => {
   env = useTestDataDir("review-citation-gate");

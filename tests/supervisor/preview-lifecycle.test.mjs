@@ -8,7 +8,8 @@
 //   node --test tests/supervisor/preview-lifecycle.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, readlinkSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { buildUserMarketplaces } from "../fixtures/user-marketplaces.mjs";
 import { join } from "node:path";
 import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
 import { installFakeNpx } from "./_server-helpers.mjs";
@@ -38,6 +39,16 @@ const { initLogStore, getLogStore } = await import("../../tools/supervisor/lib/l
 initLogStore(env.dataDir);
 await getLogStore()._ready;
 state.baseBranch = env.baseBranch;
+const marketplaces = buildUserMarketplaces(env.dataDir);
+
+/** Record a branch's scope the way BOS's start-feature-branch does. */
+function setScope(branch, scope) {
+  const file = join(env.dataDir, "system", "branch-scopes.json");
+  mkdirSync(join(env.dataDir, "system"), { recursive: true });
+  const all = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  all[branch] = scope;
+  writeFileSync(file, JSON.stringify(all, null, 2));
+}
 
 async function cleanupPreview(branch) {
   const p = previews.get(branch);
@@ -45,8 +56,9 @@ async function cleanupPreview(branch) {
   previews.delete(branch);
 }
 
-test("provisionPreview: fresh provision creates a branch, worktree, data clone, port, and the user-apps symlink", async () => {
+test("provisionPreview: fresh provision creates a branch, worktree, data clone, port, and a link to the branch's marketplace mount", async () => {
   const branch = "bos/testfixture-fresh-provision";
+  setScope(branch, { kind: "marketplace-item", marketplaceId: "team-apps" });
   const p = await provisionPreview(branch);
   try {
     assert.equal(p.role, "preview");
@@ -57,10 +69,14 @@ test("provisionPreview: fresh provision creates a branch, worktree, data clone, 
     assert.equal(existsSync(p.dataDir), true);
     assert.doesNotThrow(() => git(env.repo, ["rev-parse", "--verify", `refs/heads/${branch}`]));
 
-    const link = join(p.worktree, "data", "user-apps");
+    // The developer sub-agent reaches the marketplace at the natural relative
+    // path; it must be the SAME worktree the preview serves and promote merges.
+    const link = join(p.worktree, "data", "user-marketplaces", "team-apps");
     const st = lstatSync(link);
     assert.equal(st.isSymbolicLink(), true);
-    assert.equal(readlinkSync(link), join(p.dataDir, "user-apps"));
+    assert.equal(readlinkSync(link), join(p.dataDir, "user-marketplaces", "team-apps"));
+    assert.equal(git(join(p.dataDir, "user-marketplaces", "team-apps"), ["rev-parse", "--abbrev-ref", "HEAD"]), branch, "the marketplace is mounted on the branch");
+    assert.equal(existsSync(join(p.worktree, "data", "user-marketplaces", "alex-apps")), false, "a marketplace the branch does not couple gets no link");
   } finally {
     await cleanupPreview(branch);
   }
@@ -156,6 +172,21 @@ test("previewChanges: a dormant preview still reports the branch's real diff aga
   }
 });
 
+// 093: `git diff` failing was caught as "" — an empty file list — so a branch
+// whose diff could not be read reported that it changed nothing, the wrong
+// answer dressed as an empty one, to the agent's gitStatus. It is an error.
+test("previewChanges: a diff that cannot be read is an error, not 'no changes'", async () => {
+  const branch = "bos/testfixture-gone-changes";
+  git(env.repo, ["branch", branch]);
+  await restorePreviews();
+  git(env.repo, ["branch", "-D", branch]); // the ref is gone: the diff cannot be taken
+  try {
+    await assert.rejects(previewChanges(branch), /testfixture-gone-changes/);
+  } finally {
+    previews.delete(branch);
+  }
+});
+
 test("stopPreview: unknown branch is a silent no-op; an existing preview stops its server but keeps the worktree/branch", async () => {
   await stopPreview("bos/testfixture-never-existed"); // must not throw
 
@@ -184,14 +215,14 @@ test("discardPreview: a REGISTERED preview is fully torn down — server, worktr
   assert.equal(previews.has(branch), false);
 });
 
-test("discardPreview: with no REGISTERED preview object, only the coupled repos (spec stores/user-apps) are cleaned up — there is no worktree/branch to resolve the code side from", async () => {
+test("discardPreview: with no REGISTERED preview object, only the coupled repos (spec stores, and the marketplaces holding the branch) are cleaned up — there is no worktree/branch to resolve the code side from", async () => {
   const branch = "bos/testfixture-discard-unregistered";
   git(env.repo, ["branch", branch]);
+  git(marketplaces.team, ["branch", branch]);
   assert.equal(previews.has(branch), false, "precondition: never provisioned this run");
   const { warnings } = await discardPreview(branch);
-  // user-apps never had a matching branch (this preview was never actually
-  // provisioned) — that specific, harmless "branch not found" is expected.
-  assert.ok(warnings.every((w) => /user-apps.*not found/s.test(w)), `unexpected warnings: ${warnings.join("; ")}`);
+  assert.deepEqual(warnings, [], "a marketplace without the branch is not asked to delete it");
+  assert.throws(() => git(marketplaces.team, ["rev-parse", "--verify", `refs/heads/${branch}`]), "the marketplace that HAD the branch drops it");
   assert.doesNotThrow(
     () => git(env.repo, ["rev-parse", "--verify", `refs/heads/${branch}`]),
     "this recovery path has no worktree to resolve the code branch from, so it is deliberately left alone",

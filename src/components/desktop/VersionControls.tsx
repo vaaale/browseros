@@ -6,7 +6,7 @@ import { useLogContextMenu } from "@/components/logging/useLogContextMenu";
 import { LogRecordCard, LogRowChevron } from "@/components/logging/LogRecordCard";
 import { logRowId } from "@/components/logging/logRowId";
 import type { LogRecord } from "@/lib/logging/models/log-models";
-import { useOSStore } from "@/store/os-provider";
+import { SpecsItem } from "./SpecReconcile";
 import { supervisorPost, promoteAndWait, promoteAlert, type SupState, type Branches } from "@/lib/supervisor/client";
 import { notifySelfHealBranchSettled } from "@/lib/self-heal/branch-settled-client";
 import { archiveConversationsForBranch } from "@/lib/agent/conversations";
@@ -30,6 +30,7 @@ function short(s: string): string {
 // Errors/warnings are colour-coded; an "errors only" toggle narrows to failures.
 function RecentLogPopover({ onClose }: { onClose: () => void }) {
   const [records, setRecords] = useState<LogRecord[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [errorsOnly, setErrorsOnly] = useState(false);
   const { openMenu, menuNode } = useLogContextMenu();
 
@@ -39,9 +40,12 @@ function RecentLogPopover({ onClose }: { onClose: () => void }) {
       fetch(`/api/logs?limit=200${errorsOnly ? "&level=warn" : ""}`)
         .then((r) => r.json())
         .then((d) => {
-          if (alive) setRecords(Array.isArray(d.records) ? d.records : []);
+          if (!alive) return;
+          setRecords(Array.isArray(d.records) ? d.records : []);
+          setLoadError(null);
         })
-        .catch(() => alive && setRecords([]));
+        // Said, not shown as "No log records" — a log that failed to load is not an empty one.
+        .catch((err: unknown) => alive && setLoadError((err as Error).message));
     };
     load();
     const id = setInterval(load, 4000);
@@ -69,8 +73,9 @@ function RecentLogPopover({ onClose }: { onClose: () => void }) {
         </div>
       </div>
       <div data-testid="recent-log-list" className="max-h-[440px] overflow-auto rounded bg-black/35 p-2 font-mono">
+        {loadError && <div className="mb-1 text-red-300/90">Could not load the log: {loadError}</div>}
         {rows.length === 0 ? (
-          <div className="text-white/45">No log records.</div>
+          !loadError && <div className="text-white/45">No log records.</div>
         ) : (
           rows.map((r) => (
             // Keyed by the record's content, never by its index: this list
@@ -115,6 +120,9 @@ export function VersionControls() {
   const [err, setErr] = useState<string | null>(null);
   const [showLogs, setShowLogs] = useState(false);
   const [recentErrors, setRecentErrors] = useState(0);
+  /** A background poll that failed (the error badge's, the Supervisor state's): shown
+   *  while it lasts, cleared by the next success — never dropped. */
+  const [pollError, setPollError] = useState<string | null>(null);
   // Epoch ms of the last time the user closed the log popover — errors at or
   // before this point are considered "seen" and excluded from the badge count,
   // so closing the viewer resets the notification instead of it reappearing
@@ -134,7 +142,7 @@ export function VersionControls() {
           const cutoff = Math.max(Date.now() - RECENT_ERROR_WINDOW_MS, clearedAt);
           setRecentErrors(recs.filter((r) => r.ts > cutoff).length);
         })
-        .catch(() => {});
+        .catch((err: unknown) => alive && setPollError(`log: ${(err as Error).message}`));
     };
     poll();
     const id = setInterval(poll, 12000);
@@ -158,6 +166,7 @@ export function VersionControls() {
         fetch("/__supervisor/branches"),
         fetch("/__supervisor/state"),
       ]);
+      // Not served through the Supervisor: its endpoints are Next 404s — an absence.
       if (!bRes.ok || !sRes.ok) return;
       const nextBranches = (await bRes.json()) as Branches;
       const nextState = (await sRes.json()) as SupState;
@@ -175,8 +184,11 @@ export function VersionControls() {
         // one when asked to provision a branch that no longer exists).
         return servingBranch || nextBranches.base;
       });
-    } catch {
-      // Supervisor endpoints do not exist when BOS is not served through it.
+      setPollError(null);
+    } catch (err) {
+      // A network or parse failure is not "no Supervisor" (that is the 404
+      // above): say it while it lasts.
+      setPollError(`supervisor: ${(err as Error).message}`);
     }
   }, []);
 
@@ -202,7 +214,6 @@ export function VersionControls() {
     () => state?.previews.find((p) => p.branch === selectedBranch) ?? null,
     [selectedBranch, state?.previews],
   );
-  const launch = useOSStore((s) => s.launch);
 
   if (!branches || !state) return null;
 
@@ -325,7 +336,7 @@ export function VersionControls() {
         {stateText}
       </span>
       {/* No separate "app preview" slot: marketplace/app content lives in
-          `user-apps`, a branch-coupled repo, so it is promoted and discarded by
+          the user's marketplaces, branch-coupled repos, so it is promoted and discarded by
           the feature-branch controls below together with code and specs. */}
       <select
         value={selectedBranch || baseBranch}
@@ -366,12 +377,14 @@ export function VersionControls() {
           )}
           {previewingSelected && <span className="text-emerald-300/90">previewing</span>}
           {failed && <button disabled={busy} onClick={retryBuild} className={`${btn} bg-amber-500/25 hover:bg-amber-500/40`}>Retry</button>}
+          {/* 093: the branch's spec reconciliation, started by its build. */}
+          <SpecsItem key={selectedBranch} branch={selectedBranch} />
           <button
             disabled={busy || building || failed || !previewingSelected}
             onClick={promotePreview}
             title={
               previewingSelected
-                ? "Merge this feature branch — code, specs, and user-apps content — into base."
+                ? "Merge this feature branch — code, specs, and app content — into base."
                 : "Switch to Preview first — Promote requires actively viewing the candidate running, not just a passed health check."
             }
             className={`${btn} bg-emerald-500/25 hover:bg-emerald-500/40`}
@@ -397,6 +410,7 @@ export function VersionControls() {
         )}
       </button>
       {err && <span className="ml-1 max-w-[260px] truncate text-red-300/90" title={err}>{short(err)}</span>}
+      {pollError && <span className="ml-1 max-w-[200px] truncate text-red-300/70" title={pollError}>{short(pollError)}</span>}
       {showLogs && <RecentLogPopover onClose={closeLogs} />}
     </div>
   );

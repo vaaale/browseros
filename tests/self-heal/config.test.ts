@@ -21,10 +21,13 @@ import { useSelfHealTestRoot } from "./_test-env";
 // clamped (or a hand-edited file can wedge the spine).
 
 test.describe("defaults", () => {
-  test("a fresh install is conservative: only the explicit trigger is on (US5)", () => {
+  // US5, amended 2026-11-17 (031 FR-006): a workflow that hit its loop limit is
+  // already a confirmed, bounded failure — the one automatic trigger that is on.
+  test("a fresh install is conservative: only explicit and workflow-loop-limit are on (US5, FR-006)", () => {
     const cfg = shapeSelfHealConfig({});
     expect(cfg.enabled).toBe(true);
     expect(cfg.triggers.explicit).toBe(true);
+    expect(cfg.triggers["workflow-loop-limit"]).toBe(true);
     expect(cfg.triggers["hard-error"]).toBe(false);
     expect(cfg.triggers["repeated-failure"]).toBe(false);
     expect(cfg.triggers["workflow-timeout"]).toBe(false);

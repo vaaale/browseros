@@ -1,13 +1,16 @@
 import "server-only";
 import { runClaudeAgent } from "./claude-runner";
-import { composeInstructions } from "@/lib/agent/instructions";
+import { buildSkillsIndexBlock, composeInstructionBlocks } from "@/lib/agent/instructions";
+import { listSkills } from "@/lib/agent/skills/store";
 import { TranscriptionWriter } from "./transcript";
 import { registerRun, unregisterRun } from "./run-registry";
-import type { Agent, AgentRunResult, AgentRunUsage, SubAgentEvent } from "./types";
+import type { Agent, AgentRunResult, AgentRunUsage, RunToolPolicy, SubAgentEvent } from "./types";
 import type { ChatMessage } from "@/lib/assistant/messages";
-import type { TokenUsage } from "@/lib/assistant/agent-loop";
+import type { TokenUsage } from "@/lib/agent/model-call/usage";
 import { getMaxAgentSteps } from "@/lib/config/registry";
 import { setInRunAgent, clearInRunAgent } from "./in-run-agents";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { refuseItemAgent } from "./store";
 
 // Headless (non-chat) local-agent execution (025-agent-delegation-v2, Phase
 // 4). `agent_delegate`/`dev_delegate` (assistant chat delegation) no longer
@@ -31,9 +34,9 @@ import { setInRunAgent, clearInRunAgent } from "./in-run-agents";
 async function runLocalHeadless(
   agent: Agent,
   task: string,
-  opts?: { onEvent?: (e: SubAgentEvent) => void; conversationId?: string; runId?: string; parentRunId?: string },
+  opts?: { onEvent?: (e: SubAgentEvent) => void; conversationId?: string; runId?: string; parentRunId?: string; toolPolicy?: RunToolPolicy },
 ): Promise<AgentRunResult> {
-  const [{ runAgentLoop }, { assistantTools }, { gateFor, gateFromAgent }, { streamModelTurn }, { e2eScriptedTurn }, { headlessGate }] =
+  const [{ runAgentLoop }, { assistantTools }, { gateFor, gateFromAgent }, { streamModelTurn }, { e2eScriptedTurn }, { headlessGate }, { selectRunHooks }] =
     await Promise.all([
       import("@/lib/assistant/agent-loop"),
       import("@/lib/assistant/registry"),
@@ -41,6 +44,7 @@ async function runLocalHeadless(
       import("@/lib/assistant/model-turn"),
       import("@/lib/assistant/e2e-provider"),
       import("./ephemeral-tools"),
+      import("@/lib/assistant/run-hooks"),
     ]);
   const streamTurn = e2eScriptedTurn(task) ?? streamModelTurn;
 
@@ -118,6 +122,11 @@ async function runLocalHeadless(
     reasoning = "";
   };
 
+  // The hook sets whose scope names headless runs (057 FR-006). None of BOS's
+  // own does — self-heal's scope never names it, which is what keeps the
+  // healing pipeline (itself headless) from triggering itself (031 FR-025).
+  const hooks = await selectRunHooks({ runId, conversationId: opts?.conversationId ?? "", agentId: agent.id, runKind: "headless", signal: controller.signal });
+
   try {
     const result = await runAgentLoop(
       {
@@ -144,12 +153,8 @@ async function runLocalHeadless(
               void transcript.appendAssistantText(e.message.content);
             }
           } else if (e.type === "tool_call") {
-            let input: unknown;
-            try {
-              input = e.args ? JSON.parse(e.args) : {};
-            } catch {
-              input = e.args;
-            }
+            // Arguments that are not JSON are kept as the raw text.
+            const input: unknown = e.args ? (parseJsonOrUndefined(e.args) ?? e.args) : {};
             const entry = { tool: e.name, input };
             callNameById.set(e.callId, e.name);
             toolCalls.push(entry);
@@ -169,12 +174,24 @@ async function runLocalHeadless(
             // log it (the delegate route forwards these as NDJSON lines).
             reasoning += e.delta;
             opts?.onEvent?.({ type: "reasoning_delta", delta: e.delta });
+          } else if (e.type === "text_delta") {
+            // FR-072: the text as it is written, so a consumer (the Workflow
+            // Manager's node transcript) sees it live and in its place between
+            // tool calls — not only the final answer in `final_text`.
+            opts?.onEvent?.({ type: "text_delta", delta: e.delta });
           }
         },
         streamTurn,
-        composeSystem: async () => (agent.ephemeral ? agent.systemPrompt : await composeInstructions(agent.id)),
+        // An ephemeral agent's prompt was never composed from blocks, so it
+        // stays a literal string and the loop sends it verbatim; a named agent
+        // supplies its blocks, which a provider may place (060 FR-003).
+        composeSystem: async () => (agent.ephemeral ? await ephemeralSystem(agent, { runId, conversationId: opts?.conversationId }) : await composeInstructionBlocks(agent.id, undefined, { conversationId: opts?.conversationId })),
         tools,
         gate,
+        // The caller's limits (`toolPolicy`): the loop enforces them, and hands
+        // them to every delegation this run makes.
+        ...(opts?.toolPolicy ? { toolPolicy: opts.toolPolicy } : {}),
+        hooks,
         io: {
           loadMessages: async () => [],
           saveMessages: async (m) => {
@@ -256,6 +273,18 @@ function toRunUsage(usage: TokenUsage | undefined): AgentRunUsage | undefined {
  *  runs headlessly (see `runLocalHeadless` above) — assistant-chat delegation
  *  (`agent_delegate`/`dev_delegate`) never reaches this function for local
  *  agents; it calls `runInnerLoop` directly instead. */
+/** An ephemeral agent's system prompt: its own, plus the index of the skills
+ *  it declares — never the whole library, and nothing when it declares none
+ *  (Workflows FR-034). */
+async function ephemeralSystem(agent: Agent, where: { runId: string; conversationId?: string }): Promise<string> {
+  // The methods that apply (073): its conversation's work context, its own
+  // `methods:`. Like the skills index, nothing when none apply.
+  const { selectRunSkills, buildMethodsBlock } = await import("@/lib/agent/skills/run-skills");
+  const methods = buildMethodsBlock(await selectRunSkills({ agentId: agent.id, conversationId: where.conversationId, runId: where.runId }));
+  const skills = agent.skills?.length ? buildSkillsIndexBlock(agent.skills, await listSkills()) : "";
+  return `${agent.systemPrompt}${skills}${methods}`;
+}
+
 export async function runSubAgent(
   agent: Agent,
   task: string,
@@ -276,16 +305,32 @@ export async function runSubAgent(
     /** The run that is delegating this one, so the run registry can cascade an
      *  abort from parent to child (ADR-11). */
     parentRunId?: string;
+    /** What the CALLER lets this run do, on top of the agent's allow-list
+     *  (see `RunToolPolicy`). */
+    toolPolicy?: RunToolPolicy;
   },
 ): Promise<AgentRunResult> {
-  if (agent.type === "claude") {
-    // Development must be done by Claude — no local-provider fallback here.
-    return runClaudeAgent(agent, task, opts);
-  }
-  // Resolved here so the failure return below can name the run too: `runId` is
+  // Resolved here so the failure returns below can name the run too: `runId` is
   // required on AgentRunResult, and a caller that got a result with no id could
   // not look up its transcript.
   const runId = opts?.runId ?? `headless-${agent.id}-${Date.now()}`;
+  // The backstop for every caller that is not a chat delegation — the
+  // scheduler, Telegram, GitLab triage (057 FR-016): an item's agent runs only
+  // in its item's own conversations, and none of these is one.
+  const refusal = await refuseItemAgent(agent, "runSubAgent");
+  if (refusal) {
+    return { agent: agent.name, type: agent.type, task, output: "", steps: 0, toolCalls: [], error: refusal, runId, endedReason: "error" };
+  }
+  if (agent.type === "claude") {
+    if (opts?.toolPolicy) {
+      // Claude Code's tools are its own, not BOS's gate: a ceiling the caller
+      // set could not be honoured, so the run is refused rather than run wider.
+      const error = `agent "${agent.id}" is a Claude Code agent, whose tools BOS cannot narrow — this run is limited to a set of BOS tools, so it needs a local agent`;
+      return { agent: agent.name, type: agent.type, task, output: "", steps: 0, toolCalls: [], error, runId, endedReason: "error" };
+    }
+    // Development must be done by Claude — no local-provider fallback here.
+    return runClaudeAgent(agent, task, opts);
+  }
   try {
     return await runLocalHeadless(agent, task, { ...opts, runId });
   } catch (e) {

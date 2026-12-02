@@ -1,5 +1,6 @@
 import type { ChatMessage } from "@/lib/assistant/messages";
-import type { Sidecar } from "./sidecar";
+import { createHash, randomUUID } from "crypto";
+import type { Block, Sidecar } from "./sidecar";
 import { protectedTurnMessageIds, turnStarts } from "./turns";
 
 // Layer 2/2b: which turns are ready to fold into a new block, and eviction of
@@ -93,4 +94,61 @@ export function evictOldestBlocks(sidecar: Sidecar, maxRetainedBlocks: number): 
     if (block) for (const id of block.memberIds) delete projections[id];
   }
   return { ...sidecar, blocks, blockOrder, projections };
+}
+
+/** What a block's summary was written from: each member's role, text and tool
+ *  traffic, in order. Not its rating or cues — a thumbs-up does not change what
+ *  was said. */
+function membersDigest(members: ChatMessage[]): string {
+  const hash = createHash("sha256");
+  for (const m of members) hash.update(JSON.stringify([m.id, m.role, m.content ?? "", m.toolCalls ?? null, m.toolCallId ?? null]));
+  return hash.digest("hex");
+}
+
+/** A new block summarising `members`, carrying the digest that lets a later
+ *  render tell whether they are still what was summarised. */
+export function blockOf(members: ChatMessage[], summary: string, turnCount: number): Block {
+  return {
+    id: randomUUID(),
+    summary,
+    memberIds: members.map((m) => m.id),
+    turnCount,
+    createdAt: new Date().toISOString(),
+    digest: membersDigest(members),
+  };
+}
+
+/**
+ * The sidecar without the blocks that no longer summarise this transcript,
+ * and without their members' projections — so those messages render as they
+ * now are, and are eligible to be summarised again.
+ *
+ * A block is stale when a member was edited in place after it was formed
+ * (mutateMessage, 059 FR-025), or when some of its members are gone and others
+ * are not (a cut through the middle of it): either way the summary describes
+ * text the transcript no longer holds. A block whose members are ALL gone is
+ * left alone — it renders nothing, and eviction is what retires it.
+ *
+ * A block formed before digests existed has none and is kept, exactly as it
+ * was used before: `data/` is shared across versions (AGENTS §1.3).
+ */
+export function withoutStaleBlocks(sidecar: Sidecar, messages: ChatMessage[]): Sidecar {
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  const stale = new Set<string>();
+  for (const id of sidecar.blockOrder) {
+    const block = sidecar.blocks[id];
+    if (!block?.digest) continue;
+    const present = block.memberIds.map((mid) => byId.get(mid)).filter((m): m is ChatMessage => m !== undefined);
+    if (present.length === 0) continue;
+    if (present.length !== block.memberIds.length || membersDigest(present) !== block.digest) stale.add(id);
+  }
+  if (stale.size === 0) return sidecar;
+  const blocks = { ...sidecar.blocks };
+  for (const id of stale) delete blocks[id];
+  return {
+    ...sidecar,
+    blocks,
+    blockOrder: sidecar.blockOrder.filter((id) => !stale.has(id)),
+    projections: Object.fromEntries(Object.entries(sidecar.projections).filter(([, p]) => !stale.has(p.blockId))),
+  };
 }

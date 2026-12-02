@@ -17,14 +17,15 @@ export type Ownership = "bos-core" | "user-app" | "marketplace" | "workflow" | "
 
 export const OWNERSHIPS: readonly Ownership[] = ["bos-core", "user-app", "marketplace", "workflow", "env"];
 
-/** The five trigger types (FR-002..FR-006), each independently toggleable. */
-export type TriggerType = "explicit" | "hard-error" | "repeated-failure" | "workflow-timeout" | "log-events";
+/** The six trigger types (FR-002..FR-006, FR-004a), each independently toggleable. */
+export type TriggerType = "explicit" | "hard-error" | "repeated-failure" | "workflow-timeout" | "workflow-loop-limit" | "log-events";
 
 export const TRIGGER_TYPES: readonly TriggerType[] = [
   "explicit",
   "hard-error",
   "repeated-failure",
   "workflow-timeout",
+  "workflow-loop-limit",
   "log-events",
 ];
 
@@ -102,6 +103,7 @@ export type ErrorCategory =
   | "auth"
   | "rate_limit"
   | "explicit"
+  | "loop_limit"
   | "unhandled_exception";
 
 /** A normalized failure identity, computed deterministically BEFORE diagnosis
@@ -136,7 +138,19 @@ export interface TriggerContext {
   /** Logging component namespace, for the log-events trigger (FR-005). */
   component?: string;
   /** Workflow-timeout trigger detail (FR-004). */
-  workflow?: { id: string; node?: string; configuredMs?: number; actualMs?: number };
+  workflow?: {
+    id: string;
+    node?: string;
+    configuredMs?: number;
+    actualMs?: number;
+    /** workflow-loop-limit (FR-004a): the run, the node's limit, the routing
+     *  node that kept returning to it, that node's last output, and the run log. */
+    runId?: string;
+    maxRuns?: number;
+    returnedBy?: string;
+    reason?: string;
+    runLog?: string;
+  };
   /** Repeated-failure trigger detail (FR-003). */
   repeated?: { count: number; windowSec: number };
   /** Anything else the trigger knows; surfaced verbatim to the Diagnostician. */
@@ -237,10 +251,13 @@ export interface HealingCase {
   verdict?: string;
   /** The BS conversation the slow path runs in. */
   conversationId?: string;
-  /** `bos/self-heal-<id>` for class e (FR-015b). */
+  /** `bos/self-heal-<id>` for class e and d-bis (FR-015b; 071). */
   activeFeatureBranch?: string;
   /** The user-owned item id for class d-bis (FR-013). */
   appId?: string;
+  /** Which of the user's marketplaces that item lives in (071) — what its
+   *  fix's branch is scoped to. Derived from where the item lives, never asked. */
+  marketplaceId?: string;
   /** Class b/c: the edit awaiting the user's consent. */
   proposedEdit?: ProposedEdit;
   /** Set while `suspended` (FR-016). */
@@ -358,10 +375,13 @@ export const SELF_HEAL_DEFAULTS: SelfHealConfig = {
   enabled: true,
   triggers: {
     explicit: true,
-    // A fresh install is conservative: only the explicit trigger is on (US5).
+    // A fresh install is conservative: only the explicit trigger is on (US5)…
     "hard-error": false,
     "repeated-failure": false,
     "workflow-timeout": false,
+    // …and a workflow that hit its loop limit (FR-006 amended 2026-11-17): that
+    // is already a confirmed, bounded failure, not a noisy signal.
+    "workflow-loop-limit": true,
     "log-events": false,
   },
   diagnostician: { scheduled: false, idleThresholdSec: 300 },

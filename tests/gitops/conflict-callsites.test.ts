@@ -16,34 +16,39 @@ import { join } from "path";
 const ROOT = join(__dirname, "..", "..");
 const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8");
 
-test("FR-012: promoteFeature routes its conflict through the pipeline with the user-specs context", () => {
-  const src = read("src/lib/specs/promote.ts");
-  expect(src).toContain("reconcile(");
-  expect(src).toContain('repoKind: "user-specs"');
-  // The completion plan is what makes resolving the session finish the promote
-  // itself: main fast-forwards and the worktree is pruned (FR-011/FR-017).
-  expect(src).toContain("ff: { repoRoot, baseBranch: base, ffBranch: branch }");
-  expect(src).toContain("pruneWorktree:");
-  // The old dead-end shape (return the conflict, no agent) is gone.
-  expect(src).not.toMatch(/return\s*\{\s*kind:\s*"conflict",\s*files\s*\}/);
+test("FR-012: user-specs has exactly ONE promote path, and it is the escalating coupled one", () => {
+  // src/lib/specs/promote.ts (promoteFeature) was a second, in-process promote
+  // for a user-spec feature. Nothing called it any more — user-specs is
+  // branch-coupled and promoted by the Supervisor's promoteCoupled, asserted to
+  // escalate by the FR-012a tests below — and with no caller it had quietly
+  // stopped compiling. This test used to read its source, so it kept passing
+  // for dead code. Its absence is the invariant now, as for appPromote (FR-015).
+  expect(existsSync(join(ROOT, "src/lib/specs/promote.ts"))).toBe(false);
+  const callers = (dir: string): string[] =>
+    readdirSync(dir).flatMap((n) => {
+      const full = join(dir, n);
+      if (statSync(full).isDirectory()) return n === "graphify-out" ? [] : callers(full);
+      return /\.(ts|tsx|mjs)$/.test(n) && /\bpromoteFeature\b/.test(readFileSync(full, "utf8")) ? [full] : [];
+    });
+  expect(callers(join(ROOT, "src"))).toEqual([]);
 });
 
-test("FR-013/FR-014: git-remotes fetch and push-recovery escalate instead of returning rebaseConflict", () => {
-  const src = read("src/app/api/git-remotes/route.ts");
+test("FR-013/FR-014: git-remotes offers a choice before opening an agent session", () => {
+  // Pull and Push live in remote-sync.ts; /api/git-remotes only delegates to it.
+  const src = read("src/lib/gitops/remote-sync.ts");
   // No response may carry the old static dead-end flag any more.
   expect(code(src)).not.toMatch(/rebaseConflict:\s*true/);
   expect(code(src)).not.toContain("resolve manually, or force-push");
-  // Both paths go through the one shared escalation helper.
-  const escalations = src.match(/escalateRebaseConflict\(\{/g) ?? [];
-  expect(escalations.length).toBe(2);
+  expect(src.match(/return offerConflict\(/g)).toHaveLength(2);
+  expect(src).toContain('decision?.choice === "agent"');
   expect(src).toContain('operationLabel: "pull"');
-  expect(src).toContain('operationLabel: "push (non-fast-forward recovery)"');
   // The per-repo working context is derived from the target filesystem, not
   // hard-coded to the source repo (FR-003/FR-004).
-  expect(src).toContain("repoKind: repoKindFor(fsId)");
+  // 071: looked up (the user names their marketplaces), so it is awaited.
+  expect(src).toContain("repoKind: await repoKindFor(fsId)");
   // reconcile() re-takes the per-repo lock, so the route must let go of it
   // first — otherwise every escalation would stall on its own lock.
-  expect(src).toMatch(/await release\(\);\s*\n\s*return NextResponse\.json\(\s*\n?\s*await escalateRebaseConflict/);
+  expect(src).toMatch(/await release\(\);\s*return await escalateRebaseConflict/);
 });
 
 test("FR-012a: the Supervisor's coupled-repo pre-check escalates instead of throwing (the reported bug)", () => {
@@ -52,7 +57,7 @@ test("FR-012a: the Supervisor's coupled-repo pre-check escalates instead of thro
 
   // The exact dead-end from the repro — `throw new Error("promote blocked — …")`
   // straight off the pre-check — is gone; the pre-check now resolves first.
-  expect(promote).toContain("resolveCoupledConflicts(repo, cand.branch, onCoupledEscalate)");
+  expect(promote).toContain("prepareCoupledForReview(repo, cand.branch, onCoupledEscalate)");
   expect(promote).not.toMatch(/const conflict = await coupledConflicts\(/);
 
   // The pre-check itself routes through the loopback pipeline — now behind a
@@ -65,7 +70,8 @@ test("FR-012a: the Supervisor's coupled-repo pre-check escalates instead of thro
   // one "user-specs" hands the conflict agent a working context claiming it is
   // resolving a spec store when it is resolving a user's own source tree.
   expect(code(coupled)).toMatch(/repoKind: repo\.kind === "project"\s*\?\s*"project"/);
-  expect(code(coupled)).toContain('repo.kind === "user-apps" ? "user-apps" : "user-specs"');
+  // 071: a coupled marketplace is any of the user's, kind "marketplace" — no repo is called user-apps.
+  expect(code(coupled)).toContain('repo.kind === "marketplace" ? "marketplace" : "user-specs"');
   // ...and the Supervisor still never imports BOS source (D4).
   expect(coupled).not.toMatch(/from ["']@\//);
   expect(promote).not.toMatch(/from ["']@\//);

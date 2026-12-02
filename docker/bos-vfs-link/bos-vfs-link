@@ -1,0 +1,152 @@
+#!/bin/bash
+# bos-vfs-link — the ONE thing the BOS user may do as root (the sudoers rule in
+# the root Dockerfile): link a Command Execution mount's path to its VFS folder,
+# for the local run_command backend (syncLocalSymlinks in
+# src/lib/system/run-command.ts).
+#
+#   bos-vfs-link add <link> <target>
+#   bos-vfs-link remove <link>
+#
+# Anything the agent runs can call this, so it trusts neither argument:
+#   <link>    must be <link_parent>/<name> — one segment, not hidden, not a
+#             name the system owns — where nothing is yet, or where a link into
+#             a VFS root already is. Never a directory, never another link.
+#   <target>  must be an EXISTING directory named by its real path (no link,
+#             no `..` on the way) inside a vfs_root, or inside
+#             <clone_root>/<branch>/vfs (a preview's data clone).
+# It creates nothing but that link (no `mkdir`: BOS makes the folder first, as
+# itself) and removes nothing but such a link.
+# Tests: tests/assistant/run-command-vfs-link-helper.test.ts.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+
+die() {
+  echo "bos-vfs-link: $*" >&2
+  exit 1
+}
+
+# ── The roots ────────────────────────────────────────────────────────────────
+# Written by docker-entrypoint.sh, as root, at every start, from the
+# container's own BOS_DATA_DIR / BOS_DATA_CLONES. Run as root, the helper reads
+# only that file, and only when root owns it and nobody else can write it. Run
+# as anyone else it may be pointed at another (BOS_VFS_LINK_CONF): it then acts
+# with its caller's own rights, so that grants nothing — it is how the tests
+# run it without sudo.
+CONF=/usr/local/etc/bos-vfs-link.conf
+if [ "$(id -u)" -ne 0 ] && [ -n "${BOS_VFS_LINK_CONF:-}" ]; then
+  CONF=$BOS_VFS_LINK_CONF
+fi
+[ -f "$CONF" ] || die "no configuration at $CONF — nothing may be linked"
+if [ "$(id -u)" -eq 0 ]; then
+  [ ! -L "$CONF" ] || die "$CONF is a symbolic link"
+  [ "$(stat -c %u -- "$CONF")" = 0 ] || die "$CONF is not owned by root"
+  case "$(stat -c %A -- "$CONF")" in
+    ?????w???? | ????????w?) die "$CONF is writable by others than root" ;;
+  esac
+fi
+
+LINK_PARENT=""
+VFS_ROOTS=()
+CLONE_ROOTS=()
+while read -r key value || [ -n "${key:-}" ]; do
+  case "${key:-}" in
+    "" | "#"*) ;;
+    link_parent) LINK_PARENT=$value ;;
+    vfs_root) VFS_ROOTS+=("$value") ;;
+    clone_root) CLONE_ROOTS+=("$value") ;;
+    *) die "$CONF: unknown setting '$key'" ;;
+  esac
+done <"$CONF"
+
+# An absolute path with no `.`/`..` segment, no `//` and no trailing `/`:
+# the only form compared below, so no spelling can mean a second place.
+canonical() {
+  local p=$1
+  [[ $p == /* ]] || return 1
+  [[ $p == / ]] && return 0
+  [[ $p != *//* && $p != */ && "$p/" != */./* && "$p/" != */../* ]]
+}
+
+# Whether `p` is `root` or below it (both canonical).
+within() {
+  local p=$1 root=$2
+  [[ $root == / || $p == "$root" || $p == "$root"/* ]]
+}
+
+# Whether `p` (canonical) is inside a VFS root: a vfs_root, or a preview's
+# <clone_root>/<branch>/vfs — exactly one segment for the branch.
+in_vfs() {
+  local p=$1 r rest seg after
+  for r in "${VFS_ROOTS[@]}"; do
+    within "$p" "$r" && return 0
+  done
+  for r in "${CLONE_ROOTS[@]}"; do
+    [[ $p == "$r"/* ]] || continue
+    rest=${p#"$r"/}
+    seg=${rest%%/*}
+    after=${rest#"$seg"}
+    [[ -n $seg && ($after == /vfs || $after == /vfs/*) ]] && return 0
+  done
+  return 1
+}
+
+canonical "$LINK_PARENT" || die "$CONF names no usable link_parent"
+for r in "${VFS_ROOTS[@]}" "${CLONE_ROOTS[@]}"; do
+  canonical "$r" && [[ $r != / ]] || die "$CONF: '$r' is not a usable root"
+done
+# Linking happens in the link parent itself: it must be a real directory, not
+# a link that could lead somewhere else.
+[ -d "$LINK_PARENT" ] && [ "$(realpath -e -- "$LINK_PARENT")" = "$LINK_PARENT" ] ||
+  die "the link parent $LINK_PARENT is not a real directory"
+
+# Names the system owns, whether or not they exist in this image.
+RESERVED=" app bin boot bos data dev etc home lib lib32 lib64 libx32 lost+found media mnt opt proc root run sbin specs srv sys tmp usr var worktrees "
+
+# Whether `link` may be made or replaced: <link_parent>/<name>, and nothing
+# there but (at most) a link into a VFS root.
+check_link() {
+  local link=$1 parent name current
+  canonical "$link" || die "the link must be an absolute path without '.', '..' or '//': '$link'"
+  parent=${link%/*}
+  [ -n "$parent" ] || parent=/
+  name=${link##*/}
+  [ "$parent" = "$LINK_PARENT" ] || die "the link must be directly in $LINK_PARENT: '$link'"
+  [ -n "$name" ] || die "the link has no name: '$link'"
+  [[ $name != .* ]] || die "a hidden name may not be linked: '$link'"
+  [[ $RESERVED != *" $name "* ]] || die "'$name' belongs to the system and may not be linked: '$link'"
+  if [ -L "$link" ]; then
+    current=$(readlink -- "$link")
+    canonical "$current" && in_vfs "$current" || die "$link is a link that does not lead into the VFS; it is not this helper's to replace"
+  elif [ -e "$link" ]; then
+    die "$link exists and is not a link; it is not this helper's to replace"
+  fi
+}
+
+check_target() {
+  local target=$1 real
+  canonical "$target" || die "the target must be an absolute path without '.', '..' or '//': '$target'"
+  real=$(realpath -e -- "$target" 2>/dev/null) || die "the target does not exist: '$target'"
+  [ "$real" = "$target" ] || die "the target is reached through a symbolic link: '$target'"
+  [ -d "$target" ] || die "the target is not a directory: '$target'"
+  in_vfs "$target" || die "the target is not inside the VFS: '$target'"
+}
+
+ACTION=${1:-}
+case "$ACTION" in
+  add)
+    [ $# -eq 3 ] || die "usage: bos-vfs-link add <link> <target>"
+    check_link "$2"
+    check_target "$3"
+    ln -sfnT -- "$3" "$2"
+    ;;
+  remove)
+    [ $# -eq 2 ] || die "usage: bos-vfs-link remove <link>"
+    check_link "$2"
+    [ -L "$2" ] || die "$2 is not a link"
+    rm -f -- "$2"
+    ;;
+  *)
+    die "usage: bos-vfs-link (add <link> <target> | remove <link>)"
+    ;;
+esac

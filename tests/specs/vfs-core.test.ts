@@ -47,7 +47,7 @@ test("list()/stat() dispatch to a registered mount and rewrite entries to full V
     expect(stat.type).toBe("file");
     expect(stat.path).toBe("/VfsCoreListMount/a.txt");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -59,7 +59,7 @@ test("readBuffer()/writeBuffer() dispatch to a registered mount", async () => {
     await vfs.writeBuffer("/VfsCoreBufferMount/blob.bin", bytes);
     expect(await vfs.readBuffer("/VfsCoreBufferMount/blob.bin")).toEqual(bytes);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -73,7 +73,7 @@ test("mkdir()/remove() dispatch to a registered mount", async () => {
     await vfs.remove("/VfsCoreMkdirMount/a");
     await expect(vfs.stat("/VfsCoreMkdirMount/a")).rejects.toThrow();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -87,7 +87,7 @@ test("rename() dispatches to a registered mount when both sides share the same b
     await expect(vfs.readText("/VfsCoreRenameMount/from.txt")).rejects.toThrow();
     expect(await vfs.readText("/VfsCoreRenameMount/to.txt")).toBe("content");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -103,7 +103,7 @@ test("readStream()/writeStream() dispatch to a registered mount", async () => {
     const readable = await vfs.readStream("/VfsCoreStreamMount/f.txt");
     expect(await collectStream(readable)).toBe("streamed content");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -120,7 +120,7 @@ test("rename() refuses to cross from one mount to a DIFFERENT mount", async () =
       "Cannot rename across a VFS mount boundary",
     );
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -134,7 +134,7 @@ test("rename() refuses to cross from a mounted path to an unmounted one", async 
       "Cannot rename across a VFS mount boundary",
     );
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -152,7 +152,7 @@ test("stat()/readBuffer()/writeBuffer() on an unmounted plain path", async () =>
     expect(stat.name).toBe("blob.bin");
     expect(stat.path).toBe("/Documents/blob.bin");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -169,7 +169,7 @@ test("mkdir()/remove()/rename() on unmounted plain paths", async () => {
     await vfs.remove("/Documents/newdir");
     await expect(vfs.stat("/Documents/newdir")).rejects.toThrow();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -178,7 +178,7 @@ test("remove() refuses to delete the VFS root itself", async () => {
   try {
     await expect(vfs.remove("/")).rejects.toThrow("Refusing to remove the VFS root");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -192,7 +192,7 @@ test("readStream()/writeStream() round-trip an unmounted plain path via a real t
     const readable = await vfs.readStream("/Documents/streamed.txt");
     expect(await collectStream(readable)).toBe("plain streamed content");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -206,30 +206,31 @@ test("writeStream() on an unmounted path rejects done() and cleans up the temp f
     try {
       const { stream, done } = await vfs.writeStream("/Documents/readonly-dir/x.txt");
       stream.end("data");
-      await expect(done).rejects.toThrow();
+      // …naming the path the caller wrote to, not the temp file on the host.
+      await expect(done).rejects.toThrow("EACCES: permission denied, open '/Documents/readonly-dir/x.txt'");
     } finally {
       chmodSync(targetDir, 0o755); // restore so cleanup() can rmSync recursively
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 // ---- hostPath() ----
 
-test("hostPath() resolves a VFS path to the real host path without touching the mount table or ensureVfs", async () => {
+test("hostPath() resolves a VFS path to the real host path without ensureVfs", async () => {
   const { dir, cleanup } = useTestDataDir("vfs-core-hostpath");
   try {
-    const real = vfs.hostPath("/Documents/x.txt");
+    const real = await vfs.hostPath("/Documents/x.txt");
     expect(real).toBe(join(dir, "vfs", "Documents", "x.txt"));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 // ---- resolveSafe()'s escape guard ----
 
-test("a non-absolute BOS_DATA_DIR cannot resolve to a path 'under' itself — resolveSafe refuses rather than silently trusting it", () => {
+test("a non-absolute BOS_DATA_DIR cannot resolve to a path 'under' itself — resolveSafe refuses rather than silently trusting it", async () => {
   // hostPath() never calls ensureVfs(), so this is a pure, side-effect-free
   // way to exercise the defense-in-depth guard directly (relPath traversal
   // itself is already neutralized before this check ever sees it, same as
@@ -237,7 +238,7 @@ test("a non-absolute BOS_DATA_DIR cannot resolve to a path 'under' itself — re
   const previous = process.env.BOS_DATA_DIR;
   process.env.BOS_DATA_DIR = "relative-data-dir-should-never-happen";
   try {
-    expect(() => vfs.hostPath("/Documents/x.txt")).toThrow("Path escapes the VFS root");
+    await expect(vfs.hostPath("/Documents/x.txt")).rejects.toThrow("Path escapes the VFS root");
   } finally {
     if (previous === undefined) delete process.env.BOS_DATA_DIR;
     else process.env.BOS_DATA_DIR = previous;
@@ -263,7 +264,7 @@ test("Documents/Chats resolves under BOS_CANONICAL_DATA while everything else re
 
     // Prove it actually landed on two DIFFERENT disk locations, not just that
     // both read back through the same API.
-    expect(vfs.hostPath("/Documents/note.txt")).toBe(join(liveDir, "vfs", "Documents", "note.txt"));
+    expect(await vfs.hostPath("/Documents/note.txt")).toBe(join(liveDir, "vfs", "Documents", "note.txt"));
   } finally {
     rmSync(canonicalDir, { recursive: true, force: true });
     cleanupLive();

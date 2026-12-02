@@ -227,9 +227,9 @@ test.describe("045 — US2: live nested output for delegations", () => {
 test.describe("045 — US3: recursive tool-call card (rendered DOM)", () => {
   async function openAssistantOnFreshConversation(page: Page): Promise<void> {
     await page.goto("/");
-    await page.getByText("Assistant", { exact: true }).first().dblclick({ timeout: 20000 });
-    await expect(page.getByTestId("assistant-v2")).toBeVisible({ timeout: 20000 });
-    await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+    await page.getByTestId("dock-chat").click({ timeout: 20000 });
+    await expect(page.getByTestId("window-chat").getByTestId("assistant-v2")).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId("window-chat").getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
     await page.getByTitle(/New .*conversation/i).first().click();
     await page.waitForTimeout(400);
   }
@@ -254,9 +254,9 @@ test.describe("045 — US3: recursive tool-call card (rendered DOM)", () => {
       },
       { text: "Delegated and summarised." },
     ]);
-    await page.getByTestId("chat-textarea").fill(message);
-    await page.getByTestId("chat-send-button").click();
-    await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60000 });
+    await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(message);
+    await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
+    await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60000 });
     await expect(page.getByTestId("assistant-message").last()).toContainText("Delegated and summarised", { timeout: 15000 });
 
     // The delegation card (top-level).

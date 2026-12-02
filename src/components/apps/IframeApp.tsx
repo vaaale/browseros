@@ -1,12 +1,24 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { useOSStore } from "@/store/os-provider";
+import { useEffect, useRef, type RefObject } from "react";
+import { useOSStore, useOSStoreApi } from "@/store/os-provider";
+import { missingCapability } from "./capability-gate";
 import type { AppCapability } from "@/os/types";
 import { getBroker, isAssistantBrokerMethod, releaseBroker, retainBroker } from "./assistant-broker";
-import { serviceHttpBase, type ServiceEndpointConfig } from "./service-endpoint";
 import { isServiceSocketMethod, serviceSocketBroker } from "./service-socket-broker";
+import { getPluginBroker, isPluginBrokerMethod } from "./plugin-broker";
+import { getVoiceBroker, isVoiceBrokerMethod } from "./voice-broker";
 import type { AppProps } from "./types";
+import { dispatch } from "./broker-dispatch";
+import { openSettingsLink } from "./settings-link-broker";
+import { handleWindowMethod, WINDOW_BROKER_METHODS, windowParamsMessage } from "./window-open-broker";
+import { encodeWindowName, type WindowLaunch } from "@/os/window-open";
+import { brokerReply } from "./broker-reply";
+import { createOpenChannel, OPEN_BROKER_METHODS } from "./open-broker";
+import { markWindowLoaded } from "@/os/open-queue";
+import { storeSurfaceDeps, surfaceBroker } from "./surface-broker";
+import { parseUrlOrNull } from "@/lib/safe-parse";
+import { TRUSTED_APP_SANDBOX, UNTRUSTED_APP_SANDBOX } from "@/os/app-sandbox";
 
 // Renders a runtime-installed app in a sandboxed iframe. If the app's manifest
 // includes capability grants, a postMessage broker proxies allowed BOS API calls
@@ -27,129 +39,6 @@ function isBosMessage(d: unknown): d is BosMessage {
   );
 }
 
-const CAP_FOR_METHOD: Record<string, AppCapability> = {
-  "fs:list":        "fs:read",
-  "fs:read":        "fs:read",
-  "fs:write":       "fs:write",
-  "fs:delete":      "fs:write",
-  "settings:get":   "settings:read",
-  "notify":         "notify",
-  "window:title":   "window:title",
-  "storage:get":    "storage",
-  "storage:set":    "storage",
-  "storage:remove": "storage",
-  "storage:keys":   "storage",
-  "services:config": "services:read",
-  "services:status": "services:read",
-  "services:call":   "services:read",
-  // A service's own socket, opened HERE so it carries the user's session
-  // (service-socket-broker.ts). Same grant as services:call: both reach the
-  // app's service, one per request, one as a stream.
-  "services:socket-open":  "services:read",
-  "services:socket-send":  "services:read",
-  "services:socket-close": "services:read",
-  // 040-assistant-broker-capability. All six map to the single "assistant"
-  // capability, so the existing synchronous pre-dispatch gate below rejects
-  // every one of them at once when the grant is missing (SC-002). Their
-  // implementations live in assistant-broker.ts, not dispatch(), because they
-  // need per-run state (a live NDJSON tail + an event buffer) that a stateless
-  // request/response dispatcher cannot hold.
-  "assistant:list-agents":   "assistant",
-  "assistant:start-run":     "assistant",
-  "assistant:events-attach": "assistant",
-  "assistant:tool-result":   "assistant",
-  "assistant:active-run":    "assistant",
-  "assistant:cancel-run":    "assistant",
-};
-
-async function dispatch(
-  method: string,
-  params: Record<string, unknown>,
-  appId: string,
-): Promise<unknown> {
-  switch (method) {
-    case "fs:list":
-      return fetch(`/api/fs?op=list&path=${encodeURIComponent(String(params.path ?? "/"))}`)
-        .then((r) => r.json()).then((d) => d.entries);
-    case "fs:read":
-      return fetch(`/api/fs?op=read&path=${encodeURIComponent(String(params.path ?? "/"))}`)
-        .then((r) => r.json()).then((d) => d.content);
-    case "fs:write":
-      return fetch("/api/fs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: "write", path: params.path, content: params.content }),
-      }).then((r) => r.json());
-    case "fs:delete":
-      return fetch("/api/fs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: "delete", path: params.path }),
-      }).then((r) => r.json());
-    case "settings:get":
-      return fetch("/api/settings").then((r) => r.json()).then((d) => d.settings);
-    case "services:config":
-      // Read-only: config values + runtime state (e.g. bound port) for ANY
-      // service, not scoped to "this app's own service" — same coarse-grained
-      // capability model as fs:read (whole VFS) and settings:read (whole OS
-      // settings). This is the ONLY channel an opaque-origin app has to reach
-      // /api/services/* (see docs/dev/apps/services.md) — that route has no
-      // CORS headers on purpose, so a direct fetch() from the sandboxed
-      // iframe fails with a network error; this call runs here, in the
-      // trusted parent frame, and relays the result back over postMessage.
-      return fetch(`/api/services/${encodeURIComponent(String(params.id ?? ""))}/config`).then((r) => r.json());
-    case "services:status":
-      // Read-only: `{ service: { state, boundPort, ... } }` for ANY service —
-      // same coarse-grained model as services:config above. The status-check
-      // counterpart to it (a service's own bundled app polling "is it up?").
-      return fetch(`/api/services/${encodeURIComponent(String(params.id ?? ""))}`).then((r) => r.json());
-    case "services:call": {
-      // The ONLY channel an opaque-origin app has to actually INVOKE a
-      // service's own REST bridge (list/create/run/... — not just read its
-      // config): resolve the same wsPath/httpPath-if-present-else-direct-port
-      // base services:config exposes, then perform the real request HERE, in
-      // the trusted same-origin parent frame, and relay the parsed JSON body
-      // back over postMessage (docs/dev/apps/services.md §11/§14).
-      const id = String(params.id ?? "");
-      const subpath = String(params.path ?? "");
-      const config = (await fetch(`/api/services/${encodeURIComponent(id)}/config`).then((r) => r.json())) as ServiceEndpointConfig;
-      const base = serviceHttpBase(id, config, window.location);
-      const url = new URL(subpath.replace(/^\//, ""), base).toString();
-      const method = params.method ? String(params.method) : "GET";
-      const hasBody = params.body !== undefined;
-      const res = await fetch(url, {
-        method,
-        headers: hasBody ? { "Content-Type": "application/json" } : undefined,
-        body: hasBody ? JSON.stringify(params.body) : undefined,
-      });
-      const body = await res.json().catch(() => null);
-      if (!res.ok) throw new Error((body && (body as { error?: string }).error) || `${method} ${subpath}: HTTP ${res.status}`);
-      return body;
-    }
-    case "notify":
-      // Lightweight: post a notification message back to the iframe for display.
-      // A full notification system would hook into OS-level toasts.
-      return { ok: true, message: params.message };
-    case "storage:get":
-    case "storage:set":
-    case "storage:remove":
-    case "storage:keys":
-      // Per-app persistent KV (028). The app id comes from the PARENT (trusted
-      // BOS code), never the iframe, so an app can't reach another's namespace.
-      return fetch("/api/app-storage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          app: appId,
-          op: method.slice("storage:".length),
-          key: params.key,
-          value: params.value,
-        }),
-      }).then((r) => r.json()).then((d) => d.result);
-    default:
-      throw new Error(`Unknown method: ${method}`);
-  }
-}
 
 /** 034-event-notification-system (R4/T041): deliver a UI-handler launch's
  *  event reference `{id, type, seq}` to an installed (iframe) app via URL
@@ -162,16 +51,14 @@ async function dispatch(
 function withEventParams(base: string, params: Record<string, unknown> | undefined): string {
   const event = params?.event as { id?: unknown; type?: unknown; seq?: unknown } | undefined;
   if (!event?.id || typeof window === "undefined") return base;
-  try {
-    const u = new URL(base, window.location.origin);
-    u.searchParams.set("bosEvent", String(event.id));
-    if (event.type != null) u.searchParams.set("bosEventType", String(event.type));
-    if (event.seq != null) u.searchParams.set("bosEventSeq", String(event.seq));
-    if (params?.handler != null) u.searchParams.set("bosHandler", String(params.handler));
-    return `${u.pathname}${u.search}${u.hash}`;
-  } catch {
-    return base;
-  }
+  // A base that is not a URL (it cannot carry params) is served as it is.
+  const u = parseUrlOrNull(base, window.location.origin);
+  if (!u) return base;
+  u.searchParams.set("bosEvent", String(event.id));
+  if (event.type != null) u.searchParams.set("bosEventType", String(event.type));
+  if (event.seq != null) u.searchParams.set("bosEventSeq", String(event.seq));
+  if (params?.handler != null) u.searchParams.set("bosHandler", String(params.handler));
+  return `${u.pathname}${u.search}${u.hash}`;
 }
 
 /** 036-file-type-handlers: the file-opening counterpart to `withEventParams`.
@@ -190,26 +77,55 @@ function withFileParams(base: string, params: Record<string, unknown> | undefine
   if (typeof filePath !== "string" || !filePath) return base;
   if (action !== "open" && action !== "edit") return base;
   if (typeof window === "undefined") return base;
-  try {
-    const u = new URL(base, window.location.origin);
-    u.searchParams.set("bosFilePath", filePath);
-    u.searchParams.set("bosFileAction", action);
-    if (typeof params?.title === "string" && params.title) u.searchParams.set("bosFileTitle", params.title);
-    return `${u.pathname}${u.search}${u.hash}`;
-  } catch {
-    return base;
-  }
+  const u = parseUrlOrNull(base, window.location.origin);
+  if (!u) return base;
+  u.searchParams.set("bosFilePath", filePath);
+  u.searchParams.set("bosFileAction", action);
+  if (typeof params?.title === "string" && params.title) u.searchParams.set("bosFileTitle", params.title);
+  return `${u.pathname}${u.search}${u.hash}`;
 }
 
-export function IframeApp({ windowId, appId, params }: AppProps) {
+/** `launch`: the window's launch state when an app opened it of itself (069)
+ *  — kept apart from `params`, which are BOS's own (FR-004). */
+export function IframeApp({ windowId, appId, params, launch, frameRef, allow }: AppProps & {
+  launch?: WindowLaunch;
+  frameRef?: RefObject<HTMLIFrameElement | null>;
+  allow?: string;
+}) {
   const url = withFileParams(
     withEventParams(typeof params?.url === "string" ? params.url : "about:blank", params),
     params,
   );
   const capabilities = params?.capabilities as AppCapability[] | undefined;
   const capSet = new Set<AppCapability>(capabilities ?? []);
-  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const ownFrameRef = useRef<HTMLIFrameElement>(null);
+  const iframeRef = frameRef ?? ownFrameRef;
   const setTitle = useOSStore((s) => s.setTitle);
+  const launchApp = useOSStore((s) => s.launch);
+  const launchKeyed = useOSStore((s) => s.launchKeyed);
+  const storeApi = useOSStoreApi();
+  const appName = useOSStore((s) => s.apps.find((a) => a.id === appId)?.name);
+  // Read at call time by the message handler, whose effect does not re-run
+  // when the name arrives.
+  const appNameRef = useRef(appName);
+  useEffect(() => {
+    appNameRef.current = appName;
+  }, [appName]);
+
+  // 069: this window's launch state, read at call time by `window:state` …
+  const launchRef = useRef(launch);
+  useEffect(() => {
+    launchRef.current = launch;
+  }, [launch]);
+  // … and, when a reuse gives it newer params, pushed into the frame — its
+  // `src` never changes with them, so nothing reloads (FR-005). The target is
+  // resolved now, not captured: a reload of the frame has a new contentWindow.
+  const launchSeq = launch?.seq;
+  useEffect(() => {
+    const current = launchRef.current;
+    if (!current) return;
+    iframeRef.current?.contentWindow?.postMessage(windowParamsMessage(current), "*");
+  }, [launchSeq, iframeRef]);
 
   // Untrusted marketplace apps run in an OPAQUE-ORIGIN sandbox (028): dropping
   // allow-same-origin gives the frame a unique throwaway origin, so it cannot
@@ -218,9 +134,9 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
   // storage is unavailable in an opaque origin) backs storage via that broker.
   // Trusted local/first-party apps keep the same-origin path.
   const untrusted = params?.origin === "marketplace";
-  const sandbox = untrusted
-    ? "allow-scripts allow-forms allow-popups"
-    : "allow-scripts allow-forms allow-popups allow-same-origin";
+  // The tokens are the ones the server sends with the page itself
+  // (`itemPageHeaders`), so the frame and the page cannot disagree.
+  const sandbox = untrusted ? UNTRUSTED_APP_SANDBOX : TRUSTED_APP_SANDBOX;
 
   // Assistant broker refcount (040). Deliberately its OWN effect keyed only on
   // [appId, windowId]: the message-listener effect below re-runs whenever the
@@ -234,10 +150,36 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
     return () => releaseBroker(appId, windowId);
   }, [appId, windowId]);
 
+  // Opens handed to this window while it runs (086 FR-017): the frame says
+  // `open:ready` when its page registers `__bos.onOpen`, and everything queued for the
+  // window is pushed to it. The push target is resolved at call time — a reload keeps
+  // the element but gets a new contentWindow.
+  const openChannel = useRef<ReturnType<typeof createOpenChannel> | null>(null);
+  useEffect(() => {
+    const channel = createOpenChannel(windowId, (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"));
+    openChannel.current = channel;
+    return () => {
+      channel.dispose();
+      openChannel.current = null;
+    };
+  }, [windowId, iframeRef]);
+
   // A window's service sockets live exactly as long as the window — keyed on
   // the same [windowId] as the refcount above, for the same reason: a
   // capability toggle re-runs the listener effect and must not drop them.
   useEffect(() => () => serviceSocketBroker().closeWindow(windowId), [windowId]);
+
+  // Its plugin-event subscription too (057): the app's tail stops with its last
+  // subscribed window.
+  useEffect(() => () => getPluginBroker(appId).detachWindow(windowId), [appId, windowId]);
+
+  // And its speech-state subscription (061). The speech itself goes on: it
+  // belongs to the desktop, not to this window.
+  useEffect(() => () => getVoiceBroker(appId).detachWindow(windowId), [appId, windowId]);
+
+  // And the surfaces it asked for (Workflows US24): they stay open with the
+  // user's input, waiting for a window of this app to ask for them again.
+  useEffect(() => () => surfaceBroker().windowClosed(windowId), [windowId]);
 
   useEffect(() => {
     // Always register the listener, even with zero grants — an app that
@@ -252,19 +194,73 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
       if (!isBosMessage(e.data)) return;
 
       const { seq, method, params: msgParams } = e.data;
-      const requiredCap = CAP_FOR_METHOD[method];
+      // Every broker's answer in the one shape (broker-reply.ts): a rejection
+      // keeps its error's NAME, so an app can tell why (067 ADR-10).
+      const respond = (result: unknown) => iframe.contentWindow?.postMessage(brokerReply(seq, { result }), "*");
+      const fail = (error: Error | string) => iframe.contentWindow?.postMessage(brokerReply(seq, { error }), "*");
 
-      const respond = (result: unknown, error?: string) =>
-        iframe.contentWindow?.postMessage({ __bos_response: true, seq, result, error }, "*");
+      const missing = missingCapability(method, msgParams as Record<string, unknown> | undefined, capSet);
+      if (missing) {
+        fail(`Capability "${missing}" not granted`);
+        return;
+      }
 
-      if (!requiredCap || !capSet.has(requiredCap)) {
-        respond(null, `Capability "${requiredCap ?? method}" not granted`);
+      if (OPEN_BROKER_METHODS.has(method)) {
+        if (method === "open:ready") openChannel.current?.ready();
+        else openChannel.current?.release();
+        respond({ ok: true });
         return;
       }
 
       if (method === "window:title" && windowId) {
         setTitle(windowId, String(msgParams.title ?? ""));
         respond({ ok: true });
+        return;
+      }
+
+      // 069: an app opens — or brings forward — a window of ITSELF, and a
+      // keyed window's frame asks its own launch state. Both need the store;
+      // the app is the one this frame was rendered for, the opener this window.
+      if (WINDOW_BROKER_METHODS.has(method)) {
+        try {
+          respond(
+            handleWindowMethod(method, msgParams, {
+              launchKeyed: (req) => launchKeyed(appId, req, windowId),
+              launch: () => launchRef.current,
+            }),
+          );
+        } catch (err) {
+          fail(err instanceof Error ? err : String(err));
+        }
+        return;
+      }
+
+      // 068: open Settings at a page — judged by the server first, so a page
+      // that does not exist is refused by name and nothing opens. It needs the
+      // OS store's `launch` (Settings is a singleton: an open one comes forward).
+      if (method === "settings:open") {
+        openSettingsLink(msgParams, { fetch: (input, init) => fetch(input, init), launch: (id, p) => launchApp(id, p) })
+          .then((result) => respond(result))
+          .catch((err: Error) => fail(err));
+        return;
+      }
+
+      // Workflows US24: an A2UI surface shown by BOS in a window of its own,
+      // named for this app (the app's name from the OS, never the frame's).
+      // The answer comes when the user submits — or closes it — so it may be
+      // days away.
+      // A reload of the frame: its page's calls are gone, so its surfaces
+      // wait for the reloaded page to ask again.
+      if (method === "surface:release") {
+        surfaceBroker().openerGone(windowId);
+        respond({ ok: true });
+        return;
+      }
+      if (method === "surface:open") {
+        surfaceBroker()
+          .open(appId, appNameRef.current ?? appId, msgParams, windowId, storeSurfaceDeps(storeApi.getState))
+          .then((result) => respond(result))
+          .catch((err: Error) => fail(err));
         return;
       }
 
@@ -281,7 +277,7 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
             push: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),
           })
           .then((result) => respond(result))
-          .catch((err: Error) => respond(null, err.message));
+          .catch((err: Error) => fail(err));
         return;
       }
 
@@ -290,23 +286,53 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
       if (isServiceSocketMethod(method)) {
         serviceSocketBroker()
           .handle(method, msgParams, {
+            appId,
             windowId,
             push: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),
           })
           .then((result) => respond(result))
-          .catch((err: Error) => respond(null, err.message));
+          .catch((err: Error) => fail(err));
         return;
       }
 
-      dispatch(method, msgParams, appId)
+      // 057: the app's own plugin. The app id is the PARENT's, never the frame's.
+      // Its events are pushed unsolicited, so they get the same lazy push.
+      if (isPluginBrokerMethod(method)) {
+        getPluginBroker(appId)
+          .handle(method, msgParams, {
+            windowId,
+            push: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),
+          })
+          .then((result) => respond(result))
+          .catch((err: Error) => fail(err));
+        return;
+      }
+
+      // 061: the app's own speech, and the one voice output setting. Its state
+      // is pushed unsolicited, so it gets the same lazy push.
+      if (isVoiceBrokerMethod(method)) {
+        getVoiceBroker(appId)
+          .handle(method, msgParams, {
+            windowId,
+            // The installed app's name, from the OS — what the recording pill
+            // names (067). Never one the frame supplies.
+            appName: appNameRef.current,
+            push: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),
+          })
+          .then((result) => respond(result))
+          .catch((err: Error) => fail(err));
+        return;
+      }
+
+      dispatch(method, msgParams, appId, { fetch: (input, init) => fetch(input, init), location: window.location })
         .then((result) => respond(result))
-        .catch((err: Error) => respond(null, err.message));
+        .catch((err: Error) => fail(err));
     }
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appId, windowId, capabilities?.join(",")]);
+  }, [appId, windowId, iframeRef, capabilities?.join(",")]);
 
   return (
     <iframe
@@ -314,7 +340,14 @@ export function IframeApp({ windowId, appId, params }: AppProps) {
       src={url}
       className="h-full w-full border-0 bg-black"
       sandbox={sandbox}
+      allow={allow}
+      // 069 (design ADR-5): a keyed window's launch state, readable by the
+      // frame before it draws and kept by it across its reloads.
+      name={launch ? encodeWindowName(launch) : undefined}
       title={`App: ${appId}`}
+      // 086: once the page has loaded, an open it does not take is the app's fault —
+      // the open queue starts its clock (and a reload starts it again).
+      onLoad={() => markWindowLoaded(windowId)}
     />
   );
 }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getProviderConfig } from "@/lib/agent/provider";
 import { familyOf, normalizeApiBase, PROVIDERS } from "@/lib/agent/provider-meta";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -26,11 +27,9 @@ async function fetchJson(url: string, headers: Record<string, string>): Promise<
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${text.slice(0, 200) || res.statusText}`);
     }
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error("Provider returned non-JSON response");
-    }
+    const parsed = parseJsonOrUndefined(text);
+    if (parsed === undefined) throw new Error(`Provider returned a non-JSON response: ${text.slice(0, 200)}`);
+    return parsed;
   } finally {
     clearTimeout(timer);
   }

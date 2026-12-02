@@ -85,6 +85,9 @@ export interface ToolGroupListProps<T extends GroupedItem> {
   /** Ids of groups to force open — used by a filter so matches are visible. */
   forceOpen?: Set<string>;
   emptyMessage?: string;
+  /** What an item is called in the header's accessible name (default "tool";
+   *  the skills grid groups an item's skills, 073). */
+  noun?: string;
 }
 
 /** Collapsed on load (FR-043); each header shows the group's name and its tool
@@ -97,6 +100,7 @@ export function ToolGroupList<T extends GroupedItem>({
   renderGroupDetail,
   forceOpen,
   emptyMessage,
+  noun = "tool",
 }: ToolGroupListProps<T>) {
   const { sections, unresolved } = useMemo(() => groupItems(items, groups), [items, groups]);
   const [openIds, setOpenIds] = useState<Set<string>>(new Set());
@@ -127,7 +131,7 @@ export function ToolGroupList<T extends GroupedItem>({
                 // Explicit label: without it the accessible name is the raw
                 // contents — decorative chevron included, and the display name
                 // in its DOM casing rather than the uppercase the user sees.
-                aria-label={`${group.name}, ${groupItemsForSection.length} tool${groupItemsForSection.length === 1 ? "" : "s"}`}
+                aria-label={`${group.name}, ${groupItemsForSection.length} ${noun}${groupItemsForSection.length === 1 ? "" : "s"}`}
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
                 <Chevron open={open} />

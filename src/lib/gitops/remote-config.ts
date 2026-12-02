@@ -78,7 +78,13 @@ export function addRemoteConfig(config: Omit<GitRemoteConfig, "createdAt" | "upd
 function matchesRemote(c: GitRemoteConfig, name: string, filesystem?: string): boolean {
   if (c.name !== name) return false
   if (filesystem === undefined) return true
-  return (c.filesystem ?? SOURCE_FS_ID) === filesystem
+  return belongsToFilesystem(c.filesystem, filesystem)
+}
+
+/** Whether a config tagged `configFs` belongs to `filesystem`. Legacy configs
+ *  (no tag) belong to the BrowserOS source instance. The ONE copy of this rule. */
+export function belongsToFilesystem(configFs: string | undefined, filesystem: string): boolean {
+  return (configFs ?? SOURCE_FS_ID) === filesystem
 }
 
 export function updateRemoteConfig(name: string, patch: Partial<GitRemoteConfig>, filesystem?: string): GitRemoteConfig | null {

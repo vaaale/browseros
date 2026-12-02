@@ -10,6 +10,7 @@ import {
   type LockRecord,
 } from "@/lib/scheduler/lock";
 import { collectRunnableJobs, listJobStatus, runJobOnce } from "./jobs";
+import { retireExpiredPreviousSecrets } from "../webhooks/manager";
 import type { SchedulerStatus } from "./types";
 
 // Integrations polling daemon.
@@ -49,8 +50,12 @@ import type { SchedulerStatus } from "./types";
 // uses for the job engine — see src/lib/scheduler/engine.ts LAYER 1.
 //
 // Failure isolation: one job's exception must not stop the daemon. `runJobOnce`
-// swallows all errors already, but we also wrap each iteration in a try/catch
-// so an unexpected throw in the eligibility check itself can't kill the loop.
+// reports its errors as results already, and each iteration is still wrapped so
+// an unexpected throw is logged with its cause instead of killing the loop.
+//
+// Each tick also retires webhook secrets whose rotation grace is over
+// (`retireExpiredPreviousSecrets`, webhooks/manager.ts) — one elected process,
+// so the routing index is not rewritten by every server process at once.
 
 const LOG = "integrations.scheduler";
 
@@ -255,10 +260,18 @@ export function stopScheduler(): void {
 export async function tick(): Promise<void> {
   state.lastTickAt = Date.now();
   state.tickCount += 1;
+  // Webhook secrets whose rotation grace is over leave the store and the
+  // Bastion's routing index (retireExpiredPreviousSecrets logs each failure
+  // with its cause and the next tick retries it). First, and independent of
+  // polling: a webhook-only deployment polls nothing.
+  await retireExpiredPreviousSecrets(state.lastTickAt);
   let jobs: Awaited<ReturnType<typeof collectRunnableJobs>>;
   try {
     jobs = await collectRunnableJobs(state.lastTickAt);
-  } catch {
+  } catch (err) {
+    // Contained: an unreadable integration state must not kill the daemon's
+    // interval; the next tick reads it again.
+    logger().error(LOG, "could not collect the poll jobs for this tick", err);
     return;
   }
   // Run jobs sequentially — each poll may hit the same OAuth refresh; there's
@@ -267,8 +280,10 @@ export async function tick(): Promise<void> {
   for (const job of jobs) {
     try {
       await runJobOnce(job.integrationId, job.serviceId);
-    } catch {
-      // runJobOnce is documented not to throw, but belt + suspenders.
+    } catch (err) {
+      // runJobOnce is documented not to throw; if it does, the other jobs
+      // still run, and this one is logged with its cause.
+      logger().error(LOG, "poll job threw", err, { integrationId: job.integrationId, serviceId: job.serviceId });
     }
   }
 }

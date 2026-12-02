@@ -1,7 +1,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { clonePath, FEATURE_BRANCH_PREFIX, APPS_REPO, REPO, CANONICAL_DATA } from "./config.mjs";
-import { git, refExists, mutate, isFeatureBranch, requireFeatureBranch, deleteBranchForDiscard } from "./gitutil.mjs";
+import { clonePath, FEATURE_BRANCH_PREFIX, REPO, CANONICAL_DATA } from "./config.mjs";
+import { listWritableMarketplaces, WRITABLE_DIR } from "./marketplaces.mjs";
+import { git, refExists, isAncestorOf, mutate, isFeatureBranch, requireFeatureBranch, deleteBranchForDiscard } from "./gitutil.mjs";
 import { addWorktreeForBranch, provisionClone } from "./worktree.mjs";
 import { mountCoupled, discardCoupled, coupledReposFor, listSpecStores, clearCoupledBranchScope } from "./coupled-repos.mjs";
 import { buildAndStart } from "./build.mjs";
@@ -12,31 +13,34 @@ import { runGitWithAuth } from "./git-auth.mjs";
 import { clearActiveFeatureBranch } from "./conversations.mjs";
 
 /**
- * Symlink the CODE worktree's own `data/user-apps` at the properly
- * branch-coupled worktree mountCoupled just (re)mounted. Without this, a
- * developer sub-agent — which only ever operates inside its worktree, and
- * has no reason to know about BOS_DATA_CLONES or any running server's API —
- * will naturally reach for the path that looks right,
- * `data/user-apps/items/<id>/`, relative to its own working directory. That
- * path is otherwise a plain, gitignored, disconnected directory: never read
- * by any running server, never git-tracked, and wiped the moment the
- * worktree is torn down (`git worktree remove`) — which is exactly how a
- * marketplace app built this way is silently lost on promote/discard, even
- * with user-apps itself now correctly branch-coupled.
+ * Symlink the CODE worktree's own `data/user-marketplaces/<id>` at the
+ * branch's marketplace mount (071) that mountCoupled just (re)mounted. Without
+ * this, a developer sub-agent — which only ever operates inside its worktree,
+ * and has no reason to know about BOS_DATA_CLONES or any running server's API
+ * — will naturally reach for the path that looks right,
+ * `data/user-marketplaces/<id>/items/<item>/`, relative to its own working
+ * directory. That path is otherwise a plain, gitignored, disconnected
+ * directory: never read by any running server, never git-tracked, and wiped
+ * the moment the worktree is torn down (`git worktree remove`) — which is
+ * exactly how a marketplace app built this way is silently lost on
+ * promote/discard, even with the marketplace itself correctly branch-coupled.
  *
- * With the symlink in place, writing to that natural relative path IS
- * writing into the same git worktree the running preview server,
- * promoteCoupled, and discardCoupled all use — no special-cased path or API
- * call required. Idempotent; safe to call on every mount.
+ * With the symlink in place, writing to that natural relative path IS writing
+ * into the same git worktree the running preview server, promoteCoupled, and
+ * discardCoupled all use. Only the COUPLED marketplace gets one: a link to any
+ * other would invite writes nothing promotes. Idempotent; safe to call on
+ * every mount.
  */
-async function linkUserAppsIntoWorktree(wt, dataDir) {
-  const dst = path.join(wt, "data", "user-apps");
-  const target = path.join(dataDir, "user-apps");
-  const existing = await fs.lstat(dst).catch(() => null);
-  if (existing?.isSymbolicLink() && (await fs.readlink(dst).catch(() => null)) === target) return;
+async function linkMarketplaceIntoWorktree(wt, repo) {
+  const dst = path.join(wt, "data", WRITABLE_DIR, repo.id);
+  const existing = await fs.lstat(dst).catch((e) => {
+    if (e?.code === "ENOENT") return null;
+    throw e;
+  });
+  if (existing?.isSymbolicLink() && (await fs.readlink(dst)) === repo.dst) return;
   if (existing) await fs.rm(dst, { recursive: true, force: true });
   await fs.mkdir(path.dirname(dst), { recursive: true });
-  await fs.symlink(target, dst, "dir");
+  await fs.symlink(repo.dst, dst, "dir");
 }
 
 async function mountAllCoupled(worktree, dataDir, branch, logComponent) {
@@ -44,10 +48,12 @@ async function mountAllCoupled(worktree, dataDir, branch, logComponent) {
     await mountCoupled(repo, repo.dst, branch).catch((e) =>
       slog("warn", logComponent, `${repo.id} mount failed for ${branch}: ${e?.message || e}`, { branch }),
     );
+    if (repo.kind === "marketplace") {
+      await linkMarketplaceIntoWorktree(worktree, repo).catch((e) =>
+        slog("warn", logComponent, `${repo.id} worktree link failed for ${branch}: ${e?.message || e}`, { branch }),
+      );
+    }
   }
-  await linkUserAppsIntoWorktree(worktree, dataDir).catch((e) =>
-    slog("warn", logComponent, `user-apps worktree link failed for ${branch}: ${e?.message || e}`, { branch }),
-  );
 }
 
 /** A preview that has been DISCOVERED but not materialized: no worktree, no
@@ -72,7 +78,7 @@ function dormantPreview(branch) {
 // down with it. The cost belongs on first USE, which is what
 // provisionPreview() is for; see tests/supervisor/preview-restore-lazy.test.mjs.
 export async function restorePreviews() {
-  const raw = await git(["branch", "--list", `${FEATURE_BRANCH_PREFIX}*`, "--format=%(refname:short)"]).catch(() => "");
+  const raw = await git(["branch", "--list", `${FEATURE_BRANCH_PREFIX}*`, "--format=%(refname:short)"]);
   const branches = raw.split("\n").map((s) => s.trim()).filter((s) => s && s !== "HEAD");
   if (!branches.length) return;
   let registered = 0;
@@ -144,6 +150,16 @@ export async function firstSourceRemote() {
 // bare, unauthenticated `git fetch` against a private remote fails
 // immediately with "could not read Username for '<host>'", and an expired
 // token fails with "Authentication failed" until something refreshes it.
+//
+// It FETCHES and answers which commit to branch from; it never moves REPO.
+// REPO is the checkout base's running server was built from, and it moved
+// here once (`merge --ff-only` into REPO): under a production base nothing
+// rebuilt, so base served an old build while git named a newer commit — an
+// app's Voice button, waiting on a push the old build never sent, simply never
+// appeared. And the branch was cut from `state.base.commit` anyway, so the
+// merge never reached the branch it ran for. Base's checkout moves only
+// through a redeploy (base.mjs's redeployBase).
+//
 // BEST-EFFORT, and that is the point. Starting a branch from an up-to-date base
 // makes the eventual promote easier; it is not a correctness requirement, and
 // git reports any divergence at merge time regardless.
@@ -155,20 +171,29 @@ export async function firstSourceRemote() {
 // provider gitlab" from an operation that was entirely local. Being offline, or
 // between token refreshes, must not make BOS unusable.
 //
-// Returns the failure so the caller can carry it back rather than dropping it: a
-// branch quietly started from a stale base is a surprise worth naming.
+// `from`: the remote's tip when base is behind it, base's own commit when base
+// is level or ahead (a promote not yet pushed — never thrown away), or null
+// with no remote. `warning` carries a fetch failure or a divergence back to
+// the caller rather than dropping it: a branch started from a stale base is a
+// surprise worth naming.
 export async function pullBaseBeforeNewBranch() {
   const remote = await firstSourceRemote();
   if (!remote) return null;
+  const base = state.base?.commit || (await git(["rev-parse", "HEAD"]));
+  let tip;
   try {
-    await runGitWithAuth(CANONICAL_DATA, git, remote, ["fetch", remote.name, state.baseBranch], REPO);
-    await git(["merge", "--ff-only", `${remote.name}/${state.baseBranch}`]);
-    return null;
+    await runGitWithAuth(CANONICAL_DATA, git, remote, ["fetch", "--", remote.name, state.baseBranch], REPO);
+    tip = await git(["rev-parse", `refs/remotes/${remote.name}/${state.baseBranch}`]);
   } catch (e) {
     const msg = e?.message || String(e);
     slog("warn", "begin", `could not refresh ${state.baseBranch} from ${remote.name}; branching from the LOCAL base instead: ${msg}`);
-    return msg;
+    return { from: base, warning: msg };
   }
+  if (await isAncestorOf(REPO, base, tip)) return { from: tip, warning: null };
+  if (await isAncestorOf(REPO, tip, base)) return { from: base, warning: null };
+  const warning = `${state.baseBranch} has diverged from ${remote.name}/${state.baseBranch}; the branch starts from the local base (${base.slice(0, 8)})`;
+  slog("warn", "begin", warning);
+  return { from: base, warning };
 }
 
 async function _provisionPreview(branch) {
@@ -176,8 +201,9 @@ async function _provisionPreview(branch) {
   if (existing?.provisioned) return existing;
   let baseWarning = null;
   if (!(await refExists(REPO, `refs/heads/${branch}`))) {
-    baseWarning = await pullBaseBeforeNewBranch();
-    const from = state.base?.commit || (await git(["rev-parse", "HEAD"]));
+    const pulled = await pullBaseBeforeNewBranch();
+    baseWarning = pulled?.warning ?? null;
+    const from = pulled?.from || state.base?.commit || (await git(["rev-parse", "HEAD"]));
     await git(["branch", branch, from]);
   }
   const wt = await addWorktreeForBranch(branch);
@@ -198,9 +224,10 @@ async function _provisionPreview(branch) {
     await mountAllCoupled(wt, clone, branch, "restore");
   } else {
     for (const repo of await coupledReposFor(wt, clone, branch)) {
-      if (repo.kind === "user-apps") await mountCoupled(repo, repo.dst, branch);
+      if (repo.kind !== "marketplace") continue;
+      await mountCoupled(repo, repo.dst, branch);
+      await linkMarketplaceIntoWorktree(wt, repo);
     }
-    await linkUserAppsIntoWorktree(wt, clone);
   }
   const port = await allocPreviewPort();
   let commit;
@@ -242,7 +269,14 @@ export async function discardPreview(branch) {
   previews.delete(branch);
   if (!p) {
     for (const s of await listSpecStores()) await discardCoupled(s, branch, null, warnings);
-    await discardCoupled({ id: "user-apps", root: APPS_REPO, kind: "user-apps" }, branch, null, warnings);
+    // No preview means no scope-resolved repo list to trust, so every one of
+    // the user's marketplaces that HOLDS the branch drops it — a ref is proof
+    // the branch was coupled there; asking the others would only fail.
+    for (const m of await listWritableMarketplaces(CANONICAL_DATA)) {
+      if (m.isRepo && (await refExists(m.root, `refs/heads/${branch}`))) {
+        await discardCoupled({ id: m.id, root: m.root, kind: "marketplace" }, branch, null, warnings);
+      }
+    }
     await clearCoupledBranchScope(branch, warnings);
     await clearActiveFeatureBranch(branch, warnings);
     log(`discarded preview ${branch} (branch deleted)${warnings.length ? ` — warnings: ${warnings.join("; ")}` : ""}`);
@@ -387,7 +421,14 @@ export async function previewChanges(branch) {
   // commit. Answering `candidate: null` instead would be a wrong answer
   // dressed as "nothing changed".
   const range = `${state.baseBranch}...${p.provisioned ? "HEAD" : p.branch}`;
-  const raw = await git(["diff", "--name-status", range], p.provisioned ? p.worktree : undefined).catch(() => "");
+  // A diff that cannot be read is an error, never "no changes" (093): an empty
+  // list would tell the agent its branch changed nothing.
+  let raw;
+  try {
+    raw = await git(["diff", "--name-status", range], p.provisioned ? p.worktree : undefined);
+  } catch (e) {
+    throw new Error(`cannot read what ${p.branch} changes (git diff ${range}): ${e?.stderr || e?.message || e}`, { cause: e });
+  }
   const files = raw
     ? raw.split("\n").filter(Boolean).map((l) => {
         const tab = l.indexOf("\t");

@@ -1,5 +1,6 @@
 import "server-only";
 import type { StreamTurn, TurnResult } from "./agent-loop";
+import { parseJson } from "@/os/json-file";
 
 // Test-only scripted provider (Milestone E). Enabled ONLY when
 // BOS_E2E_SCRIPTED=1 AND the task text contains a line beginning with an
@@ -13,6 +14,16 @@ import type { StreamTurn, TurnResult } from "./agent-loop";
 // Each turn streams `text` as `deltas` chunks with `delayMs` between them
 // (abortable), then returns its tool calls. Turns are consumed across loop
 // steps in order.
+//
+// Three options exist for spec 064's message alternatives, whose Regenerate
+// starts every run from the SAME user message (so the same script):
+//   - `tagRun: true` — append the run id (all of it: its first characters are
+//     a timestamp, shared by runs minutes apart), so two regenerates of one
+//     script are told apart;
+//   - `error: "…"` — fail the turn with that text after what it streamed, as
+//     a provider failure (the error card);
+//   - script-level `runs: [[turn, …], …]` — the n-th scripted run in a
+//     conversation plays `runs[n-1]`, and `turns` once the list is exhausted.
 
 interface ScriptTurn {
   text?: string;
@@ -27,11 +38,21 @@ interface ScriptTurn {
    *  thing that makes "did the next model turn actually see it?" assertable from
    *  the transcript. */
   echoUser?: boolean;
+  /** Append ` [<the run id>]` to the text (064). */
+  tagRun?: boolean;
+  /** Fail the turn with this text after streaming its text (064). */
+  error?: string;
+}
+
+interface Script {
+  turns?: ScriptTurn[];
+  /** Per scripted run in a conversation: `runs[n-1]` for the n-th (064). */
+  runs?: ScriptTurn[][];
 }
 
 const PREFIX = "@@e2e ";
 
-function parseScript(message: string): ScriptTurn[] | null {
+function parseScript(message: string): Script | null {
   if (process.env.BOS_E2E_SCRIPTED !== "1") return null;
   // The directive may be the whole message (an assistant-chat test types it) OR
   // any line of it. The second form is what lets a test drive a task the SERVER
@@ -41,12 +62,23 @@ function parseScript(message: string): ScriptTurn[] | null {
   // exactly as before and falls through to the real provider.
   const line = message.split("\n").find((l) => l.startsWith(PREFIX));
   if (line === undefined) return null;
-  try {
-    const parsed = JSON.parse(line.slice(PREFIX.length)) as { turns?: ScriptTurn[] };
-    return Array.isArray(parsed.turns) ? parsed.turns : null;
-  } catch {
-    return null;
-  }
+  // A directive that is not valid JSON is a broken TEST. Returning null here
+  // used to fall through to the REAL provider — a billable model call from a
+  // test that only meant to script one. Fail it instead.
+  const parsed = parseJson(line.slice(PREFIX.length), "@@e2e script directive") as Script;
+  const turns = Array.isArray(parsed.turns) ? parsed.turns : undefined;
+  const runs = Array.isArray(parsed.runs) ? parsed.runs : undefined;
+  return turns || runs ? { turns, runs } : null;
+}
+
+/** How many scripted runs each conversation has started, in this process —
+ *  what `runs` is indexed by. On globalThis for the reason every per-process
+ *  registry here is: route handlers and instrumentation are separate module
+ *  graphs. */
+function scriptedRunsSoFar(): Map<string, number> {
+  const g = globalThis as Record<string, unknown>;
+  if (!g.__bosE2eScriptedRuns) g.__bosE2eScriptedRuns = new Map<string, number>();
+  return g.__bosE2eScriptedRuns as Map<string, number>;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -65,16 +97,25 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 /** Returns a scripted StreamTurn when the run is an e2e-scripted one, else null
  *  (the caller falls back to the real provider). */
 export function e2eScriptedTurn(message: string): StreamTurn | null {
-  const turns = parseScript(message);
-  if (!turns) return null;
+  const script = parseScript(message);
+  if (!script) return null;
+  let turns: ScriptTurn[] | undefined;
   let i = 0;
   return async (opts): Promise<TurnResult> => {
+    if (!turns) {
+      // The run's first model turn decides which of the script's runs it is.
+      const counts = scriptedRunsSoFar();
+      const n = counts.get(opts.conversationId) ?? 0;
+      counts.set(opts.conversationId, n + 1);
+      turns = script.runs?.[n] ?? script.turns ?? [];
+    }
     const turn = turns[i++] ?? { text: "(e2e script exhausted)" };
     let text = turn.text ?? "";
     if (turn.echoUser) {
       const lastUser = [...opts.messages].reverse().find((m) => m.role === "user");
       text = `${text}[saw: ${lastUser?.content ?? ""}]`;
     }
+    if (turn.tagRun) text = `${text} [${opts.runId}]`;
     const deltas = Math.max(1, turn.deltas ?? 1);
     const chunk = Math.ceil(text.length / deltas) || text.length;
     for (let p = 0; p < text.length; p += chunk) {
@@ -83,6 +124,7 @@ export function e2eScriptedTurn(message: string): StreamTurn | null {
       if (turn.delayMs) await sleepAbortable(turn.delayMs, opts.signal);
     }
     if (opts.signal.aborted) throw new Error("aborted");
+    if (turn.error) throw new Error(turn.error);
     return {
       text,
       toolCalls: (turn.tools ?? []).map((t, idx) => ({

@@ -34,10 +34,11 @@ export interface AppManifest {
   origin?: "builtin" | "local" | "marketplace";
   /** For marketplace apps: the marketplace they came from. */
   marketplaceId?: string;
-  /** 034-event-notification-system (FR-013): UI event handlers this app
-   *  declares statically — launched when the user clicks a matching event in
-   *  the Event Viewer. Surfaced into the handler registry at boot
-   *  (src/lib/events/register-ui-handlers.ts). Headless handlers are NOT
+  /** 034-event-notification-system (FR-013), reworked by 086: the events this app can
+   *  handle — an exact type, a namespace `a.b.*`, or `*`. Declared, never registered:
+   *  "which apps can handle this event" is derived from the installed apps on every
+   *  request (src/lib/associations), and which one a click opens is the user's
+   *  association (Settings → Associations → Events). Headless handlers are NOT
    *  declared here — they are runtime-declared by running services (ADR-3). */
   eventHandlers?: AppEventHandlerDeclaration[];
   /** 034-event-notification-system: event-type namespace prefixes (each a
@@ -48,10 +49,28 @@ export interface AppManifest {
   eventNamespaces?: string[];
   /** 036-file-type-handlers (FR-001): file types this app can render and/or
    *  edit. Declarative like `eventHandlers` above — the file-handler registry
-   *  (src/lib/file-handlers/registry.ts) derives the "which apps open this
+   *  (src/lib/associations/registry.ts) derives the "which apps open this
    *  type?" answer from every installed app's declarations, so registering a
    *  handler is a manifest edit with no core code change (FR-013). */
   fileHandlers?: AppFileHandlerDeclaration[];
+  /** 086: the event types this app emits — what lets Settings → Associations list
+   *  a type before one has ever been emitted. Read by src/lib/associations. */
+  emits?: EventEmitDeclaration[];
+  /** 086 FR-017: this app can be handed a file or event while it is running
+   *  (`__bos.onOpen` for an iframe app, `useOnOpen` for a built-in), so BOS gives
+   *  its most recently focused window the open instead of launching another. */
+  opensInRunningWindow?: boolean;
+}
+
+/** One event type an app (or service, or plugin) emits (086, `emits`). */
+export interface EventEmitDeclaration {
+  /** A concrete event type — no wildcard. */
+  type: string;
+  displayName: string;
+  description?: string;
+  /** The payload field that holds a VFS path, so the event can also be opened as
+   *  that file ("Open the file", "Open the file with …"). */
+  file?: string;
 }
 
 /** One statically-declared UI event handler (AppManifest.eventHandlers). */
@@ -71,25 +90,24 @@ export type FileHandlerCapability = "render" | "edit";
 
 /** One statically-declared file-type handler (AppManifest.fileHandlers, 036).
  *  The OS hands the app a file through the open-file launch contract — see
- *  docs/dev/apps/file-handlers.md. */
+ *  docs/dev/apps/associations.md. */
 export interface AppFileHandlerDeclaration {
-  /** MIME type handled — an exact base type ("text/html") or a trailing-slash
-   *  prefix covering a whole family ("image/"). Parameters are ignored on both
-   *  sides of the match, so "text/html; charset=utf-8" matches "text/html". */
+  /** What it handles (086): an exact MIME type ("text/html"), a MIME family
+   *  ("image/*"), or an extension (".ipynb"). A file matches a type declaration
+   *  through its own type or any type it is a kind of — a "text/plain" handler
+   *  handles markdown and Python. */
   type: string;
   /** "render" = can preview/display it; "edit" = can modify it. Only a
-   *  render-capable handler may be the SELECTED (double-click) handler. */
+   *  render-capable app can be the user's choice for Open in Settings → Associations. */
   capabilities: FileHandlerCapability[];
   /** Shown as "Open with <label>"; defaults to the app's manifest `name`. */
   label?: string;
-  /** Initial selected handler for the type, until the user picks another. */
-  default?: boolean;
   /** Which contract fields this handler wants beyond the always-present
    *  `path` + `action`. A closed vocabulary the platform interprets uniformly —
    *  no per-app code in core. `url: "raw"` (the file's bytes URL) applies to
    *  built-in component handlers only: an iframe app's src is always its own
    *  `manifest.url`, so the OS never supplies it a url. */
-  paramShape?: { url?: "raw"; title?: "basename" };
+  paramShape?: { url?: "raw"; title?: "basename"; mime?: true };
 }
 
 /**
@@ -120,9 +138,21 @@ export const APP_CAPABILITIES = [
                     // is a strictly stronger trust grant than the caps above: it is
                     // DECLARATION-GATED (grantable only if the app's app.json asks for
                     // it) — see docs/dev/assistant/assistant-broker.md.
+  "plugin",         // Talk to the app's OWN item's plugin (057 FR-019): call its routes
+                    // (JSON or bytes) and receive the events it emits, through the
+                    // broker — never another item's. Declaration-gated, like assistant.
+  "voice",          // Have BOS speak the replies of runs this app starts, stop its own
+                    // speech, follow it, and switch voice output on or off (061 FR-004).
+                    // Declaration-gated: speech is heard by everyone in the room.
 ] as const;
 
 export type AppCapability = (typeof APP_CAPABILITIES)[number];
+
+/** The capabilities grantable only to an app whose own app.json asks for them
+ *  (040 ADR-6; 057 FR-021) — a stronger trust grant than the flat ones. Stated
+ *  once, here: the capabilities route enforces it, and Settings → Apps shows a
+ *  gated row only where the app declared it. */
+export const DECLARATION_GATED_CAPABILITIES: ReadonlySet<AppCapability> = new Set<AppCapability>(["assistant", "plugin", "voice"]);
 
 export type WallpaperFit = "cover" | "contain";
 
@@ -172,8 +202,18 @@ export interface WindowInstance extends WindowBounds {
   alwaysOnTop?: boolean;
   /** Saved bounds to restore when un-maximizing. */
   prevBounds?: WindowBounds;
-  /** Launch parameters handed to the app component. */
+  /** Launch parameters handed to the app component — BOS's own (an event or
+   *  file-handler launch, Settings' link). Never an app's (069 FR-004). */
   params?: Record<string, unknown>;
+  /** 069: the key an app opened this window of itself under (`__bos.window.open`).
+   *  Absent for a window the user or BOS opened. */
+  key?: string;
+  /** 069 FR-004: the APP's params for a keyed window, kept apart from `params`
+   *  so none is ever read as an OS launch param. */
+  appParams?: Record<string, unknown>;
+  /** 069: 1 when the keyed window opened, one more for every reuse — how its
+   *  frame tells newer params from older (design ADR-5). */
+  appParamsSeq?: number;
 }
 
 /** Explicit launch geometry. Any field given is used verbatim, bypassing the
@@ -197,4 +237,7 @@ export interface VfsEntry {
   size: number;
   /** Last modified time, epoch milliseconds. */
   modified: number;
+  /** A file's type as its NAME gives it (086) — set by the list route, absent for
+   *  a folder and for a name no rule knows. Content is not read to list a folder. */
+  mime?: string;
 }

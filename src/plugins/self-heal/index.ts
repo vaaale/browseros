@@ -11,22 +11,27 @@ import { logger } from "@/lib/logging";
 //
 // Three things about the hook path shape this file:
 //
-//  1. HEADLESS RUNS NEVER REACH HERE. `runLocalHeadless` calls `runAgentLoop`
-//     without a `hooks` argument; `composePluginHooks` is wired only into
-//     src/lib/assistant/start-run.ts. So the Diagnostician's own run, and the
-//     autonomous BS pipeline it spawns, cannot fire these hooks at all — which
-//     is FR-025's primary recursion risk closed by construction, not by a check
-//     (design ADR-4). The conversation-marker check below covers the one
-//     remaining path: a self-heal conversation later driven from the chat UI.
+//  1. HEADLESS RUNS NEVER REACH HERE — BY SCOPE (057 FR-009). This plugin's
+//     declared `scope` (below) is BOS-owned chat runs; every run selects its
+//     hooks through the one function (selectRunHooks) by scope, and nothing
+//     edits a scope. So the Diagnostician's own run, and the autonomous BS
+//     pipeline it spawns — both headless — cannot fire these hooks at all, nor
+//     can a delegation: FR-025's primary recursion risk closed by construction,
+//     not by a check (design ADR-4). The conversation-marker check below covers
+//     the one remaining path: a self-heal conversation later driven from the
+//     chat UI.
 //
 //  2. THE LOOP TURNS TOOL FAILURES INTO STRINGS, NOT THROWS. Every tool failure
 //     reaches the model as an in-band `Error: <tool>: …` result (agent-loop.ts)
 //     — `onError` only fires for a MODEL-turn failure. So `afterToolCall` is the
 //     real capture point, and it inspects the result string.
 //
-//  3. HOOKS ARE TIME-BOXED (10s) AND MUST NOT BLOCK. Intake is fast by design
-//     (the Diagnostician is launched fire-and-forget), but the call is still
-//     dispatched without awaiting so a slow disk can never stall a chat turn.
+//  3. HOOKS ARE TIME-BOXED (15 s, PLUGIN_HOOK_TIMEOUT_MS) AND MUST NOT BLOCK.
+//     Intake is fast by design (the Diagnostician is launched fire-and-forget),
+//     but the call is still dispatched without awaiting so a slow disk can
+//     never stall a chat turn. A hook that throws or times out is reported by
+//     the shared hook guard, naming this plugin, and the run carries on — that
+//     containment is the guard's, not a local catch (055 D-5).
 
 /** In-memory rolling window per (conversation, tool, signature). Deliberately
  *  NOT persisted: the repeated-failure trigger is about a burst inside one live
@@ -49,12 +54,20 @@ export function _resetWindowsForTests(): void {
 // in the NEXT test's data dir and fails it instead.
 const inFlight = new Set<Promise<unknown>>();
 
+/** Intake runs DETACHED from the run, by design (point 3 above), so its failure
+ *  cannot reach the run — a deliberate containment. It is logged with its cause
+ *  instead of disappearing (055 FR-010). */
 function dispatchIntake(work: Promise<unknown>): void {
   inFlight.add(work);
-  void work.catch(() => undefined).finally(() => inFlight.delete(work));
+  void work
+    .then(undefined, (err: unknown) => {
+      logger().error("self-heal", "trigger intake failed — the user's run is not affected", err);
+    })
+    .finally(() => inFlight.delete(work));
 }
 
-/** Tests only: settle every intake this plugin has dispatched so far. */
+/** Tests only: settle every intake this plugin has dispatched so far. Each
+ *  intake's failure is already logged by dispatchIntake. */
 export function drainPendingIntakes(): Promise<unknown> {
   return Promise.allSettled([...inFlight]);
 }
@@ -218,39 +231,39 @@ const selfHealPlugin: PluginDefinition = {
         "Configure this in Settings → Self Improvement (the dedicated tab with the per-trigger toggles and limits), not here.",
     },
   },
+  // FR-025 by construction (057 FR-009): chat runs in BOS's own conversations,
+  // never a headless run — the healing pipeline runs headless.
+  scope: {
+    owners: ["bos"],
+    runKinds: ["chat"],
+    reason: "Never in headless runs — the healing pipeline runs headless, so it can never trigger itself.",
+  },
   hooks: {
     afterToolCall: async (call, result, ctx) => {
-      // Never let a trigger-capture problem affect the chat run. The hook layer
-      // already guards and time-boxes us; this makes the intent explicit.
-      try {
-        await onToolSettled(call, result, ctx);
-      } catch {
-        /* a failed trigger capture is not worth failing a turn over */
-      }
+      // A trigger-capture failure never affects the chat run: the hook guard
+      // contains it and reports it with its cause, naming this plugin.
+      await onToolSettled(call, result, ctx);
     },
     onError: async (error, ctx) => {
       // Fires for a MODEL-turn failure, not a tool failure. Provider errors are
       // overwhelmingly environmental (rate limit, auth, upstream timeout) and
       // the allowlist filters them — but a genuine BOS-side failure here is
       // exactly the kind of gap worth diagnosing, so it goes through the same
-      // front door and lets the deterministic filters decide.
-      try {
-        const { selfHealIntake, readSelfHealConfig, triggerEnabled, isEnvironmentalError } = await spine();
-        const cfg = await readSelfHealConfig();
-        if (!triggerEnabled(cfg, "hard-error")) return;
-        const errorMessage = error?.message ?? String(error);
-        if (isEnvironmentalError({ errorMessage })) return;
-        dispatchIntake(
-          selfHealIntake({
-            trigger: "hard-error",
-            toolName: `assistant.model-turn`,
-            errorMessage,
-            conversationId: ctx.conversationId,
-          }),
-        );
-      } catch {
-        /* same reasoning as above */
-      }
+      // front door and lets the deterministic filters decide. As above, the
+      // hook guard contains and reports any failure here.
+      const { selfHealIntake, readSelfHealConfig, triggerEnabled, isEnvironmentalError } = await spine();
+      const cfg = await readSelfHealConfig();
+      if (!triggerEnabled(cfg, "hard-error")) return;
+      const errorMessage = error?.message ?? String(error);
+      if (isEnvironmentalError({ errorMessage })) return;
+      dispatchIntake(
+        selfHealIntake({
+          trigger: "hard-error",
+          toolName: `assistant.model-turn`,
+          errorMessage,
+          conversationId: ctx.conversationId,
+        }),
+      );
     },
   },
   initialize: async (ctx: PluginContext) => {

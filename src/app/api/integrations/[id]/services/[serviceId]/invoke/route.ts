@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import "@/lib/integrations"; // side-effect: register manifests
-import { getService } from "@/lib/integrations/registry";
-import { getAdapterEntry, getAdapterMethod } from "@/lib/integrations/actions/adapter-registry";
+import { readJsonBody } from "@/lib/http/json-body";
+import { invokeAdapterMethodDirect } from "@/lib/integrations/actions/invoke-server";
 import {
   IntegrationAuthError,
   IntegrationConfigError,
   IntegrationError,
+  IntegrationNotFoundError,
   IntegrationScopeError,
 } from "@/lib/integrations/errors";
 
@@ -19,46 +19,24 @@ interface InvokeBody {
 
 // POST /api/integrations/[id]/services/[serviceId]/invoke
 //
-// One endpoint the ASSISTANT calls (via `IntegrationActions.tsx` handlers) for
-// every adapter method. Scope + auth checks live in the adapter's `withScope`,
-// so this route is a thin marshalling layer:
-//
-//   1. Validate params + body shape.
-//   2. Look up (integrationId, serviceId, method) via the adapter registry.
-//   3. Call `meta.invoke(adapter, args)` and return `{ result }` on success.
-//   4. Turn IntegrationError subclasses into structured `{ error }` payloads
-//      so the LLM sees the same error contract regardless of the adapter.
-//
-// The client-side `available` flag on the CopilotKit action is presentation
-// only — this route re-checks scopes as a defence-in-depth measure.
+// Invoke one adapter method over HTTP — the API items use (e.g. the
+// knowledge-base service). A thin delegate: it validates the body, calls the
+// one invoke (`invokeAdapterMethodDirect`, which the assistant's integration
+// tools call in-process), and maps the IntegrationError subclasses to
+// structured `{ error: { code, … } }` payloads:
+//   unknown service / adapter / method → 404, scope → 403, auth → 401,
+//   config → 400, any other IntegrationError → 500.
+// Scope + auth checks live in the adapter's `withScope`, so every caller gets
+// them — tool visibility in the assistant is presentation, not authorization.
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string; serviceId: string }> },
 ) {
   const { id, serviceId } = await params;
 
-  const svc = getService(id, serviceId);
-  if (!svc) {
-    return NextResponse.json(
-      { error: { code: "unknown_service", message: `Unknown service: ${id}/${serviceId}` } },
-      { status: 404 },
-    );
-  }
-
-  const entry = getAdapterEntry(id, serviceId);
-  if (!entry) {
-    return NextResponse.json(
-      { error: { code: "no_adapter", message: `No adapter registered for ${id}/${serviceId}` } },
-      { status: 404 },
-    );
-  }
-
-  let body: InvokeBody;
-  try {
-    body = (await req.json()) as InvokeBody;
-  } catch {
-    return NextResponse.json({ error: { code: "bad_request", message: "invalid JSON body" } }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<InvokeBody>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: { code: "bad_request", message: bodyResult.error } }, { status: 400 });
+  const body: InvokeBody = bodyResult.body;
   const methodName = body.method;
   if (!methodName || typeof methodName !== "string") {
     return NextResponse.json(
@@ -66,20 +44,15 @@ export async function POST(
       { status: 400 },
     );
   }
-  const meta = getAdapterMethod(id, serviceId, methodName);
-  if (!meta) {
-    return NextResponse.json(
-      { error: { code: "unknown_method", message: `Unknown method: ${methodName}` } },
-      { status: 404 },
-    );
-  }
   const args = (body.args ?? {}) as Record<string, unknown>;
 
   try {
-    const adapter = entry.createAdapter();
-    const result = await meta.invoke(adapter, args);
+    const result = await invokeAdapterMethodDirect({ integrationId: id, serviceId, method: methodName, args });
     return NextResponse.json({ result });
   } catch (err) {
+    if (err instanceof IntegrationNotFoundError) {
+      return NextResponse.json({ error: { code: err.code, message: err.message } }, { status: 404 });
+    }
     if (err instanceof IntegrationScopeError) {
       return NextResponse.json(
         {

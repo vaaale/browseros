@@ -86,7 +86,7 @@ test.describe("cancelPendingRestart", () => {
       expect(registry.getService("svc-cancel")?.state).toBe("restarting");
     } finally {
       resetServiceSingletons();
-      cleanup();
+      await cleanup();
     }
   });
 });

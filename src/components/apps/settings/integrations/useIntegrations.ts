@@ -1,7 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { IntegrationManifest, IntegrationState } from "@/lib/integrations/types";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+
+/** Why a request failed, in the route's own words: its JSON `{ error }`, else
+ *  the start of whatever it answered (a proxy's or crashed route's HTML), else
+ *  `fallback`. An unreadable body must not become a silent fallback. */
+async function failureMessage(res: Response, fallback: string): Promise<string> {
+  const text = (await res.text()).trim();
+  const parsed = parseJsonOrUndefined(text) as { error?: unknown } | null | undefined;
+  if (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error) return parsed.error;
+  return parsed === undefined && text ? `${fallback}: ${text.slice(0, 200)}` : fallback;
+}
 
 // Shape mirrors the API response in src/app/api/integrations/route.ts.
 export interface IntegrationSummary {
@@ -72,8 +83,7 @@ export function useIntegrations(): UseIntegrationsResult {
         body: JSON.stringify(body),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error((err as { error?: string }).error ?? `PATCH failed: ${res.status}`);
+        throw new Error(await failureMessage(res, `PATCH failed: ${res.status}`));
       }
       await refresh();
     },
@@ -86,8 +96,7 @@ export function useIntegrations(): UseIntegrationsResult {
         method: "POST",
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error((err as { error?: string }).error ?? `Disconnect failed: ${res.status}`);
+        throw new Error(await failureMessage(res, `Disconnect failed: ${res.status}`));
       }
       await refresh();
     },
@@ -102,8 +111,7 @@ export function useIntegrations(): UseIntegrationsResult {
         body: JSON.stringify(credentials),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error((err as { error?: string }).error ?? `Save failed: ${res.status}`);
+        throw new Error(await failureMessage(res, `Save failed: ${res.status}`));
       }
       await refresh();
     },
@@ -152,47 +160,6 @@ export function adapterSupports(
 export function getEffectiveScopes(state: IntegrationState): Set<string> {
   const granted = state.oauthMeta?.granted_scopes ?? [];
   return new Set(granted.filter((s) => state.scopeOverrides[s] !== false));
-}
-
-/**
- * A per-integration hook variant that also exposes the effective scope set.
- * Consumers (IntegrationActions.tsx) subscribe here to drive `available`
- * on adapter-derived CopilotKit actions.
- */
-export function useIntegrationEffectiveScopes(integrationId: string): {
-  loading: boolean;
-  scopes: Set<string>;
-  connected: boolean;
-} {
-  const { items, loading } = useIntegrations();
-  const match = items.find((i) => i.manifest.id === integrationId);
-  const scopes = useMemo(() => (match ? getEffectiveScopes(match.state) : new Set<string>()), [match]);
-  return { loading, scopes, connected: match?.state.connected ?? false };
-}
-
-/**
- * Plural variant: effective-scope sets keyed by integration id, for callers
- * (e.g. IntegrationActions.tsx) that need to drive CopilotKit `available`
- * flags across many integrations at once.
- */
-export function useIntegrationsEffectiveScopes(): {
-  loading: boolean;
-  /** integrationId → Set of effective full-URL scope ids. */
-  byIntegration: Record<string, Set<string>>;
-  connected: Record<string, boolean>;
-} {
-  const { items, loading } = useIntegrations();
-  const byIntegration = useMemo(() => {
-    const out: Record<string, Set<string>> = {};
-    for (const item of items) out[item.manifest.id] = getEffectiveScopes(item.state);
-    return out;
-  }, [items]);
-  const connected = useMemo(() => {
-    const out: Record<string, boolean> = {};
-    for (const item of items) out[item.manifest.id] = item.state.connected;
-    return out;
-  }, [items]);
-  return { loading, byIntegration, connected };
 }
 
 /** UI-only mapping from full-URL scopes → friendly labels. */
@@ -251,6 +218,8 @@ export function useReconnectWithScopes(): {
       await new Promise<void>((resolve, reject) => {
         const listener = (ev: MessageEvent) => {
           const data = ev.data as { type?: string; ok?: boolean; error?: string } | null;
+          // Only the callback page BOS itself served — it posts to this origin.
+          if (ev.origin !== window.location.origin) return;
           if (!data || data.type !== "bos-oauth") return;
           window.removeEventListener("message", listener);
           void refresh();

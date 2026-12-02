@@ -13,9 +13,9 @@ export default async function Page() {
   const apps = [...BUILTIN_APPS, ...installed];
   return (
     <OSProvider settings={settings} apps={apps}>
-      {/* No global CopilotKit provider: each chat surface (the Assistant app, the
-          Build Studio embed) mounts its OWN provider so they have independent
-          agents, threads, and conversation groups (012-embeddable-assistant). */}
+      {/* No app-wide chat state: each chat surface (the Assistant app, the Build
+          Studio embed) is its own AssistantChatV2 with an independent agent,
+          conversation and groups (012-embeddable-assistant). */}
       <LoggingInit />
       <Desktop />
     </OSProvider>

@@ -28,18 +28,30 @@ import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
 import { listStores } from "../../src/lib/specs/stores";
 import { __resetBeginMemoForTest } from "../../src/lib/devharness/supervisor";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
+
+/** The user's marketplace (071: `user-marketplaces/<id>`, mounted at the same
+ *  place in a branch's data clone). */
+const MARKETPLACE = "own";
+
+/** 071: only a branch tied to a marketplace has one mounted in its clone, so
+ *  only such a branch sends item discovery to the Supervisor at all. */
+async function marketplaceBranch(branch: string): Promise<string> {
+  await setBranchScope(branch, { kind: "marketplace-item", marketplaceId: MARKETPLACE });
+  return branch;
+}
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 }
 
 function initUserApps(root: string): string {
-  const apps = join(root, "user-apps");
+  const apps = join(root, "user-marketplaces", MARKETPLACE);
   mkdirSync(apps, { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
   writeFileSync(
     join(apps, "marketplace.json"),
-    JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [] }, null, 2),
+    JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [] }, null, 2),
   );
   git(apps, ["add", "-A"]);
   git(apps, ["commit", "-q", "-m", "init"]);
@@ -73,6 +85,7 @@ const BRANCH = "bos/testfixture-begin-storm";
 
 test("ten listings ask the Supervisor once, not ten times", async () => {
   const { dir, cleanup } = useTestDataDir("begin-per-listing");
+  await marketplaceBranch(BRANCH);
   const clone = join(dir, "preview-data");
   initUserApps(dir);
   const cloneApps = initUserApps(clone);
@@ -87,12 +100,13 @@ test("ten listings ask the Supervisor once, not ten times", async () => {
     expect(sup.begins(), "the clone's location is asked for once and remembered").toBe(1);
   } finally {
     sup.restore();
-    cleanup();
+    await cleanup();
   }
 });
 
 test("a clone that goes away is noticed — the cache holds a path, not a verdict", async () => {
   const { dir, cleanup } = useTestDataDir("begin-per-listing-evict");
+  await marketplaceBranch(BRANCH);
   const clone = join(dir, "preview-data");
   initUserApps(dir);
   const cloneApps = initUserApps(clone);
@@ -110,27 +124,36 @@ test("a clone that goes away is noticed — the cache holds a path, not a verdic
     expect(after.some((s) => s.id === "item-follow-the-money"), "the vanished item is gone from the listing").toBe(false);
   } finally {
     sup.restore();
-    cleanup();
+    await cleanup();
   }
 });
 
-test("a branch with no user-apps mount is asked about ONCE, not every listing", async () => {
-  // A `bos-core` branch couples BOS's source and user-specs, never user-apps —
-  // so `items/` is legitimately absent. Treating that as "my cached location
-  // must be stale" would re-ask the Supervisor on every single listing, which
-  // is the storm, aimed at the branches most likely to be active.
+test("a branch with no marketplace mount is asked about at most ONCE, not every listing", async () => {
+  // A `bos-core` branch couples BOS's source and user-specs, never a
+  // marketplace — so `items/` is legitimately absent. Treating that as "my
+  // cached location must be stale" would re-ask the Supervisor on every single
+  // listing, which is the storm, aimed at the branches most likely to be active.
   const { dir, cleanup } = useTestDataDir("begin-per-listing-uncoupled");
   const clone = join(dir, "preview-data");
   initUserApps(dir);
-  mkdirSync(clone, { recursive: true }); // a real clone, with NO user-apps in it
+  mkdirSync(clone, { recursive: true }); // a real clone, with NO marketplace in it
+  await setBranchScope("bos/testfixture-core-only", { kind: "bos-core" });
   const sup = countingSupervisor(clone);
   __resetBeginMemoForTest();
   try {
     for (let i = 0; i < 5; i++) await listStores("bos/testfixture-core-only");
-    expect(sup.begins()).toBe(1);
+    // 071: a branch whose scope couples no marketplace is never asked at all —
+    // its scope already says there is nothing of the user's mounted to find.
+    expect(sup.begins(), "a bos-core branch has no marketplace to look up").toBe(0);
+
+    // The case that DOES ask — a marketplace branch whose clone (present) has
+    // no mount of it — must still ask once, not re-ask on every listing.
+    const mkBranch = await marketplaceBranch("bos/testfixture-mk-unmounted");
+    for (let i = 0; i < 5; i++) await listStores(mkBranch);
+    expect(sup.begins(), "asked once, and the answer remembered").toBe(1);
   } finally {
     sup.restore();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -143,12 +166,12 @@ test("each branch is resolved on its own, not shared", async () => {
   const sup = countingSupervisor(clone);
   __resetBeginMemoForTest();
   try {
-    await listStores("bos/testfixture-one");
-    await listStores("bos/testfixture-two");
+    await listStores(await marketplaceBranch("bos/testfixture-one"));
+    await listStores(await marketplaceBranch("bos/testfixture-two"));
     await listStores("bos/testfixture-one");
     expect(sup.begins(), "one lookup per BRANCH, and only the first time").toBe(2);
   } finally {
     sup.restore();
-    cleanup();
+    await cleanup();
   }
 });

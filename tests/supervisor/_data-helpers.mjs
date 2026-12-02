@@ -11,13 +11,31 @@
 // the real repo checkout or a real data/ directory, and every fixture is
 // removed by its returned `cleanup()`, called from the test's own `finally`.
 import { promises as fsp } from "node:fs";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export function git(cwd, args) {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
+}
+
+export async function specReviewFixture(req, res, env, options = {}) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const branch = req.method === "GET"
+    ? new URL(req.url, "http://127.0.0.1").searchParams.get("branch")
+    : JSON.parse(Buffer.concat(chunks).toString()).branch;
+  const repos = [["bos", env.repo], ...Object.entries(options.coupled ?? {})].map(([id, root]) => ({
+    id,
+    head: git(root, ["rev-parse", `refs/heads/${branch}`]),
+    baseCommit: git(root, ["rev-parse", "HEAD"]),
+  }));
+  if (!res.headersSent) res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ state: {
+    branch, key: "review-fixture", state: options.pending && req.method === "POST" ? "reconciling" : "reconciled", repos,
+    counts: options.findings ?? { specUpdates: 0, questions: 0, codeFindings: 0 },
+  } }));
 }
 
 async function agit(cwd, args) {
@@ -145,3 +163,48 @@ export function makeSpecStore(specsRoot, id, defaultBranch = "master") {
 }
 
 export { agit };
+
+/** One of the user's writable marketplaces (071): a git repo at
+ *  `<dataDir>/user-marketplaces/<id>`, with an init commit on `defaultBranch`.
+ *  `user-apps` is the id the 071 migration gives the user's pre-071 one. */
+export function makeMarketplace(dataDir, id = "user-apps", defaultBranch = "main") {
+  const root = join(dataDir, "user-marketplaces", id);
+  mkdirSync(root, { recursive: true });
+  git(root, ["init", "-q", "-b", defaultBranch]);
+  git(root, ["commit", "-q", "--allow-empty", "-m", "init content repo"]);
+  return root;
+}
+
+/** Record what a branch is for, exactly as BOS's start-feature-branch does
+ *  (`<dataDir>/system/branch-scopes.json`). A marketplace-item branch couples
+ *  the marketplace it names (071) — and nothing else does. */
+export function setBranchScope(dataDir, branch, scope) {
+  const file = join(dataDir, "system", "branch-scopes.json");
+  mkdirSync(join(dataDir, "system"), { recursive: true });
+  let all = {};
+  try {
+    all = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  all[branch] = scope;
+  writeFileSync(file, JSON.stringify(all, null, 2));
+}
+
+/** What the Supervisor's `ensureAppsRepo` did before 071, for tests that
+ *  create the marketplace on first use: the repo, with an init commit on git's
+ *  default branch, once. Nothing in the Supervisor creates a marketplace any
+ *  more — the user adds one — so this lives here, not there. */
+export function ensureMarketplace(dataDir, id = "user-apps") {
+  const root = join(dataDir, "user-marketplaces", id);
+  try {
+    git(root, ["rev-parse", "--git-dir"]);
+    return root;
+  } catch (err) {
+    if (!/not a git repository|ENOENT|cannot change to/i.test(`${err?.stderr || ""}${err?.message || ""}`)) throw err;
+  }
+  mkdirSync(root, { recursive: true });
+  git(root, ["init", "-q"]);
+  git(root, ["commit", "-q", "--allow-empty", "-m", "init content repo"]);
+  return root;
+}

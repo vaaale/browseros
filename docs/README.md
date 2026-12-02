@@ -20,7 +20,7 @@ Start at **[Introduction](usage/introduction.md)**.
 - **Memory:** [how memory works](usage/memory/how-memory-works.md)
 - **Self‑improvement:** [learning from experience](usage/self-improvement/learning-from-experience.md) · [skills](usage/self-improvement/skills.md) · [self‑healing](usage/self-healing.md)
 - **Building & modifying:** [building apps](usage/building-and-modifying/building-apps.md) · [modifying BOS](usage/building-and-modifying/modifying-bos.md) · [working on your own projects](usage/building-and-modifying/working-on-your-projects.md)
-- **Settings:** [overview](usage/settings/overview.md) · [AI provider](usage/settings/ai-provider.md) · [dev harness](usage/settings/dev-harness.md) · [appearance](usage/settings/appearance.md) · [browser automation](usage/settings/browser-automation.md) · [data isolation](usage/settings/data-isolation.md) · [logs](usage/settings/logs.md)
+- **Settings:** [overview](usage/settings/overview.md) · [AI provider](usage/settings/ai-provider.md) · [dev harness](usage/settings/dev-harness.md) · [appearance](usage/settings/appearance.md) · [associations](usage/settings/associations.md) · [browser automation](usage/settings/browser-automation.md) · [data isolation](usage/settings/data-isolation.md) · [logs](usage/settings/logs.md)
 - **Versions:** [live version control](usage/versions/live-version-control.md)
 - **MCP:** [MCP servers](usage/mcp/mcp-servers.md)
 - **Integrations:** [GSuite (Gmail / Drive / Calendar / Contacts)](usage/integrations/gsuite.md) · [Telegram](usage/integrations/telegram.md) · [GitLab (webhook → issue triage)](usage/integrations/gitlab.md)

@@ -45,14 +45,20 @@ duplicate is suppressed and linked to the original.
 
 ## Letting it notice things on its own
 
-Out of the box, **only the explicit trigger is on**. BrowserOS will not open a
-case unless you (or the assistant) ask it to. As you come to trust it, you can
-switch the automatic triggers on in **Settings → Self Improvement**:
+Out of the box, **only two triggers are on**: the explicit one, and
+**Workflow loop limit** — a workflow run that failed because one of its steps
+reached its maximum number of runs (a QA step that never passed, a fixer that
+never fixed). That is already a confirmed failure that burned hours, so it opens
+a case by default; the run's log, with every round of the loop, is the evidence.
+Otherwise BrowserOS will not open a case unless you (or the assistant) ask it to.
+As you come to trust it, you can switch the other automatic triggers on in
+**Settings → Self Improvement**:
 
 - **Hard error** — one tool failure that isn't an obvious environment problem.
 - **Repeated failure** — the same tool failing the same way several times in a
   row (the count and the window are yours to set).
-- **Workflow timeout** — a workflow run overrunning its timeout.
+- **Workflow timeout** — a workflow run, or one of its steps, overrunning its
+  timeout.
 - **Log events** — an error-level log from BrowserOS's own internals.
 
 Whatever you switch on, failures that are clearly **not** BrowserOS's fault are
@@ -77,7 +83,7 @@ out to be. The badge on each row tells you which:
 | **b · skill** | the assistant was taught something wrong | proposes one edit to a skill — **you approve it** |
 | **c · workflow** | a workflow definition is wrong | proposes one edit to it — **you approve it** |
 | **d · notify** | a bug in an app you don't maintain | tells you, and stops there |
-| **d-bis · app** | a bug in an app you *do* maintain | fixes it and rebuilds the app |
+| **d-bis · app** | a bug in an app you *do* maintain — one in any of your marketplaces | fixes it and rebuilds the app, on a feature branch tied to the marketplace the app lives in |
 | **e · core** | a real gap in BrowserOS itself | fixes it on a preview you promote |
 
 Two of these ask you for something:
@@ -99,6 +105,10 @@ and the build status.
 For a BrowserOS-core fix, click **Pin & open preview** to run that version and
 try it. If you like it, **promote** it from the Topbar's version controls, the
 same way you promote any other change. If you don't, discard it.
+
+For an app fix, the fix is on its own feature branch (`bos/self-heal-<case>`), in
+the marketplace the app lives in; promoting that branch puts the fixed app live,
+discarding it drops the fix.
 
 Promotion is always yours. Self-healing has no way to promote anything.
 

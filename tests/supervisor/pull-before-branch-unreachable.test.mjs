@@ -33,11 +33,13 @@ test("an unreachable remote does not block cutting a branch — the reason is re
     const { state } = await import("../../tools/supervisor/lib/state.mjs");
     state.baseBranch = baseBranch;
 
-    const warning = await mod.pullBaseBeforeNewBranch();
+    const { from, warning } = await mod.pullBaseBeforeNewBranch();
 
-    // Returned, not thrown: the caller carries on and cuts the branch.
+    // Returned, not thrown: the caller carries on and cuts the branch — from
+    // the local base.
     assert.ok(warning, "the failure must be reported, not swallowed");
     assert.equal(typeof warning, "string");
+    assert.equal(from, headBefore);
     // And the repo is untouched — no half-applied merge left behind.
     assert.equal(git(repo, ["rev-parse", "HEAD"]), headBefore);
   } finally {

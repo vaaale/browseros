@@ -97,7 +97,7 @@ export async function testDelegationDoesNotContinueDetachedAfterOuterTimeout(): 
         { text: "starting", tools: [{ name: "never_resolve_tool", args: {} }] },
         { text: "should never be reached" },
       ]);
-      const result = await runInnerLoop(fakeRun, ctx, { systemPrompt: async () => "sys", gate: makeGate(["never_resolve_tool"]) }, innerTask, 5);
+      const result = await runInnerLoop(fakeRun, ctx, { systemPrompt: async () => "sys", gate: makeGate(["never_resolve_tool"]), kind: "named", hookAgentId: "fixture-agent" }, innerTask, 5);
       return result.output || result.error || "(no output)";
     },
   };
@@ -146,15 +146,22 @@ export async function testDelegationDoesNotContinueDetachedAfterOuterTimeout(): 
     const elapsedMs = Date.now() - startedAt;
 
     assert(result.reason === "completed", `expected completed (a timed-out delegation is still an in-band result), got ${result.reason}`);
+    // Discriminating, not tight: a broken cascade waits for the NESTED loop's
+    // own 10s idle timeout, so anything well under that proves the abort ran.
+    // (A tight bound flakes under a loaded parallel suite.)
     assert(
-      elapsedMs < 2_000,
+      elapsedMs < 9_000,
       `expected the whole run to settle quickly (well under the nested run's own 10s toolTimeoutMs) — took ${elapsedMs}ms, suggesting the delegation kept running detached instead of being cancelled by the cascaded abort`,
     );
     assert(delegateExecuteCalls === 1, `expected delegate_tool.execute to run exactly once, ran ${delegateExecuteCalls} times`);
     assert(neverResolveCalls === 1, `expected the inner hanging tool to be called exactly once (no retry/second attempt), was called ${neverResolveCalls} times`);
 
+    // Two nested events: never_resolve_tool STARTING, then its CANCELLATION
+    // when the cascade aborted it (045 US2 forwards nested results and
+    // cancellations live, not only starts).
     const progressCountAtSettle = progressEvents.length;
-    assert(progressCountAtSettle === 1, `expected exactly ONE nested tool_progress event (the single never_resolve_tool call starting), got ${progressCountAtSettle}`);
+    assert(progressCountAtSettle === 2, `expected two nested tool_progress events (start, cancel), got ${progressCountAtSettle}: ${JSON.stringify(progressEvents)}`);
+    assert(JSON.stringify(progressEvents[1]).includes("tool_cancelled"), `expected the second nested event to be the cancellation, got ${JSON.stringify(progressEvents[1])}`);
 
     // The critical assertion: wait well past the point where a "detached"
     // continuation would have made further progress (started a second

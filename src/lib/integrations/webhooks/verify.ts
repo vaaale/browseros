@@ -1,5 +1,7 @@
 import "server-only";
 import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
+import { acceptedSecrets } from "./accepted-secrets";
+import type { WebhookSecrets } from "./types";
 
 // Shared verification helpers used by the default webhook handler.
 //
@@ -30,9 +32,21 @@ export function signPayload(secret: string, body: string, timestamp?: number): s
   return `sha256=${mac.digest("hex")}`;
 }
 
+/** Constant-time equality of two strings. A length mismatch is a definite
+ *  non-match (`timingSafeEqual` requires equal lengths), and the length of the
+ *  CONFIGURED secret is not worth protecting. Compared as bytes, so a provided
+ *  value with multi-byte characters cannot reach `timingSafeEqual` unequal. */
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 /**
- * Verify a signature header against the raw body + a set of candidate secrets
- * (typically `[primary, previous]` so rotation has a grace window).
+ * Verify a signature header against the raw body + the secrets accepted now —
+ * pass `acceptedSecrets(secrets)` (./accepted-secrets.ts), never
+ * `[primary, previous]` by hand, or a rotated-out secret verifies forever.
  *
  * Returns true iff any candidate matches. Uses `timingSafeEqual` to avoid
  * leaking match position through timing.
@@ -45,20 +59,36 @@ export function verifySignature(
 ): boolean {
   if (!header) return false;
   const provided = header.trim();
-  for (const secret of secrets) {
-    if (!secret) continue;
-    const expected = signPayload(secret, body, timestamp);
-    // timingSafeEqual requires equal-length buffers.
-    if (provided.length !== expected.length) continue;
-    try {
-      if (timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"))) {
-        return true;
-      }
-    } catch {
-      // Length mismatch or other buffer error — treat as no match.
-    }
-  }
-  return false;
+  return secrets.some((secret) => Boolean(secret) && timingSafeStringEqual(provided, signPayload(secret, body, timestamp)));
+}
+
+/**
+ * THE verify of a provider that ECHOES its secret in a header (GitLab's
+ * `X-Gitlab-Token`, Telegram's `X-Telegram-Bot-Api-Secret-Token`): the value
+ * must equal, in constant time, one of the secrets accepted at `now` — the
+ * primary, the previous one during its grace window (`acceptedSecrets`) — or a
+ * handler's own `extra` secret (Telegram's user-typed token).
+ *
+ * No accepted secret at all REJECTS. A webhook that exists but has no secret
+ * yet (GitLab between Enable and Generate, a Telegram webhook enabled before
+ * secrets were minted) must not be open to anyone who guesses its URL — the
+ * Telegram handler accepted every delivery in that state, so a forged update
+ * reached the bot's auto-reply agent.
+ */
+export function verifyEchoedSecret(input: {
+  provided: string | null | undefined;
+  secrets: WebhookSecrets | null;
+  extra?: Array<string | undefined>;
+  now?: number;
+}): boolean {
+  const candidates = [
+    ...(input.extra ?? []).filter((s): s is string => typeof s === "string" && s.length > 0),
+    ...acceptedSecrets(input.secrets, input.now),
+  ];
+  if (candidates.length === 0) return false;
+  const provided = input.provided ?? "";
+  if (!provided) return false;
+  return candidates.some((expected) => timingSafeStringEqual(expected, provided));
 }
 
 // --- Idempotency ring buffer ---------------------------------------------

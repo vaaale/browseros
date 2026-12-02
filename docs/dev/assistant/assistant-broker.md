@@ -26,7 +26,7 @@ be the stream owner.
 | Name | `assistant` |
 | Grants | start assistant runs, stream their events, answer their frontend tool calls, cancel them |
 | Scope | **only runs this app started** (per-app run ownership) |
-| Grantable | **declaration-gated** — only if the app's own `app.json` lists `"assistant"` in `capabilities` |
+| Grantable | **declaration-gated** — only if the app's own `app.json` lists `"assistant"` in `capabilities`; declaring it grants nothing by itself (a third-party app gets it at install only when the user confirms the consent dialog that lists it) |
 | Storage | `data/system/config/<id>/capabilities.json`, like every other grant |
 
 Declaration-gating (ADR-6) is a deliberate deviation from the sibling capabilities, which
@@ -51,9 +51,9 @@ place is a whole module, because the assistant methods are stateful:
 
 | Place | File | Change |
 |---|---|---|
-| 1. capability type | `src/os/types.ts` | `"assistant"` in `APP_CAPABILITIES` (the one list; the `AppCapability` union is derived from it) |
-| 2. server allowlist | `src/app/api/apps/[id]/capabilities/route.ts` | nothing — `VALID_CAPS` is built from `APP_CAPABILITIES`. Only the `DECLARATION_GATED` set is per-capability. (**A capability missing from that allowlist is silently dropped by `PUT` — no error — which is why it is no longer written by hand.**) |
-| 3. grant UI | `src/components/apps/settings/AppsTab.tsx` | the `assistant` row, `requiresDeclaration: true` |
+| 1. capability type | `src/os/types.ts` | `"assistant"` in `APP_CAPABILITIES` (the one list; the `AppCapability` union is derived from it), and in `DECLARATION_GATED_CAPABILITIES` beside it — the one gating set (057 FR-021) |
+| 2. server allowlist | `src/app/api/apps/[id]/capabilities/route.ts` | nothing — `VALID_CAPS` is built from `APP_CAPABILITIES`, and the gate reads `DECLARATION_GATED_CAPABILITIES`. (**A capability missing from that allowlist is silently dropped by `PUT` — no error — which is why it is no longer written by hand.**) |
+| 3. grant UI | `src/components/apps/settings/AppsTab.tsx` | the `assistant` row, shown only to a declaring app because it is in `DECLARATION_GATED_CAPABILITIES` |
 | 4. broker gate + route | `src/components/apps/IframeApp.tsx` | `CAP_FOR_METHOD` entries; `assistant:*` routed to the broker instead of `dispatch()` |
 | 5. the broker | `src/components/apps/assistant-broker.ts` | **new** — the per-run stream owner |
 | 6. client SDK | `src/lib/iframe-sdk/index.ts` | `window.__bos.assistant.*` + the `__bos_event` listener |
@@ -70,8 +70,8 @@ what makes an app behave the same through the broker as a direct `fetch` would.
 | broker method | params | HTTP call behind it | resolves with |
 |---|---|---|---|
 | `assistant:list-agents` | `{}` | `GET /api/assistant/agent` | `{agents, catalog}` (relayed whole — ADR-4) |
-| `assistant:start-run` | `{conversationId, agentId, message, surfaceTools?, attachments?}` | `POST /api/assistant/runs` | `{runId}`, or `{error, status: 409, activeRunId}` |
-| `assistant:events-attach` | `{runId, since}` | `GET .../runs/[runId]/events?since=` (parent-owned) | `{ok, runId, since, finished, expired}` — the **events themselves arrive as pushes** |
+| `assistant:start-run` | `{conversationId, agentId, message?, editOfMessageId?, generation?, instruction?, keepPartialOnStop?, surfaceTools?, attachments?}` | `POST /api/assistant/runs` | `{runId}`, or `{error, status: 409, activeRunId}` |
+| `assistant:events-attach` | `{runId, since}` | `GET .../runs/[runId]/events?since=` (parent-owned) | `{ok, runId, since, finished, expired}` — the **events themselves arrive as pushes**. A rejected attach, or one answered with `{error, status}`, reaches the app's `onRunEvent` listeners as an `attach_error` event (below) |
 | `assistant:tool-result` | `{runId, callId, result}` | `POST .../runs/[runId]/tool-results` | `{claimed}` |
 | `assistant:active-run` | `{conversationId}` | `GET /api/assistant/runs?conversationId=` | `{runId, agentId, startedAt, status}` or `{runId: null}` |
 | `assistant:cancel-run` | `{runId}` | `POST .../runs/[runId]/cancel` | `{ok, cancelled, status}` |
@@ -172,7 +172,24 @@ The registry is keyed by `appId` but `IframeApp` is one instance per **window**,
 are **refcounted**: `retainBroker` on mount, `releaseBroker` on unmount (which also drops
 that window's subscriptions so its stale cursor stops pinning the buffer). Teardown happens
 only when the last window closes, after a short grace period so a window that remounts in
-the same tick keeps its live tail.
+the same tick keeps its live tail — and only once nothing **holds** it: the desktop's
+speaker following a run this app asked to be spoken is one more subscriber of that run's
+session, and holds the broker like a window does, so closing the app's last window does
+not silence a reply mid‑sentence (061).
+
+### Speaking a run (061)
+
+`startRun({ …, speak: true })` asks BOS to speak the run's replies — with the run, so a
+fast reply cannot finish before the request arrives. It needs the `voice` capability as
+well as `assistant` (`src/components/apps/capability-gate.ts`, the one place a parameter
+adds a requirement). The broker forwards `speak`; when the server answers with a
+`claimId` (voice output is on), it hands the run to the desktop's speaker as
+`{ caller: { item: appId } }` with `speechSource(runId)` — the run's own session,
+reduced to what it has said (`run-snapshot.ts`). No claim, no speech. The rest of the
+app's voice API — `__bos.voice.stop/onState/getOutput/setOutput`, and since 066
+`listVoices/getConversationVoice/setConversationVoice/createVoice/deleteVoice/preview` — is
+`voice-broker.ts`; see [voice mode](../features/voice-mode.md#apps). The run's answer
+also carries its conversation's `voice` (066), which the broker hands to the speaker.
 
 ---
 
@@ -205,14 +222,67 @@ const stop = window.__bos.assistant.onRunEvent(runId, async (e) => {
     const result = await runMyTool(e.name, JSON.parse(e.args || "{}"));
     await window.__bos.assistant.postToolResult(runId, e.callId, result);
   }
-  if (e.type === "run_finished") stop();
+  if (e.type === "turn_preparing") showPreparing(e.text);  // 067: { set, text? }
+  if (e.type === "run_finished") {
+    // 067: a hook that failed the run is named in fields — show its cause in
+    // your own words when the set is yours ("<yourItemId>:…").
+    if (e.failure?.set.startsWith("my-item:")) report("Send", e.failure.cause);
+    stop();
+  }
+  if (e.type === "attach_error") showError(e.error); // { runId, error, status? }
 });
 ```
+
+Two run events since 067: **`turn_preparing { set, text? }`** — a hook set's
+`prepareTurn` started (no `text`) or reported progress; it ends with the next
+`step_started` or `run_finished` — and **`run_finished.failure`**
+(`{ kind: "hook", set, hook, cause, timedOutAfterMs? }`) beside `error`. The broker
+forwards every run event as it is; an app written before either ignores them.
+
+**Errors keep their name** (067 ADR-10). Every broker's rejection — this one, the
+plugin, voice and service-socket brokers, the stateless `dispatch` — reaches the
+frame as `{ __bos_response, seq, result: null, error, errorName }`
+(`src/components/apps/broker-reply.ts`), and the SDK rejects with
+`Object.assign(new Error(error), { name: errorName })`. So an app tells
+`MicrophoneRefusedError` from `RecordingBusyError` by `err.name`, never by
+parsing the message. Additive both ways: an older SDK ignores `errorName`; a newer
+SDK under an older parent gets plain `Error`s.
+
+The same call carries 059's run options — `generation: "continue" | "draft"`,
+`instruction`, `keepPartialOnStop`, and a content-less `editOfMessageId` (Regenerate) —
+exactly as the [runs API](api/assistant-api.md#what-a-run-produces-059) defines them.
+The broker requires only `conversationId` and `agentId` and forwards the rest as the app
+gave them; whether a request needs a `message` is the route's answer, relayed with its
+status. (The broker used to refuse a start with no message itself, which made Regenerate
+and Continue impossible from an app — `tests/apps/run-options-through-broker.test.ts`.)
 
 `onRunEvent` tracks the last-seen `seq` per run and attaches at that cursor, so a
 re-subscribe resumes exactly where it left off; a reload resets it to 0 and the parent
 takes the authoritative path. It calls `events-attach` once per run — the parent holds one
 tail, so asking twice buys nothing and a second replay would duplicate events.
+
+An attach that fails is never silent (055). Whether the call is rejected (e.g. the
+`assistant` capability is not granted) or the parent answers it with an error reply (e.g.
+`{error: "unknown run", status: 404}`), every listener on that run receives one
+`{seq: 0, type: "attach_error", runId, error, status?}` event and the subscription is
+dropped, so subscribing again attaches again. A listener that throws is logged to the app's
+console with its error and does not stop the other listeners from receiving the event.
+
+---
+
+## The same pattern: the plugin broker (057)
+
+An item's app talks to its **own** item's plugin through the `plugin` capability,
+and the parent frame does the work the same way: `src/components/apps/plugin-broker.ts`
+is a module-level registry keyed by app id, holding one NDJSON tail of the
+plugin's events (`GET /api/plugin-events/<id>`) per app per desktop, and pushing
+each window the events past its own cursor as unsolicited `__bos_plugin_event`
+messages. `plugin` is declaration-gated like `assistant` — both are in
+`DECLARATION_GATED_CAPABILITIES`. Two differences: `plugin:call` is a plain request
+whose URL the parent confines to `/api/plugin/<appId>/` (`confineUrl`), and the
+plugin's events are a bounded per-item ring on the server (2,000 events / 1 MB,
+with an epoch), not a run's event log. See
+[Item plugins §7–§8](../plugins/item-plugins.md#7-events--sdkeventsemit).
 
 ---
 

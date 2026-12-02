@@ -29,6 +29,7 @@ const CODE_CATEGORIES: Record<string, ErrorCategory> = {
   ETIMEDOUT: "timeout",
   ESOCKETTIMEDOUT: "timeout",
   TimeoutError: "timeout",
+  LoopLimit: "loop_limit",
   AbortError: "timeout",
   ENOENT: "not_found",
   ENOTDIR: "not_found",
@@ -124,6 +125,10 @@ function labelFor(ctx: TriggerContext, category: ErrorCategory, toolName: string
   if (ctx.trigger === "explicit") {
     return truncate(ctx.description || ctx.errorMessage || "reported problem", 120);
   }
+  if (ctx.trigger === "workflow-loop-limit" && ctx.workflow) {
+    const limit = ctx.workflow.maxRuns !== undefined ? ` (${ctx.workflow.maxRuns})` : "";
+    return truncate(`workflow ${ctx.workflow.id}: ${ctx.workflow.node ?? "a step"} hit its run limit${limit}`, 120);
+  }
   if (ctx.trigger === "workflow-timeout" && ctx.workflow) {
     const node = ctx.workflow.node ? ` node ${ctx.workflow.node}` : "";
     return truncate(`workflow ${ctx.workflow.id}${node} timed out`, 120);
@@ -158,6 +163,19 @@ export function computeFailureSignature(
   }
 
   const errorCategory = errorCategoryOf(ctx);
+  // FR-004a: a loop that hit its limit is one failure per looping NODE of a
+  // workflow — the reason text is the reviewer's latest verdict and differs on
+  // every run, so it is not part of the identity.
+  if (ctx.trigger === "workflow-loop-limit") {
+    const normalizedHash = sha256Hex(`${errorCategory}\nnode:${ctx.workflow?.node ?? ""}`);
+    return {
+      toolName,
+      errorCategory,
+      normalizedHash,
+      dedupeKey: `${toolName}:${errorCategory}:${normalizedHash}`,
+      label: labelFor(ctx, errorCategory, toolName),
+    };
+  }
   // Include the category in the hashed body as well as the key: two genuinely
   // different failures that normalize to the same words (e.g. a bare "failed")
   // must not collide just because their messages are uninformative.

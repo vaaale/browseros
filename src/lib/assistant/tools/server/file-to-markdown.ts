@@ -2,6 +2,7 @@ import "server-only";
 import type { AssistantTool } from "../../tools";
 import { serverTool, parallel, schema, p } from "./util";
 import { runCommand } from "@/lib/system/run-command";
+import { shellQuote } from "@/lib/system/shell-export";
 import { readText, remove } from "@/os/vfs";
 import { isWritableVfsPath, writeFetched } from "./web-search";
 
@@ -22,10 +23,6 @@ let execCommand: RunCommand = runCommand;
 
 export function _setRunCommandForTests(fn: RunCommand | null): void {
   execCommand = fn ?? runCommand;
-}
-
-function shellQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 /** Reject anything outside /workspace or containing a `..` traversal segment. */

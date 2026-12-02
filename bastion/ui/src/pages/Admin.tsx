@@ -12,6 +12,18 @@ interface ImageInfo { id: string; tags: string[]; sizeMb: number; created: numbe
 
 type Tab = "monitor" | "users" | "images" | "containers" | "logs";
 
+/** The server's `{ error }` for a refused request, or its status line. */
+async function errorOf(res: Response): Promise<string> {
+  const text = await res.text();
+  try {
+    const d = JSON.parse(text) as { error?: string };
+    if (d.error) return d.error;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+  }
+  return `${res.status} ${res.statusText}`;
+}
+
 const s = {
   page:    { minHeight: "100vh", background: "#0f0f0f", color: "#eee" },
   header:  { borderBottom: "1px solid #222", padding: "12px 24px", display: "flex", alignItems: "center", justifyContent: "space-between" },
@@ -38,6 +50,7 @@ export default function Admin() {
   const [isKeycloak, setIsKeycloak] = useState(false);
   const [newUser, setNewUser] = useState({ username: "", password: "", isAdmin: false });
   const [userError, setUserError] = useState("");
+  const [userActionError, setUserActionError] = useState("");
   const [deleteDialog, setDeleteDialog] = useState<string | null>(null);
   const [killDialog, setKillDialog] = useState<string | null>(null);
 
@@ -92,18 +105,23 @@ export default function Admin() {
 
   async function doDelete(username: string) {
     setDeleteDialog(null);
-    await fetch(`/admin/users/${encodeURIComponent(username)}`, {
+    setUserActionError("");
+    const res = await fetch(`/admin/users/${encodeURIComponent(username)}`, {
       method: "DELETE", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ wipeData: true }),
     });
+    // A refusal (e.g. the last admin) must reach the screen, not vanish.
+    if (!res.ok) setUserActionError(await errorOf(res));
     void loadAll();
   }
 
   async function toggleAdmin(user: User) {
-    await fetch(`/admin/users/${encodeURIComponent(user.username)}`, {
+    setUserActionError("");
+    const res = await fetch(`/admin/users/${encodeURIComponent(user.username)}`, {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ isAdmin: !user.isAdmin }),
     });
+    if (!res.ok) setUserActionError(await errorOf(res));
     void loadAll();
   }
 
@@ -199,6 +217,7 @@ export default function Admin() {
           ) : (
             <>
               <div style={s.card}>
+                {userActionError && <div style={s.err}>{userActionError}</div>}
                 <table style={s.table}>
                   <thead>
                     <tr>

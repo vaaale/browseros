@@ -13,7 +13,7 @@ A **project** is a repository the user registered with BOS (Settings → Reposit
 | | `bos-core` / `builtin-app` | `marketplace-item` | **`project`** |
 |---|---|---|---|
 | Runs inside BOS? | yes | yes | **no** |
-| Lives in | BOS source | a marketplace repo | **its own repository** |
+| Lives in | BOS source | one of the user's marketplaces (`user-marketplaces/<id>`; the branch scope names which) | **its own repository** |
 | Branch | `bos/` | `bos/` | **`prj/`** |
 | Finished by | build → preview → promote | build → install → promote | **commit → merge → push** |
 

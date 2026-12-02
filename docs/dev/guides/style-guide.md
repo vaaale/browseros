@@ -187,17 +187,20 @@ been dragged instead of centered on/at the real viewport (see
 [Design heuristics](../design-heuristics.md)):
 
 ```tsx
-import { createPortal } from "react-dom";
+import { Overlay } from "@/components/ui/Overlay";
 
-createPortal(
-  <div className="fixed inset-0 z-[200000] flex items-center justify-center bg-black/60 backdrop-blur-sm">
-    <div className="w-[460px] max-w-[92vw] rounded-2xl border border-white/10 bg-[#15171e] p-6 text-sm shadow-2xl">
-      {/* content */}
-    </div>
-  </div>,
-  document.body,
-);
+<Overlay onDismiss={busy ? () => undefined : onClose} labelledBy={titleId}>
+  <h3 id={titleId}>…</h3>
+  {/* content */}
+</Overlay>
 ```
+
+`Overlay` (`src/components/ui/Overlay.tsx`) is THE modal shell — one for every
+dialog, never a hand-written scrim. It portals to `document.body`, draws the
+panel as `role="dialog" aria-modal="true"` named by `labelledBy`, and calls
+`onDismiss` for a click on the scrim **and for Escape** (the topmost dialog
+only, when two are stacked). A dialog that must not close right now — a
+request in flight — passes a no-op.
 
 ### Sidebar / vertical tabs (Settings pattern)
 
@@ -355,3 +358,41 @@ Conventions:
 - [ ] OS state accessed via `useOSStore` selectors.
 - [ ] No new UI library, no `cn()` helper, no light-mode variants introduced.
 - [ ] `npx tsc --noEmit` and `npm run lint` pass.
+
+---
+
+## 8a. Checklist before you call a MOCKUP done
+
+A spec's `mockup.html` is checked differently: half of §8 is about React
+(`"use client"`, `useOSStore`, `tsc`) and cannot apply to a static file. What
+applies instead is **fidelity to the surface it claims to extend**, because a
+mockup's only job is to show what the thing will look like — one that invents a
+layout the product does not have is worse than no mockup, since the plan and the
+tasks are then written against a fiction.
+
+- [ ] **Name the real component(s) this screen extends, and read them.** The
+      style guide is necessary and not sufficient: it gives the palette and the
+      recipes, not the SHAPE of a particular surface. Settings → Hooks and
+      Settings → Services are master–detail with a 260px list; Settings → AI
+      Provider is a `grid-cols-[120px_1fr]` label/field grid. None of that is
+      derivable from §2–§7.
+- [ ] **Copy the container, row and control classes verbatim** from those
+      components, and say in a comment at the top of the file which files they
+      came from. A reviewer must be able to diff the mockup against the source.
+- [ ] **Use the surface's existing shape.** If it is master–detail, the mockup
+      is master–detail. If rows are cards (`mb-1 rounded-md border`, selected
+      `border-violet-500/70 bg-white/10`), they are cards here too.
+- [ ] **Do not invent an affordance the surface already has.** Before drawing a
+      new banner, look for how that surface already reports a problem — an error
+      paragraph, a row dot, a detail section. Reusing one is a better design
+      than adding a fifth.
+- [ ] **Controls are whatever the neighbour actually renders** — a chip, a
+      `Switch`, a button. Never a hand-rolled toggle, and never a bare
+      `<input type="checkbox">`: BOS uses neither anywhere.
+- [ ] Palette is the white/black opacity scale; accents only where semantic, and
+      the selection accent is the one the neighbour uses.
+- [ ] Icons from lucide (the standalone build in a mockup), not emoji or glyphs.
+- [ ] `text-xs` default, dense spacing, no light-mode variants, no new UI
+      library.
+- [ ] Every deviation is **named in the response**, with why. A deviation you
+      did not notice cannot be named — which is what this checklist is for.

@@ -43,10 +43,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, ensureMarketplace } from "./_data-helpers.mjs";
 
 const env = makeSupervisorEnv("coupled-dirty-primary-");
-const { ensureAppsRepo, mountCoupled, promoteCoupled, _setReconcileForTests } = await import(
+const { mountCoupled, promoteCoupled, _setReconcileForTests } = await import(
   "../../tools/supervisor/lib/coupled-repos.mjs"
 );
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
@@ -61,17 +61,17 @@ const LINES = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
  *  the live-item-edited-in-place shape. Separate hunks, so the merge itself
  *  is clean once the dirt is dealt with: the only obstacle is the dirt. */
 async function makeDirtyPrimary(branch) {
-  await ensureAppsRepo();
+  ensureMarketplace(env.dataDir);
   const ITEM = item(branch);
-  const root = join(env.dataDir, "user-apps");
+  const root = join(env.dataDir, "user-marketplaces", "user-apps");
   mkdirSync(join(root, ITEM, ".."), { recursive: true });
   writeFileSync(join(root, ITEM), LINES.join("\n") + "\n");
   git(root, ["add", "-A"]);
   git(root, ["commit", "-q", "-m", "item baseline"]);
 
-  const dst = join(env.clones, branch, "user-apps");
+  const dst = join(env.clones, branch, "user-marketplaces", "user-apps");
   mkdirSync(join(env.clones, branch), { recursive: true });
-  await mountCoupled({ id: "user-apps", root, kind: "user-apps" }, dst, branch);
+  await mountCoupled({ id: "user-apps", root, kind: "marketplace" }, dst, branch);
   writeFileSync(join(dst, ITEM), [...LINES.slice(0, 1).map(() => "the feature's change"), ...LINES.slice(1)].join("\n") + "\n");
   git(dst, ["add", "-A"]);
   git(dst, ["commit", "-q", "-m", "feature edit"]);
@@ -84,7 +84,7 @@ async function makeDirtyPrimary(branch) {
   writeFileSync(join(root, JUNK), "a 40MB playwright trace, in spirit\n");
 
   const base = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
-  return { repo: { id: "user-apps", root, kind: "user-apps" }, root, dst, base, ITEM, JUNK };
+  return { repo: { id: "user-apps", root, kind: "marketplace" }, root, dst, base, ITEM, JUNK };
 }
 
 test("a dirty canonical checkout does not stop the merge — and never costs the branch", async () => {

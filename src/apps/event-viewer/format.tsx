@@ -1,3 +1,4 @@
+import { stringifyOrString } from "@/lib/safe-parse";
 export function relTime(ts: number): string {
   const d = Date.now() - ts;
   if (d < 45_000) return "just now";
@@ -11,11 +12,7 @@ export function relTime(ts: number): string {
 export function formatValue(v: unknown): string {
   if (typeof v === "string") return v;
   if (typeof v === "number" || typeof v === "boolean") return String(v);
-  try {
-    return JSON.stringify(v);
-  } catch {
-    return String(v);
-  }
+  return stringifyOrString(v);
 }
 
 export function MetaChip({ k, v }: { k: string; v: string }) {

@@ -3,6 +3,7 @@ import type { AssistantTool, ToolExecuteResult } from "../../tools";
 import type { Attachment } from "../../messages";
 import { serverTool, parallel, schema, p } from "./util";
 import { runCommand } from "@/lib/system/run-command";
+import { shellQuote } from "@/lib/system/shell-export";
 import * as vfs from "@/os/vfs";
 
 // Mechanical video -> keyframes extraction (040-okf-knowledge-base ingestion
@@ -16,10 +17,6 @@ import * as vfs from "@/os/vfs";
 const DEFAULT_MAX_FRAMES = 8;
 const MIN_MAX_FRAMES = 1;
 const MAX_MAX_FRAMES = 20;
-
-function shellQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
 
 function validateWorkspacePath(vfsPath: string): string | null {
   const normalized = vfsPath.trim();

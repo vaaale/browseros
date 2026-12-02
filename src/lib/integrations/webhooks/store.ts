@@ -76,8 +76,9 @@ export async function readWebhookSecrets(
  * (with `force: true`).
  *
  * When `force` is true, the current `primary` is demoted to `previous` and a
- * new `primary` is minted — this gives us a short rotation window where the
- * previous secret still verifies successfully.
+ * new `primary` is minted. The previous secret still verifies for
+ * `PREVIOUS_SECRET_GRACE_MS` after `rotatedAt` (./accepted-secrets.ts), and is
+ * then retired by the daemon's sweep (`retireExpiredPreviousSecrets`).
  */
 export async function ensureWebhookSecret(
   integrationId: string,
@@ -102,4 +103,21 @@ export async function deleteWebhookSecrets(
   serviceId: string,
 ): Promise<void> {
   await getSecretsStore().delete(integrationId, secretsKey(serviceId));
+}
+
+/**
+ * Forget `previous` once its grace window is over — the store half of
+ * `retireExpiredPreviousSecrets`. Writes only when the stored secrets are still
+ * the ones the sweep judged (same `primary` and `rotatedAt`): a rotation that
+ * landed in between has its own, fresh `previous`, which must not be dropped.
+ */
+export async function dropPreviousWebhookSecret(
+  integrationId: string,
+  serviceId: string,
+  judged: WebhookSecrets,
+): Promise<void> {
+  const current = await readWebhookSecrets(integrationId, serviceId);
+  if (!current || current.primary !== judged.primary || current.rotatedAt !== judged.rotatedAt) return;
+  const next: WebhookSecrets = { primary: current.primary, rotatedAt: current.rotatedAt };
+  await getSecretsStore().set(integrationId, secretsKey(serviceId), next);
 }

@@ -5,8 +5,9 @@ import fs from "fs";
 import path from "path";
 import busboy from "busboy";
 import type { Config } from "../config";
-import type { AuthProvider } from "../auth/index";
-import { verifySession } from "../sessions";
+import { authenticate, startSession } from "../sessions";
+import type { Session } from "../sessions";
+import type { UserAdmin } from "../user-admin";
 import { getInstanceState, clearInstanceState, stopInstance } from "../lifecycle";
 import {
   reprovisionRestart,
@@ -15,45 +16,29 @@ import {
   reprovisionUpdateSrc,
   reprovisionResetToDefault,
   reprovisionFull,
-  BOS_DEFAULT_REMOTE,
 } from "../provision";
-import type { SessionPayload } from "../sessions";
+import { BOS_DEFAULT_REMOTE, readSourceRemotes, resolveUpdateSource, saveUpdateSource } from "../update-source";
+import { containerOwner } from "../user-files";
 import * as logStore from "../log-store";
 
-// Source filesystem id — matches SOURCE_FS_ID in src/lib/gitops/filesystems.ts
-const SOURCE_FS_ID = "bos-src";
+type AuthenticatedRequest = Request & { user: Session };
 
-interface GitRemoteConfig {
-  name: string;
-  url: string;
-  provider: string;
-  authType?: "oauth" | "token" | "ssh";
-  filesystem?: string;
-  defaultBranch?: string;
-}
-
-interface UpdateSourceConfig {
-  remote: string;
-  branch?: string;
-}
-
-type AuthenticatedRequest = Request & { user: SessionPayload };
-
-function requireAuth(cfg: Config) {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const session = verifySession(req, cfg);
+async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const session = await authenticate(req);
     if (!session) { res.status(401).json({ error: "Unauthorized" }); return; }
     (req as AuthenticatedRequest).user = session;
     next();
-  };
+  } catch (err) {
+    next(err);
+  }
 }
 
-export function createAccountRouter(cfg: Config, provider: AuthProvider): Router {
+export function createAccountRouter(cfg: Config, userAdmin: UserAdmin): Router {
   const router = Router();
   router.use(express.json());
   router.use(express.urlencoded({ extended: false }));
-  const guard = requireAuth(cfg);
-  router.use(guard);
+  router.use(requireAuth);
 
   router.get("/me", (req, res) => {
     const { username, isAdmin } = (req as AuthenticatedRequest).user;
@@ -76,12 +61,11 @@ export function createAccountRouter(cfg: Config, provider: AuthProvider): Router
     }
 
     try {
+      let sourceUpdate: Awaited<ReturnType<typeof reprovisionUpdateSrc>> | undefined;
       switch (operation) {
         case "restart": await reprovisionRestart(username, cfg); break;
         case "reset-data": await reprovisionResetData(username, cfg); break;
-        case "update-src": await reprovisionUpdateSrc(username, cfg, "reset"); break;
-        // Same operation, non-destructive integration: keeps local commits.
-        case "pull-and-update-src": await reprovisionUpdateSrc(username, cfg, "pull"); break;
+        case "pull-and-update-src": sourceUpdate = await reprovisionUpdateSrc(username, cfg, "pull"); break;
         case "rebuild-nm": await reprovisionRebuildNm(username, cfg); break;
         case "reset-to-default": await reprovisionResetToDefault(username, cfg); break;
         case "full": await reprovisionFull(username, cfg); break;
@@ -90,7 +74,7 @@ export function createAccountRouter(cfg: Config, provider: AuthProvider): Router
       // Clear stale lifecycle state so the proxy re-checks Docker by name
       // on the next request rather than using a potentially stale containerId.
       clearInstanceState(username);
-      res.json({ ok: true });
+      res.json({ ok: true, sourceUpdate });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -166,7 +150,7 @@ export function createAccountRouter(cfg: Config, provider: AuthProvider): Router
       return;
     }
     try {
-      await stopInstance(username).catch(() => {});
+      await stopInstance(username, "data wipe requested by the user");
       const dataPath = path.join(cfg.volumeBase, username, "data");
       if (fs.existsSync(dataPath)) fs.rmSync(dataPath, { recursive: true, force: true });
       fs.mkdirSync(dataPath, { recursive: true });
@@ -186,7 +170,11 @@ export function createAccountRouter(cfg: Config, provider: AuthProvider): Router
     const { newPassword } = req.body as { newPassword?: string };
     if (!newPassword) { res.status(400).json({ error: "newPassword required" }); return; }
     try {
-      await provider.updatePassword(username, newPassword);
+      // Ends every session the user has (user-admin.ts) — a new password is
+      // how a user throws out a session they did not start — and signs this
+      // browser in again with a fresh one.
+      await userAdmin.setPassword(username, newPassword);
+      startSession(req, res, username);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: String(err) });
@@ -195,65 +183,52 @@ export function createAccountRouter(cfg: Config, provider: AuthProvider): Router
 
   // List git remotes registered for the BOS source filesystem.
   // Reads git-remotes.json directly — works even when the container is down.
+  // A file that cannot be read is an error, not "no remotes": listed as none,
+  // the page offered only bos-default to choose.
   router.get("/git-remotes", (req, res) => {
     const { username } = (req as AuthenticatedRequest).user;
-    const data = path.join(cfg.volumeBase, username, "data");
-    const configPath = path.join(data, "config", "git-remotes.json");
-
-    let userRemotes: GitRemoteConfig[] = [];
+    let sourceRemotes;
     try {
-      if (fs.existsSync(configPath)) {
-        userRemotes = JSON.parse(fs.readFileSync(configPath, "utf8")) as GitRemoteConfig[];
-      }
-    } catch {
-      // Malformed file — return the default only.
+      sourceRemotes = readSourceRemotes(path.join(cfg.volumeBase, username, "data"));
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+      return;
     }
-
-    // Filter to bos-src filesystem (no tag = legacy source-repo remote).
-    const sourceRemotes = userRemotes.filter(
-      (r) => (r.filesystem ?? SOURCE_FS_ID) === SOURCE_FS_ID,
-    );
-
     // Always include the built-in default first.
-    const names = new Set(sourceRemotes.map((r) => r.name));
     const remotes = [
       { name: BOS_DEFAULT_REMOTE, url: cfg.bosRepoPath, provider: "generic", protected: true },
       ...sourceRemotes
         .filter((r) => r.name !== BOS_DEFAULT_REMOTE)
         .map((r) => ({ name: r.name, url: r.url, provider: r.provider, authType: r.authType, defaultBranch: r.defaultBranch, protected: false })),
     ];
-    void names; // suppress unused warning
     res.json({ remotes });
   });
 
-  // Read the user's update-source preference.
+  // The source an update will use — the SAME rule the update runs
+  // (update-source.ts), with `explicit` saying whether it is a saved choice.
   router.get("/update-source-config", (req, res) => {
     const { username } = (req as AuthenticatedRequest).user;
-    const configPath = path.join(cfg.volumeBase, username, "data", "bos-update-source.json");
     try {
-      if (fs.existsSync(configPath)) {
-        res.json(JSON.parse(fs.readFileSync(configPath, "utf8")) as UpdateSourceConfig);
-      } else {
-        res.json({ remote: BOS_DEFAULT_REMOTE, branch: cfg.bosBaseRef });
-      }
-    } catch {
-      res.json({ remote: BOS_DEFAULT_REMOTE, branch: cfg.bosBaseRef });
+      res.json(resolveUpdateSource(path.join(cfg.volumeBase, username, "data"), cfg.bosBaseRef));
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 
-  // Save the user's update-source preference.
+  // Save the user's choice — or, with `remote: null`, clear it so the rule
+  // applies again ("Automatic").
   router.post("/update-source-config", (req, res) => {
     const { username } = (req as AuthenticatedRequest).user;
-    const { remote, branch } = req.body as { remote?: string; branch?: string };
-    if (!remote) { res.status(400).json({ error: "remote is required" }); return; }
-    const configPath = path.join(cfg.volumeBase, username, "data", "bos-update-source.json");
+    const { remote, branch } = req.body as { remote?: string | null; branch?: string };
+    if (remote !== null && (typeof remote !== "string" || !remote)) {
+      res.status(400).json({ error: "remote is required (null clears the saved choice)" });
+      return;
+    }
     try {
-      fs.mkdirSync(path.dirname(configPath), { recursive: true });
-      const payload: UpdateSourceConfig = { remote, ...(branch ? { branch } : {}) };
-      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2));
+      saveUpdateSource(path.join(cfg.volumeBase, username, "data"), remote === null ? null : { remote, branch }, containerOwner(cfg));
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: String(err) });
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 

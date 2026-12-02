@@ -37,7 +37,7 @@ test("a fork copies the RESOLVED descriptor and records where it came from", asy
     expect(wf.descriptor.phases).toHaveLength(SPEC_KIT.phases.length);
     expect(wf.rev).toBe(1);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -59,7 +59,7 @@ test("a fork owes NOTHING to its source — it survives the pack vanishing", asy
     expect(getMethod("lean")?.phases.length).toBe(SPEC_KIT.phases.length);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -82,7 +82,7 @@ test("a fork goes through the SAME registration gate a pack does", async () => {
     expect(failed.broken, "named, with the gate's own reason").toMatch(/storeRoot/);
     expect(getMethod("broken"), "and nothing half-registers").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -100,7 +100,7 @@ test("ONE broken workflow does not take the others down with it", async () => {
     expect(registered).toEqual(["good-one"]);
     expect(Object.keys(failed)).toEqual(["bad-one"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -120,7 +120,7 @@ test("a fork that collides with a pack is REPORTED, never resolved by order", as
     expect(getMethod("contested")?.label, "the pack's stays in force").toBe("A pack's own");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -136,7 +136,7 @@ test("forking is refused rather than overwriting, and ids are validated", async 
       await expect(forkWorkflow("spec-kit", bad), bad).rejects.toThrow(/not a valid workflow id/);
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -164,7 +164,7 @@ test("a fork carries the customisations you had made to its source", async () =>
     expect((await readPhaseInstructions("snapshot", "plan")).text).toContain("MY PLAN PROMPT");
     expect((await readPhaseInstructions("spec-kit", "plan")).text).toContain("CHANGED AFTERWARDS");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -183,7 +183,7 @@ test("deleting a fork removes the copy and leaves the source pack alone", async 
     expect(await readUserWorkflow("temp")).toBeNull();
     expect(readFileSync(join(packRoot, "method.json"), "utf8"), "the pack is untouched").toBe(before);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -202,7 +202,7 @@ test("nothing is written inside the pack, ever (SC-004)", async () => {
     // The pack directory is BOS source; a fork must not have reached into it.
     expect(existsSync(join(packRoot!, "workflows")), "no stray dir in the pack").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -215,7 +215,7 @@ test("an absent workflows/ directory is a normal empty state, not an error", asy
     mkdirSync(userWorkflowsRoot(), { recursive: true });
     expect(await listUserWorkflowIds()).toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -229,7 +229,7 @@ test("registration is idempotent and the fork appears in listMethods", async () 
     expect(listMethods().filter((m) => m.id === "twice")).toHaveLength(1);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -249,7 +249,7 @@ test("the registration pass is memoized PER DATA ROOT, not per process", async (
     ensureBuiltinMethod();
     expect(await ensureInstalledMethodPacks()).toContain("only-in-a");
   } finally {
-    a.cleanup();
+    await a.cleanup();
   }
 
   const b = useTestDataDir("uw-root-b");
@@ -263,7 +263,7 @@ test("the registration pass is memoized PER DATA ROOT, not per process", async (
     expect(getMethod("only-in-a"), "and it must not be registered here").toBeUndefined();
   } finally {
     __resetMethodsForTest();
-    b.cleanup();
+    await b.cleanup();
   }
 });
 
@@ -290,7 +290,7 @@ test("a fork reports what the user changed, separably from what the base said", 
     expect(st.behind, "same version — nothing to upgrade to").toBe(false);
     expect(st.currentVersion).toBe(st.fromVersion);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -301,15 +301,16 @@ test("a newer base is REPORTED so a fork is not a silent freeze", async () => {
     const { forkStatus } = await import("../../src/lib/specs/method/user-workflows");
     await forkWorkflow("spec-kit", "old");
 
-    // The pack ships a new version underneath the fork.
-    registerMethod({ ...SPEC_KIT, version: "99.0.0" });
+    // The pack ships a new version underneath the fork — BOS's built-in pack,
+    // re-registered by its own source (S2).
+    registerMethod({ ...SPEC_KIT, version: "99.0.0" }, methodPackRoot("spec-kit"), undefined, "builtin");
     const st = (await forkStatus("old"))!;
     expect(st.behind).toBe(true);
     expect(st.currentVersion).toBe("99.0.0");
     expect(st.fromVersion, "and the fork still knows what it was taken at").toBe(SPEC_KIT.version);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -326,7 +327,7 @@ test("a fork whose source pack is gone reports that, and is not an error", async
     expect(st.behind, "and therefore not 'behind' — there is no newer base").toBe(false);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -360,6 +361,30 @@ test("a fork REFUSES rather than silently dropping customisations it cannot read
       c2();
     }
   } finally {
-    cleanup();
+    await cleanup();
+  }
+});
+
+test("an edited fork keeps reading its source pack's releases, and stays the user's", async () => {
+  // The reproduction: authoring.ts re-registered an edited fork as
+  //   registerMethod(updated.descriptor, methodPackRoot(updated.from));
+  // — no release pack, so `methodReleasePack(fork)` became the fork's own id
+  // after its first edit: its skills, setup and modules then read a pack that
+  // does not exist, until the next restart registered it properly again.
+  const { cleanup } = useTestDataDir("uw-edit-release-pack");
+  try {
+    ensureBuiltinMethod();
+    await forkWorkflow("spec-kit", "edited");
+    await registerUserWorkflows();
+    const { methodReleasePack, methodOrigin } = await import("../../src/lib/specs/method/registry");
+    expect(methodReleasePack("edited")).toBe("spec-kit");
+    const { applyWorkflowEdit } = await import("../../src/lib/specs/method/authoring");
+    await applyWorkflowEdit("edited", { op: "setOptional", id: "clarify", optional: true }, 1);
+    expect(getMethod("edited")!.phases.find((p) => p.id === "clarify")!.optional, "the edit is live").toBe(true);
+    expect(methodReleasePack("edited"), "still its source pack's releases").toBe("spec-kit");
+    expect(methodOrigin("edited"), "and still the user's").toBe("user");
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
   }
 });

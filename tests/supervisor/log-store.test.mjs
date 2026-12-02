@@ -6,7 +6,7 @@
 //   node --test tests/supervisor/log-store.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, utimesSync, readdirSync, existsSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdtempSync, rmSync, writeFileSync, utimesSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -95,6 +95,62 @@ test("prune: a recently-touched (active) file is never removed even if it would 
     writeFileSync(activeFile, "z".repeat(50)); // freshly written -> mtime is "now", within the 10-minute active window
     await store.prune();
     assert.equal(existsSync(activeFile), true, "a file touched within the last 10 minutes must survive both the age and size passes");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The Supervisor's store and the local reader (src/lib/logging/local-reader.ts)
+// are two implementations of one contract — LogRecord, LogQuery — and the
+// Supervisor's is the one every log read goes through in production. It
+// dropped `conversation` on write and ignored the `component` and
+// `conversation` filters on read, so a viewer asking for one conversation's
+// records under the Supervisor got everyone's (found by e2e/039, triaging the
+// suite for 058).
+
+test("a record keeps its conversation, and query filters by component and conversation as the local reader does", async () => {
+  const root = mkdtempSync(join(tmpdir(), "log-store-parity-"));
+  try {
+    const store = new LogStore(root);
+    await store._ready;
+    await store.write({ level: "info", stream: "backend", component: "agent.loop", conversation: "c-alpha", msg: "alpha", ts: 1 });
+    await store.write({ level: "info", stream: "backend", component: "agent.loop", conversation: "c-beta", msg: "beta", ts: 2 });
+    await store.write({ level: "info", stream: "backend", component: "scheduler", msg: "unrelated", ts: 3 });
+
+    const all = await store.query({});
+    assert.equal(all.find((r) => r.msg === "alpha").conversation, "c-alpha");
+    // Case-insensitive substring, the local reader's semantics.
+    assert.deepEqual((await store.query({ conversation: "ALPHA" })).map((r) => r.msg), ["alpha"]);
+    assert.deepEqual((await store.query({ component: "agent" })).map((r) => r.msg), ["alpha", "beta"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a timeline file that cannot be read is an error, not a day with no records", async () => {
+  const root = mkdtempSync(join(tmpdir(), "log-store-unreadable-"));
+  try {
+    const store = new LogStore(root);
+    await store._ready;
+    await store.write({ level: "info", stream: "backend", component: "c", msg: "m", ts: Date.now() });
+    const timeline = readdirSync(store.dir).find((f) => f.startsWith("timeline-"));
+    chmodSync(join(store.dir, timeline), 0o000);
+    await assert.rejects(store.query({}), /EACCES/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a session with no file yet has no records; a torn last line is skipped", async () => {
+  const root = mkdtempSync(join(tmpdir(), "log-store-absent-"));
+  try {
+    const store = new LogStore(root);
+    await store._ready;
+    assert.deepEqual(await store.query({ session: "never-written" }), []);
+    await store.write({ level: "info", stream: "backend", component: "c", msg: "whole", ts: 1 });
+    const timeline = readdirSync(store.dir).find((f) => f.startsWith("timeline-"));
+    appendFileSync(join(store.dir, timeline), '{"level":"info","msg":"torn');
+    assert.deepEqual((await store.query({})).map((r) => r.msg), ["whole"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

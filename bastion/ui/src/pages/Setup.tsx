@@ -18,6 +18,9 @@ const s = {
 
 export default function Setup() {
   const [state, setState] = useState<SetupState | null>(null);
+  // The one-time token the Bastion printed to its log; its setup link carries
+  // it as ?token=, and the server refuses setup without it.
+  const [token, setToken] = useState(() => new URLSearchParams(window.location.search).get("token") ?? "");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
@@ -42,7 +45,7 @@ export default function Setup() {
     const res = await fetch("/setup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, token }),
     });
     setLoading(false);
     if (res.ok) { window.location.href = "/app/admin"; return; }
@@ -71,9 +74,11 @@ export default function Setup() {
     <div style={s.page}>
       <div style={s.box}>
         <div style={s.title}>Welcome to BrowserOS</div>
-        <div style={s.sub}>Set the admin password to get started. This only appears on first run.</div>
+        <div style={s.sub}>Set the admin password to get started. This only appears on first run, and needs the setup token printed in the Bastion's log.</div>
         {error && <div style={s.err}>{error}</div>}
         <form onSubmit={handleSubmit}>
+          <label style={s.label}>Setup token</label>
+          <input type="text" style={s.input} value={token} onChange={e => setToken(e.target.value.trim())} required autoComplete="off" />
           <label style={s.label}>Admin password</label>
           <input type="password" style={s.input} value={password} onChange={e => setPassword(e.target.value)} autoFocus required />
           <label style={s.label}>Confirm password</label>

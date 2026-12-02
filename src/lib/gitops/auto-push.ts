@@ -1,5 +1,5 @@
 import "server-only";
-import { readRemoteConfigs, type GitRemoteConfig } from "./remote-config";
+import { readRemoteConfigs, belongsToFilesystem, type GitRemoteConfig } from "./remote-config";
 import { gitLock } from "./lock";
 import { resolveAuth } from "./auth";
 import { pushRepo, type GitError } from "./git-ops";
@@ -11,18 +11,24 @@ export interface AutoPushResult {
   error?: { code: string; message: string };
 }
 
-export function getAutoPushRemotes(repoPath: string): GitRemoteConfig[] {
-  return readRemoteConfigs().filter(
-    (r) => r.autoPush && r.name !== "origin",
-  );
+/** The remotes of ONE repository (by its GitFS id) that push unattended —
+ *  the Supervisor's rule for a promote (tools/supervisor/lib/push.mjs
+ *  runAutoPush), so a push BOS makes itself (071's moveItem) agrees with it.
+ *
+ *  It took a `repoPath` it never used and returned every auto-push remote of
+ *  EVERY repository, minus any named "origin" — which nothing called, and which
+ *  would have pushed one repository's commits to another's remotes. */
+export function getAutoPushRemotes(filesystem: string): GitRemoteConfig[] {
+  return readRemoteConfigs().filter((r) => r.autoPush && belongsToFilesystem(r.filesystem, filesystem));
 }
 
 export async function executeAutoPush(
   repoPath: string,
+  filesystem: string,
   branch: string,
 ): Promise<AutoPushResult[]> {
   const op = "auto-push.execute";
-  const remotes = getAutoPushRemotes(repoPath);
+  const remotes = getAutoPushRemotes(filesystem);
   if (!remotes.length) {
     gitLogger().debug({ op, repoPath });
     return [];

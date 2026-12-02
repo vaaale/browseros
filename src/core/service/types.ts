@@ -5,6 +5,7 @@
 import type { Worker } from "node:worker_threads";
 import type { DeploymentMode, ToolDeclaration, ToolGroupDeclaration, ToolInvocation, ToolInvocationResult } from "./serviceToolTypes";
 import type { EventRecord } from "@/lib/events/types";
+import type { EventEmitDeclaration } from "@/os/types";
 
 // Re-exported so worker-facing code (ServiceManager, worker entrypoints, test
 // fixtures) can import the tool declaration shape from the same module as the
@@ -33,6 +34,12 @@ export interface ServiceManifest {
   entry: string;
   /** Optional JSON Schema describing the service's user-configurable settings. */
   configSchema?: Record<string, unknown>;
+  /** Keys of `<id>.json` (the file `configSchema` describes) whose values are
+   *  secrets — as an item settings panel's `secretFields`: masked in every
+   *  answer of `/api/services/<id>/config`, kept by a blank save, and redacted
+   *  from the log wherever they appear (src/lib/config/mask.ts,
+   *  src/lib/config/secret-values.ts). */
+  secretFields?: string[];
   /** Service IDs that must be running before this service starts. */
   dependencies?: string[];
   settingsRegistration?: ServiceSettingsRegistration;
@@ -50,6 +57,10 @@ export interface ServiceManifest {
    *  is no longer namespace-gated, so this documents intent rather than
    *  granting access. Any service may register a handler for any type. */
   eventNamespaces?: string[];
+  /** 086: the event types this service emits (type, displayName, description,
+   *  and the payload field that holds a VFS path) — what Settings → Associations
+   *  lists before one has ever been emitted. */
+  emits?: EventEmitDeclaration[];
 }
 
 // ── Runtime state ────────────────────────────────────────────────────────────
@@ -73,7 +84,7 @@ export interface ServiceDefinition {
   boundHost: string | null;
   /** True once dataDir()/system/services/<id> symlink exists (installed vs source). */
   installed: boolean;
-  /** Absolute path to the source item directory (user-apps/<id> or marketplace clone). */
+  /** Absolute path to the source item directory (one of the user's marketplaces, or a marketplace clone). */
   itemPath: string;
   /** Set when service.json could not be (re-)loaded after install (FR error handling). */
   corruptedReason?: string;
@@ -169,9 +180,14 @@ export type WorkerToMainMessage =
   // startup (ADR-3). Re-declaring the same handlerId is an idempotent upsert.
   | { type: "handler_declare"; payload: HandlerDeclarePayload };
 
-// ── Runtime state file (dataDir()/config/<id>/runtime.json) ─────────────────
-// Written by the service manager after a `bound` message. Separate from the
-// item's own user config files — never user-edited.
+// ── Runtime state file (dataDir()/system/config/<id>/runtime.json) ──────────
+// Written by the service manager after a `bound` message, and removed whenever
+// the service is not bound — a start, a stop, a crash. It exists ONLY while the
+// worker is bound: the Supervisor forwards the service's socket to its port.
+// Separate from the item's own user config files — never user-edited, and never
+// shipped in an item's config/ defaults (install does not seed it).
+
+export const RUNTIME_STATE_FILE = "runtime.json";
 
 export interface RuntimeState {
   port: number;
@@ -212,5 +228,6 @@ export type ServiceRegistryEvent =
   | { type: "service:status:changed"; id: string; state: ServiceState; error?: string }
   | { type: "service:crash"; id: string; error: string; stack?: string; restartCount: number }
   | { type: "service:bound"; id: string; port: number; host: string }
+  | { type: "service:unbound"; id: string }
   | { type: "service:installed"; id: string }
   | { type: "service:uninstalled"; id: string };

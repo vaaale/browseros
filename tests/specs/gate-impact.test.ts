@@ -68,13 +68,13 @@ async function setup(name: string, body: (rev: number) => Promise<void>): Promis
   const { cleanup } = useTestDataDir(name);
   try {
     ensureBuiltinMethod();
-    const wf = await forkWorkflow("spec-kit", "lean", "Lean");
+    const wf = await forkWorkflow("spec-kit-bos", "lean", "Lean");
     await registerUserWorkflows();
     await corpus("lean");
     await body(wf.rev);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 }
 
@@ -118,9 +118,9 @@ test("nothing bound is reported as UNCHECKED, not as a clean bill of health", as
   const { cleanup } = useTestDataDir("gi-unbound");
   try {
     ensureBuiltinMethod();
-    const wf = await forkWorkflow("spec-kit", "lean", "Lean");
+    const wf = await forkWorkflow("spec-kit-bos", "lean", "Lean");
     await registerUserWorkflows();
-    await corpus("spec-kit"); // the store stays on the PACK's workflow
+    await corpus("spec-kit-bos"); // the store stays on the PACK's workflow
 
     const r = await applyWorkflowEdit("lean", { op: "setRequires", id: "analyze", requires: ["implement"] }, wf.rev, { dryRun: true });
     const impact = r.gateImpact!;
@@ -133,7 +133,7 @@ test("nothing bound is reported as UNCHECKED, not as a clean bill of health", as
     expect(text, "must not claim safety").not.toMatch(/blocks nothing/);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 

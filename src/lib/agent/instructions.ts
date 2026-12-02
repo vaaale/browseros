@@ -4,12 +4,12 @@ import { listSkills } from "./skills/store";
 import type { Skill } from "./skills/store";
 import { memorySnapshotForAgent } from "./memory/agent-memory";
 import { listMcpServers } from "@/lib/mcp/store";
-import { filterAllowed, isAllowed } from "./capabilities";
+import { listPermits } from "./agent-permissions";
 import type { McpServerConfig } from "@/lib/mcp/types";
-import { listKnowledgeBases } from "./kb-catalog";
-import type { KnowledgeBaseCatalogEntry } from "./kb-catalog";
 import { listCapabilities } from "./capabilities-registry";
 import { getEffectiveGroups } from "./tool-group-overrides";
+import { voiceCuesBlock } from "@/lib/voice/cue-instructions";
+import type { ConversationVoice } from "@/lib/voice/types";
 import type { AssistantTool, ToolGateConfig } from "@/lib/assistant/tools";
 
 function mcpDescription(s: McpServerConfig): string {
@@ -19,16 +19,16 @@ function mcpDescription(s: McpServerConfig): string {
 // Skills/MCP index-block builders (025-agent-delegation-v2), factored out of
 // composeInstructions so an ephemeral agent's prompt builder can reuse the
 // EXACT same block text against its own inherited allowlist, instead of
-// duplicating the templates. `filterAllowed`/`isAllowed` are already
-// unset-aware (unset/empty allowlist ⇒ everything allowed, `capabilities.ts`)
-// — callers must pass the allowlist through untouched, never substitute a
-// `.length > 0` check first, or an unset ("inherit everything") allowlist
-// would be misread as "nothing inherited."
+// duplicating the templates. Both read the list with the one allow-list rule
+// (072, `agent-permissions.ts`): it permits exactly what it names, and an
+// absent or empty list permits nothing.
 
-/** The "## Skills" block for the skills allowed by `allowedSkills` (unset ⇒
- *  all), or "" if none are allowed. */
+/** The "## Skills" block for the library skills `allowedSkills` names — by id,
+ *  or as `item:<id>` for every skill an installed item brings (073 FR-011) —
+ *  or "" if it names none. A method's skills are never here: they reach a run
+ *  as the methods block (`run-skills.ts`). */
 export function buildSkillsIndexBlock(allowedSkills: string[] | undefined, skills: Skill[]): string {
-  const allowed = filterAllowed(allowedSkills, skills, (s) => s.id);
+  const allowed = skills.filter((s) => listPermits(allowedSkills, s.id, ...(s.sourceItemId ? [`item:${s.sourceItemId}`] : [])));
   if (allowed.length === 0) return "";
   const index = allowed
     .map((s) => `- ${s.name}: ${s.description}${s.whenToUse ? ` (use when: ${s.whenToUse})` : ""}`)
@@ -36,29 +36,24 @@ export function buildSkillsIndexBlock(allowedSkills: string[] | undefined, skill
   return `\n\n## Skills\nYou have a skill library. When a skill is relevant, call skill_load to read its full instructions, then follow them. A skill's instructions may point to bundled files — open referenced docs and scripts with skill_read_file. To RUN a skill's scripts, call run_command with skill=<the skill id>: its files are staged into the working directory, so the relative commands in its SKILL.md (e.g. \`python scripts/office/unpack.py\`) work as-written.\n${index}`;
 }
 
-/** The "## MCP servers" block for the servers allowed by `allowedMcp` (unset
- *  ⇒ all), or "" if none are allowed. */
-export function buildMcpIndexBlock(allowedMcp: string[] | undefined, mcpServers: McpServerConfig[]): string {
-  const allowed = mcpServers.filter((s) => isAllowed(allowedMcp, s.name, s.endpoint ?? ""));
+/** The "## MCP servers" block for the servers `allowedMcp` names (by name or
+ *  endpoint), or "" if it names none (072). */
+export function buildMcpIndexBlock(
+  allowedMcp: string[] | undefined,
+  mcpServers: McpServerConfig[],
+  opts: { discovery?: boolean } = {},
+): string {
+  const allowed = mcpServers.filter((s) => listPermits(allowedMcp, s.name, s.endpoint ?? ""));
   if (allowed.length === 0) return "";
   const index = allowed.map((s) => `- ${s.name}: ${mcpDescription(s)}`).join("\n");
-  return `\n\n## MCP servers\nExternal tools are available through MCP servers — their tools are NOT listed as direct functions, and find_tools does not reach them. To use one: call mcp_tool_search to find the right tool, mcp_tool_schema to inspect its input schema, then mcp_tool_call with arguments matching that schema. You can also call mcp_server_tools for a full server listing.\n${index}`;
-}
-
-/** The "## Knowledge bases" block for the KBs allowed by `allowedKbs` (unset ⇒
- *  all), or "" if none are allowed (038-knowledge-base; mirrors
- *  buildSkillsIndexBlock — the agent is told which KBs are available so its
- *  kb_search/kb_retrieve are limited to those, by availability). */
-export function buildKbIndexBlock(allowedKbs: string[] | undefined, kbs: KnowledgeBaseCatalogEntry[]): string {
-  const allowed = filterAllowed(allowedKbs, kbs, (kb) => kb.id);
-  if (allowed.length === 0) return "";
-  const index = allowed.map((kb) => `- ${kb.name}${kb.description ? `: ${kb.description}` : ""}`).join("\n");
-  return `\n\n## Knowledge bases\nYou have access to the following knowledge bases via the Knowledge Base item's MCP tools (kb_search / kb_retrieve), reached the same way as any other MCP tool. Only these knowledge bases are queryable — one not listed here is not available to you.\n${index}`;
+  // With discovery off (057 FR-017) the prompt never names find_tools.
+  const notFound = opts.discovery === false ? "" : ", and find_tools does not reach them";
+  return `\n\n## MCP servers\nExternal tools are available through MCP servers — their tools are NOT listed as direct functions${notFound}. To use one: call mcp_tool_search to find the right tool, mcp_tool_schema to inspect its input schema, then mcp_tool_call with arguments matching that schema. You can also call mcp_server_tools for a full server listing.\n${index}`;
 }
 
 /**
- * The "## Tool groups" block (041-tool-groups) — the fourth index block,
- * deliberately the same shape as Skills / MCP servers / Knowledge bases: an
+ * The "## Tool groups" block (041-tool-groups) — the third index block,
+ * deliberately the same shape as Skills / MCP servers: an
  * index plus how to expand it.
  *
  * Why it exists at all: the provider's native tool field is a FLAT list with no
@@ -121,13 +116,18 @@ export async function buildToolGroupsBlock(
   }
   if (lines.length === 0) return "";
 
+  // With discovery off (057 FR-017) nothing is deferred and find_tools is not
+  // offered, so the block names it nowhere.
+  const discovery = gate.discovery !== false;
   const preamble = [
     "These are the tool families available to you. Tools listed by name are already callable.",
     anyHidden
       ? 'Where a group says "more available here", those tools exist but are hidden to keep this list short — call find_tools to bring them into your toolset for the rest of the conversation.'
       : "",
-    "Use find_tools whenever no visible tool fits, or when the task suggests a specialized tool should exist. It searches by natural language (`query`) or returns a whole group (`group`).",
-    "find_tools does NOT reach MCP server tools — those live behind mcp_tool_search / mcp_tool_schema / mcp_tool_call.",
+    discovery
+      ? "Use find_tools whenever no visible tool fits, or when the task suggests a specialized tool should exist. It searches by natural language (`query`) or returns a whole group (`group`)."
+      : "",
+    discovery ? "find_tools does NOT reach MCP server tools — those live behind mcp_tool_search / mcp_tool_schema / mcp_tool_call." : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -171,43 +171,129 @@ export function currentDateTimeBlock(now: Date = new Date()): string {
 // prompt (edited in Settings → Agents → Default Agent, opt-in per-agent via
 // useDefaultPrompt), the agent's personality, the curated memory snapshot
 // (frozen for the session), then a skills index (full skill bodies loaded on
-// demand via skill_load). The skills index is filtered to the agent's allowed
-// skills (011-per-agent-capabilities; unset = all).
+// demand via skill_load). The skills index lists exactly the skills the agent's
+// list names (072: none when it names none).
 //
 // `agentId` is REQUIRED and must resolve to a real agent — there is no global
 // "active agent" to fall back to. A missing/unknown id is a bug (a request that
 // didn't carry the conversation's agent), so we throw rather than silently
 // composing the wrong personality.
-export async function composeInstructions(agentId: string, run?: ToolGroupsContext): Promise<string> {
+/** BOS's own system prompt, as its NAMED PARTS (060 FR-003).
+ *
+ *  The parts were always separate — `buildSkillsIndexBlock`,
+ *  `buildMcpIndexBlock`, `buildToolGroupsBlock` are each
+ *  their own function. What was missing is a way to hand them to someone else,
+ *  which is what a system-prompt provider needs: a character's prompt cannot BE
+ *  the prompt while BOS's blocks are welded in front of it.
+ *
+ *  Empty string, never absent, for a block that does not apply — so a provider
+ *  can place every one of them without checking which exist.
+ *
+ *  `voiceCues` is the active voice engine's cue instructions (061 FR-012) —
+ *  filled only for a run whose replies may be SPOKEN (a chat, voice output on),
+ *  so an item composing its own prompt places them like any other block. The
+ *  voice-mode hook keeps only the Assistant's own voice guidance. */
+export const INSTRUCTION_BLOCK_NAMES = [
+  "dateTime",
+  "defaultPrompt",
+  "agentPrompt",
+  "memory",
+  "skills",
+  "methods",
+  "mcp",
+  "toolGroups",
+  "voiceCues",
+] as const;
+
+/** Derived from the list, not declared beside it: a block that exists in one
+ *  and not the other is the drift this is here to prevent. */
+export type InstructionBlocks = Record<(typeof INSTRUCTION_BLOCK_NAMES)[number], string>;
+
+/** `spoken`: this run's replies may be read aloud — only then does it carry
+ *  the engine's cue instructions. A delegation's or a job's never are.
+ *  `voice`: the conversation's (066) — its engine's cues, not the global
+ *  engine's. */
+export async function composeInstructionBlocks(
+  agentId: string,
+  run?: ToolGroupsContext,
+  /** `conversationId`: the run's conversation — where its WORK CONTEXT, and
+   *  with it the method that governs the work, is read from (073). */
+  opts: { spoken?: boolean; voice?: ConversationVoice | null; conversationId?: string } = {},
+): Promise<InstructionBlocks> {
   const id = (agentId ?? "").trim();
-  if (!id) throw new Error("composeInstructions requires an agentId (no active-agent fallback).");
-  const [agent, defaultAgent, skills, memory, mcpServers, kbs] = await Promise.all([
+  if (!id) throw new Error("composeInstructionBlocks requires an agentId (no active-agent fallback).");
+  const { selectRunSkills, buildMethodsBlock } = await import("./skills/run-skills");
+  const [agent, defaultAgent, skills, memory, mcpServers, voiceCues, methods] = await Promise.all([
     getAgent(id),
     getDefaultPromptAgent(),
     listSkills(),
     memorySnapshotForAgent(id),
     listMcpServers(),
-    listKnowledgeBases(),
+    opts.spoken ? voiceCuesBlock(opts.voice) : Promise.resolve(""),
+    selectRunSkills({ agentId: id, conversationId: opts.conversationId }),
   ]);
-  const personality = agent?.systemPrompt?.trim() || "";
   const includeDefault = agent?.useDefaultPrompt ?? true;
-  const defaultBody = includeDefault ? (defaultAgent?.systemPrompt?.trim() || "") : "";
-  let out = currentDateTimeBlock() + "\n\n";
-  out += defaultBody
-    ? personality
-      ? `${defaultBody}\n\n## Personality\n${personality}`
-      : defaultBody
-    : personality;
-  if (memory) out += `\n\n${memory}`;
-  out += buildSkillsIndexBlock(agent?.skills, skills);
-  // MCP servers as an INDEX, not their tools (014-mcp-tool-gateway): the agent
-  // searches/lists tools (with schemas) and calls them on demand, so context stays
-  // small regardless of how many tools a server exposes.
-  out += buildMcpIndexBlock(agent?.mcp, mcpServers);
-  out += buildKbIndexBlock(agent?.kbs, kbs);
-  // 041-tool-groups: omitted rather than guessed at when the caller didn't pass
-  // the run's gate — a block built from the wrong gate would advertise tools the
-  // agent cannot call.
-  if (run) out += await buildToolGroupsBlock(run.gate, run.tools);
+  const discovery = run ? run.gate.discovery !== false : agent?.discovery !== false;
+  return {
+    dateTime: currentDateTimeBlock(),
+    defaultPrompt: includeDefault ? (defaultAgent?.systemPrompt?.trim() || "") : "",
+    agentPrompt: agent?.systemPrompt?.trim() || "",
+    memory: memory || "",
+    skills: buildSkillsIndexBlock(agent?.skills, skills),
+    methods: buildMethodsBlock(methods),
+    mcp: buildMcpIndexBlock(agent?.mcp, mcpServers, { discovery }),
+    toolGroups: run ? await buildToolGroupsBlock(run.gate, run.tools) : "",
+    voiceCues,
+  };
+}
+
+/** BOS's own composition of those blocks — the DEFAULT IMPLEMENTATION of what a
+ *  system-prompt provider replaces, not a special case beside it.
+ *
+ *  Byte-identical to the composition that stood before 060; the index blocks
+ *  carry their own leading blank line, which is why they concatenate with no
+ *  separator here. */
+export function joinBlocks(b: InstructionBlocks): string {
+  let out = b.dateTime + "\n\n";
+  out += b.defaultPrompt
+    ? b.agentPrompt
+      ? `${b.defaultPrompt}\n\n## Personality\n${b.agentPrompt}`
+      : b.defaultPrompt
+    : b.agentPrompt;
+  if (b.memory) out += `\n\n${b.memory}`;
+  out += b.skills;
+  out += b.methods;
+  out += b.mcp;
+  out += b.toolGroups;
+  if (b.voiceCues) out += `\n\n${b.voiceCues}`;
   return out;
+}
+
+export async function composeInstructions(agentId: string, run?: ToolGroupsContext, opts: { conversationId?: string } = {}): Promise<string> {
+  return joinBlocks(await composeInstructionBlocks(agentId, run, opts));
+}
+
+/** A prompt that was never composed from blocks, said in blocks (060 FR-003).
+ *
+ *  An EPHEMERAL delegation carries a literal `systemPrompt` — there is no
+ *  agent on disk, no memory, no skills index. A provider must still be handed
+ *  blocks (one shape, never two), and this is the truthful reading of that
+ *  prompt: it is entirely the agent's own, and every other block is genuinely
+ *  empty.
+ *
+ *  Deliberately NOT round-trippable through `joinBlocks`, which would add the
+ *  date-time separator a literal prompt never had. The loop keeps the literal
+ *  for its own default and uses these blocks only to inform a provider. */
+export function literalBlocks(systemPrompt: string): InstructionBlocks {
+  return {
+    dateTime: "",
+    defaultPrompt: "",
+    agentPrompt: systemPrompt,
+    memory: "",
+    skills: "",
+    methods: "",
+    mcp: "",
+    toolGroups: "",
+    voiceCues: "",
+  };
 }

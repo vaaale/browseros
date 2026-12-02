@@ -18,6 +18,7 @@ import {
 import { SELF_HEAL_EVENTS, humanCaseId, type HealingCase, type ScopeClass } from "./types";
 import type { Agent, AgentRunResult, SubAgentEvent } from "@/lib/agent/subagents/types";
 import type { ChatMessage } from "@/lib/assistant/messages";
+import { CHATS_DIR } from "@/os/chats-dir";
 
 // The Diagnostician (031-self-healing FR-007/FR-008, design ADR-2).
 //
@@ -108,8 +109,9 @@ export interface OwnershipFact {
  * a headless run cannot execute frontend tools at all — so the ownership
  * predicate is computed here and handed to the agent as fact, and confirmed
  * again by intake.ts before routing. `origin === "local"` means the
- * `data/system/<id>` symlink resolves into `data/user-apps/items/<id>`, i.e.
- * the user owns it and it is fixable (`d-bis`); `marketplace` means notify-only
+ * `data/system/<id>` symlink resolves into one of the user's own marketplaces
+ * (`data/user-marketplaces/<m>/items/<id>`, 071), i.e. the user owns it and it
+ * is fixable (`d-bis`); `marketplace` means notify-only
  * (`d`). Cited home: src/system/items/installed.ts.
  */
 export async function ownershipFacts(): Promise<OwnershipFact[]> {
@@ -263,10 +265,19 @@ export async function runDiagnostician(caseId: string): Promise<DiagnosisResult>
   // ("what was the Diagnostician actually asked?"); the marker is the
   // re-entrancy backstop for the case where a human later drives this
   // conversation from the chat UI (design ADR-4).
-  await saveConversationMessages(conversationId, DIAGNOSTICIAN_AGENT_ID, [
-    { id: `m-${caseId}-diag`, role: "user", content: prompt },
-  ]).catch(() => undefined);
-  await markSelfHealConversation(conversationId, { role: "diagnostician", caseId }).catch(() => undefined);
+  // Both are preconditions, not decoration: without the marker a human
+  // driving the conversation could re-enter self-heal, so a failure fails the
+  // case rather than launching an unmarked run.
+  try {
+    await saveConversationMessages(conversationId, DIAGNOSTICIAN_AGENT_ID, [
+      { id: `m-${caseId}-diag`, role: "user", content: prompt },
+    ]);
+    await markSelfHealConversation(conversationId, { role: "diagnostician", caseId });
+  } catch (err) {
+    const error = `could not prepare the Diagnostician's conversation: ${(err as Error).message}`;
+    await updateCase(caseId, { status: "failed", error, note: error });
+    return { ok: false, caseId, error };
+  }
 
   await updateCase(caseId, { status: "diagnosing", note: "Diagnostician launched" });
 
@@ -349,7 +360,7 @@ export async function storeDiagnosticsReport(
   body: string,
 ): Promise<{ reportPath: string }> {
   const reportPath = reportPathFor(caseId);
-  await vfs.mkdir(REPORTS_DIR).catch(() => undefined);
+  await vfs.mkdir(REPORTS_DIR);
   await vfs.writeText(reportPath, renderDiagnosticsReport({ ...frontmatter, caseId }, body));
   await updateCase(caseId, {
     status: "diagnosed",
@@ -443,7 +454,8 @@ export async function idleConversations(
   idleThresholdSec: number,
   now: number = Date.now(),
 ): Promise<{ id: string; modified: number }[]> {
-  const entries = await vfs.list("/Documents/Chats").catch(() => []);
+  // ensureVfs creates the chats directory, so a failure here is a real one.
+  const entries = await vfs.list(CHATS_DIR);
   const out: { id: string; modified: number }[] = [];
   for (const entry of entries) {
     if (entry.type !== "file" || !entry.name.endsWith(".json")) continue;

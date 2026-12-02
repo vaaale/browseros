@@ -61,32 +61,34 @@ test("provisionClone: a leftover staging dir from an interrupted PREVIOUS attemp
   assert.equal(existsSync(staging), false, "the staging dir must be gone once promoted");
 });
 
-test("provisionClone: an item's system/<id> symlink installed on base (absolute, pointing at CANONICAL_DATA) is retargeted into the clone's OWN user-apps — a marketplace-provenance symlink is left untouched", async () => {
+test("provisionClone: an item's system/<id> symlink installed on base (absolute, pointing at CANONICAL_DATA) is retargeted into the clone's OWN copy of its marketplace — a registered marketplace's symlink is left untouched", async () => {
   const { symlink, mkdir, writeFile, readFile, readlink } = await import("node:fs/promises");
 
   // Mirrors installItemLink's real, unconditional `fs.symlink(path.resolve(itemPath), link, "dir")` —
-  // both an item that came from user-apps (branch-coupled, mounted per preview)
-  // and one from a marketplace clone (NOT branch-coupled — no per-clone copy to redirect to).
-  await mkdir(join(env.dataDir, "user-apps", "items", "some-item"), { recursive: true });
-  await writeFile(join(env.dataDir, "user-apps", "items", "some-item", "canonical-marker.txt"), "canonical copy\n");
+  // an item from one of the user's marketplaces (each copied into the clone,
+  // and the branch's one MOUNTED over its copy), and one from a registered
+  // marketplace clone (read-only, never copied per preview, never written).
+  const own = join(env.dataDir, "user-marketplaces", "team-apps", "items", "some-item");
+  await mkdir(own, { recursive: true });
+  await writeFile(join(own, "canonical-marker.txt"), "canonical copy\n");
   await mkdir(join(env.dataDir, "marketplace", "some-mkt", "items", "mkt-item"), { recursive: true });
   await mkdir(join(env.dataDir, "system"), { recursive: true });
-  await symlink(join(env.dataDir, "user-apps", "items", "some-item"), join(env.dataDir, "system", "some-item"), "dir");
+  await symlink(own, join(env.dataDir, "system", "some-item"), "dir");
   await symlink(join(env.dataDir, "marketplace", "some-mkt", "items", "mkt-item"), join(env.dataDir, "system", "mkt-item"), "dir");
 
   const target = join(env.clones, "symlink-retarget-clone");
   await provisionClone(target);
 
-  const itemLinkTarget = await readlink(join(target, "system", "some-item"));
-  assert.equal(itemLinkTarget, join(target, "user-apps", "items", "some-item"), "a user-apps-sourced item symlink must be retargeted to point into THIS clone's own user-apps, not back into CANONICAL_DATA");
+  const inClone = join(target, "user-marketplaces", "team-apps", "items", "some-item");
+  assert.equal(await readlink(join(target, "system", "some-item")), inClone, "an item of the user's must be read from THIS clone's own copy of its marketplace — never written back into CANONICAL_DATA from a preview");
 
   const mktLinkTarget = await readlink(join(target, "system", "mkt-item"));
-  assert.equal(mktLinkTarget, join(env.dataDir, "marketplace", "some-mkt", "items", "mkt-item"), "a marketplace-provenance symlink has no clone-local equivalent and must be left pointing at canonical, unchanged");
+  assert.equal(mktLinkTarget, join(env.dataDir, "marketplace", "some-mkt", "items", "mkt-item"), "a registered marketplace's symlink has no clone-local equivalent and must be left pointing at canonical, unchanged");
 
   // Prove it's not just path arithmetic: an edit written into the CLONE's own
-  // user-apps (what mountCoupled mounts a branch-coupled worktree onto) must
-  // actually be visible through the retargeted system/<id> symlink.
-  await writeFile(join(target, "user-apps", "items", "some-item", "clone-marker.txt"), "edited inside this preview\n");
+  // copy (what mountCoupled mounts the branch's marketplace onto) must actually
+  // be visible through the retargeted system/<id> symlink.
+  await writeFile(join(inClone, "clone-marker.txt"), "edited inside this preview\n");
   assert.equal(
     await readFile(join(target, "system", "some-item", "clone-marker.txt"), "utf8"),
     "edited inside this preview\n",

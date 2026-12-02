@@ -4,7 +4,7 @@
 
 Tools are NOT listed in the system prompt. They travel in the provider's own
 tool-calling field — `tools:` on Anthropic's `messages.create`, `tools:` on
-OpenAI chat/responses (`src/lib/assistant/model-turn.ts`) — which the provider
+OpenAI chat/responses (the one model call, `src/lib/agent/model-call/`) — which the provider
 renders into the model's context itself. That field is a FLAT list of
 `{name, description, schema}` with no grouping metadata in either wire format.
 
@@ -17,17 +17,34 @@ What BOS controls is *which* tools go into it. `visibleTools(tools, gate, reveal
    revealed in this conversation,
 3. per-tool **description overrides** from Settings → Tools.
 
-Both steps 1–2 are one predicate, `isToolOffered` (same file), which the
-CopilotKit middleware (`src/lib/agent/tool-gate.ts`) calls too. It is **deny by
+Both steps 1–2 are one predicate, `isToolOffered` (same file). It is **deny by
 default for server tools**: a server tool is offered only if the allowlist
 grants it, which requires a capabilities-registry entry. `find_tools` and
-`find_agent` (`ALWAYS_VISIBLE_TOOLS`) are offered to every agent; an
-unregistered **non-server** tool (consent, elicitation, a client action) still
-passes. The old rule let *anything* missing from the registry through, so the
+`find_agent` (`DISCOVERY_TOOLS`) are offered to every agent — except one whose
+`discovery: false` (057 FR-017): its gate carries `discovery: false`, read as
+`!== false` so a gate literal that omits it stays on; neither tool is offered,
+its prompt names neither (the tool-groups and MCP blocks drop those lines), and
+its `deferredTools` are ignored — every allowed tool is offered from the start,
+because nothing could reveal a deferred one. Every derived delegation gate copies
+its base's discovery. An unregistered **non-server** tool (consent, elicitation,
+a client action) still passes. The old rule let *anything* missing from the registry through, so the
 server tools that had no entry — `git_*`, `skill_patch`, the event tools — were
 held by every agent, granted by no allowlist. They are now held by none; to give
 one to an agent, register it and grant it explicitly. (The memory loops keep
 their own `skill_patch`: they call the model directly, not through this gate.)
+
+**An item's tools are its own agents', in its own conversations** (062 C-3).
+`gateFor(agentId, { conversationId })` asks `itemToolScope`
+(`src/lib/assistant/item-tool-scope.ts`) — the conversation's owner item, when
+the agent is one of that item's own — and removes every OTHER item's tools from
+the gate's `allow`, `deferred` and `registryIds` (after the unresolved-id
+warning, so an item agent's own tool ids are not reported). So what the model is
+offered, what it may run, what `find_tools` lists and what the tool-groups block
+names all agree. Only `startAssistantRun` and `find_tools` pass a scope; every
+derived gate (headless, named, ephemeral, surface delegation) is built without
+one and holds no item's tools — a delegation's tools run with the parent's
+agent id, so only the gate tells them apart. The bridge asks the same rule
+again before an item's handler runs.
 
 ### Where tools are defined
 
@@ -35,6 +52,11 @@ their own `skill_patch`: they call the model directly, not through this gate.)
 |---|---|
 | Server tools | `src/lib/assistant/tools/server/*` via `src/lib/assistant/registry.ts` |
 | Frontend tools | `src/lib/assistant/tools/frontend-declarations.ts`, executed by `src/components/agent/v2/FrontendToolsV2.tsx` |
+| Service tools | A marketplace item with `deploymentMode: "tools"` declares them at startup over worker IPC; they register into the one tool bridge and the capability registry at runtime ([Service daemons §15](../apps/services.md#15-services-as-native-assistant-tools-deploymentmode-tools-039-service-tool-exposure)) |
+| Item tools | An item's plugin registers them while it loads (`sdk.registerTool`), answered in process by its handler; same bridge, same registry, each capability marked with its `item` ([item plugins §18](../plugins/item-plugins.md)) |
+
+A tool's **name is unique** across all four: the bridge refuses a service's or an
+item's tool whose name a built-in, a capability or another owner holds (062).
 
 > A **frontend** tool is dispatched to an attached browser, so it is
 > **unavailable in every headless run** (`headlessGate` filters the allowlist to
@@ -43,7 +65,49 @@ their own `skill_patch`: they call the model directly, not through this gate.)
 > calling an API route belongs on the server. All eleven `file_*` tools were
 > frontend tools until this cost a headless agent 2.3 hours reaching for a
 > `file_write` it could never call; see [file tools §1](../file-tools/file-tools.md#1-the-one-structural-rule).
-| Service tools | A marketplace item with `deploymentMode: "tools"` declares them at startup over worker IPC; they register into the same capability registry at runtime ([Service daemons §15](../apps/services.md#15-services-as-native-assistant-tools-deploymentmode-tools-039-service-tool-exposure)) |
+
+### The app tools
+
+| Tool | Kind | Does |
+|---|---|---|
+| `app_install` | frontend | install a simple, self-contained app (`installItem`); puts it in the dock and opens it |
+| `app_build` | **server** (`tools/server/apps.ts`) | build and install an item a developer run staged in its workspace (`buildItemFromDir`, `src/lib/apps/build-item.ts`) — onto the conversation's active feature branch, in the marketplace that branch is tied to |
+| `app_list` | **server** | the installed apps, each with its `marketplace`, plus the user's own marketplaces (`id`, `name`) |
+| `app_move` | frontend — a confirmation card | move one of the user's items to another of their marketplaces (`POST /api/items/move`); the card (`MoveItemCard`, `ElicitationCards.tsx`) says from, to and whether a push follows, and nothing happens until the user presses **Move** |
+| `app_uninstall` | frontend | the one `uninstallItem` |
+
+`app_build` and `app_list` were frontend tools until 071; they moved to the
+server because self-heal delivers an app fix through `app_build` in a headless
+run, where `headlessGate` drops every frontend tool. Neither needs a browser:
+`app_build` always builds onto a feature branch, which nothing in the browser
+can run. `app_move` stays a frontend tool on purpose — it commits directly to two
+live repositories, so it must be confirmed by a person, and a headless run cannot
+offer it.
+
+`dev_branch_request` takes an optional `marketplaceId` (071): only for a **new**
+app, and only when the user named which of their marketplaces it goes in. With
+one marketplace there is nothing to choose; with several, the branch card asks
+(`branchCardModel`, `src/components/agent/v2/branch-card-model.ts`, reading
+`GET /api/marketplace/writable`); for an existing app it is ignored — the app
+goes where it lives, and the card says so.
+
+### A server tool's time limit
+
+Every server tool runs under the run's **idle timeout** — Settings → Tools →
+**Tool call timeout** (`tools.toolCallTimeoutSec`, 10–3600 s, default 600),
+re-armed by each progress event (`ctx.onEvent`). When it fires, the loop
+(`runServerTool` in `agent-loop.ts`) aborts the call's `ctx.signal` and answers
+the model in-band at once. What it says is a claim about the tool, so the tool's
+declaration decides it — `AssistantTool.stopsOnAbort`:
+
+| The tool | The model is told |
+|---|---|
+| declares `stopsOnAbort: true` — every **item tool** (`sdk.registerTool`), by its contract | `Error: <tool>: no result within <n>s (Settings → Tools → Tool call timeout), so BOS stopped the call — it was cancelled and does not continue; do not retry it automatically: tell the user it ran past the time limit, and retry only if they ask` |
+| any other — built-ins, **service tools** (the abort cancels BOS's IPC waiter; the worker is never told to stop) | `Error: <tool>: no result within <n>s — the operation may still be running server-side; check its status before retrying` |
+
+Only declare `stopsOnAbort` when the tool's code really ends on abort. Telling a
+model that a stopped call "may still be running" is not harmless caution: a real
+model retried a cancelled image generation twice on it (T105).
 
 The **capability registry** (`src/lib/agent/capabilities-registry.ts`) is the
 single source of truth for tool ids and gating. Tool naming standard:
@@ -58,6 +122,33 @@ The eleven VFS tools have their own reference —
 the mount/branch-coupling rules a VFS path carries, and the recipe for adding
 one. Read it before touching `tools/server/files.ts`. The subtree-vs-single-file
 search split is summarised below because it drives tool *selection*.
+
+### Opening files: `bos_file_open` and `file_handlers` (086)
+
+Opening a file is **Open** or **Open with**, as for a person
+([App associations](../apps/associations.md)):
+
+- **`bos_file_open({ path, appId? })`** — a *frontend* tool (it opens a window, so a
+  headless run does not get it). Without `appId` it is **Open**: the app the user
+  chose as the default for that kind of file (Settings → Associations), or the Files
+  app's own viewer when they chose none — the same answer a double-click acts on
+  (`GET /api/associations/file`). With `appId` it is **Open with**: that app, once,
+  refused with the list of apps that can unless it declared the file (`files`, the
+  Files app's viewer, always can). It never changes the default. The logic and the
+  messages the model reads are `openForAssistant` (`src/lib/open-client.ts`), which
+  the handler in `FrontendToolsV2.tsx` calls.
+- **`file_handlers({ path })`** — a *server* tool (read-only, parallel-safe, and
+  available to headless runs): the file's MIME type and the types it is a kind of,
+  every app that can open it, and which one Open would use with the association that
+  decided it. Nothing is opened.
+- **Setting a default needs no tool.** The associations are the `app-associations`
+  config namespace, so `config_list` shows them and `config_set` changes them
+  (`namespace: "app-associations"`, `key: "files"` or `"events"`, `value`: the whole
+  map as a JSON object). The save is refused, with the reason, for an app that did not
+  declare the key.
+
+`bos_app_launch` is for opening an *app* (optionally at a url or a pane); a file goes
+through `bos_file_open`, which knows the user's choice.
 
 ### Content search: `file_grep` (one file) vs `file_search` (a subtree)
 
@@ -94,8 +185,8 @@ marketplace items register into when their service starts.
 
 Because the provider's tool field cannot express grouping, the group model
 surfaces in the **system prompt** instead, as a `## Tool groups` block built by
-`buildToolGroupsBlock()` (`src/lib/agent/instructions.ts`) — the fourth index
-block alongside Skills, MCP servers and Knowledge bases. It is built from the
+`buildToolGroupsBlock()` (`src/lib/agent/instructions.ts`) — the third index
+block alongside Skills and MCP servers. It is built from the
 run's GATE, not from an agent record, so named, ephemeral and surface-delegated
 agents each get a block matching what they can actually call. Its rules:
 
@@ -145,8 +236,7 @@ servers it advertises are exactly the ones the others will accept (`048`).
 ### How "revealed" works
 
 There is no reveal store. The revealed set is re-derived from the transcript on
-every step by `deriveRevealedIds` (`src/lib/assistant/messages.ts`, mirrored in
-`src/lib/agent/tool-gate.ts`), which reads ids out of prior `find_tools` tool
+every step by `deriveRevealedIds` (`src/lib/assistant/messages.ts`), which reads ids out of prior `find_tools` tool
 results. Two things about it are load-bearing:
 
 - it accepts BOTH the pre-041 bare-array payload and the current envelope,
@@ -174,25 +264,26 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
 | Target | App params | Rendered as |
 |---|---|---|
 | HTML document / non‑media URL | `{ html }` or `{ url, title? }` | `<iframe sandbox="allow-scripts">` (unchanged) |
-| Image or video | `{ mode: "image"\|"video", src, title, poster?, autoplay?, loop?, muted? }` | native `<img>` / `<video controls>` centered and `object-contain` on a `#1a1a1a` stage |
+| Image, video or audio | `{ mode: "image"\|"video"\|"audio", src, title, poster?, autoplay?, loop?, muted? }` | native `<img>` / `<video controls>` / `<audio controls>` centered and `object-contain` on a `#1a1a1a` stage |
 
 - **Classification lives in the handler, not the app** — `classifyMediaTarget()` in
-  `src/lib/apps/media.ts` (framework‑free) is imported by **both** the v2 handler
-  (`v2/FrontendToolsV2.tsx`) and the v1 action (`OSActions.tsx`) so they cannot
-  drift. It reads the extension from a `/api/fs/raw?path=…` target's `path`, from a
-  plain URL's pathname (query stripped), or the MIME prefix of a `data:` URI, and
-  returns `null` (→ document mode) for anything unmapped, including `audio/*`.
+  `src/lib/apps/media.ts` (framework‑free) is used by the v2 handler
+  (`v2/FrontendToolsV2.tsx`). It keeps **no list of extensions** (086): a file name
+  is typed by the one MIME resolver, asked through `GET /api/mime?name=…` (one batch
+  per target), and a type is media by its family — `image/`, `video/`, `audio/`.
+  It reads the name from a `/api/fs/raw?path=…` target's `path`, from a plain URL's
+  pathname (query stripped), or the MIME prefix of a `data:` URI (no lookup), and
+  returns `null` (→ document mode) for anything that is not media.
 - **Virtual media endpoints are detected via the query string.** When the pathname
-  has no media extension (e.g. ComfyUI's
+  has no file name with an extension (e.g. ComfyUI's
   `http://host:8188/view?filename=clip.mp4&subfolder=video&type=output`), the
-  classifier falls back to the query: `filename`, `file`, `path`, `name` in that
-  order, then any param whose value ends in a known media extension. Only a value
-  with a renderable extension counts, so `?redirect=/home` never flips a document
-  into media mode. `mediaTargetLabel()` reads the same source, so the window is
-  titled `clip.mp4` and not `view`.
-- `IMAGE_EXTENSIONS` / `VIDEO_EXTENSIONS` mirror the raw route's `MIME` map in
-  `src/lib/files/serve.ts` — **change both together**, or the tool claims a
-  target is video while the route serves it as `application/octet-stream`.
+  classifier also asks about the query: `filename`, `file`, `path`, `name` in that
+  order, then any other param whose value has a file name with an extension — so
+  `?redirect=/home` never flips a document into media mode. `mediaTargetLabel()`
+  reads the same names, so the window is titled `clip.mp4` and not `view`.
+- The html-viewer also works its mode out itself when it is launched as a **file
+  handler** (`params.mime`, `src/apps/html-viewer/mode.ts`) — what `web_view` tells it
+  (`mode` + `src`) wins. See [App associations](../apps/associations.md).
 - **Media params:** `poster` (a leading‑`/` VFS path is rewritten to a raw URL by
   the same rule as `url`/`filePath`), `autoplay`, `loop`, `muted` — video only.
   Unmuted `autoplay` is blocked by browser policy; the app syncs `muted` onto the
@@ -206,6 +297,16 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
   ComfyUI box) is killed as **mixed content** on an HTTPS BOS page before the
   element requests a byte. Classification and `mediaTargetLabel()` still read the
   **original** target — only the transport changes.
+  The route answers **only BOS's own pages** (`isSameOriginRequest`: a cross-site
+  or same-site caller is refused 403 before the upstream is asked — a cross-site
+  `<img>` once made a BOS without the Bastion fetch any LAN URL), and relays **only
+  media**: an upstream `Content-Type` that is not `image/*` (SVG excluded — it is a
+  document that runs script), `video/*` or `audio/*`, or none at all, is refused
+  **415** naming it. Every answer is inert — `Content-Security-Policy: default-src
+  'none'; sandbox` and `nosniff` (`INERT_CONTENT_HEADERS`, `src/os/app-sandbox.ts`),
+  which a media element ignores and a navigation obeys — so a link to
+  `?src=https://evil/x.html` runs nothing at BOS's origin (003-web-view FR-017,
+  `tests/net/media-proxy-sandbox.test.ts`).
   The route forwards `Range` and relays the upstream `206` + `Content-Range` (so
   seeking works), relays `Content-Type`/`Content-Length` verbatim, passes
   `fetch`'s Web `ReadableStream` straight through (**never buffers** — videos are
@@ -215,7 +316,7 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
   for minutes. An unreachable upstream or a non‑2xx status becomes a **502** with a
   JSON `{ error }`, which is what makes the element's `onError` fire (FR‑011).
   It is **not** the Browser app's `/api/proxy`: that rewrites HTML, caps bodies at
-  6 MiB, and applies the `isBlockedHost` SSRF guard — which blocks the RFC‑1918 /
+  6 MiB, and applies the `fetchPublic` SSRF guard — which blocks the RFC‑1918 /
   `*.local` hosts this route exists to reach (SC‑006).
 - **Media is deliberately NOT wrapped in the sandboxed iframe.** An image or video
   stream carries no executable code on the parent origin (SVG in an `<img>` is
@@ -243,7 +344,7 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
   dot; expanding it reveals two INDEPENDENTLY collapsible sections, both defaulting
   collapsed: **Input** (structured key‑value rows with the primary argument
   emphasised, and a raw‑JSON toggle) and **Output** (content-type rendered in fixed
-  precedence: MCP-UI iframe → recursive child cards for a delegation →
+  precedence: MCP app summary → recursive child cards for a delegation →
   syntax‑highlighted JSON → markdown via the chat's own `ChatMarkdown`, with a
   content-type label and a copy button on JSON/code). A delegation's Output section
   is a list of the same `ToolCallCard`, one per nested tool call: built from the
@@ -272,7 +373,16 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
   carries its settled `result?`/`status?` and its own `nested?` child list
   (recursion by structure), so a done delegation's child-card tree rebuilds from
   the persisted string alone after a reload; `parseNested` still tolerates the
-  legacy starts-only `{ tool, input }` shape. The LIVE in-flight projection is
+  legacy starts-only `{ tool, input }` shape. **The payload is display data, never model
+  input**: it carries every nested tool output verbatim, so `withoutNested` cuts
+  it off wherever a transcript reaches a model — the agent loop's context
+  (`forModel`, `agent-loop.ts`, for every compactor and provider) and
+  `renderMessages` (the memory loops, the conversation-review tools). The model
+  reads the delegation's header and report; the stored message keeps the tree.
+  Before this, one architect review on bos-bosin returned 2,040,021 characters
+  around a ~15,000-character report, the parent's next request overflowed, and
+  compaction's last rung blanked the report it had just returned
+  (`tests/assistant/delegation-report-only.test.ts`). The LIVE in-flight projection is
   the `NestedProgressEntry` discriminated union (start `{tool, input, callId?}` /
   `tool_result` / `tool_cancelled`, matched by the inner `callId`) forwarded over
   the delegating call's own `tool_progress` channel — no new run-event type
@@ -289,11 +399,21 @@ modes**, chosen by the handler and passed to the app as an explicit `mode` param
   messages). Active id cached in `localStorage`.
 - `useConversations()` / `useActiveConversationId()` (a `useSyncExternalStore`),
   plus `newConversation`, `selectConversation`, `deleteConversation`,
-  `renameConversation`, `loadConversationMessages`, `saveConversationMessages`.
-- **Safety:** `loadConversationMessages` makes a mid‑run tail inert
+  `renameConversation`, `setConversationAgent`, and `useConversationStoreError()`.
+- **The browser never rewrites an existing conversation file.** Messages are the
+  agent loop's alone (`src/lib/assistant/conversation-store.ts`); a rename or an
+  agent switch goes through `PATCH /api/assistant/conversations/<id>`, inside the
+  server's per‑conversation queue. Both used to be a read‑modify‑write from the
+  browser, which raced the loop's saves and — whenever its read failed — wrote the
+  conversation back with no messages (`tests/assistant/conversation-meta-patch.test.ts`).
+- **Failures are shown.** Every change is applied to the screen before it is
+  saved, so a failed load or save sets the store's `error`, which
+  `ConversationPanel` shows until dismissed. A conversation file that cannot be
+  read is named there rather than dropped from the list unseen.
+- **Safety:** the server's `loadConversationMessages` makes a mid‑run tail inert
   (`conversations-sanitize.ts` `sanitizeLoadedMessages` — history is kept, the
   tail is closed with a settled note) so reopening a chat never resumes an
-  in‑flight turn; `saveConversationMessages` refuses to overwrite a non‑empty
+  in‑flight turn; its `saveConversationMessages` refuses to overwrite a non‑empty
   thread with an empty snapshot (guards against remount wipes).
 - **…unless the run is still live.** `loadConversationMessagesForViewer`
   (`src/lib/assistant/conversation-store.ts`, behind `GET
@@ -365,10 +485,13 @@ that is what keeps transcripts written before this existed working.
 ## Web Search
 
 `src/lib/agent/web-search.ts` is the shared server-only implementation for native
-web search. It validates `WebSearchInput`, calls Anthropic
-`client.beta.messages.create()` with the `web_search_20250305` server tool, parses
-`web_search_tool_result`, `server_tool_use`, and `text` response blocks, and formats
-results for model consumption.
+web search. It validates `WebSearchInput`, sends the `web_search_20250305` server
+tool through the one streaming model call (`callModel({ nativeTools })`,
+`src/lib/agent/model-call/`; OpenAI search uses `web_search_preview` on the
+Responses API), parses the `web_search_tool_result`, `server_tool_use`, and `text`
+blocks of the assembled reply, and formats results for model consumption. The cap
+derived from Settings → Tools is a whole-call deadline ("no complete reply within
+S s"), and an Anthropic `pause_turn` is resumed like a continued reply.
 
 Entry points:
 

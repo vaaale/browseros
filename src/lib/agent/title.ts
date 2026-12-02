@@ -3,8 +3,7 @@ import { complete } from "@/lib/agent/llm";
 import { hasCredentials } from "@/lib/agent/provider";
 
 // Conversation title generation. A stateless LLM call (never enters the visible
-// chat history) used by both the /api/assistant/title route and the v2
-// title-generation run hook.
+// chat history), served by the /api/assistant/title route.
 
 const TITLE_SYSTEM = [
   "You write concise, descriptive titles for chat conversations.",

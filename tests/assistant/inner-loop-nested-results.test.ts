@@ -11,7 +11,9 @@
 // relies on.
 //   npm run test:unit -- tests/assistant/inner-loop-nested-results.test.ts
 
+import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
+import { useTestDataDir } from "../services/_test-env";
 
 process.env.BOS_E2E_SCRIPTED = "1";
 
@@ -19,6 +21,17 @@ import { runInnerLoop } from "../../src/lib/assistant/inner-loop";
 import type { Run } from "../../src/lib/assistant/run-manager";
 import type { ToolGateConfig, ToolContext, AssistantTool } from "../../src/lib/assistant/tools";
 import { encodeNested } from "../../src/lib/agent/nested-events";
+
+// The inner loop selects its hooks (057), which reads plugins.json: sandboxed,
+// so it never reads the developer's real data dir.
+let env: ReturnType<typeof useTestDataDir>;
+test.beforeEach(() => {
+  env = useTestDataDir("inner-loop-nested-results");
+});
+test.afterEach(() => env.cleanup());
+
+/** A named delegation's spec. */
+const spec = (gate: ToolGateConfig) => ({ systemPrompt: async () => "sys", gate, kind: "named" as const, hookAgentId: "fixture-agent" });
 
 function makeGate(allow: string[]): ToolGateConfig {
   return { allow: new Set(allow), deferred: new Set(), registryIds: new Set(allow), descriptions: {} };
@@ -86,7 +99,7 @@ test("a nested server-tool result is forwarded live (not only the start) and ret
     { text: "searching", tools: [{ name: "memory_search", args: { query: "x" } }] },
     { text: "done" },
   ]);
-  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate(["memory_search"]) }, task, 4);
+  const result = await runInnerLoop(run, ctx, spec(makeGate(["memory_search"])), task, 4);
 
   expect(result.output).toBe("done");
 
@@ -111,7 +124,7 @@ test("a nested delegation's result resolves its own child list into nested? (rec
     { text: "delegating", tools: [{ name: "fake_delegate", args: { task: "inner" } }] },
     { text: "done" },
   ]);
-  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate(["fake_delegate"]) }, task, 4);
+  const result = await runInnerLoop(run, ctx, spec(makeGate(["fake_delegate"])), task, 4);
 
   // Live forwarding carried the delegation's result.
   expect(events.some((e) => (e as { type?: string }).type === "tool_result" && (e as { tool?: string }).tool === "fake_delegate")).toBe(true);

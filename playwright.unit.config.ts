@@ -1,4 +1,19 @@
 import { defineConfig } from "@playwright/test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The streaming guard (tests/_streamed-model-calls.cjs) records every
+// non-streamed model request here; the global teardown fails the run if the
+// file is non-empty (spec 056 FR-007). `??=`: workers load this config too, and
+// must keep the runner's path, which they inherit through the environment.
+process.env.BOS_TEST_MODEL_CALL_LOG ??= join(tmpdir(), `bos-unit-model-calls-${process.pid}-${Date.now()}.log`);
+
+// The ONE allowance for a local path or file:// URL as a git remote
+// (src/lib/gitops/remote-policy.ts): this suite's fixtures use local bare
+// repositories as remotes. No deployment sets it, so product code refuses them
+// (integrations/001 FR-011); a test that asserts the refusal clears it for its
+// own duration (tests/gitops/remote-url-allow-list.test.ts).
+process.env.BOS_TEST_LOCAL_GIT_REMOTES = "1";
 
 // Browser-less unit tests for framework-free core logic (tests/**). No
 // webServer, no browser — the Playwright runner is used purely for its TS
@@ -6,13 +21,17 @@ import { defineConfig } from "@playwright/test";
 //   npx playwright test -c playwright.unit.config.ts   (or: npm run test:unit)
 //
 // Run via `npm run test:unit`, NOT this file's own default `npx playwright
-// test -c ...` invocation. That script sets TWO things this suite needs, both
+// test -c ...` invocation. That script sets the things this suite needs, all
 // via NODE_OPTIONS, because a Playwright config cannot set them itself:
+//
+//   --require ./tests/_streamed-model-calls.cjs  — refuses and records any model
+//     request that does not stream (spec 056); the globalTeardown below fails
+//     the run on a recorded one. See that file's header.
 //
 //   --require ./tests/_no-external-network.cjs  — blocks non-loopback egress in
 //     every worker. Not optional hygiene: nothing in src/ short-circuits a model
-//     call when no provider is configured (src/lib/agent/llm.ts sends the
-//     request with the api key "MISSING"), so any test reaching runSubAgent
+//     call when no provider is configured (src/lib/agent/model-call/transport.ts
+//     sends the request with the api key "MISSING"), so any test reaching runSubAgent
 //     otherwise hits a REAL provider — a developer's LAN LLM server or the live
 //     Anthropic API, depending on the machine — and its verdict then depends on
 //     how fast that external service rejects it. See that file's header.
@@ -31,6 +50,8 @@ import { defineConfig } from "@playwright/test";
 // module.
 export default defineConfig({
   testDir: "./tests",
+  globalSetup: "./tests/_unit-global-setup.ts",
+  globalTeardown: "./tests/_unit-global-teardown.ts",
   testMatch: /.*\.test\.ts/,
   // tests/compaction uses node:test (run via `node --test`), not the Playwright
   // runner — exclude it here so it isn't loaded with the wrong harness.
@@ -55,7 +76,9 @@ export default defineConfig({
   // look in is a test that never runs. It names ONE directory rather than a
   // `src/**/__tests__` glob because of the trap next door: the older
   // `src/lib/integrations/__tests__/` files are not Playwright specs at all
-  // (they export a `runAll()`; no runner was ever wired to them).
+  // (they export a `runAll()`). Those suites, and the other `runAll()` suites
+  // under src/, are run by tests/legacy-runall-suites.test.ts — which also
+  // fails if a new one is added without being wired.
   projects: [
     { name: "tests" },
     { name: "gitlab-integration", testDir: "./src/lib/integrations/services/gitlab/__tests__" },

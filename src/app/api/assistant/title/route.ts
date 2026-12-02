@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import { generateTitle } from "@/lib/agent/title";
 import { hasCredentials } from "@/lib/agent/provider";
 
@@ -7,18 +8,16 @@ export const maxDuration = 60;
 
 // Background title generation for new conversations. Runs as a separate,
 // stateless LLM call so the prompt/response never enters the user-visible chat
-// history. (v2 conversations also generate titles via a run hook — see
-// src/lib/assistant/title-hook.ts — so this route stays for the legacy client.)
+// history. Called by the browser once a conversation's first run finishes
+// (run-client.ts → maybeGenerateTitleInBackground in src/lib/agent/conversations.ts).
 export async function POST(req: NextRequest) {
   let userMessage = "";
   let assistantMessage = "";
-  try {
-    const body = await req.json();
-    userMessage = typeof body?.userMessage === "string" ? body.userMessage : "";
-    assistantMessage = typeof body?.assistantMessage === "string" ? body.assistantMessage : "";
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<{ userMessage?: unknown; assistantMessage?: unknown } | null>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body = bodyResult.body;
+  userMessage = typeof body?.userMessage === "string" ? body.userMessage : "";
+  assistantMessage = typeof body?.assistantMessage === "string" ? body.assistantMessage : "";
   if (!userMessage.trim()) {
     return NextResponse.json({ error: "userMessage is required" }, { status: 400 });
   }

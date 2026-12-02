@@ -2,16 +2,20 @@ import "server-only";
 import { getAgent } from "@/lib/agent/subagents/store";
 import { runSubAgent } from "@/lib/agent/subagents/runner";
 import { logger } from "@/lib/logging";
-import { readState } from "../../state/store";
+import { mutateState, readState } from "../../state/store";
+import { IntegrationConfigError } from "../../errors";
+import type { Agent } from "@/lib/agent/subagents/types";
 import { readBotToken } from "./auth";
 import { telegramFetch } from "./client";
-import type { TelegramUpdate } from "./adapters/bot";
+import type { TelegramMessage, TelegramUpdate } from "./adapters/bot";
 import { appendMessage, readContext, type ContextMessage } from "./context-cache";
+import { isTelegramChatId, MAX_REFUSED_SENDERS, senderPermitted, type RefusedSender } from "./allowlist";
 
 // Auto-reply router for the Telegram bot.
 //
 // When agent-routing is enabled in state.services.bot.config.agentConfig, every
-// incoming text message (from long-poll or webhook — same code path) is:
+// incoming text message (from long-poll or webhook — same code path) FROM A
+// SENDER THE USER LISTED (allowlist.ts) is:
 //   1. Appended to the chat's rolling context (context-cache).
 //   2. Handed to the configured sub-agent with the last N turns prepended.
 //   3. The agent's textual response is sent back to the chat via sendMessage
@@ -20,8 +24,29 @@ import { appendMessage, readContext, type ContextMessage } from "./context-cache
 // Failures never propagate out of routeUpdate — a broken agent must not break
 // the poller. If the config declares a `fallbackMessage`, it's sent verbatim
 // on any error; otherwise the failure is logged and no reply is sent.
+//
+// Two refusals come before any of that, because a bot is public — anyone who
+// finds its @username can message it:
+//   - a sender not on the allow-list is not routed and gets no reply (not even
+//     the fallback); its id, never its text, is kept for Settings;
+//   - a `type: claude` agent is never run from Telegram. It is Claude Code
+//     working on BOS's own source, and a chat message is not a development
+//     request anyone reviewed.
 
 const LOG_COMPONENT = "integrations.telegram.agent-router";
+
+/** The model seam. A routed message runs a real agent — a billable model call,
+ *  or for a `claude` agent a Claude Code process — so a test replaces this, never
+ *  the network guard. Same `_…ForTests` convention as `_setAgentLayerForTests`
+ *  in self-heal. */
+export interface AgentRouterLayer {
+  runSubAgent: typeof runSubAgent;
+}
+const DEFAULT_LAYER: AgentRouterLayer = { runSubAgent };
+let layer: AgentRouterLayer = DEFAULT_LAYER;
+export function _setAgentRouterLayerForTests(override: Partial<AgentRouterLayer> | null): void {
+  layer = override ? { ...DEFAULT_LAYER, ...override } : DEFAULT_LAYER;
+}
 
 /**
  * Shape stored in state.services.bot.config.agentConfig. All fields are
@@ -38,6 +63,36 @@ export interface TelegramAgentConfig {
   contextDepth?: number;
   /** Sent verbatim on router error when non-empty. */
   fallbackMessage?: string;
+  /** Telegram user ids whose messages are routed. Empty or absent: nobody's. */
+  allowedUserIds?: string[];
+  /** Chat ids in which every message is routed, whoever sent it. */
+  allowedChatIds?: string[];
+}
+
+/** Why `agent` may not answer from Telegram, or undefined when it may. */
+function refuseFromTelegram(agent: Agent): string | undefined {
+  if (agent.type !== "claude") return undefined;
+  return `Agent "${agent.id}" is a Claude Code agent (it edits BOS's source) and is never run from Telegram — pick a local agent for the bot.`;
+}
+
+/** Keep a refused sender for Settings — newest first, one entry per sender,
+ *  at most MAX_REFUSED_SENDERS. The message text is never stored. */
+async function recordRefusedSender(message: TelegramMessage): Promise<void> {
+  const entry: RefusedSender = {
+    ...(message.from ? { userId: String(message.from.id) } : {}),
+    chatId: String(message.chat.id),
+    ...(message.from?.username ? { username: message.from.username } : message.chat.username ? { username: message.chat.username } : {}),
+    ...(message.from?.first_name ? { name: message.from.first_name } : message.chat.title ? { name: message.chat.title } : {}),
+    at: Date.now(),
+  };
+  const key = (r: RefusedSender) => r.userId ?? `chat:${r.chatId}`;
+  await mutateState("telegram", (prev) => {
+    const existing = prev.services["bot"] ?? { enabled: true, config: {} };
+    const config = existing.config ?? {};
+    const previous = Array.isArray(config.refusedSenders) ? (config.refusedSenders as RefusedSender[]) : [];
+    const refusedSenders = [entry, ...previous.filter((r) => key(r) !== key(entry))].slice(0, MAX_REFUSED_SENDERS);
+    return { ...prev, services: { ...prev.services, bot: { ...existing, config: { ...config, refusedSenders } } } };
+  });
 }
 
 /** Namespace key for context files — falls back to "default" if the bot isn't
@@ -50,6 +105,8 @@ function contextNamespace(botInfo: unknown): string {
 
 export interface AgentRouteResult {
   handled: boolean;
+  /** The sender is not on the allow-list — nothing ran, nothing was sent. */
+  refused?: boolean;
   replyText?: string;
   error?: string;
 }
@@ -78,12 +135,33 @@ export async function routeUpdate(update: TelegramUpdate): Promise<AgentRouteRes
 
     const agentId = (cfg.agentId ?? "").trim();
     if (!agentId) return { handled: false };
+    // Telegram always sends an integer; anything else names a file in the
+    // context store (context-cache.ts refuses it too) and is not routed.
+    if (!isTelegramChatId(String(message.chat.id))) {
+      logger().warn(LOG_COMPONENT, "update not routed: its chat id is not a Telegram chat id", { updateId: update.update_id });
+      return { handled: false };
+    }
+    if (!senderPermitted(cfg, { fromId: message.from?.id, chatId: message.chat.id })) {
+      logger().info(LOG_COMPONENT, "message not routed: the sender is not on the auto-reply allow-list (Settings → Integrations → Telegram → Agent auto-reply)", {
+        userId: message.from?.id,
+        chatId: message.chat.id,
+        username: message.from?.username,
+      });
+      await recordRefusedSender(message);
+      return { handled: false, refused: true };
+    }
     const agent = await getAgent(agentId);
     if (!agent) {
       const err = `Configured agent "${agentId}" not found`;
       logger().warn(LOG_COMPONENT, err);
       await sendFallback(message.chat.id, cfg.fallbackMessage);
       return { handled: true, error: err };
+    }
+    const refusal = refuseFromTelegram(agent);
+    if (refusal) {
+      logger().warn(LOG_COMPONENT, refusal, { agentId, chatId: message.chat.id });
+      await sendFallback(message.chat.id, cfg.fallbackMessage);
+      return { handled: true, error: refusal };
     }
 
     const botId = contextNamespace(botConfig.botInfo);
@@ -99,7 +177,7 @@ export async function routeUpdate(update: TelegramUpdate): Promise<AgentRouteRes
     await appendMessage(botId, chatId, userTurn);
 
     const task = buildTask(history, userTurn);
-    const run = await runSubAgent(agent, task, { contentOnly: true });
+    const run = await layer.runSubAgent(agent, task, { contentOnly: true });
     if (run.error) {
       logger().error(LOG_COMPONENT, "agent run failed", run.error, { agentId, chatId });
       await sendFallback(message.chat.id, cfg.fallbackMessage);
@@ -137,6 +215,14 @@ export async function routeManualMessage(input: {
   agentId?: string;
   contextDepth?: number;
 }): Promise<AgentRouteResult> {
+  // The caller names the chat, and the chat id names a file (context-cache.ts):
+  // refuse anything that is not a Telegram chat id before an agent runs.
+  if (!isTelegramChatId(String(input.chatId))) {
+    throw new IntegrationConfigError(
+      `"${String(input.chatId)}" is not a Telegram chat id — use the chat's numeric id or its @username`,
+      { integrationId: "telegram" },
+    );
+  }
   const state = await readState("telegram");
   const botConfig = state.services["bot"]?.config ?? {};
   const cfg = (botConfig.agentConfig as TelegramAgentConfig | undefined) ?? {};
@@ -144,6 +230,8 @@ export async function routeManualMessage(input: {
   if (!agentId) return { handled: false, error: "no agentId configured" };
   const agent = await getAgent(agentId);
   if (!agent) return { handled: false, error: `agent "${agentId}" not found` };
+  const refusal = refuseFromTelegram(agent);
+  if (refusal) throw new IntegrationConfigError(refusal, { integrationId: "telegram" });
 
   const botId = contextNamespace(botConfig.botInfo);
   const chatId = String(input.chatId);
@@ -157,7 +245,7 @@ export async function routeManualMessage(input: {
   await appendMessage(botId, chatId, userTurn);
 
   const task = buildTask(history, userTurn);
-  const run = await runSubAgent(agent, task, { contentOnly: true });
+  const run = await layer.runSubAgent(agent, task, { contentOnly: true });
   if (run.error) return { handled: true, error: run.error };
   const replyText = (run.output ?? "").trim();
   if (!replyText) return { handled: true };

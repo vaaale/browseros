@@ -17,6 +17,10 @@
 // The agent reports success, the branch and the files are real, and the app
 // cannot be seen or opened.
 //
+// 071: the one `user-apps` became any number of the user's marketplaces,
+// `user-marketplaces/<id>`; a branch's is mounted at
+// `<clone>/user-marketplaces/<id>`. Here the marketplace is `own`.
+//
 // Nothing errored: discovery simply looked in one place while writes went to
 // another. Same shape as the coupled-repos bug — a rule that was right when the
 // only items were installed ones, made wrong by items being CREATED on a branch.
@@ -26,7 +30,7 @@ import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { __resetBeginMemoForTest } from "../../src/lib/devharness/supervisor";
 import { join } from "path";
-import { mkdirSync, writeFileSync, symlinkSync } from "fs";
+import { appendFileSync, mkdirSync, writeFileSync, symlinkSync } from "fs";
 import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
 import { setBranchScope } from "../../src/lib/specs/branch-scope";
@@ -36,7 +40,10 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 }
 
-/** One item in a user-apps checkout: `items/<id>/spec/spec.md`, plus the
+/** The user's marketplace these tests' items live in (071). */
+const MARKETPLACE = "own";
+
+/** One item in a marketplace checkout: `items/<id>/spec/spec.md`, plus the
  *  marketplace manifest entry that names it. */
 function layOutItem(userApps: string, id: string, name: string, title: string): void {
   mkdirSync(join(userApps, "items", id, "spec"), { recursive: true });
@@ -46,7 +53,7 @@ function layOutItem(userApps: string, id: string, name: string, title: string): 
     manifestPath,
     JSON.stringify(
       {
-        id: "user-apps",
+        id: MARKETPLACE,
         name: "My Apps",
         version: "1.0.0",
         items: [{ id, name, app: { entrypoint: "app/index.html", runtime: "iframe" } }],
@@ -57,9 +64,9 @@ function layOutItem(userApps: string, id: string, name: string, title: string): 
   );
 }
 
-/** The live data dir: user-apps with the one item that is actually installed. */
+/** The live data dir: the marketplace with the one item that is actually installed. */
 function layOutBase(dataDir: string): string {
-  const userApps = join(dataDir, "user-apps");
+  const userApps = join(dataDir, "user-marketplaces", MARKETPLACE);
   mkdirSync(userApps, { recursive: true });
   git(userApps, ["init", "-q", "-b", "main"]);
   layOutItem(userApps, "agentic-text-editor", "Agentic Text Editor", "Agentic Text Editor");
@@ -70,11 +77,11 @@ function layOutBase(dataDir: string): string {
   return userApps;
 }
 
-/** The Supervisor's preview clone for the branch: the SAME user-apps repo,
+/** The Supervisor's preview clone for the branch: the SAME marketplace repo,
  *  checked out on the feature branch, where the new app was written. */
 function layOutBranchClone(root: string, baseUserApps: string, branch: string): string {
-  mkdirSync(root, { recursive: true });
-  const clone = join(root, "user-apps");
+  mkdirSync(join(root, "user-marketplaces"), { recursive: true });
+  const clone = join(root, "user-marketplaces", MARKETPLACE);
   execFileSync("git", ["clone", "-q", baseUserApps, clone]);
   git(clone, ["checkout", "-q", "-b", branch]);
   layOutItem(clone, "follow-the-money", "Follow the Money", "Follow the Money");
@@ -119,13 +126,13 @@ async function withNewAppOnBranch(fn: () => Promise<void>): Promise<void> {
   mkdirSync(join(worktree, "specs"), { recursive: true });
   const cloneRoot = join(dataDir, "preview-data");
   layOutBranchClone(cloneRoot, baseUserApps, BRANCH);
-  await setBranchScope(BRANCH, { kind: "marketplace-item", itemId: "follow-the-money" });
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: "follow-the-money" });
   const restore = stubSupervisor(worktree, cloneRoot);
   try {
     await fn();
   } finally {
     restore();
-    cleanup();
+    await cleanup();
   }
 }
 
@@ -145,7 +152,7 @@ test("the new app is labelled and badged as the branch's own work", async () => 
     const group = (await specTree(BRANCH)).find((g) => g.path === "item-follow-the-money");
     expect(group?.label, "named from the marketplace manifest on the branch").toBe("Follow the Money");
     expect(group?.liveBranch, "the branch the scope says this item belongs to").toBe(BRANCH);
-    expect(group?.offBranch, "user-apps IS coupled here, so nothing is off-branch").toBeUndefined();
+    expect(group?.offBranch, "the item's marketplace IS coupled here, so nothing is off-branch").toBeUndefined();
   });
 });
 
@@ -154,6 +161,18 @@ test("its spec is readable — the row is not an empty shell", async () => {
     const spec = (await listSpecifications(BRANCH)).find((s) => s.store === "item-follow-the-money");
     expect(spec, "a spec for the new item").toBeTruthy();
     expect(spec!.title).toBe("Follow the Money");
+  });
+});
+
+// Its phases come from the branch too — the only place the app exists. They
+// were derived from base, where every read of its files failed and was taken
+// for an empty file: a Clarify the branch had done read as pending (057 T059).
+test("its phases are read from the branch, where its files are", async () => {
+  await withNewAppOnBranch(async () => {
+    const specMd = join(process.env.BOS_DATA_DIR!, "preview-data", "user-marketplaces", MARKETPLACE, "items", "follow-the-money", "spec", "spec.md");
+    appendFileSync(specMd, "\n## Clarifications\n\n- Q: who pays? → A: the user\n");
+    const spec = (await listSpecifications(BRANCH)).find((s) => s.store === "item-follow-the-money");
+    expect(spec?.phases.find((p) => p.id === "clarify")?.state).toBe("done");
   });
 });
 

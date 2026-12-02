@@ -84,7 +84,7 @@ test("os/fs/spec-fs.ts: writeRoot throws instead of self-provisioning a competin
       restore();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -113,7 +113,7 @@ test("os/fs/spec-fs.ts: a pre-existing self-provisioned worktree is cleared (not
       // specs/user-specs dir), so the write still fails — but the self
       // worktree must be gone either way, so a LATER retry (once the real
       // Supervisor mount succeeds) isn't permanently blocked by it.
-      await expect(withFeatureScope({ branch }, () => specFs.writeText("foo.md", "x"))).rejects.toThrow();
+      await expect(withFeatureScope({ branch }, () => specFs.writeText("proj/foo.md", "x"))).rejects.toThrow();
       await expect(fs.access(selfWt)).rejects.toThrow();
       // The branch's commit history survives the worktree being cleared —
       // reachable from the shared repo regardless of which worktree checks it
@@ -123,7 +123,7 @@ test("os/fs/spec-fs.ts: a pre-existing self-provisioned worktree is cleared (not
       restore();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -143,14 +143,14 @@ test("os/fs/spec-fs.ts: writeText succeeds against a properly mounted Supervisor
     const restore = stubSupervisor(fakeCodeWorktree);
     try {
       const specFs = new SpecFS(repoRoot, "user-specs", worktreesBase, true);
-      await withFeatureScope({ branch }, () => specFs.writeText("foo.md", "hello world"));
-      const written = await fs.readFile(join(mountedStore, "foo.md"), "utf8");
+      await withFeatureScope({ branch }, () => specFs.writeText("proj/foo.md", "hello world"));
+      const written = await fs.readFile(join(mountedStore, "proj", "foo.md"), "utf8");
       expect(written).toBe("hello world");
     } finally {
       restore();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -180,6 +180,6 @@ test("dev/spec-fs.ts (Build Studio's own path): a write with an explicit branch 
       restore();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

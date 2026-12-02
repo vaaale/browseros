@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PROVIDERS, PROVIDER_LIST, type ProviderType } from "@/lib/agent/provider-meta";
+import { REASONING_CAPABILITY, REASONING_EFFORTS, REASONING_EFFORT_LABELS, type ReasoningEffort } from "@/lib/agent/reasoning";
+import { responseError } from "@/lib/http/response-error";
+import { newestRequest } from "@/lib/newest-request";
 
 interface Props {
   provider: ProviderType;
@@ -9,15 +12,20 @@ interface Props {
   baseUrl: string;
   apiKey: string;
   availableModels: string[];
+  reasoningEffort: ReasoningEffort;
   onProvider: (p: ProviderType) => void;
+  onReasoningEffort: (e: ReasoningEffort) => void;
   onModel: (m: string) => void;
   onBaseUrl: (u: string) => void;
   onApiKey: (k: string) => void;
   onAvailableModels: (m: string[]) => void;
 }
 
-export function Step1AiProvider({ provider, model, baseUrl, apiKey, availableModels, onProvider, onModel, onBaseUrl, onApiKey, onAvailableModels }: Props) {
-  const fetchSeq = useRef(0);
+export function Step1AiProvider({ provider, model, baseUrl, apiKey, availableModels, reasoningEffort, onProvider, onModel, onBaseUrl, onApiKey, onAvailableModels, onReasoningEffort }: Props) {
+  const modelRequests = useRef(newestRequest());
+  // Why the provider's models could not be listed — without it a refusal (a
+  // wrong key, an unreachable URL) is just an empty list.
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const meta = PROVIDERS[provider];
 
   const handleProvider = (p: ProviderType) => {
@@ -28,23 +36,28 @@ export function Step1AiProvider({ provider, model, baseUrl, apiKey, availableMod
   };
 
   useEffect(() => {
-    const seq = ++fetchSeq.current;
+    const isNewest = modelRequests.current.begin();
     const params = new URLSearchParams();
     if (baseUrl) params.set("baseUrl", baseUrl);
     if (apiKey) params.set("apiKey", apiKey);
     const qs = params.toString();
-    fetch(`/api/agent/provider/models${qs ? `?${qs}` : ""}`)
-      .then((r) => r.json())
-      .then((d: { models?: string[] }) => {
-        if (seq !== fetchSeq.current) return;
-        const models = d.models ?? [];
-        onAvailableModels(models);
-        if (models.length > 0 && !models.includes(model)) {
-          const def = PROVIDERS[provider].defaultModel;
-          if (model === def || model === "") onModel(models[0]);
-        }
-      })
-      .catch(() => {});
+    void (async () => {
+      const r = await fetch(`/api/agent/provider/models${qs ? `?${qs}` : ""}`);
+      if (!r.ok) throw new Error(await responseError(r));
+      const d = (await r.json()) as { models?: string[]; error?: string };
+      if (!isNewest()) return;
+      const models = d.models ?? [];
+      onAvailableModels(models);
+      setModelsError(d.error ?? null);
+      if (models.length > 0 && !models.includes(model)) {
+        const def = PROVIDERS[provider].defaultModel;
+        if (model === def || model === "") onModel(models[0]);
+      }
+    })().catch((err: Error) => {
+      if (!isNewest()) return;
+      onAvailableModels([]);
+      setModelsError(err.message);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider, baseUrl, apiKey]);
 
@@ -78,6 +91,7 @@ export function Step1AiProvider({ provider, model, baseUrl, apiKey, availableMod
           <datalist id="wizard-step1-models">
             {availableModels.map((m) => <option key={m} value={m} />)}
           </datalist>
+          {modelsError && <p className="mt-1 text-[11px] text-amber-300/80">Couldn&apos;t fetch models: {modelsError}</p>}
         </div>
 
         <label className="text-xs text-white/60">Base URL</label>
@@ -97,6 +111,30 @@ export function Step1AiProvider({ provider, model, baseUrl, apiKey, availableMod
           placeholder={meta.keyRequired ? "Required" : "Optional for local"}
           className="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none"
         />
+
+        {/* 065 (Clarify): reasoning effort is chosen here, with the rest of
+            the provider, rather than being something to go and discover in
+            Settings afterwards. */}
+        {REASONING_CAPABILITY[provider].wire !== null && (
+          <>
+            <label className="text-xs text-white/60">Reasoning effort</label>
+            <select
+              value={reasoningEffort}
+              data-testid="wizard-reasoning-effort"
+              onChange={(e) => onReasoningEffort(e.target.value as ReasoningEffort)}
+              className="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none"
+            >
+              {REASONING_EFFORTS.map((e) => (
+                <option key={e} value={e}>{REASONING_EFFORT_LABELS[e]}</option>
+              ))}
+            </select>
+
+            <span />
+            <p className="text-[11px] text-white/40">
+              How hard the model thinks before answering. The default for every conversation — each one can override it.
+            </p>
+          </>
+        )}
       </div>
     </div>
   );

@@ -26,8 +26,9 @@ export async function GET(req: NextRequest) {
       let charUsage = 0;
       try {
         charUsage = (await vfs.readText(topicPath(agentId, slug))).length;
-      } catch {
-        charUsage = 0;
+      } catch (err) {
+        // Removed since it was listed: nothing to count. Anything else is real.
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
       topics.push({ slug: topic.slug, digest: topic.digest, entryCount: topic.entries.length, charUsage, budget: topicBudget });
     }

@@ -16,9 +16,12 @@
 //     already correct; it's tested here as the guarantee the whole design
 //     depends on, not as a new fix.
 //
-// Uses a fake, near-instant "build" script (`node -e "process.exit(N)"`)
-// instead of a real Next.js build — this suite is testing the commit
-// safety around the build step, not the build itself.
+// Uses a fake, near-instant "build" script that prints its own failure and
+// exits 1, instead of a real Next.js build — this suite is testing the commit
+// safety around the build step, not the build itself. The script PRINTS what
+// the assertions look for: npm's echo of the script line is not the build's
+// output, and `npm run -s test:supervisor` (npm_config_loglevel=silent,
+// inherited by the nested `npm run build`) turns that echo off.
 //
 //   node --test tests/supervisor/build-commit-safety.test.mjs
 import { test } from "node:test";
@@ -35,7 +38,7 @@ writeFileSync(join(env.repo, "node_modules", ".keep"), "");
 // deterministically — none of them need (or can afford: no real `next` is
 // installed, and a failed health-gate would wait out the full 120s timeout
 // before giving up) a build that actually succeeds and reaches startProc.
-writeFileSync(join(env.repo, "package.json"), JSON.stringify({ name: "fake-bos", scripts: { build: "node -e \"process.exit(1)\"" } }, null, 2));
+writeFileSync(join(env.repo, "package.json"), JSON.stringify({ name: "fake-bos", scripts: { build: "node -e \"console.error('fixture build broke'); process.exit(1)\"" } }, null, 2));
 git(env.repo, ["add", "-A"]);
 git(env.repo, ["commit", "-q", "-m", "package.json: build always fails (test fixture)"]);
 
@@ -78,7 +81,7 @@ test("buildAndStart: a build FAILURE never loses the commit — the edit lands b
   const result = await buildAndStart(v);
 
   assert.equal(result, "failed");
-  assert.match(v.buildError, /node -e|process\.exit/i, "the failure reason must be the BUILD's own output, not a commit-related message");
+  assert.match(v.buildError, /fixture build broke/, "the failure reason must be the BUILD's own output, not a commit-related message");
   assert.doesNotMatch(v.buildError, /commit|stage/i, "must not blame the commit for a build failure");
   assert.equal(git(wt, ["status", "--porcelain"]), "", "the worktree must be clean — the edit was committed despite the build failing");
   const committed = readFileSync(join(wt, "agent-edit.txt"), "utf8");
@@ -103,7 +106,7 @@ test("buildAndStart: nothing to commit (clean worktree) is not treated as a comm
 
   assert.equal(result, "failed");
   assert.equal(git(wt, ["rev-parse", "HEAD"]), tipBefore, "a clean worktree must not gain a phantom commit");
-  assert.match(v.buildError, /node -e|process\.exit/i, "must fail for a BUILD reason");
+  assert.match(v.buildError, /fixture build broke/, "must fail for a BUILD reason");
   assert.doesNotMatch(v.buildError, /commit|stage/i, "'nothing to commit' must not be reported as a failure reason");
 });
 

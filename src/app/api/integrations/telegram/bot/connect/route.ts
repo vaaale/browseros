@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations"; // side-effect: register manifests
 import { connectBot } from "@/lib/integrations/services/telegram/auth";
 import {
@@ -22,12 +23,9 @@ interface Body {
 // and flips `state.connected = true` with the full BOT scope set granted. The
 // UI's TelegramDetailView calls this from the "Connect" button.
 export async function POST(req: NextRequest) {
-  let body: Body;
-  try {
-    body = (await req.json()) as Body;
-  } catch {
-    return NextResponse.json({ error: { code: "bad_request", message: "invalid JSON body" } }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<Body>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: { code: "bad_request", message: bodyResult.error } }, { status: 400 });
+  const body: Body = bodyResult.body;
   const token = body.token?.toString() ?? "";
   if (!token.trim()) {
     return NextResponse.json(

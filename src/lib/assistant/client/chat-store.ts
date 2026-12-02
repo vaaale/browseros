@@ -7,7 +7,9 @@
 
 import { useRef, useSyncExternalStore } from "react";
 import type { ChatMessage } from "../messages";
+import type { SpeechCue } from "@/lib/cues/cues";
 import type { RunEvent, RunFinishReason } from "../run-events";
+import { EMPTY_INDEX, type AlternativesIndex } from "../alternatives";
 
 export interface ToolCallView {
   callId: string;
@@ -23,17 +25,32 @@ export interface ChatState {
   conversationId: string;
   historyLoaded: boolean;
   messages: ChatMessage[];
+  /** The kept versions of the conversation's replies, as the server last
+   *  answered them (064). Drawn with `viewOf(messages, alternatives)`. */
+  alternatives: AlternativesIndex;
   /** Live stream buffers for the in-flight assistant turn. */
   streamMessageId?: string;
   streamText: string;
   streamReasoning: string;
+  /** Speech cues (054) reported so far for the streaming message — offsets
+   *  into `streamText`. Only the voice reads them; the chat never shows one. */
+  streamCues: SpeechCue[];
   /** Live tool-call status for the current run, keyed by callId. */
   toolCalls: Record<string, ToolCallView>;
   runId?: string;
   running: boolean;
   finishReason?: RunFinishReason;
   runError?: string;
+  /** The last thing this page failed to do for the conversation — load its
+   *  history, follow or stop its run, deliver a tool result, save a rating.
+   *  Shown by the chat until dismissed; without it each of those failures
+   *  looked like success, or like an empty conversation. */
+  clientError?: string;
   lastSeq: number;
+  /** A hook set is preparing this run (067 FR-002) — set by `turn_preparing`,
+   *  with its latest progress text; cleared when the model turn begins (its
+   *  first step, delta) or the run ends. */
+  preparing?: { set: string; text?: string };
   /** Edit-resubmit UI state: the last user message being edited, if any. */
   editingMessageId?: string;
 }
@@ -43,8 +60,10 @@ function emptyState(conversationId: string): ChatState {
     conversationId,
     historyLoaded: false,
     messages: [],
+    alternatives: EMPTY_INDEX,
     streamText: "",
     streamReasoning: "",
+    streamCues: [],
     toolCalls: {},
     running: false,
     lastSeq: 0,
@@ -126,8 +145,11 @@ export function useChatSelector<T>(
   );
 }
 
-export function setHistory(conversationId: string, messages: ChatMessage[]) {
-  update(conversationId, { historyLoaded: true, messages });
+/** The transcript and its reply versions, as one server answer gave them —
+ *  a history load, a Delete last turn, a switch (064). An answer with no index
+ *  has no versions. */
+export function setHistory(conversationId: string, messages: ChatMessage[], alternatives: AlternativesIndex = EMPTY_INDEX) {
+  update(conversationId, { historyLoaded: true, messages, alternatives });
 }
 
 export function setEditing(conversationId: string, messageId: string | undefined) {
@@ -142,7 +164,43 @@ export function stampFeedbackLocal(conversationId: string, messageId: string, ra
   });
 }
 
+/** Put a message's feedback back to what it was (a rating that was not saved). */
+export function restoreFeedbackLocal(conversationId: string, messageId: string, previous: ChatMessage["feedback"]) {
+  const s = getChatState(conversationId);
+  update(conversationId, {
+    messages: s.messages.map((m) => {
+      if (m.id !== messageId) return m;
+      const restored = { ...m };
+      if (previous) restored.feedback = previous;
+      else delete restored.feedback;
+      return restored;
+    }),
+  });
+}
+
+/** Record something this page failed to do for the conversation (see
+ *  ChatState.clientError), with its cause in the console. */
+export function reportChatError(conversationId: string, what: string, err: unknown): void {
+  const cause = err instanceof Error ? err.message : String(err);
+  console.error(`[chat] ${what}:`, err);
+  update(conversationId, { clientError: `${what}: ${cause}` });
+}
+
+export function clearChatError(conversationId: string): void {
+  update(conversationId, { clientError: undefined });
+}
+
 export function markRunStarting(conversationId: string, runId: string) {
+  // Another attach to this same run (the active-run probe, a second window)
+  // may already have applied its first events before the POST that started
+  // it answered. Resetting then would throw those away — and attachToRun,
+  // idempotent per run, would never replay them. The projection is already
+  // this run's: leave it.
+  const current = getChatState(conversationId);
+  if (current.runId === runId && current.lastSeq > 0) {
+    update(conversationId, { editingMessageId: undefined });
+    return;
+  }
   // Reset live projection for a fresh run; replayed events rebuild it.
   update(conversationId, {
     runId,
@@ -152,8 +210,10 @@ export function markRunStarting(conversationId: string, runId: string) {
     streamMessageId: undefined,
     streamText: "",
     streamReasoning: "",
+    streamCues: [],
     toolCalls: {},
     lastSeq: 0,
+    preparing: undefined,
     editingMessageId: undefined,
   });
 }
@@ -175,22 +235,46 @@ export function applyRunEvent(conversationId: string, e: RunEvent) {
         const idx = next.messages.findIndex((m) => m.id === e.truncatedFromMessageId);
         if (idx >= 0) next.messages = next.messages.slice(0, idx);
       }
+      // 064: a run that rewound the transcript brings the versions as they
+      // are after its cut — a regenerate's kept reply among them.
+      if (e.alternatives) next.alternatives = e.alternatives;
+      break;
+    }
+    case "turn_preparing": {
+      // 067: a hook set prepares the run; the latest text wins.
+      next.preparing = { set: e.set, ...(e.text !== undefined ? { text: e.text } : {}) };
       break;
     }
     case "text_delta": {
+      next.preparing = undefined;
       if (next.streamMessageId !== e.messageId) {
         next.streamMessageId = e.messageId;
         next.streamText = "";
         next.streamReasoning = "";
+        next.streamCues = [];
       }
       next.streamText = next.streamText + e.delta;
       break;
     }
-    case "reasoning_delta": {
+    case "cue": {
+      // Cues precede the text they stand in (agent-loop.ts), so a cue can be
+      // the first event of a message.
       if (next.streamMessageId !== e.messageId) {
         next.streamMessageId = e.messageId;
         next.streamText = "";
         next.streamReasoning = "";
+        next.streamCues = [];
+      }
+      next.streamCues = [...next.streamCues, { at: e.at, name: e.name, ...(e.value !== undefined ? { value: e.value } : {}) }];
+      break;
+    }
+    case "reasoning_delta": {
+      next.preparing = undefined;
+      if (next.streamMessageId !== e.messageId) {
+        next.streamMessageId = e.messageId;
+        next.streamText = "";
+        next.streamReasoning = "";
+        next.streamCues = [];
       }
       next.streamReasoning = next.streamReasoning + e.delta;
       break;
@@ -242,10 +326,12 @@ export function applyRunEvent(conversationId: string, e: RunEvent) {
         next.streamMessageId = undefined;
         next.streamText = "";
         next.streamReasoning = "";
+        next.streamCues = [];
       }
       break;
     }
     case "run_finished": {
+      next.preparing = undefined;
       next.running = false;
       next.finishReason = e.reason;
       next.runError = e.error;
@@ -253,12 +339,16 @@ export function applyRunEvent(conversationId: string, e: RunEvent) {
       next.streamMessageId = undefined;
       next.streamText = "";
       next.streamReasoning = "";
+      next.streamCues = [];
       for (const [id, tc] of Object.entries(next.toolCalls)) {
         if (tc.status === "running") next.toolCalls = { ...next.toolCalls, [id]: { ...tc, status: "cancelled" } };
       }
       break;
     }
     case "step_started":
+      // The model turn begins: whatever was prepared, is.
+      next.preparing = undefined;
+      break;
     case "state_patch":
       break;
   }

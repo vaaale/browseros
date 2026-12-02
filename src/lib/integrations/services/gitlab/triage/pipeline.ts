@@ -1,5 +1,6 @@
 import "server-only";
 import { saveConversationMessages } from "@/lib/assistant/conversation-store";
+import { recordIssueOrigin, type GitLabIssueOrigin } from "./issue-origin";
 
 // The per-issue GHOST CONVERSATION (R8 — design §3.10, ADR-14, data-model §8).
 //
@@ -81,8 +82,11 @@ export async function seedPipelineConversation(
   conversationId: string,
   agentId: string,
   task: string,
+  /** The issue's project (071 FR-050), recorded for `gitlab_start_feature`. */
+  origin?: GitLabIssueOrigin,
 ): Promise<void> {
   await saveConversationMessages(conversationId, agentId, [
     { id: `m-${conversationId}-task`, role: "user", content: task },
   ]);
+  if (origin) await recordIssueOrigin(conversationId, origin);
 }

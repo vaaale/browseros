@@ -11,15 +11,27 @@ Implementation: `src/lib/system/run-command.ts`. Tool id: `run_command`
 ## Dirt attribution — every tree a promote merges into
 
 In bastion mode the backend is forced to `local` (the user's container IS the
-sandbox), so a command can edit any git working tree in it. Each run is
+sandbox), so a command can edit any git working tree in it.
+
+"Bastion mode" is `behindBastion()` (`src/lib/system/bastion.ts`), the one
+answer every caller uses: run_command's backend, the secrets scope check
+(`multiUserMode`) and `/api/system/session`. Bastion sets `BOS_BASTION=1` on
+every user container it creates. A container created before that flag existed
+is recognised by `BOS_DATA_DIR=/app/data`, because a stopped container restarts
+with its original env and promote changes only code. It is **not**
+`BOS_PUBLIC_PORT`: that is the Supervisor's port, and `run-dev-supervisor.sh`
+sets it too. Under that old check every locally supervised BOS ignored a
+configured Docker backend and failed on `sudo bos-vfs-link`, which only the BOS
+image installs (`tests/services/behind-bastion.test.ts`). Each run is
 bracketed with `git status --porcelain` and the DELTA is attributed to that
 command, reported in its own tool result — to the actor that caused it, on its
 next step, rather than to a human hours later at promote time.
 
 **Which trees** is `watchedTrees()` (`src/lib/system/watched-trees.ts`): BOS's
-own checkout, `data/user-apps`, and every writable spec store — i.e. every repo
-a promote merges into. It used to be BOS's checkout alone, and `data/` is
-gitignored there, so edits under `data/user-apps` produced zero porcelain lines:
+own checkout, every one of the user's marketplaces (`data/user-marketplaces/<id>`,
+071), and every writable spec store — i.e. every repo a promote can merge into. It
+used to be BOS's checkout alone, and `data/` is gitignored there, so edits under
+the local marketplace produced zero porcelain lines:
 seventy-four commands edited an installed item in place that way and the guard
 saw none of them. That dirt is what made `git merge` refuse during a promote.
 
@@ -32,14 +44,58 @@ branch.
 
 ## Backends
 
-- **`docker` (recommended):** each `(browser-session, agent)` gets its own
+- **`docker` (recommended):** each `(conversation, agent)` gets its own
   long-lived container, started on first use and kept alive for the session,
-  reaped after ~15 min idle. Commands run via `docker exec`. Hardening: non-root
+  reaped 15 min after its last command **ended** — never while a command runs
+  in it. Commands run via `docker exec`. Hardening: non-root
   `--user 1000:1000`, `--cap-drop ALL`, `--security-opt no-new-privileges`,
   `--pids-limit`, `--memory`, `--network none` (unless enabled). Containers are
-  labeled `bos.run-command` and torn down on server exit (`installShutdownHooks`).
+  labeled `bos.run-command`. Each one's `docker rm -f` is registered as an **exit
+  command** of the process helper (`runOnServerExit`, spec 058) the moment it
+  exists, and cancelled by whatever removes it first (the idle reaper, a
+  stale-container replacement). The helper runs it when the server goes away
+  however it goes: a clean stop, a crash or a SIGKILL of the server alone. Only
+  a SIGKILL of the whole process group kills `docker rm` too; the container then
+  lingers until the next `run_command` for that session replaces it.
+  The reaper's `docker rm -f` SIGKILLs every `docker exec` in the container.
+  When idle time was counted from a command's *start*, any command longer than
+  15 min died with exit 137 and neither watchdog set, whatever the timeouts
+  said; the registry now counts the commands running in each container
+  (`inUse`). A command arriving while the reaper removes its session's
+  container waits for that removal (`reaping`) rather than racing it into
+  docker's "removal … already in progress"
+  (`tests/assistant/run-command-reaper.test.ts`).
 - **`local`:** runs directly on the host — only sensible when BOS *itself* runs in
-  a container. No rootfs isolation; still gated behind `enabled`.
+  a container. No rootfs isolation; still gated behind `enabled`. Before each
+  command each enabled Files mount gets a link at its container path (e.g.
+  `/Documents` → `data/vfs/Documents`), made as root by
+  `sudo /usr/local/bin/bos-vfs-link` — see below.
+
+### `bos-vfs-link`, the one root helper
+
+The BOS image lets its user run `docker/bos-vfs-link/bos-vfs-link` as root
+without a password, and anything the agent runs can call it, so it trusts
+neither argument. It used to check only that both were absolute, which made
+every local command root: replace `/lib64` with a folder it controls, `mkdir`
+anywhere, delete any link. Now:
+
+- **`add <link> <target>`** links only `/<name>` — one segment, not hidden, not
+  a name the system owns (`etc`, `lib64`, `root`, `usr`, `app`, `specs`, …) —
+  over nothing or over a link that already leads into the VFS; never over a
+  directory or another link. The target must be an existing directory named
+  by its real path (no link, no `..`) inside `$BOS_DATA_DIR/vfs` or a preview's
+  `$BOS_DATA_CLONES/bos/<branch>/vfs`. It creates nothing else (BOS makes the
+  folder first, as itself).
+- **`remove <link>`** removes only such a link.
+
+Those roots are in `/usr/local/etc/bos-vfs-link.conf`, which
+`docker-entrypoint.sh` writes as root at every start from the container's own
+env; run as root, the helper reads only that file and only if root owns it and
+no one else can write it. Run as anyone else it may be pointed at another file
+(`BOS_VFS_LINK_CONF`) — it then has its caller's rights only — which is how
+`tests/assistant/run-command-vfs-link-helper.test.ts` drives it against a temp
+root, without sudo. A mount whose container path is not `/<name>` (Settings
+never makes one) is refused, and that refusal heads the command's output.
 
 A `bwrap` (unprivileged Linux namespaces) backend can slot in behind the same
 interface later.
@@ -52,6 +108,20 @@ So files the agent writes (via `file_write` to that path or via the sandbox) and
 command **outputs** appear in the **Files app**, and `file_write` + `run_command`
 share one filesystem. Only `/workspace` (+ a tmpfs `/tmp`) exist in the sandbox —
 other VFS folders like `/Documents` are NOT mounted.
+
+Only a folder that is a folder on disk can be mounted. Settings offers every
+top-level VFS folder, `/Specs`, `/Docs`, `/Methods` and `/Projects` included,
+but those are served by VFS mounts (a spec store, a project's repo, per feature
+branch): their local directory is an empty stub. `hostPath()` refuses them by
+name, and the command reports it — the docker backend fails to start the
+sandbox naming the mount; the local backend runs the command with the refusal
+heading its output — rather than binding the stub
+(`tests/assistant/run-command-mounted-path.test.ts`). Uncheck the mount.
+
+A mounted folder is writable by the command, so it can plant a symbolic link
+there (`ln -s /home/<user> /workspace/x`). The VFS jail resolves real locations,
+so `/api/fs` and the `file_*` tools refuse to follow such a link out of the VFS
+([file tools → the path jail](../file-tools/file-tools.md#the-path-jail)).
 
 **That containment is the DOCKER backend's, and production does not use it.** In
 bastion mode the backend is forced to `local` (the user container *is* the
@@ -77,9 +147,29 @@ Two things follow, both implemented:
   nobody reads. The actor that caused it is the only one who still knows what it
   was doing and can undo it.
 
+## A method's project and tools
+
+A run that works in a method-governed project gets two more mounts. Each is mounted
+at its own absolute path, and each is part of the sandbox's identity: a session whose
+work moves to another project gets a new sandbox, never the last project's.
+
+- **The work's `{project-root}`** (079): read-write only when the conversation's
+  feature branch passes the store's write gate, otherwise read-only.
+- **The method's own tools** (082): read-only, **appended** to `PATH` (after the
+  system's, so they cannot replace `git` or `python3`), with the method's `env`
+  exported — OpenSpec's CLI, from its active release. Every value is quoted by
+  `shellQuote` (`src/lib/system/shell-export.ts`); an env naming a variable that
+  hijacks other programs (`LD_PRELOAD`, `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, …,
+  the deny list `envRefusals`) withholds the method's tools whole, and the Methods
+  block says why ([method packs](../method-packs.md#a-methods-own-tools-082)).
+
+The local backend runs on the host's paths, so there a read-only state is stated in
+the prompt rather than enforced.
+
 ## Shell & skill scripts
 
-All commands run through `bash -lc`, so `python3`, `node`, `pip3`, `ffmpeg`,
+All commands run through `bash -c` (non-login, so the child keeps the
+server's `PATH`, including a virtualenv the image's `ENV` set up), so `python3`, `node`, `pip3`, `ffmpeg`,
 `libreoffice`, etc. work directly. Pass **`skill=<id>`** to stage that skill's
 bundled files into `/workspace` first, so a `SKILL.md` command like
 `python3 scripts/office/unpack.py` resolves as-written (see `stageSkillFiles`
@@ -91,16 +181,24 @@ in `skills/store.ts`).
   long (catches hangs while allowing long-but-progressing work).
 - **Max timeout** (default 600s): hard cap on total runtime.
 - Output is merged (stdout+stderr) and capped (~8 MB buffered, tail truncated).
+- Children run under BOS's **process helper** (`start()` from `@/lib/process`,
+  [process helper](../architecture-overview.md)), not forked from the server, so
+  a command costs the server ~1 ms instead of ~250 ms, and a server crash takes
+  its commands with it. A command that could not run, or whose helper died
+  under it, comes back `ok: false` with the cause in `output`. A local-backend
+  mount that `bos-vfs-link` could not link does not stop the command, but its
+  failure heads the `output`, since that path is missing for the command.
 
 Settings store timeouts in **seconds**; the executor converts to ms.
 
 ## Surfaces & session key
 
-- **Main chat:** `RunCommandActions.tsx` → `POST /api/system/run-command` with the
-  browser session id (`getSessionId()`) + `agentId`; sandbox key = `${session}:${agent}`.
-- **Sub-agents:** `run_command` is injected **per delegated run** in `runner.ts`
-  (`makeRunCommandTool`) with `${getLogContext().sessionId}:${agentId}` — so
-  parallel sub-agents get separate containers.
+- **Agent runs** (chat, delegations, headless): the server tool `run_command`
+  (`src/lib/assistant/tools/server/run-command.ts`, and `video-tools.ts`) keys
+  the sandbox on `${conversationId}:${agentId}` — so a delegated sub-agent,
+  which has its own conversation, gets its own container.
+- **HTTP:** `POST /api/system/run-command` (`src/app/api/system/run-command/route.ts`)
+  keys it on the caller's `${sessionId}:${agentId}`.
 
 ## Google Workspace CLI (`gws`) inherits the connected account
 
@@ -154,6 +252,13 @@ resolves for scripts in `/workspace`. Build:
 ```
 docker build -t browseros/run-command:latest docker/run-command
 ```
+
+The default image (`DEFAULT_SANDBOX_IMAGE`) runs with `--pull never`. Nothing
+publishes it, and `docker run`'s default policy would pull whatever anyone
+published under that name on Docker Hub, on any host that never built it. Its
+absence is an error naming the build command above
+(`tests/assistant/run-command-image-pull.test.ts`). An image set in Settings
+keeps docker's default policy.
 
 The image must carry whatever runtimes your skills need; point Settings → Command
 Execution → Docker image at a custom image if you need more.

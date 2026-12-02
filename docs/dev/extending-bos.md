@@ -28,6 +28,14 @@ Always `npx tsc --noEmit` + `npm run lint` after, and update the relevant
 2. Custom UI → component in `src/components/apps/settings/` mapped in `CUSTOM_TABS`
    (`src/apps/settings/index.tsx`).
 3. Mark secrets `secret: true`. Fields are auto‑exposed via `config_set`.
+4. Deep-linkable (068)? Declare `link: { sections: […], item?: "agent" }` in the
+   schema — `checkSettingsLink` then accepts those, and an app can open the tab
+   there with `__bos.settings.open({ tab: <namespace>, section, item })`. The
+   custom component receives the link as its `link` prop (`SettingsLinkRequest`,
+   `src/os/settings-link.ts`) and honours it on every new `seq`; wrap the opened
+   section in the deep-link tint (`DEEP_LINK_HIGHLIGHT`). A tab that declares no
+   `link` opens, and has no sections or items. Settings → Agents is the worked
+   example (`AgentsTab` → `AssistantTab` → `AgentDetails`).
 
 → [Configuration system](configuration/configuration-system.md)
 
@@ -85,35 +93,38 @@ Make your app one of the choices when the user opens a file of a given type in
 the Files app. **Manifest-only** — no core code change.
 
 1. Add a `fileHandlers` entry to your `AppManifest` (built-in `manifest.ts` or
-   installed `app.json`):
-   `{ type, capabilities, label?, default?, paramShape? }`.
-   - `type` — an exact base MIME type (`"text/html"`) or a family prefix
-     (`"image/"`). It is matched against the extension map in
-     `src/os/file-handlers.ts`; an extension missing there never matches.
+   installed `app.json`): `{ type, capabilities, label?, paramShape? }`.
+   - `type` — a MIME type (`"text/html"`), a family (`"image/*"`) or an extension
+     (`".ipynb"`). A file matches through its own type **or any type it is a kind
+     of**, from the host's shared-mime-info database: `"text/plain"` handles
+     markdown, Python and HTML alike.
    - `capabilities` — `["render"]`, `["edit"]`, or both. Only a render-capable
-     handler can be the *selected* (double-click) handler.
-   - `default: true` — be the selected handler for the type until the user
-     picks otherwise from "Open with".
+     app can be the user's choice for *Open* in Settings → Associations; an
+     edit-only one is still listed under "Open with".
+   - There is no `default`. The user chooses the default app in Settings →
+     Associations; you only say what you can handle.
 2. Implement the open-file launch contract — read the file the OS hands you:
    - **Built-in:** `params.path` + `params.action` (`"open"` | `"edit"`).
    - **Installed (iframe):** `bosFilePath` + `bosFileAction` off
      `window.location.search`; fetch the bytes with the SDK (needs the
      `fs:read` capability).
 3. **Built-in render handlers only:** add `paramShape: { url: "raw" }` to also
-   receive the file's raw-bytes URL as `params.url` (and
-   `title: "basename"` for `params.title`). An iframe app never gets a `url` —
-   its `src` is always its own `manifest.url`.
+   receive the file's raw-bytes URL as `params.url` (`title: "basename"` for
+   `params.title`, `mime: true` for the resolved type as `params.mime`). An iframe
+   app never gets a `url` — its `src` is always its own `manifest.url`.
 
-`src/apps/html-viewer/manifest.ts` is the worked example: its `text/html`
-declaration is why double-clicking an `.html` file opens a rendered preview.
+`src/apps/html-viewer/manifest.ts` is the worked example: it declares the
+document, image, video and audio families, and works its mode out from
+`params.mime`.
 
-→ [File-type handlers & the launch contract](./apps/file-handlers.md)
+→ [App associations & the launch contract](./apps/associations.md)
 
 ---
 
 ## Add a sub-agent / make one able to edit source
 
-- `agent_create` (action) or a `DEFAULTS` entry in
+- `agent_create` (action — a new id only, and only what the creating agent's own
+  lists permit) or a `DEFAULTS` entry in
   `src/lib/agent/subagents/store.ts`. Coding agents → `type:"claude"`.
 - A local agent can be granted the repo‑scoped **read‑only** `DEV_TOOLS`
   (`bos_source_list`/`bos_source_read`/`bos_source_search`, `dev_git_status`) by
@@ -146,6 +157,32 @@ declaration is why double-clicking an `.html` file opens a rendered preview.
 
 ---
 
+## Run a command from server code
+
+1. Import from `@/lib/process`, never `child_process` (lint refuses it in
+   `src/`):
+   - **`execFile(file, args, options)`**: run to completion and get
+     `{ stdout, stderr }`. It is Node's `execFile`, so the options and every
+     property of a failure (`code`, `killed`, `signal`, `stdout`, `stderr`) are
+     Node's.
+   - **`start(file, args, options)`**: a streaming `ChildHandle` (`stdout`,
+     `stderr`, `stdin`, `kill`, `'spawn'`/`'exit'`/`'close'`/`'error'` in
+     Node's order), for output read as it is written.
+   - **`runOnServerExit(key, file, args)`** / `cancelRunOnServerExit(key)`: a
+     cleanup the helper runs when the server goes away, however it goes (how
+     `run_command` removes its containers).
+   - An MCP stdio server: `connectMcpClient`, which uses
+     `BosStdioClientTransport`, never the SDK's `StdioClientTransport`.
+2. Handle one extra failure: `ProcessHelperError` (`code === "ERR_PROCESS_HELPER"`),
+   meaning the helper itself failed. There is no retry, and the next call gets a
+   new helper. Report it as what it is, not as "the command is not installed".
+3. A spawn is cheap through the helper (~1–4 ms), but it is not free. Read a
+   file git keeps (`src/lib/gitfs/refs.ts`) before asking git.
+
+→ [Design heuristics](design-heuristics.md) · [Architecture: process helper](architecture-overview.md)
+
+---
+
 ## Add a service (background daemon)
 
 1. `<item-id>/services/service.json` — manifest (`id` must equal the folder
@@ -155,12 +192,13 @@ declaration is why double-clicking an `.html` file opens a rendered preview.
    thread at start time (CH‑011).
 2. `<item-id>/config/` (required, may be empty) — default config file(s).
    Optional `app/` (bundled iframe UI), `spec/`, `doc/`.
-3. Place it directly under `dataDir()/user-apps/items/<id>/` — the user's own GitFS
-   repo (the same concept as `user-specs/`; BOS never seeds or deletes from
-   it) — or install it via a marketplace item's `services.entrypoint`.
+3. Place it directly under `items/<id>/` of one of the user's own marketplaces,
+   `dataDir()/user-marketplaces/<m>/` — GitFS repos (the same concept as
+   `user-specs/`; BOS never seeds or deletes from them) — or install it via a
+   marketplace item's `services.entrypoint`.
    Installing creates symlinks under `dataDir()/system/` — it does not copy
    or otherwise modify the item's source.
-4. It shows up in Settings → Plugins → Services automatically once installed;
+4. It shows up in Settings → Services automatically once installed;
    no registry edit needed.
 5. If the item bundles its own `app/` and that app needs to reach BOS APIs
    (e.g. to read its own service's bound port), it must go through the
@@ -178,16 +216,39 @@ declaration is why double-clicking an `.html` file opens a rendered preview.
 
 ## Add a hook-based plugin (agent-run pipeline)
 
-1. Implement `PluginDefinition` (`src/lib/plugins/types.ts`) — a manifest plus
-   whichever `BosPluginHooks` you need (`beforeRun`/`extendSystemPrompt`/
-   `beforeToolCall`/`afterToolCall`/`afterRun`/`onRunFinished`/`onError`).
-2. Register it: built-ins do this via a tiny `init.ts` that calls
-   `registerPlugin(def)` at import time (see `src/plugins/compaction/init.ts`);
-   import that `init` module from both `src/instrumentation.ts` and
-   `src/app/api/plugins/route.ts`.
-3. It appears in Settings → Plugins automatically (toggle, reorder, configure).
+There are two ways in, and both end in the one plugin registry.
 
-→ [Plugin pipeline](plugins/plugin-pipeline.md)
+**Built into BOS** (part of BOS core):
+
+1. Implement `PluginDefinition` (`src/lib/plugins/types.ts`) — a manifest plus
+   whichever `BosPluginHooks` you need (`composeSystemPrompt`/
+   `injectContext`/`extendSystemPrompt`/`beforeToolCall`/`afterToolCall`/
+   `afterRun`/`onRunFinished`/`onError`). `composeSystemPrompt` is a **provider** — only
+   one set may declare it per scope, and its failure fails the turn
+   ([plugin pipeline](plugins/plugin-pipeline.md)).
+   Leave `scope` out to apply to BOS-owned chat runs only (`DEFAULT_HOOK_SCOPE`);
+   declare `scope: { owners, runKinds, reason? }` for anything else.
+2. Register it: built-ins do this via a tiny `init.ts` that calls
+   `registerPlugin(def)` at import time (see `src/plugins/compaction/init.ts`).
+   Import that `init` module from `src/plugins/builtins.ts` and add its id to
+   `BUILTIN_PLUGIN_IDS` (`src/plugins/builtin-ids.ts`) — the one list the boot step
+   and both routes use, and from which it is switched on the first time it is seen.
+3. It appears in Settings → Hooks automatically (toggle, reorder, configure).
+
+**From an installed item** (a marketplace item or the user's own):
+
+1. Give the item a `plugin/` facet: `plugin/bos-plugin.json` with `id` equal to the
+   item's id, and an entry exporting a factory, `module.exports = (sdk) => ({ activate, deactivate })`.
+2. In the factory or `activate()`, call
+   `sdk.registerHooks({ id, name?, description?, scope?, hooks })`. `scope` uses
+   `"self"` for the item's own conversations, `"bos"` for BOS's, or `"any"`, and
+   names its run kinds; none means BOS-owned chat runs only.
+3. Install the item. Its sets become plugins `<itemId>:<setId>`, switched on after
+   the built-ins, listed in Settings → Hooks as `<item> · <name>`, and released
+   when the item is uninstalled or reloaded. An item from a marketplace other
+   than the user's own installs its plugin only with the user's consent.
+
+→ [Plugin pipeline](plugins/plugin-pipeline.md) · [Item plugins](plugins/item-plugins.md)
 
 ---
 
@@ -195,7 +256,8 @@ declaration is why double-clicking an `.html` file opens a rendered preview.
 
 Add to the seed list in `src/lib/agent/skills/store.ts` (or create at runtime via
 `skill_save`). Frontmatter `name/description/whenToUse`; body = the procedure;
-optional `references/` and `scripts/`.
+optional `references/` and `scripts/` — an agent writes those bundled files with
+`skill_write_file` (whole file) or `skill_patch` with `file` (find/replace).
 
 → [Self‑improvement](self-improvement/self-improvement.md)
 

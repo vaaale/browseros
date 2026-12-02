@@ -25,6 +25,29 @@ export const STORE_MANIFEST = "spec-store.json";
  *  dev/spec-fs.ts can import it without a projects.ts <-> spec-fs.ts cycle. */
 export const PROJECT_MANIFEST = "project.json";
 
+/** The user's own spec store — the one a BrowserOS branch couples (020). */
+export const USER_STORE_ID = "user-specs";
+
+/** The store of the specs BOS ships with — read-only, its constitution included. */
+export const SYSTEM_STORE_ID = "bos-system-specs";
+
+/** Store-root entries that are never part of a Project (033) — sibling metadata
+ *  to the feature tree, not specs themselves. The seed's migration leaves them
+ *  at the root, and they are the only FILES a write may put there
+ *  (branch-route.ts `assertWritablePath`). Dot-directories (.specify) are
+ *  directories, and are left alone for that reason. */
+export const STORE_ROOT_KEEP: ReadonlySet<string> = new Set([STORE_MANIFEST, "overview.md"]);
+
+/** THE binding a manifest — a store's `spec-store.json` or a Project's
+ *  `project.json` — declares: `workflow` (051), which supersedes the older
+ *  `method`. One reader (081 D5): seven copies of `workflow ?? method` had
+ *  drifted — one reported only `method`, and the seed migration read only
+ *  `method`, so a store bound by `workflow` was restructured as if unbound. */
+export function bindingOf(m: { workflow?: unknown; method?: unknown } | undefined | null): string | undefined {
+  for (const v of [m?.workflow, m?.method]) if (typeof v === "string" && v.trim()) return v.trim();
+  return undefined;
+}
+
 export interface StoreManifest {
   /** Human label shown as the Build Studio group name. */
   label: string;
@@ -57,13 +80,13 @@ export interface SpecStore extends StoreManifest {
   root: string;
   /** Absolute path to the GIT REPO that versions this store's content. Equal to
    *  `root` for a directory-scanned store (which is its own repo root), but NOT
-   *  for an item-owned store, whose root is `user-apps/items/<id>/spec` — a
-   *  subdirectory of the shared `user-apps` repo. Anything addressing git by
+   *  for an item-owned store, whose root is `<marketplace>/items/<id>/spec` (or its own spec folder, 087) — a
+   *  subdirectory of the marketplace repo it lives in. Anything addressing git by
    *  repo (history listing, `git show <ref>:<path>`, which resolves paths
    *  relative to the repo root) must use this, not `root`. */
   repoRoot: string;
   /** The store's path WITHIN its repo — `""` when the store IS its repo,
-   *  `"specs"` / `"openspec"` for a registered repository, `items/<id>/spec` for
+   *  `"specs"` / `"openspec"` for a registered repository, `items/<id>/spec` (or `items/<id>/openspec`, 087) for
    *  an item store. Used to descend from a branch MOUNT (which is a worktree of
    *  the repo) back down to the store itself.
    *
@@ -79,12 +102,16 @@ export interface SpecStore extends StoreManifest {
   /** Set only for `owner: "item"` stores: "local" or the source
    *  marketplace's display name (item-stores.ts). */
   originLabel?: string;
+  /** Set only for `owner: "item"` stores: which of the user's marketplaces the
+   *  item lives in (071) — what its branch must be scoped to, and the heading
+   *  Build Studio lists it under. */
+  marketplaceId?: string;
   /** 046 FR-014: where this store's e2e tests live and run.
    *
    *  "repo"     — BOS's own checkout; the test file is `<testFile>` from the
    *               active descriptor, resolved and executed from cwd.
    *  undefined  — this store has NO test root. An item's content lives in
-   *               data/user-apps/items/<id>/ and its tests are not BOS's to
+   *               its marketplace's items/<id>/ and its tests are not BOS's to
    *               run: executing from cwd would run BOS's OWN suite and report
    *               the result as the item's, which is worse than refusing.
    *
@@ -96,19 +123,35 @@ export interface SpecStore extends StoreManifest {
   // under the item's own config — see src/lib/specs/test-target.ts.
 }
 
-/** True when the entry is a directory, or a symlink that resolves to one. */
+/** The filesystem's "there is nothing at that path": the only failures
+ *  discovery may read as an absence. Anything else — EACCES above all — means
+ *  BOS could not LOOK, and answering "no store here" for that made every store
+ *  vanish from Build Studio without a word. */
+function isAbsence(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** True when the entry is a directory, or a symlink that resolves to one. A
+ *  dangling symlink is not a store; a link BOS may not follow is an error. */
 async function isDirectoryFollowingLinks(entry: import("fs").Dirent, abs: string): Promise<boolean> {
   if (entry.isDirectory()) return true;
   if (!entry.isSymbolicLink()) return false;
-  return fs.stat(abs).then((s) => s.isDirectory()).catch(() => false);
+  try {
+    return (await fs.stat(abs)).isDirectory();
+  } catch (err) {
+    if (isAbsence(err)) return false;
+    throw err;
+  }
 }
 
 async function isGitRepo(dir: string): Promise<boolean> {
   try {
     await fs.access(path.join(dir, ".git"));
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isAbsence(err)) return false;
+    throw err;
   }
 }
 
@@ -139,8 +182,9 @@ async function nearestRepoRoot(storeRoot: string): Promise<string | null> {
   let dir: string;
   try {
     dir = await fs.realpath(storeRoot);
-  } catch {
-    return null;
+  } catch (err) {
+    if (isAbsence(err)) return null;
+    throw err;
   }
   for (let up = 0; up <= MAX_REPO_WALK_UP; up++) {
     if (await isGitRepo(dir)) return dir;
@@ -201,8 +245,10 @@ export async function listStores(branch?: string): Promise<SpecStore[]> {
   let entries: import("fs").Dirent[] = [];
   try {
     entries = await fs.readdir(root, { withFileTypes: true });
-  } catch {
-    entries = [];
+  } catch (err) {
+    // No specs root yet (first boot, before seeding) is no directory-scanned
+    // stores. A root BOS cannot read is NOT — see isAbsence.
+    if (!isAbsence(err)) throw err;
   }
   const stores: SpecStore[] = [];
   for (const e of entries) {
@@ -224,13 +270,15 @@ export async function listStores(branch?: string): Promise<SpecStore[]> {
     // Requiring isGitRepo(dir) skipped exactly those — silently, since a store
     // that never appears looks like one that was never added. Walking UP to the
     // nearest `.git` resolves all three cases with one rule: a store that IS
-    // its own repo finds it on the first step, an item store finds the shared
-    // user-apps repo, and a subdirectory store finds the project.
+    // its own repo finds it on the first step, an item store finds the
+    // marketplace repo it lives in, and a subdirectory store finds the project.
     const repoRoot = await nearestRepoRoot(dir);
     if (!repoRoot) continue;
     // From the REAL path, never from `dir` — which may be a symlink into a repo
     // kept outside the data dir. See `repoOffset`'s own doc comment.
-    const repoOffset = path.relative(repoRoot, await fs.realpath(dir).catch(() => dir));
+    // `dir` was just stat'ed and its repo resolved, so this cannot be an
+    // absence; a failure here is real and is not papered over with `dir`.
+    const repoOffset = path.relative(repoRoot, await fs.realpath(dir));
     const manifest = await readManifest(dir);
     if (!manifest) continue;
     // Directory-scanned stores (system/user/marketplace) test from BOS's own
@@ -240,7 +288,7 @@ export async function listStores(branch?: string): Promise<SpecStore[]> {
   }
   // `branch` widens ITEM discovery only: directory-scanned stores exist on base
   // whatever branch is active, while an app being CREATED exists only in the
-  // branch's user-apps clone until it promotes. See listItemStores's own note.
+  // branch's marketplace mount until it promotes. See listItemStores's own note.
   stores.push(...(await listItemStores(branch)));
   const rank = (o: StoreOwner) => (o === "system" ? 0 : o === "user" ? 1 : o === "marketplace" ? 2 : 3);
   return stores.sort((a, b) => rank(a.owner) - rank(b.owner) || a.id.localeCompare(b.id));

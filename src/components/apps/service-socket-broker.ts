@@ -30,6 +30,7 @@
 // socket", and its events are pushed to the opening window only.
 
 import { serviceSocketUrl, type PageLocation, type ServiceEndpointConfig } from "./service-endpoint";
+import { ownServiceId } from "./own-service";
 
 /** One parent→child socket event. */
 export type ServiceSocketEnvelope =
@@ -40,6 +41,9 @@ export type ServiceSocketEnvelope =
 
 /** How the broker reaches the child window that opened a socket. */
 export interface ServiceSocketTarget {
+  /** The app the frame belongs to — the PARENT's id, never the frame's. A
+   *  socket may be opened only to this app's own item's service. */
+  appId: string;
   windowId: string;
   push: (message: ServiceSocketEnvelope) => void;
 }
@@ -88,19 +92,22 @@ export class ServiceSocketBroker {
     }
   }
 
-  /** The window closed: its sockets go with it. */
+  /** The window closed: its sockets go with it. Called from IframeApp's
+   *  unmount cleanup, where a throw takes the BOS page down with it — so the
+   *  code is one a script may send: 1000 or 3000-4999 (WHATWG WebSockets).
+   *  1001 "going away" is the browser's own, and closing with it throws
+   *  InvalidAccessError. */
   closeWindow(windowId: string): void {
     for (const [k, entry] of this.sockets) {
       if (entry.windowId !== windowId) continue;
       this.sockets.delete(k);
-      entry.socket.close(1001, "window closed");
+      entry.socket.close(1000, "window closed");
     }
   }
 
   private async open(params: Record<string, unknown>, target: ServiceSocketTarget): Promise<{ ok: true }> {
-    const id = typeof params.id === "string" ? params.id.trim() : "";
+    const id = ownServiceId("services.connect", params, target.appId);
     const socketId = typeof params.socketId === "string" ? params.socketId : "";
-    if (!id) throw new Error("services.connect: a service id is required");
     if (!socketId) throw new Error("services.connect: a socketId is required");
     const k = key(target.windowId, socketId);
     if (this.sockets.has(k)) throw new Error(`socket "${socketId}" is already open`);

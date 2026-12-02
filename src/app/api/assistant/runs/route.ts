@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { startAssistantRun } from "@/lib/assistant/start-run";
+import { RunRequestError, startAssistantRun } from "@/lib/assistant/start-run";
 import { ActiveRunError, runManager, type SurfaceAgentEntry } from "@/lib/assistant/run-manager";
+import { AlternativesVersionError } from "@/lib/assistant/conversation-store";
 import { getConversationMeta } from "@/lib/assistant/conversation-store";
 import type { ToolDeclaration } from "@/lib/assistant/tools";
 import type { Attachment } from "@/lib/assistant/messages";
@@ -13,10 +14,11 @@ export const dynamic = "force-dynamic";
 // Register the voice-mode system-prompt hook once at module load time.
 registerVoiceModeHook();
 
-// Register default plugins (compaction, memory) at module load time.
-// The init modules register themselves with the plugin registry.
-import "@/plugins/compaction/init";
-import "@/plugins/memory/init";
+// Register the built-in plugins at module load time.
+import "@/plugins/builtins";
+import { readJsonBody } from "@/lib/http/json-body";
+import { assertCallerOwns, callerFromRequest, ConversationNotYoursError, sameOwner } from "@/lib/assistant/conversation-access";
+import { ownerOf } from "@/os/chats-dir";
 
 // Ensure default plugins are active in config. Plugin loading and
 // initialization now happens at boot in instrumentation.ts before the
@@ -35,8 +37,12 @@ async function initDefaultPlugins(): Promise<void> {
 const pluginsReady: Promise<void> = initDefaultPlugins();
 
 // POST — start a run (the loop runs detached from this request).
-//   { conversationId, agentId, message, editOfMessageId?, surfaceTools?,
-//     surfaceAgents?, attachments?, mode? }
+//   { conversationId, agentId, message?, editOfMessageId?, surfaceTools?,
+//     surfaceAgents?, attachments?, mode?, generation?, instruction?,
+//     keepPartialOnStop? }
+// `message` is optional HERE because whether one is needed is
+// startAssistantRun's decision: Regenerate (a content-less editOfMessageId),
+// Continue and a draft need none (059 FR-022 – FR-024).
 // 409 when the conversation already has an active run (edit-resubmit instead
 // auto-cancels it) or when editOfMessageId is not the last user message.
 // `mode: "steer"` (049-chat-steering FR-002) is the one exception: it enqueues
@@ -47,7 +53,7 @@ const pluginsReady: Promise<void> = initDefaultPlugins();
 export async function POST(req: NextRequest) {
   await pluginsReady;
   try {
-    const body = (await req.json().catch(() => ({}))) as {
+    const bodyResult = await readJsonBody<{
       conversationId?: string;
       agentId?: string;
       message?: string;
@@ -56,14 +62,52 @@ export async function POST(req: NextRequest) {
       surfaceAgents?: SurfaceAgentEntry[];
       attachments?: Attachment[];
       mode?: string;
-    };
+      generation?: unknown;
+      instruction?: unknown;
+      keepPartialOnStop?: unknown;
+      speak?: unknown;
+      /** 073: where the work happens — validated by startAssistantRun. */
+      workContext?: unknown;
+    } | null>(req);
+    if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+    const body = bodyResult.body ?? {};
     const conversationId = body.conversationId?.trim();
     const agentId = body.agentId?.trim();
-    const message = typeof body.message === "string" ? body.message : "";
+    // `undefined` when absent — NOT "". Whether a message is required is
+    // `startAssistantRun`'s decision (Regenerate, Continue and a draft need
+    // none), and an empty string would read as "a message was given".
+    const message = typeof body.message === "string" ? body.message : undefined;
     const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
-    // A message is required UNLESS attachments are present (image-only turns ok).
-    if (!conversationId || !agentId || (!message.trim() && !attachments?.length)) {
-      return NextResponse.json({ error: "conversationId, agentId and message (or attachments) are required" }, { status: 400 });
+    if (!conversationId || !agentId) {
+      return NextResponse.json({ error: "conversationId and agentId are required" }, { status: 400 });
+    }
+
+    // SHAPE checks only — what the value IS, never whether this request may
+    // ask for it (that is RunRequestError's, in start-run.ts). A value of the
+    // wrong type is refused BY NAME: a client that sent "true" for a boolean
+    // must not have it read as either answer, and a typo'd generation must
+    // not become an ordinary reply that appends a message the caller asked
+    // not to have.
+    if (body.generation !== undefined && body.generation !== "continue" && body.generation !== "draft") {
+      return NextResponse.json({ error: `generation must be "continue" or "draft", not ${JSON.stringify(body.generation)}` }, { status: 400 });
+    }
+    if (body.speak !== undefined && typeof body.speak !== "boolean") {
+      return NextResponse.json({ error: `speak must be true or false, not ${JSON.stringify(body.speak)}` }, { status: 400 });
+    }
+    if (body.keepPartialOnStop !== undefined && typeof body.keepPartialOnStop !== "boolean") {
+      return NextResponse.json({ error: `keepPartialOnStop must be true or false, not ${JSON.stringify(body.keepPartialOnStop)}` }, { status: 400 });
+    }
+    if (body.instruction !== undefined && typeof body.instruction !== "string") {
+      return NextResponse.json({ error: "instruction must be a string" }, { status: 400 });
+    }
+    // 059 FR-008: the OWNER may run in its own conversation; nobody else may.
+    // 057 refused every app-owned id outright, for the owner too, because
+    // nothing could verify ownership yet.
+    try {
+      assertCallerOwns(conversationId, callerFromRequest(req));
+    } catch (err) {
+      if (!(err instanceof ConversationNotYoursError)) throw err;
+      return NextResponse.json({ error: err.message }, { status: 403 });
     }
     // 038-conversation-archive FR-009: an archived conversation is read-only.
     // This route is the single send funnel (textarea, Enter, edit-resubmit,
@@ -76,11 +120,16 @@ export async function POST(req: NextRequest) {
         { status: 409 },
       );
     }
-    const { run, steered } = await startAssistantRun({
+    const { run, steered, claimId, voice } = await startAssistantRun({
       conversationId,
       agentId,
       message,
       editOfMessageId: body.editOfMessageId?.trim() || undefined,
+      ...(body.generation === "continue" || body.generation === "draft" ? { generation: body.generation } : {}),
+      ...(typeof body.instruction === "string" ? { instruction: body.instruction } : {}),
+      ...(body.keepPartialOnStop === true ? { keepPartialOnStop: true } : {}),
+      ...(body.speak === true ? { speak: true } : {}),
+      ...(body.workContext !== undefined ? { workContext: body.workContext } : {}),
       surfaceTools: Array.isArray(body.surfaceTools) ? body.surfaceTools : undefined,
       surfaceAgents: Array.isArray(body.surfaceAgents) ? body.surfaceAgents : undefined,
       attachments,
@@ -90,14 +139,19 @@ export async function POST(req: NextRequest) {
     });
     // 201 Created for a new run; 200 for a message folded into an existing one
     // (nothing was created). Both carry the runId the client attaches to.
-    return NextResponse.json({ runId: run.id, steered }, { status: steered ? 200 : 201 });
+    // `voice`: what the desktop speaks this run in (066 ADR-4) — the
+    // conversation's, read once at the start; null with no claim.
+    return NextResponse.json({ runId: run.id, steered, claimId, voice }, { status: steered ? 200 : 201 });
   } catch (e) {
     if (e instanceof ActiveRunError) {
       return NextResponse.json({ error: e.message, activeRunId: e.activeRunId }, { status: 409 });
     }
-    const msg = (e as Error).message;
-    const status = /not the last user message/.test(msg) ? 409 : 500;
-    return NextResponse.json({ error: msg }, { status });
+    // By CLASS, not by matching the text: a RunRequestError is the caller's
+    // mistake and carries its own status; anything else is BOS's, and a 500.
+    if (e instanceof RunRequestError) return NextResponse.json({ error: e.message }, { status: e.status });
+    // A regenerate cannot keep the reply in a record a newer BOS wrote (064).
+    if (e instanceof AlternativesVersionError) return NextResponse.json({ error: e.message }, { status: 409 });
+    return NextResponse.json({ error: (e as Error).message }, { status: 500 });
   }
 }
 
@@ -116,8 +170,14 @@ export async function GET(req: NextRequest) {
   // (049 FR-012/FR-013). Runs are keyed by conversation inside the manager, so
   // this is a pure in-memory scan; the panel polls it and diffs.
   if (params.get("all") === "1") {
+    // The desktop's list. An app-owned run is left out entirely (059 FR-011):
+    // active-runs.ts polls and diffs this for the conversation list's running
+    // dot and the "Background run finished" toast, and a private conversation
+    // must not announce itself there — not even by id.
+    const caller = callerFromRequest(req);
     const activeRuns = runManager()
       .listActive()
+      .filter((r) => sameOwner(ownerOf(r.conversationId), caller))
       .map((r) => ({ runId: r.id, conversationId: r.conversationId, agentId: r.agentId, startedAt: r.startedAt }));
     return NextResponse.json({ activeRuns });
   }
@@ -125,9 +185,16 @@ export async function GET(req: NextRequest) {
   const branch = params.get("branch")?.trim();
   if (branch) {
     const { listConversationsOnBranch } = await import("@/lib/agent/conversations-server");
-    const ids = await listConversationsOnBranch(branch);
+    let ids: string[];
+    try {
+      ids = await listConversationsOnBranch(branch);
+    } catch (err) {
+      // The Supervisor asks this before merging a branch: "could not tell"
+      // must not come back as "no live runs".
+      return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    }
     const activeRuns = ids
-      .map((id) => runManager().activeFor(id))
+      .map((id) => runManager().activeInThisProcess(id))
       .filter((r): r is NonNullable<typeof r> => !!r)
       .map((r) => ({ runId: r.id, conversationId: r.conversationId, agentId: r.agentId }));
     return NextResponse.json({ activeRuns });
@@ -137,7 +204,18 @@ export async function GET(req: NextRequest) {
   if (!conversationId) {
     return NextResponse.json({ error: "conversationId is required" }, { status: 400 });
   }
-  const run = runManager().activeFor(conversationId);
+  // The reconnect probe, and the path a reopened app window adopts its live run
+  // through (059 FR-013). 040's ADR-3 left it unscoped, reasoning that an app
+  // cannot guess another app's conversation id; unguessability is not
+  // authorization, and this was the last entry point where knowing an id was
+  // enough (059 ADR-8).
+  try {
+    assertCallerOwns(conversationId, callerFromRequest(req));
+  } catch (err) {
+    if (!(err instanceof ConversationNotYoursError)) throw err;
+    return NextResponse.json({ error: err.message }, { status: 403 });
+  }
+  const run = runManager().activeInThisProcess(conversationId);
   return NextResponse.json(
     run ? { runId: run.id, agentId: run.agentId, startedAt: run.startedAt, status: run.status } : { runId: null },
   );

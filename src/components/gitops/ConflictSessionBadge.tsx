@@ -151,7 +151,9 @@ export function ConflictSessionBadge({ sessionId, conversationId, variant = "inl
               </div>
             </div>
           )}
-          {session.result?.error && <p className="mt-1.5 text-red-300/80">{session.result.error}</p>}
+          {(session.result?.error || session.result?.reason) && (
+            <p className="mt-1.5 break-words text-red-300/80">{session.result.error ?? session.result.reason}</p>
+          )}
         </>
       )}
     </div>

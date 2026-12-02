@@ -1,8 +1,9 @@
 "use client";
 
 import type { OSSettings, VfsEntry } from "@/os/types";
-import type { FileHandlerListing } from "@/os/file-handlers";
+import type { EventAnswer, EventsListing, FileAnswer, KeyCandidates } from "@/os/associations";
 import { sessionHeader } from "@/lib/logging/client/session";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // Must match FEATURE_CONVERSATION_HEADER in @/lib/specs/feature-context (a
 // server-only module, so the client can't import the constant directly).
@@ -96,11 +97,10 @@ export const fsClient = {
         if (onProgress && e.lengthComputable) onProgress(e.loaded, e.total);
       };
       xhr.onload = () => {
-        let data: { ok?: true; uploaded?: string[]; error?: string } = {};
-        try {
-          data = JSON.parse(xhr.responseText);
-        } catch {
-          reject(new Error(`Upload failed (${xhr.status})`));
+        const data = parseJsonOrUndefined(xhr.responseText) as { ok?: true; uploaded?: string[]; error?: string } | undefined;
+        if (data === undefined) {
+          // Not JSON — a proxy or crash page. Say so, with what came back.
+          reject(new Error(`Upload failed (HTTP ${xhr.status}): ${xhr.responseText.slice(0, 200) || "empty response"}`));
           return;
         }
         if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
@@ -117,17 +117,25 @@ export const fsClient = {
 /** 036-file-type-handlers: the client's view of the handler registry. `list` is
  *  what the Files app calls on double-click and on opening a context menu;
  *  `setSelected` records an "always open with" pick. */
-export const fileHandlersClient = {
-  list: (mime: string) =>
-    fetch(`/api/file-handlers?mime=${encodeURIComponent(mime)}`).then((r) =>
-      jsonOrThrow<FileHandlerListing>(r),
-    ),
-  setSelected: (mime: string, appId?: string) =>
-    fetch("/api/file-handlers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...sessionHeader() },
-      body: JSON.stringify({ mime, appId }),
-    }).then((r) => jsonOrThrow<FileHandlerListing>(r)),
+/** What Open uses and what Open with lists for a file (086, GET
+ *  /api/associations/file) — one answer, both paths. */
+export const associationsClient = {
+  file: (path: string) => fetch(`/api/associations/file?path=${encodeURIComponent(path)}`, { headers: { ...sessionHeader() } }).then((r) => jsonOrThrow<FileAnswer>(r)),
+  /** What Open uses and Open with lists for an event (086) — one answer, both paths. */
+  event: (id: string) => fetch(`/api/associations/event?id=${encodeURIComponent(id)}`, { headers: { ...sessionHeader() } }).then((r) => jsonOrThrow<EventAnswer>(r)),
+  /** Every event type BOS knows, with the apps that can handle it and its associations. */
+  events: () => fetch("/api/associations/events", { headers: { ...sessionHeader() } }).then((r) => jsonOrThrow<EventsListing>(r)),
+  /** What a key is, and the apps that may be chosen for it (Settings → Associations). */
+  candidates: (key: string) => fetch(`/api/associations/candidates?key=${encodeURIComponent(key)}`, { headers: { ...sessionHeader() } }).then((r) => jsonOrThrow<KeyCandidates>(r)),
+};
+
+/** What the server's MIME resolver says file names are (GET /api/mime) — `web_view`
+ *  classifies a target by it instead of keeping an extension list. */
+export const mimeClient = {
+  forNames: (names: string[]): Promise<(string | null)[]> =>
+    fetch(`/api/mime?${names.map((n) => `name=${encodeURIComponent(n)}`).join("&")}`)
+      .then((r) => jsonOrThrow<{ mimes: (string | null)[] }>(r))
+      .then((body) => body.mimes),
 };
 
 export const settingsClient = {

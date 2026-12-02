@@ -23,6 +23,7 @@ or app slots straight into the list. Some of the most-used ones:
 | **[Agents](../assistant/agents-and-personalities.md)** | Create and edit agents (each conversation picks its own). |
 | **[AI Provider](ai-provider.md)** | Provider, model, API key, token limits. |
 | **[Appearance](appearance.md)** | Wallpaper, fit, accent color. |
+| **[Associations](associations.md)** | Which app opens a file when you double-click it; which apps can open any file. |
 | **[Apps](../apps/settings.md#apps)** | Uninstall / restore / purge installed apps. |
 | **[Browser Automation](browser-automation.md)** | Let the assistant drive a real browser. |
 | **[Command Execution](command-execution.md)** | Let the assistant run shell/Python/Node in a sandbox. |

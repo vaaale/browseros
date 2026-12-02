@@ -48,7 +48,8 @@ async function applyWorkflowEdit(edit: ProposedEdit): Promise<{ ok: true } | { o
   let current: string;
   try {
     current = await vfs.readText(edit.target);
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return { ok: false, error: `no workflow definition at ${edit.target}` };
   }
   if (!current.includes(edit.before)) {

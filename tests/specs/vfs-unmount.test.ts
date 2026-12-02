@@ -41,7 +41,7 @@ test("unregisterMount removes the mount and its paths fall back to plain VFS", a
     // nothing to do with unmounting.
     await expect(vfs.readText("/Methods/demo/probe.txt")).rejects.toThrow();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -67,7 +67,7 @@ test("unregisterMount normalizes its prefix exactly as registerMount does", asyn
       expect(vfs.unregisterMount(spelling), `"${spelling}" should resolve to the same mount`).toBe(true);
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -93,7 +93,7 @@ test("unregistering one mount leaves its siblings and its parent intact", async 
     vfs.unregisterMount("/Methods");
     vfs.unregisterMount("/Methods/b");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -112,6 +112,6 @@ test("a re-registered prefix routes to the NEW backend after an unmount", async 
     expect(await vfs.readText("/Methods/cycle/probe.txt")).toBe("v2");
     vfs.unregisterMount("/Methods/cycle");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

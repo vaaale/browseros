@@ -45,8 +45,7 @@ redesign):
 
 Gating is at **execute time**, like `run_command`: the tools are always
 registered; disabled ⇒ an in‑band error naming Settings → Browser Automation;
-no Chromium ⇒ the probe's install hint. Legacy: `getBrowserAutomationServer()`
-still feeds `buildRuntimeOptions()` for the retired CopilotKit route only.
+no Chromium ⇒ the probe's install hint.
 
 ### Interaction model
 
@@ -139,8 +138,17 @@ Resolved per call — policy changes apply to the **next session** with no resta
 
 ## Security model (read carefully)
 
+- **Chromium keeps its own sandbox** wherever it can run one: `--no-sandbox` is
+  passed only when the environment sets `BOS_CHROMIUM_NO_SANDBOX=1`. The BOS
+  image does (Dockerfile) — the user container has no `CAP_SYS_ADMIN` and no
+  seccomp override for it, and there the browser wedged at launch; the
+  container is the boundary. A host that cannot start the sandbox either —
+  e.g. Ubuntu ≥ 23.10, whose AppArmor restricts unprivileged user namespaces,
+  running Playwright's bundled Chromium — fails the launch with Chromium's
+  "No usable sandbox!": allow the binary in AppArmor, or set the flag
+  knowingly (`tests/assistant/browser-automation-sandbox.test.ts`).
 - **The sandbox is the real boundary.** The automation browser makes its **own**
-  network requests and **bypasses** the proxy's `isBlockedHost` SSRF guard
+  network requests and **bypasses** the proxy's `fetchPublic` SSRF guard
   ([web proxy](../web-proxy/web-proxy.md)). Real containment = run BOS sandboxed
   (e.g. Docker with restricted egress).
 - **Origin lists are advisory.** Per Playwright MCP docs they are **not** a security
@@ -165,7 +173,7 @@ Resolved per call — policy changes apply to the **next session** with no resta
 
 The `consent` setting (per‑use / per‑session elicitation) is **persisted but not
 yet enforced** — the enforced controls today are the master switch, origin filters,
-and the isolated profile. Tracked in `specs/discrepancies.md`.
+and the isolated profile. Tracked in the Browser Automation owner spec.
 
 ---
 

@@ -23,7 +23,7 @@ function mockFetchPersistedIds(ids: string[]): () => void {
   globalThis.fetch = (async () => ({
     ok: true,
     json: async () => ({ subAgents: ids.map((id) => ({ id })) }),
-  })) as typeof fetch;
+  })) as unknown as typeof fetch;
   return () => {
     globalThis.fetch = original;
   };

@@ -169,8 +169,62 @@ BOS intentionally avoids a shared design-system package. If a pattern repeats 3+
 The central logging feature (`specs/bos-system-specs/017-central-logging/`) demonstrates these principles:
 
 - **Interface**: `LogSink`.
-- **Implementations**: `HttpLogSink`, `FileLogSink`.
-- **Service**: `LoggingService` (buffered, fire-and-forget, re-buffers on sink failure).
+- **Implementations**: `HttpLogSink`, `FileLogSink` — always behind
+  `RedactingLogSink` (a decorator: `logSink()` in `server-logger.ts` wraps
+  whichever one the environment picks).
+- **Service**: `LoggingService` (buffered, fire-and-forget; a flush waits for the
+  write in flight). A sink **rejects** when it could not store a batch —
+  `LogRefusedError` when the store refused it for what it is (dropped and
+  reported), any other error when it may work next time (kept for the next
+  flush and reported). The service's own failures go to stderr; it never throws
+  into its callers. Which sink follows `BOS_SUPERVISOR_URL` per ship.
+- **Redaction** (FR-005): a record's secrets are redacted **before it is stored**,
+  by the Supervisor's store (`tools/supervisor/log-store.mjs`, which stores what
+  BOS ships and its own lines) and by `FileLogSink` alike, with one function —
+  `redactSecrets` in `tools/supervisor/redact.cjs` (CommonJS and import-free, so
+  the Supervisor, which never imports BOS source, and BOS both load the same
+  file). The string value of any key whose name marks a secret (secret, token,
+  password, passphrase, API key, authorization, cookie, credential, private/SSH
+  key, `pat`), at any depth, becomes `[redacted]` — a number is kept, so
+  `maxTokens` survives — and the userinfo of any URL in any string becomes
+  `***` (`https://***@host`).
+  (`tests/supervisor/log-store-redaction.test.mjs`,
+  `tests/logging/log-redaction.test.ts`)
+- **A held secret's value** (FR-005a): the current value of every secret BOS
+  holds becomes `[redacted]` wherever it appears in a record, under any key, in
+  a message or an error — every config field declared `secret: true` (the
+  provider and embedding keys, Dev Harness's keys and token, an item panel's
+  `secretFields`), a service manifest's `secretFields`, the voice OpenAI key,
+  the encrypted secrets store (git remotes' tokens and SSH keys, OAuth tokens
+  and client secrets, webhook secrets, Telegram's session), the MCP servers'
+  apiKey and credential headers/environment, and Dev Harness's pasted
+  credential files. Each store is read through its one reader; the rule that
+  a value is a secret by its key's name is `secretStrings` in `redact.cjs`.
+  Not included, because BOS never holds the value: a headless-client secret
+  (only its hash is kept) — nor the integrations keyfile (binary, never text).
+  The Supervisor cannot know those values, so BOS replaces them before a record
+  leaves its process: `RedactingLogSink` calls `redactSecrets(records, values)`
+  — the same function, its third rule — for the logger's batches and for the
+  browser's batches posted to `/api/logs` alike. The values come from
+  `currentSecretValues()` (`src/lib/config/secret-values.ts`), read through each
+  namespace's own `load` and cached until a setting is written: the config
+  store (every namespace write) and the provider settings call
+  `secretValuesChanged()`, and every other store is stamped by its file's stat
+  (a service's worker and the harness CLIs write theirs themselves), so a
+  changed secret is redacted from the next record on; the cache is also keyed
+  by the data dir and by which fields are declared secret. `git-ops.log`'s file
+  record goes through the same values (`redactHeldSecrets`). A value shorter than **8** characters is never replaced
+  (`MIN_LITERAL_LENGTH`): it would match ordinary text — `true`, a port, a word
+  — and each `[redacted]` around it would tell a reader what the secret is.
+  A namespace whose settings cannot be read is said on stderr and its values
+  are left out until it is saved again; when no values can be had at all the
+  batch is not shipped (kept and retried, like any failed ship). The list of
+  values is never written anywhere. Not covered: a browser that posts straight
+  to `/__supervisor/logs` (it does once `/__supervisor/state` answers, FR-008)
+  bypasses BOS, so its records get the name and URL rules only.
+  (`tests/logging/declared-secret-redaction.test.ts`,
+  `tests/logging/held-secret-redaction.test.ts`,
+  `tests/gitops/git-ops-log-held-secrets.test.ts`)
 - **Context**: `AsyncLocalStorage` for `withLogContext` / `getLogContext`.
 - **Client**: `browser-logger.ts` captures console errors and posts batches. Two
   known-benign Chromium notifications ("ResizeObserver loop completed with

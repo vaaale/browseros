@@ -88,20 +88,48 @@ spec 003 and add an episodic buffer between reflection and long-term memory:
   `system` JobDefinition (`system:memory.fast-loop`) in the unified scheduler.
   Scans `/Documents/Chats/*.json`, picks conversations idle ≥ 5 min or with
   ≥ 40 unreviewed turns, and reviews only the slice after the watermark
-  (`/Documents/Memory/.watermarks.json`). Toolset restricted to
+  (`/Memories/<agentId>/.watermarks.json`). Toolset restricted to
   `episode_write` and `skill_patch` (no `skill_create`, no writes to USER.md /
   MEMORY.md / topics). Output: one episode file per conversation per day at
-  `/Documents/Memory/Episodes/<yyyy-mm-dd>-<convId>.md`.
+  `/Memories/<agentId>/Episodes/<yyyy-mm-dd>-<convId>.md`, recording in
+  `skillsUsed` the skills the slice loaded (`skillsLoadedIn`,
+  `src/lib/agent/skills/skills-used.ts` — read off the stored tool calls,
+  `{ function: { name, arguments } }`; it read a shape BOS does not store, so
+  no episode recorded one until the fix below). Before the review it
+  processes new **thumbs ratings** (a thumbs‑down starts a self‑improve pass, a
+  thumbs‑up nudges the skills used in that turn) — in the transcript AND in the
+  kept, inactive versions of its replies (064): a rating lives on its message,
+  so "rate it down, regenerate" keeps the thumbs‑down with the version it was
+  given on, and the scan reads each kept version as a turn of its own. The
+  review itself reads the transcript only.
+
+  A slice too large for one call is reviewed in chunks (`chunkTurns`,
+  `src/lib/agent/conversation-chunking.ts`), each of which renders within the
+  budget: whole turns while they fit; a turn that does not (one agentic run of
+  many tool calls) is split between its tool-call groups, never separating a
+  result from its call; and a message that cannot fit on its own is cut in the
+  middle, with a note saying how many characters the reviewer does not see.
+  That cut is in the review prompt only — the transcript is untouched. The
+  budget is `backgroundPromptPlan` (`compaction/v2.ts`, shared with the block
+  summarizer): compaction's input budget (the window less the reply's
+  headroom), less the review prompt. Where the provider counts tokens (022
+  Amendment A) the slice is counted once and its own chars-per-token ratio
+  applied, and each built prompt is counted before it is sent — one over the
+  window is reviewed in halves. Where it does not, the prompt is packed to half
+  the budget: the shared 4 chars/token estimate runs ~1.5× low on a JSON-dense
+  transcript (measured 2.73 on a production review). The watermark advances per chunk, so a failure
+  resumes from the failed chunk. An oversized turn used to be sent whole, and a
+  review that could never fit was retried every two minutes for good.
 - **Slow loop** (`src/lib/agent/memory/consolidate.ts`) — runs hourly as
-  `system:memory.slow-loop`. Overlap-locked at
-  `/Documents/Memory/.consolidate.lock` (30-min staleness expiry). Loads
+  `system:memory.slow-loop`. Overlap-locked per agent at
+  `/Memories/<agentId>/.consolidate.lock` (30-min staleness expiry). Loads
   pending episodes oldest-first, applies incremental ops only
-  (`memory_add_entry`, `memory_replace_entry`, `memory_remove_entry`,
-  `topic_create`, `skill_patch`, and gated `skill_create`), then marks each
-  processed episode `consolidated` and archives files older than
-  `memoryLoops.episodeArchiveAgeDays` (default 14) into `.Archive/`.
+  (`memory_set_preferences`, the `topic_*` ops, `skill_patch`, and gated
+  `skill_create`), then marks each processed episode `consolidated` and
+  archives files older than `memoryLoops.episodeArchiveAgeDays` (default 14)
+  into `.Archive/`.
 - **Topics** (`src/lib/agent/memory/topics.ts`) — long-term memory shards at
-  `/Documents/Memory/Topics/<slug>.md`. Per-topic budget 4000 chars (config
+  `/Memories/<agentId>/Topics/<slug>.md`. Per-topic budget 4000 chars (config
   `memoryLoops.topicBudget`). `MEMORY.md` stays the always-injected index —
   one line per topic (`- <slug>: <digest>`).
 - **Watermarks** (`src/lib/agent/memory/watermarks.ts`) — sidecar JSON so the
@@ -111,6 +139,26 @@ Both loops respect `hasCredentials()` and no-op when no AI provider is
 configured. Both are seeded into `/Documents/System/scheduler-jobs.json` on
 first `installBuiltInHandlers()` call via `ensureSystemJob(...)` — there is no
 parallel scheduler persistence for memory.
+
+### What a loop's tools may touch (S1/S2)
+
+The loops read text distilled from conversations — web pages, mail, tool
+output — so any target a loop's model may name freely is a target an injected
+instruction may name. Every limit is therefore **enforced in the tool**, never
+only asked for in the prompt, and a refusal names what it refused, in-band:
+
+| Tool | Acts on | Was |
+|---|---|---|
+| slow loop `episode_tag_candidate`, `episode_mark_consolidated` | the episode being consolidated — no path parameter; a path the model names that is not it is refused; a flagged-topic pass has no episode | any VFS text file the model named, rewritten as an episode skeleton (a conversation, another agent's memory) |
+| fast loop `skill_patch` | a skill the chunk loaded | any skill — the limit was in the prompt only |
+| slow loop `skill_patch` | a skill in the episode's `skillsUsed` (none in a flagged-topic pass) | any skill |
+| slow loop `skill_create` | a NEW id only (`newSkillConflict`, `skills/store.ts`): an id or name a library skill has, or a method pack skill's id, is refused | `saveSkill` replaced whatever skill had the id it slugs from the name |
+| self-improvement `skill_improve` (the pass a thumbs-down starts) | a skill the conversation loaded, transcript or kept versions | any skill |
+
+The skill rule lives once, in `skillInScope` (`skills/skills-used.ts`), which
+all three callers use. Topic ops need no such limit: they are bound to the
+agent being consolidated and a slug is normalized to `[a-z0-9-]` before it
+becomes a path. Pinned by `tests/agent/memory-loop-tool-scope.test.ts`.
 
 ### Soft budget + consolidation flag (028-memory-curation-retrieval, T1/T2)
 
@@ -155,7 +203,8 @@ only after successfully reorganizing the topic:
 covers the class (checked via `skill_list`); complexity threshold (≥ 3
 `- ` / `1.` step markers AND ≥ 200 chars of body); recurrence evidence (≥ 2
 matching `skill-candidate` tags across every episode file). A first-occurrence
-skill create is refused and the current episode is tagged instead.
+skill create is refused and the current episode is tagged instead. Before the
+gate, the skill must be new — see [What a loop's tools may touch](#what-a-loops-tools-may-touch-s1s2).
 
 ### Retrieval — hybrid dense + sparse ranking (028-memory-curation-retrieval, T3)
 
@@ -206,12 +255,25 @@ key itself — FR-011), the raw `embedModel`, and `embeddingsEnabled`.
 inferred `embedAvailability` (`anthropic` → `"unsupported"` unless the user
 points the embedding base URL at a separate OpenAI-compatible server).
 
-`llm.ts`'s `embed(resolved, text)` calls the `openai` SDK's
-`.embeddings.create` against the resolved endpoint (it works against any
-OpenAI-compatible `/embeddings` route, not just OpenAI itself) and returns
-`null` — not a thrown error — on any failure (404/auth/unsupported); this
-`null` is the degradation signal `search.ts` and `embeddings.ts` branch on.
-`src/lib/agent/memory/embeddings.ts` wraps `embed()` with a per-agent cache at
+BOS's one embeddings call is `embedTexts(texts, { caller, signal, timeoutMs })`
+in `src/lib/agent/embeddings/` (065) — also behind the provider test and items'
+`sdk.embeddings` ([item plugins §15](../plugins/item-plugins.md)). It calls the
+`openai` SDK's `.embeddings.create` (with `encoding_format: "float"`) against the
+resolved endpoint — any OpenAI-compatible `/embeddings` route — sends the texts 64
+per request, validates the answer, and **throws typed errors**:
+`EmbeddingsNotConfiguredError` (no model, an Anthropic fallback, or a model with
+neither base URL nor key) and `EmbeddingsRequestError` (with the provider's own
+reason). It used to return `null` for both "off" and "failed".
+
+The degradation (FR-016) is therefore **memory's decision, at its call site**:
+`denseVectors(agentId, query, entries)` in `src/lib/agent/memory/embeddings.ts`
+embeds the query **plus every cache miss in one call** (≤ 1 + `DENSE_BURST_K`
+texts; it was eleven concurrent requests), with memory's own 8 s per-request
+bound. Not configured → `null`, silently; a request failure → `null` with the
+warning "search degrades to keyword + recency + importance" and its cause;
+anything else — a cache that cannot be read or written — propagates. `search.ts`
+drops the dense term on `null` (`tests/agent/memory-search-embeddings.test.ts`).
+`denseVectors` keeps a per-agent cache at
 `/Memories/<agentId>/.embeddings.json`, keyed by the entry's content-hash id —
 because the id **is** a hash of the entry's clean text, a text edit produces a
 new id, so cache invalidation on text change falls out by construction

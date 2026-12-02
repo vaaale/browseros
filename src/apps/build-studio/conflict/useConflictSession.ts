@@ -153,10 +153,7 @@ export async function abandonConflictSession(sessionId: string): Promise<Conflic
  *  restore: the pane re-derives what is active from the durable store, with
  *  no event re-emit involved (FR-024). */
 export async function findActiveConflictSession(): Promise<ConflictSession | null> {
-  try {
-    const data = await json<{ sessions: ConflictSession[] }>("/api/gitops/sessions");
-    return data.sessions[0] ?? null;
-  } catch {
-    return null;
-  }
+  // No catch: "could not ask" is not "no session". The caller decides.
+  const data = await json<{ sessions: ConflictSession[] }>("/api/gitops/sessions");
+  return data.sessions[0] ?? null;
 }

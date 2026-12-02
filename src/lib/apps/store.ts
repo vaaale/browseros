@@ -4,26 +4,35 @@ import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { listInstalledItems, getInstalledItem, itemLinkPath, itemProvenanceKey, RESERVED_ITEM_IDS } from "@/system/items/installed";
 import type { InstalledItem } from "@/system/items/installed";
-import { resolveCapabilities, writeCapabilities } from "@/system/items/capabilities";
+import { applyInstallGrants, declaredCapabilities, planInstallGrants, readCapabilities, writeCapabilities } from "@/system/items/capabilities";
 import { writeFileAtomic } from "@/os/atomic-write";
-import { ensureRepo, commitAll } from "@/lib/gitfs/store";
+import { pathExists } from "@/os/path-exists";
+import { isSafeItemId } from "@/os/item-id";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { checkPluginManifest } from "@/lib/bos-plugins/manifest";
+import { readJsonFile } from "@/os/json-file";
+import { commitAll } from "@/lib/gitfs/store";
 import { buildAppDir } from "@/lib/apps/build";
-import { branchDataRoot } from "@/lib/devharness/branch-data-root";
+import { assertWithinItemLimits, itemFileText, type ItemFiles } from "@/lib/apps/item-files";
+import { itemWriteTarget } from "@/lib/devharness/branch-data-root";
+import { marketplaceOfItem } from "@/lib/marketplace/writable";
 import { logger } from "@/lib/logging/server-logger";
 import { createAppSymlink, removeAppSymlink } from "@/system/marketplace/install/symlinkManager";
 import { getItemAppIcon, setLocalItemAppIcon } from "@/lib/marketplace/item-manifest";
-import type { AppManifest, AppCapability, AppEventHandlerDeclaration, AppFileHandlerDeclaration } from "@/os/types";
+import type { AppManifest, AppCapability, AppEventHandlerDeclaration, AppFileHandlerDeclaration, EventEmitDeclaration } from "@/os/types";
+import { readDeclarations } from "@/lib/associations/declarations";
 import type { ServiceManifest } from "@/core/service/types";
 
 // Installed apps are the `app/` facet of an ITEM (user-specs/002-service-daemons):
-// a self-contained folder `dataDir()/user-apps/<id>/` — the user's own GitFS
-// repo, aka the local marketplace — that may bundle any mix of app/, services/,
-// hooks/, config/, spec/, doc/. "Installed" means the item's app/ is symlinked
-// at dataDir()/system/app/<id> (the same item-to-system mapping services use);
-// the desktop discovers apps by listing those symlinks, and /apps/<id>/ serves
-// through them. There is NO central registry and no separate apps repo: soft
-// uninstall just removes the symlink (files stay, restorable), purge deletes
-// the item folder from user-apps/.
+// a self-contained folder — `items/<id>/` in one of the user's own marketplaces
+// (`dataDir()/user-marketplaces/<m>/`, 071) for an item the user owns, or an item in a marketplace clone — that may bundle any mix of
+// app/, services/, plugin/, hooks/, config/, spec/, doc/. "Installed" means the
+// item's ONE link `dataDir()/system/<id>` exists (035-install-by-symlink); the
+// desktop discovers apps through the shared installed-item scan
+// (src/system/items/installed.ts), and /apps/<id>/ serves through the link.
+// There is NO central registry and no separate apps repo: uninstall removes the
+// link (reinstalling is a Marketplace action); purge deletes an owned item's
+// folder from the marketplace it lives in.
 
 const MANIFEST = "app.json";
 
@@ -34,12 +43,12 @@ export interface InstalledApp {
   name: string;
   icon: string;
   createdAt: number;
-  /** Item app directory relative to user-apps/, e.g. /<id>/app. */
+  /** Item app directory, relative to the item link — e.g. /<id>/app. */
   dir: string;
   /**
-   * "installed" apps appear on the desktop (system/app/<id> symlink exists).
-   * "uninstalled" items keep their files under user-apps/<id>/ so they can be
-   * restored; purgeApp removes the files.
+   * "installed" apps appear on the desktop (the system/<id> item link exists
+   * and resolves). Uninstall removes the link and is final (035) — an owned
+   * item's files stay in its marketplace's items/<id>/; purgeItem (src/system/items/uninstall.ts) removes them.
    */
   status: AppStatus;
   /** For built projects: the source entry (e.g. "src/main.tsx") esbuild bundles into dist/. Absent for plain static apps. */
@@ -62,43 +71,30 @@ export interface InstalledApp {
   eventNamespaces?: string[];
   /** 036-file-type-handlers: file types this app can render/edit, from app.json. */
   fileHandlers?: AppFileHandlerDeclaration[];
+  /** 086: event types this app emits, and whether it takes opens while running. */
+  emits?: EventEmitDeclaration[];
+  opensInRunningWindow?: boolean;
 }
 
-/** The ONE gitfs repo root for the user's local marketplace (034/035) — every
- *  writer must ensureRepo/commitAll HERE, never at itemsRoot(), or git init
- *  silently creates a second, disconnected repo nested inside the first. */
-const userAppsDir = (root?: string) => path.join(root ?? dataDir(), "user-apps");
-// Items live under user-apps/items/, the same shape as any marketplace clone
-// (034 FR-001). This is also where Build Studio's new apps land (034 FR-009).
-const itemsRoot = (root?: string) => path.join(userAppsDir(root), "items");
 /** Installed items live as one symlink each under dataDir()/system/ (035). */
 const sysAppRoot = () => path.join(dataDir(), "system");
-/** Where an item the USER authors is written — inside their own marketplace. */
-const authoredItemDir = (id: string, root?: string) => path.join(itemsRoot(root), id);
+/** Where an item the USER authors is written — `items/<id>` inside one of their
+ *  own marketplaces (071), the same shape as any marketplace clone (034). The
+ *  marketplace's root is the ONE git repo root every writer commits at — never
+ *  the item dir, or git init would create a disconnected repo inside it. */
+const authoredItemDir = (id: string, marketplaceRoot: string) => path.join(marketplaceRoot, "items", id);
 /** Where an item's app facet is written — inside their own marketplace. */
-const authoredAppDir = (id: string, root?: string) => path.join(authoredItemDir(id, root), "app");
+const authoredAppDir = (id: string, marketplaceRoot: string) => path.join(authoredItemDir(id, marketplaceRoot), "app");
 /**
  * Where an INSTALLED app is read from: through its item symlink, so a
  * marketplace-sourced app resolves into that marketplace's clone rather than
- * being expected under user-apps (035 FR-002).
+ * being expected in one of the user's own marketplaces (035 FR-002).
  */
 const itemAppDir = (id: string) => path.join(itemLinkPath(id), "app");
 const linkPath = (id: string) => path.join(sysAppRoot(), id);
 
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || `app-${Date.now().toString(36)}`;
-}
-
-/** An item id becomes a single path segment (`authoredItemDir`/`itemLinkPath`
- *  both `path.join` it directly) — `path.join` collapses `..` segments rather
- *  than jailing them, so an unvalidated id coming from outside BOS's own
- *  slugify() (an explicit `id` passed to `installItem()`, or to
- *  `createItemSpec()` in `@/lib/specs/create`, which re-checks it early for a
- *  clearer error) is an arbitrary-file-write vector, not just a cosmetic
- *  concern. Must be a single safe segment: never empty, never containing a
- *  path separator, never literally "." or "..". */
-export function isSafeItemId(id: string): boolean {
-  return /^[a-zA-Z0-9._-]+$/.test(id) && id !== "." && id !== "..";
 }
 
 function toDisplayName(id: string): string {
@@ -134,11 +130,7 @@ export function pickIcon(name: string, spec = ""): string {
   return "Puzzle";
 }
 
-async function pathExists(p: string): Promise<boolean> {
-  return fs.access(p).then(() => true).catch(() => false);
-}
-
-/** True when the item's app is installed (its system/app/<id> symlink exists
+/** True when the item's app is installed (its system/<id> item link exists
  *  AND resolves — a dangling link, e.g. after a discarded draft, counts as
  *  not installed). */
 async function isAppInstalled(id: string): Promise<boolean> {
@@ -146,16 +138,28 @@ async function isAppInstalled(id: string): Promise<boolean> {
 }
 
 /** Fallback name for items that ship no app.json: their service.json name, or
- *  a prettified id. */
+ *  a prettified id. No service.json falls through; a damaged one throws,
+ *  naming it — it is not read as "no name". */
 async function fallbackName(id: string): Promise<string> {
-  try {
-    const raw = await fs.readFile(path.join(itemsRoot(), id, "services", "service.json"), "utf8");
-    const m = JSON.parse(raw) as { name?: unknown };
-    if (typeof m.name === "string" && m.name.trim()) return m.name;
-  } catch {
-    // no service.json — fall through
-  }
+  // Through the install link, wherever the item lives.
+  const m = (await readJsonFile(path.join(itemLinkPath(id), "services", "service.json"), `${id}/services/service.json`)) as
+    | { name?: unknown }
+    | undefined;
+  if (typeof m?.name === "string" && m.name.trim()) return m.name;
   return toDisplayName(id);
+}
+
+/** An item's `app/app.json`: `undefined` when there is none; THROWS, naming it,
+ *  when it exists but is damaged. The one reader for the manifest — a damaged
+ *  manifest is never "metadata-less" (055 D-5): that let a broken item list
+ *  under a guessed name, and a capability grant be decided against "declares
+ *  nothing". */
+export async function readAppManifest(appDir: string, id: string): Promise<Partial<InstalledApp> | undefined> {
+  const label = `${id}/app/${MANIFEST}`;
+  const m = await readJsonFile(path.join(appDir, MANIFEST), label);
+  if (m === undefined) return undefined;
+  if (!m || typeof m !== "object" || Array.isArray(m)) throw new Error(`${label} is damaged (not an object)`);
+  return m as Partial<InstalledApp>;
 }
 
 /**
@@ -189,6 +193,14 @@ async function resolveIcon(
   return pickIcon(name);
 }
 
+/** The app's grants without reading the rest of its record — what its page
+ *  route asks on every load. [] when it was never granted anything. A read
+ *  never grants: what the app's manifest declares is decided by its install
+ *  (src/system/items/capabilities.ts). */
+export async function readAppGrants(id: string): Promise<AppCapability[]> {
+  return (await readCapabilities(id)) ?? [];
+}
+
 export async function readApp(id: string, knownItem?: InstalledItem | null): Promise<InstalledApp | null> {
   const item = knownItem ?? (await getInstalledItem(id));
   const appDir = itemAppDir(id);
@@ -200,14 +212,14 @@ export async function readApp(id: string, knownItem?: InstalledItem | null): Pro
     || (await pathExists(path.join(appDir, "dist", "index.html")));
   if (!hasHtml) return null;
 
-  let m: Partial<InstalledApp> = {};
-  if (hasManifest) {
-    try {
-      m = JSON.parse(await fs.readFile(path.join(appDir, MANIFEST), "utf8")) as Partial<InstalledApp>;
-    } catch {
-      // malformed app.json — treat as metadata-less
-    }
-  }
+  const m: Partial<InstalledApp> = hasManifest ? ((await readAppManifest(appDir, id)) ?? {}) : {};
+  const d = readDeclarations(m as Record<string, unknown>, `${id}/app/${MANIFEST}`);
+  const declared = {
+    ...(d.eventHandlers.length ? { eventHandlers: d.eventHandlers } : {}),
+    ...(d.fileHandlers.length ? { fileHandlers: d.fileHandlers } : {}),
+    ...(d.emits.length ? { emits: d.emits } : {}),
+    ...(d.opensInRunningWindow ? { opensInRunningWindow: true } : {}),
+  };
   const name = typeof m.name === "string" && m.name.trim() ? m.name : await fallbackName(id);
   // Provenance is DERIVED from where the install symlink resolves (035 FR-009),
   // never read back from a file the marketplace controls. Resolved once — the
@@ -222,14 +234,28 @@ export async function readApp(id: string, knownItem?: InstalledItem | null): Pro
     dir: `/${id}/app`,
     status: (await isAppInstalled(id)) ? "installed" : "uninstalled",
     entry: typeof m.entry === "string" ? m.entry : undefined,
-    capabilities: await resolveCapabilities(id, Array.isArray(m.capabilities) ? (m.capabilities as AppCapability[]) : undefined),
+    capabilities: await readCapabilities(id),
     origin: item ? item.origin : (m.origin === "marketplace" ? "marketplace" : undefined),
     marketplaceId,
     appUrl: typeof m.appUrl === "string" ? m.appUrl : undefined,
-    eventHandlers: Array.isArray(m.eventHandlers) ? (m.eventHandlers as AppEventHandlerDeclaration[]) : undefined,
     eventNamespaces: Array.isArray(m.eventNamespaces) ? (m.eventNamespaces as string[]) : undefined,
-    fileHandlers: Array.isArray(m.fileHandlers) ? (m.fileHandlers as AppFileHandlerDeclaration[]) : undefined,
+    // What the app declares, judged by the one reader (086): an invalid
+    // declaration fails the read naming the file and field — it is not dropped.
+    ...declared,
   };
+}
+
+/** Where, under `/api/plugin/<id>`, the item's plugin serves its app — the
+ *  "plugin-served" runtime, declared by app.json's `appUrl` — e.g. `/app`; or
+ *  undefined when it serves none. An `appUrl` that is the plugin's whole root,
+ *  or another item's, declares none: the answer is the prefix of the app's own
+ *  files and must not cover the plugin's other routes. */
+export async function pluginServedAppPath(id: string): Promise<string | undefined> {
+  const m = await readAppManifest(itemAppDir(id), id);
+  const base = `/api/plugin/${id}/`;
+  if (typeof m?.appUrl !== "string" || !m.appUrl.startsWith(base)) return undefined;
+  const rest = m.appUrl.slice(base.length).replace(/\/+$/, "");
+  return rest ? `/${rest}` : undefined;
 }
 
 /**
@@ -240,26 +266,36 @@ export async function readApp(id: string, knownItem?: InstalledItem | null): Pro
  * Needed by declaration-gated capabilities (040-assistant-broker-capability,
  * ADR-6): `assistant` is grantable only to an app whose manifest requests it, so
  * the grant route has to be able to read the request separately from the grant.
- * Returns [] for an item with no/malformed manifest.
+ * Returns [] for an item with no manifest; a DAMAGED manifest throws — a guard
+ * read must not fail open (design-heuristics), or a grant would be decided
+ * against "declares nothing".
  */
 export async function readDeclaredCapabilities(id: string): Promise<AppCapability[]> {
-  try {
-    const raw = await fs.readFile(path.join(itemAppDir(id), MANIFEST), "utf8");
-    const m = JSON.parse(raw) as { capabilities?: unknown };
-    return Array.isArray(m.capabilities) ? (m.capabilities as AppCapability[]) : [];
-  } catch {
-    return [];
-  }
+  return declaredCapabilities(await readAppManifest(itemAppDir(id), id));
 }
 
-/** Discover all app-carrying items by listing user-apps/. */
+/** Run `fn` for every item, leaving out (and logging, with the cause) any item
+ *  it fails for. Deliberate containment: one damaged or unbuildable item must
+ *  never empty the dock or Settings → Apps — the same way a broken item link is
+ *  already left out of the listings. */
+async function settleEachItem<I extends { id: string }, T>(items: I[], fn: (item: I) => Promise<T>, what: string): Promise<T[]> {
+  const results = await Promise.allSettled(items.map(fn));
+  const settled: T[] = [];
+  results.forEach((r, idx) => {
+    if (r.status === "fulfilled") settled.push(r.value);
+    else logger().error("apps.store", `${what} failed for item ${items[idx].id} — left out of the listing`, r.reason);
+  });
+  return settled;
+}
+
+/** Every installed app-carrying item. */
 async function readAll(): Promise<InstalledApp[]> {
   // The ONE shared installed-item scan (035 FR-007): an item is an installed app
-  // when it carries an app/ facet. Never scan user-apps here — "present in my
+  // when it carries an app/ facet. Never scan a marketplace here — "present in my
   // marketplace" and "installed" are different questions, and conflating them is
   // the misconception this whole change removes.
   const items = (await listInstalledItems()).filter((i) => i.facets.app && !i.broken);
-  const apps = await Promise.all(items.map((i) => readApp(i.id, i)));
+  const apps = await settleEachItem(items, (i) => readApp(i.id, i), "reading the app");
   return apps.filter((a): a is InstalledApp => a !== null).sort((a, b) => a.createdAt - b.createdAt);
 }
 
@@ -269,9 +305,9 @@ async function readAll(): Promise<InstalledApp[]> {
  *  installItem). */
 type AppManifestFile = Omit<InstalledApp, "dir" | "status" | "icon"> & { icon?: string };
 
-async function writeManifest(app: AppManifestFile, root?: string): Promise<void> {
-  // Only ever called for apps the user authored (see setAppCapabilities/installItem).
-  await writeFileAtomic(path.join(authoredAppDir(app.id, root), MANIFEST), JSON.stringify(app, null, 2));
+async function writeManifest(app: AppManifestFile, marketplaceRoot: string): Promise<void> {
+  // Only ever called for apps the user authored (installItem).
+  await writeFileAtomic(path.join(authoredAppDir(app.id, marketplaceRoot), MANIFEST), JSON.stringify(app, null, 2));
 }
 
 /** Convert an installed app into an OS app manifest (rendered as an iframe). */
@@ -292,6 +328,8 @@ export function toManifest(app: InstalledApp): AppManifest {
     eventHandlers: app.eventHandlers,
     eventNamespaces: app.eventNamespaces,
     fileHandlers: app.fileHandlers,
+    emits: app.emits,
+    opensInRunningWindow: app.opensInRunningWindow,
   };
 }
 
@@ -312,17 +350,25 @@ async function ensureBuilt(app: InstalledApp): Promise<void> {
  *  symlinks are skipped). */
 export async function listInstalledManifests(): Promise<AppManifest[]> {
   const items = (await listInstalledItems()).filter((i) => i.facets.app && !i.broken);
-  const apps = await Promise.all(items.map((i) => readApp(i.id, i)));
+  const apps = await settleEachItem(items, (i) => readApp(i.id, i), "reading the app");
   const installed = apps.filter((a): a is InstalledApp => a !== null && a.status === "installed");
-  await Promise.allSettled(installed.map(ensureBuilt));
-  return installed.sort((a, b) => a.createdAt - b.createdAt).map(toManifest);
+  const built = await settleEachItem(installed, async (app) => (await ensureBuilt(app), app), "building the app");
+  return built.sort((a, b) => a.createdAt - b.createdAt).map(toManifest);
+}
+
+/** Refuse an item file path that could land outside the item directory:
+ *  absolute, or holding a `..` segment (055 FR-013). The JSON install route
+ *  passed its `files` keys straight to path.join(itemDir, rel). */
+function assertItemRelativePath(rel: string): void {
+  const escapes = !rel || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || rel.split(/[\\/]/).some((seg) => seg === "..");
+  if (escapes) throw new Error(`file path "${rel}" leaves the item — item files must be relative paths inside it`);
 }
 
 /** True when `files` (item-root-relative paths, e.g. "app/index.html",
  *  "services/service.json") contain at least one facet the shared installed-item
  *  scanner (`src/system/items/installed.ts`) recognizes, OR an app build `entry`
  *  is supplied (which produces an app facet). Mirrors `readFacets()` there. */
-function filesHaveARecognizedFacet(files: Record<string, string>, entry?: string): boolean {
+function filesHaveARecognizedFacet(files: ItemFiles, entry?: string): boolean {
   if (entry) return true;
   const keys = Object.keys(files);
   return (
@@ -330,8 +376,9 @@ function filesHaveARecognizedFacet(files: Record<string, string>, entry?: string
     !!files["app/app.json"] ||
     !!files["services/service.json"] ||
     !!files["plugin/bos-plugin.json"] ||
-    keys.some((k) => k.startsWith("hooks/")) ||
-    keys.some((k) => k.startsWith("spec/"))
+    keys.some((k) => k.startsWith("spec/")) ||
+    // A method's own spec folder, marked by its manifest (087: `openspec/`).
+    keys.some((k) => /^[^/]+\/spec-store\.json$/.test(k))
   );
 }
 
@@ -357,7 +404,8 @@ export interface InstallItemResult {
  * "services/index.js", "config/default.json" — mirroring the on-disk item
  * layout exactly (user-specs/002-service-daemons): an item may bundle any mix
  * of app/, services/, plugin/, hooks/, spec/, config/. The files become that
- * mix of facets under user-apps/<id>/ — committed to that GitFS repo — and the
+ * mix of facets under `items/<id>/` in one of the user's marketplaces —
+ * committed to that GitFS repo — and the
  * item is installed by ONE symlink at dataDir()/system/<id> (035-install-by-
  * symlink), which the shared scanner then reads to discover every facet.
  *
@@ -369,11 +417,14 @@ export async function installItem(
   input: {
     name: string;
     icon?: string;
-    /** Item-root-relative paths — see the facet examples above. */
-    files: Record<string, string>;
+    /** Item-root-relative paths — see the facet examples above. Text or bytes
+     *  (055 D-3): bytes are written unchanged. */
+    files: ItemFiles;
     /** Built project: source entry relative to the app facet (e.g. "src/main.tsx") esbuild bundles into app/dist/. Only meaningful when the item has an app facet. */
     entry?: string;
-    /** BOS SDK capability grants for the app facet. Absent = no BOS SDK access. */
+    /** The BOS SDK capabilities the app facet declares (its app.json's
+     *  `capabilities`). The user's own app is granted them at its install;
+     *  absent, what its own app.json declares. */
     capabilities?: AppCapability[];
     /** Provenance (028): "marketplace" → opaque-origin sandbox (app facet only). */
     origin?: "local" | "marketplace";
@@ -387,54 +438,68 @@ export async function installItem(
      *  content is redirected into that branch's data clone, so the user can
      *  keep working in base and switch to the preview only to test. */
     branch?: string;
+    /** The marketplace the caller MEANS (071) — refused, never redirected,
+     *  when the branch writes into another one. */
+    marketplaceId?: string;
   },
 ): Promise<InstallItemResult> {
+  // Refused before anything is written: a path that leaves the item, and an
+  // item over the limits — the same limits readProjectDir applies while
+  // reading, one policy for every caller (app_build, app_install, specs).
+  for (const rel of Object.keys(input.files)) assertItemRelativePath(rel);
+  assertWithinItemLimits(input.files);
   if (!filesHaveARecognizedFacet(input.files, input.entry)) {
     throw new Error(
-      "Provide at least one recognized facet: app/index.html (or entry, for a built app), services/service.json, plugin/bos-plugin.json, hooks/*, or spec/*.",
+      "Provide at least one recognized facet: app/index.html (or entry, for a built app), services/service.json, plugin/bos-plugin.json, or spec/*.",
     );
   }
-  // A draft install belongs to a feature branch. `user-apps` is branch-COUPLED
-  // (020): the Supervisor mounts it as a worktree on that branch inside the
-  // branch's data clone, and promotes/discards it with the branch's code and
-  // specs. `dataRoot` resolves to that clone when this is base, and to this
-  // process's own root inside a preview (already the branch's clone) or with no
-  // Supervisor. So the user stays in BASE for the whole job and only switches
-  // to the preview at the end, to test the built candidate.
-  //
-  // Every path below derives from `dataRoot` rather than dataDir() — item
-  // content, the install symlink, seeded config and bundled assets alike — so
-  // an install cannot half-land, with content on the branch and its symlink in
-  // the live directory.
-  const dataRoot = await branchDataRoot(opts?.draft ? opts.branch : undefined);
-  const targetsBranch = dataRoot !== dataDir();
-  // ensureRepo/commitAll must run at userAppsDir() — the repo root the
-  // Supervisor couples to a feature branch — not at itemsRoot(), or the commit
-  // lands in a repo that branch can never see (034/035).
-  const root = userAppsDir(dataRoot);
-  await ensureRepo(root);
   const id = input.id ?? slugify(input.name);
   if (!isSafeItemId(id)) {
     throw new Error(`Invalid item id "${id}": must contain only letters, digits, '.', '_', '-', and not be "." or "..".`);
   }
-  // Write through the item's REAL location (user-apps/items/<id>/), never
+  // WHICH of the user's marketplaces, and under which data root (071). A draft
+  // install belongs to a feature branch, whose scope names the marketplace —
+  // the one the Supervisor couples (020): it mounts it as a worktree on that
+  // branch inside the branch's data clone, and promotes/discards it with the
+  // branch's code and specs. `dataRoot` is that clone when this is base, and
+  // this process's own root inside a preview (already the branch's clone) or
+  // with no Supervisor. So the user stays in BASE for the whole job and only
+  // switches to the preview at the end, to test the built candidate.
+  //
+  // The same call refuses an id that already lives in ANOTHER of the user's
+  // marketplaces (FR-011), before anything is written.
+  //
+  // Every path below derives from `dataRoot` and the marketplace's root rather
+  // than dataDir() — item content, the install symlink, seeded config and
+  // bundled assets alike — so an install cannot half-land, with content on the
+  // branch and its symlink in the live directory.
+  const { dataRoot, marketplace } = await itemWriteTarget(id, opts?.draft ? opts.branch : undefined, opts?.marketplaceId);
+  const targetsBranch = dataRoot !== dataDir();
+  const root = marketplace.root;
+  // Write through the item's REAL location (<marketplace>/items/<id>/), never
   // through itemAppDir()/itemLinkPath() — those resolve via dataDir()/system/<id>,
   // which for a BRAND-NEW id doesn't exist yet. Writing there first creates a
   // real directory instead of following a (nonexistent) symlink, and the later
   // createAppSymlink() then fails trying to `rm` a non-empty real directory to
   // replace it — this was a real, live bug for any never-before-installed id.
-  const itemDir = authoredItemDir(id, dataRoot);
+  const itemDir = authoredItemDir(id, root);
   // Both checks below duplicate what createAppSymlink()/installItemLink() would
   // catch a few lines further down — deliberately, because by then the files
-  // are already written and committed. Every caller (app_install, app_build,
-  // createItemSpec, a marketplace install) goes through THIS function, so this
+  // are already written and committed. Every caller that WRITES an item
+  // (app_install, app_build, createItemSpec) goes through THIS function — a
+  // marketplace install writes nothing (it links the clone and calls
+  // installItemApp) — so this
   // is the one place that can refuse BEFORE any write, instead of leaving an
   // orphaned, git-committed directory behind that a later failed symlink
-  // creation can never clean up (purgeApp() itself refuses on a marketplace-
+  // creation can never clean up (purgeItem() itself refuses on a marketplace-
   // origin mismatch, so such an orphan was otherwise permanent).
   if (RESERVED_ITEM_IDS.has(id)) {
     throw new Error(`"${id}" is a reserved item id — dataDir()/system/${id}/ is used by BOS itself.`);
   }
+  // And an id another source's method holds (installItemLink's own check, here
+  // before anything is written — see above).
+  const { assertItemIdIsNoOtherMethod } = await import("@/lib/specs/method/install");
+  await assertItemIdIsNoOtherMethod(id);
   // A service facet's id MUST equal the item id. Checked HERE, from the input
   // map, before anything is written or committed — it used to be checked only
   // after `commitAll`, so a mismatch left a committed, promotable item
@@ -449,7 +514,7 @@ export async function installItem(
   if (serviceJson) {
     let declaredId: unknown;
     try {
-      declaredId = (JSON.parse(serviceJson) as { id?: unknown }).id;
+      declaredId = (JSON.parse(itemFileText("services/service.json", serviceJson)) as { id?: unknown }).id;
     } catch (err) {
       throw new Error(`services/service.json is not valid JSON: ${(err as Error).message}`);
     }
@@ -461,6 +526,37 @@ export async function installItem(
       );
     }
   }
+  // The same preflight for a plugin facet (057 S8): its manifest must name this
+  // item, or the committed item could never load — the orphan the service check
+  // above exists to prevent.
+  const pluginJson = input.files["plugin/bos-plugin.json"];
+  if (pluginJson) {
+    const declared = parseJsonOrUndefined(itemFileText("plugin/bos-plugin.json", pluginJson));
+    if (!declared || typeof declared !== "object") throw new Error(`plugin/bos-plugin.json is not a JSON object`);
+    // The one reader's rules (065 D-5) — the id, and the `uses` declarations —
+    // so what fails the load fails the install, before anything is written.
+    checkPluginManifest(declared, id, "plugin/bos-plugin.json");
+  }
+  // The app's own manifest is the author's declaration — file handlers, event
+  // handlers, a plugin-served `appUrl`, the capabilities it asks for — and the
+  // record below is merged INTO it, so it must be one. It used to be replaced
+  // wholesale, which dropped every declaration and silently "repaired" a
+  // damaged file.
+  const appJson = input.files["app/app.json"];
+  let authoredApp: Partial<InstalledApp> = {};
+  if (appJson) {
+    const declared = parseJsonOrUndefined(itemFileText("app/app.json", appJson));
+    if (!declared || typeof declared !== "object" || Array.isArray(declared)) throw new Error(`app/app.json is not a JSON object`);
+    authoredApp = declared as Partial<InstalledApp>;
+  } else {
+    // A rebuild sends source files, not app/app.json — the author's file is
+    // already on disk (086 FR-002; the Agentic Text Editor lost its file
+    // handlers to exactly this). It is what the record is merged INTO, and its
+    // createdAt is the app's dock position, not something an update resets.
+    authoredApp = (await readAppManifest(path.join(itemDir, "app"), id)) ?? {};
+  }
+  // What it declares is judged now, before a single file is written (086 FR-009).
+  readDeclarations(authoredApp as Record<string, unknown>, "app/app.json");
   const existing = await getInstalledItem(id, dataRoot);
   if (existing) {
     // Compared by PROVENANCE, not absolute path: a branch install targets the
@@ -487,7 +583,11 @@ export async function installItem(
 
   let app: InstalledApp | undefined;
   if (hasApp) {
+    // What the installer was told wins; what it was not told, the author's
+    // app.json keeps.
+    const told = { entry: input.entry, capabilities: input.capabilities, origin: input.origin, marketplaceId: input.marketplaceId };
     const record: AppManifestFile = {
+      ...authoredApp,
       id,
       name: input.name,
       // DECLARED icons only. `app.json` used to get `input.icon || pickIcon(name)`,
@@ -496,24 +596,48 @@ export async function installItem(
       // reported "icon resets to the default on every restart". A guess belongs
       // at read time (resolveIcon), where it costs nothing and shadows nothing.
       ...(input.icon ? { icon: input.icon } : {}),
-      createdAt: Date.now(),
-      entry: input.entry,
-      capabilities: input.capabilities,
-      origin: input.origin,
-      marketplaceId: input.marketplaceId,
+      createdAt: authoredApp.createdAt || Date.now(),
+      ...Object.fromEntries(Object.entries(told).filter(([, v]) => v !== undefined)),
     };
-    await writeManifest(record, dataRoot);
+    await writeManifest(record, root);
     // The catalog entry is what the desktop resolves an icon from, so an
     // explicit icon has to reach it too — otherwise rebuilding an item could
     // never change its icon. A one-field merge into an EXISTING entry only
     // (034 FR-003); a brand-new item has no entry yet and reconcileLocalManifest
     // seeds it from the app.json just written.
-    if (input.icon) await setLocalItemAppIcon(id, input.icon, dataRoot);
+    if (input.icon) await setLocalItemAppIcon(root, id, input.icon);
     app = { ...record, icon: input.icon || pickIcon(input.name), dir: `/${id}/app`, status: "installed" };
   }
 
   await commitAll(root, `install item ${id}${opts?.draft ? " (draft)" : ""}`);
   await createAppSymlink(itemDir, id, dataRoot);
+
+  // Its plugin runs now, in this process, exactly as the next boot would run it
+  // (057 FR-005) — unless the item belongs to a feature branch, whose preview
+  // boots it. An item that was already installed is an UPDATE: its new code is
+  // reloaded, and a failure is recorded on the item, which stays installed (a
+  // typo must not uninstall a working item). A FRESH install whose plugin
+  // cannot load is not installed: the link comes back out; the committed files
+  // stay, as the user's own item, so a fixed rebuild with the same id installs.
+  if (input.files["plugin/bos-plugin.json"] && !targetsBranch) {
+    const { loadItemPlugin, reloadItemPlugin } = await import("@/lib/bos-plugins/loader");
+    if (existing) {
+      await reloadItemPlugin(id);
+    } else {
+      try {
+        await loadItemPlugin(id);
+      } catch (err) {
+        await removeAppSymlink(id);
+        throw err;
+      }
+    }
+  }
+
+  // Its grants, decided now — not on a later read (035). The user's own app is
+  // granted what it declares; an update keeps the grants the user set.
+  if (app) {
+    await applyInstallGrants(await planInstallGrants({ id, declared: declaredCapabilities(app), origin: "local", fresh: !existing, root: dataRoot }), false);
+  }
 
   let service: ServiceManifest | undefined;
   if (hasService) {
@@ -557,7 +681,7 @@ export async function installItem(
  * and `app.json` belongs to whoever authored the item. Provenance is derived from
  * the link, so there is nothing for BOS to persist.
  *
- * An earlier revision wrote `app.json` into `user-apps/items/<id>/app/` and
+ * An earlier revision wrote `app.json` into the user's own marketplace and
  * linked THERE — which both created content in the user's own marketplace for
  * someone else's app, and collided with the correct link pointing at the
  * marketplace clone.
@@ -592,27 +716,6 @@ export async function installItemApp(
 }
 
 /**
- * Uninstall: the app is gone. Removes the item's install symlink, so it leaves
- * the desktop AND the registry — there is no "uninstalled but still listed"
- * state under 035, because installed state IS the symlink. Reinstalling is a
- * Marketplace action.
- *
- * If the item also has a service installed, cascade to uninstallService() first
- * so a stranded worker doesn't outlive the entry. Cascade failures are logged,
- * not raised: removing the entry must always succeed.
- */
-export async function uninstallApp(id: string): Promise<InstalledApp[]> {
-  if ((await getInstalledItem(id))?.facets.service) {
-    const { uninstallService } = await import("@/system/marketplace/install/serviceInstaller");
-    await uninstallService(id).catch((err) => {
-      console.error(`[apps.store] cascade uninstallService(${id}) failed:`, err);
-    });
-  }
-  await removeAppSymlink(id);
-  return readAll();
-}
-
-/**
  * Update the capability grants for an installed app.
  *
  * Grants are BOS-owned state at `system/config/<id>/capabilities.json` (035),
@@ -628,25 +731,15 @@ export async function setAppCapabilities(id: string, capabilities: AppCapability
   return toManifest({ ...app, capabilities });
 }
 
-/**
- * Permanently delete the item's content. Only meaningful for items the user
- * OWNS — i.e. whose install resolves into user-apps/items/ (035 FR-013). For a
- * marketplace item there is nothing to purge: its content belongs to the
- * marketplace, and removing that marketplace is the equivalent operation.
- */
-export async function purgeApp(id: string): Promise<InstalledApp[]> {
-  const item = await getInstalledItem(id);
-  if (item?.facets.service) {
-    throw new Error(`Item "${id}" still has an installed service — uninstall the service first.`);
-  }
-  if (item && item.origin !== "local") {
-    throw new Error(
-      `"${id}" comes from marketplace "${item.marketplaceId ?? "unknown"}" — there is nothing to purge. ` +
-      `Uninstall it, or remove the marketplace.`,
-    );
-  }
-  await removeAppSymlink(id);
-  await fs.rm(path.join(itemsRoot(), id), { recursive: true, force: true }).catch(() => {});
-  await commitAll(userAppsDir(), `purge app ${id}`);
-  return readAll();
+/** Permanently delete the user's own (authored) item's folder and commit the
+ *  deletion — the purge's one step of its own, run by purgeItem
+ *  (src/system/items/uninstall.ts) after the item was uninstalled. */
+export async function deleteAuthoredItem(id: string): Promise<void> {
+  // The marketplace it lives in — derived, since an id names one item across
+  // the user's marketplaces (071). Absent everywhere is a no-op: there is
+  // nothing to purge.
+  const marketplace = await marketplaceOfItem(id);
+  if (!marketplace) return;
+  await fs.rm(authoredItemDir(id, marketplace.root), { recursive: true, force: true });
+  await commitAll(marketplace.root, `purge app ${id}`);
 }

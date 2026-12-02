@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { logSink } from "@/lib/logging/server-logger";
 import { readLocalLogs, listLocalSessions } from "@/lib/logging/local-reader";
+import { readJsonBody } from "@/lib/http/json-body";
 import type { LogLevel, LogRecord, LogStream } from "@/lib/logging/models/log-models";
 
 // Frontend log ingestion + viewer reads.
@@ -17,12 +18,9 @@ function supervisorBase(): string {
 
 // POST: ingest a batch of records (frontend, or any external producer).
 export async function POST(req: Request) {
-  let payload: unknown = null;
-  try {
-    payload = await req.json();
-  } catch {
-    payload = null;
-  }
+  const parsed = await readJsonBody(req);
+  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+  const payload = parsed.body;
   const raw = Array.isArray((payload as { records?: unknown })?.records)
     ? (payload as { records: unknown[] }).records
     : Array.isArray(payload)
@@ -36,8 +34,10 @@ export async function POST(req: Request) {
   })) as LogRecord[];
   try {
     await logSink().ship(records);
-  } catch {
-    /* never fail the client on a logging error */
+  } catch (err) {
+    // The client keeps what it could not deliver (browser-logger.ts re-buffers
+    // a bounded tail on a non-2xx), so it must hear that this batch was not stored.
+    return NextResponse.json({ error: `the log records were not stored: ${(err as Error).message}` }, { status: 502 });
   }
   return NextResponse.json({ ok: true, n: records.length });
 }
@@ -47,12 +47,15 @@ export async function GET(req: Request) {
   const qs = new URL(req.url).searchParams;
   const sup = supervisorBase();
   if (sup) {
+    let res: Response;
     try {
-      const res = await fetch(`${sup}/__supervisor/logs?${qs.toString()}`, { cache: "no-store" });
-      return NextResponse.json(await res.json());
-    } catch {
-      return NextResponse.json({ ok: false, error: "supervisor unreachable", records: [], sessions: [] });
+      res = await fetch(`${sup}/__supervisor/logs?${qs.toString()}`, { cache: "no-store" });
+    } catch (err) {
+      // The viewers read this body whatever the status: same shape, with why.
+      const cause = (err as Error & { cause?: { code?: string } }).cause?.code ?? (err as Error).message;
+      return NextResponse.json({ ok: false, error: `the Supervisor's log store is unreachable: ${cause}`, records: [], sessions: [] }, { status: 502 });
     }
+    return NextResponse.json(await res.json(), { status: res.status });
   }
   if (qs.get("sessions") === "1") {
     return NextResponse.json({ ok: true, sessions: await listLocalSessions() });

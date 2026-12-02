@@ -10,13 +10,15 @@ import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-se
 // request-scoped AsyncLocalStorage — the same pattern as logging/context.ts.
 //
 // Resolution order for the active user-spec branch:
-//   1. An explicit `branch` on the scope (option (b): an app that selected or
-//      created a branch, or a context-less app's chosen branch).
+//   1. An explicit `branch` on the scope — bound by SERVER code only (a test, or
+//      a server path that already resolved the branch itself). No request can
+//      set it: see "From a request" below.
 //   2. The `conversationId` on the scope → the conversation's activeFeatureBranch.
-//   3. None → callers that write MUST fail (SpecFSNoContextError in SpecFS).
+//   3. None → callers that write MUST fail (BranchRequiredError, spec-fs).
 
 export interface FeatureScope {
   conversationId?: string;
+  /** Server-bound only — never read off a request (005 FR-012). */
   branch?: string;
 }
 
@@ -43,29 +45,26 @@ export async function getActiveBranch(): Promise<string | undefined> {
   return undefined;
 }
 
-// Headers a caller (an app's request via the SDK, or an agent proxy) uses to
-// carry its feature scope to a generic VFS API request. An explicit branch wins
-// over a conversation id (option (b): an app that selected/created a branch).
-export const FEATURE_BRANCH_HEADER = "x-bos-feature-branch";
+// FROM A REQUEST, the scope is the CONVERSATION and nothing else (005 FR-012,
+// 038 FR-014: the server resolves the branch from the conversation). There used
+// to be an `x-bos-feature-branch` header and a `branch` query parameter, taken
+// as given — so any request could write, read and delete on any branch it
+// named, a conversation's or not, valid or not. Nothing in the client sent
+// either; they are gone, and a request that names a branch is simply a request
+// with no branch.
 export const FEATURE_CONVERSATION_HEADER = "x-bos-conversation";
 
-/** Build a feature scope from request headers (empty when neither is present). */
+/** Build a feature scope from request headers (empty when none is present). */
 export function scopeFromHeaders(headers: Headers): FeatureScope {
-  return {
-    branch: headers.get(FEATURE_BRANCH_HEADER)?.trim() || undefined,
-    conversationId: headers.get(FEATURE_CONVERSATION_HEADER)?.trim() || undefined,
-  };
+  return { conversationId: headers.get(FEATURE_CONVERSATION_HEADER)?.trim() || undefined };
 }
 
-/** Build a feature scope from URL search params (`branch`/`conversationId`) —
- *  for routes reached via plain browser navigation (an `<iframe src>`, an
- *  `<a href download>`) rather than a `fetch()` call, where a caller cannot
- *  set custom headers at all. Same fields/precedence as scopeFromHeaders. */
+/** Build a feature scope from URL search params (`conversationId`) — for routes
+ *  reached via plain browser navigation (an `<iframe src>`, an
+ *  `<a href download>`) rather than a `fetch()` call, where a caller cannot set
+ *  custom headers at all. Same field as scopeFromHeaders. */
 export function scopeFromSearchParams(params: URLSearchParams): FeatureScope {
-  return {
-    branch: params.get("branch")?.trim() || undefined,
-    conversationId: params.get("conversationId")?.trim() || undefined,
-  };
+  return { conversationId: params.get("conversationId")?.trim() || undefined };
 }
 
 /** Prefer a header-carried scope (a fetch() caller that set one) and fall back
@@ -73,5 +72,5 @@ export function scopeFromSearchParams(params: URLSearchParams): FeatureScope {
  *  whichever the caller actually used. */
 export function scopeFromRequest(headers: Headers, params: URLSearchParams): FeatureScope {
   const fromHeaders = scopeFromHeaders(headers);
-  return fromHeaders.branch || fromHeaders.conversationId ? fromHeaders : scopeFromSearchParams(params);
+  return fromHeaders.conversationId ? fromHeaders : scopeFromSearchParams(params);
 }

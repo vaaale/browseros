@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { CANONICAL_DATA } from "./config.mjs";
-import { git } from "./gitutil.mjs";
+import { git, isAncestorOf } from "./gitutil.mjs";
 import { state } from "./state.mjs";
 import { log, slog } from "./log.mjs";
 import { isGitAuthFailure, resolveRemoteTokenFresh } from "./git-auth.mjs";
@@ -26,7 +26,7 @@ const CODE_FS_ID = "bos-src";
 // is where a human resolves that (rebase-then-retry, or an explicit
 // force-push).
 export async function pushWithRecovery(repoPath, remote, branch, { extraArgs = [], credArgs = [], env } = {}) {
-  const attemptPush = () => git([...credArgs, "push", remote, branch, ...extraArgs], repoPath, env);
+  const attemptPush = () => git([...credArgs, "push", ...extraArgs, "--", remote, branch], repoPath, env);
   try {
     await attemptPush();
     return;
@@ -43,8 +43,8 @@ export async function pushWithRecovery(repoPath, remote, branch, { extraArgs = [
       // actually decide whether recovery is possible.
       slog("warn", "push", `could not determine shallow-ness of ${repoPath}, assuming not shallow: ${e?.message || e}`);
     }
-    if (shallow) await git([...credArgs, "fetch", "--unshallow", remote], repoPath, env).catch((e2) => slog("warn", "push", `unshallow fetch failed: ${e2?.message || e2}`));
-    await git([...credArgs, "fetch", remote, branch], repoPath, env).catch((e2) => slog("warn", "push", `fetch ${remote}/${branch} failed: ${e2?.message || e2}`));
+    if (shallow) await git([...credArgs, "fetch", "--unshallow", "--", remote], repoPath, env).catch((e2) => slog("warn", "push", `unshallow fetch failed: ${e2?.message || e2}`));
+    await git([...credArgs, "fetch", "--", remote, branch], repoPath, env).catch((e2) => slog("warn", "push", `fetch ${remote}/${branch} failed: ${e2?.message || e2}`));
 
     let mergeBase;
     try {
@@ -54,6 +54,16 @@ export async function pushWithRecovery(repoPath, remote, branch, { extraArgs = [
     }
     if (!mergeBase) {
       throw new Error(`push to ${remote}/${branch} rejected and no shared history was found even after unshallowing — refusing to guess; resolve manually via Settings → Versions → Git Remotes. Original error: ${msg}`);
+    }
+    // BEHIND is not DIVERGED. When local is an ancestor of the remote, every
+    // commit it has is already published and there is nothing to push — git
+    // rejects the push only because it would rewind the remote. Reporting that
+    // as "genuinely diverged" sent a user hunting for a conflict that did not
+    // exist (prod user-specs, 2026-10-16). It is not a failure, but it is not a
+    // silent success either: the caller is told the remote was already ahead.
+    if (await isAncestorOf(repoPath, "HEAD", `${remote}/${branch}`)) {
+      slog("info", "push", `${repoPath}: ${branch} is behind ${remote}/${branch} — the remote already has every local commit; nothing to push`);
+      return { upToDate: true };
     }
     let canFastForward = false;
     try {
@@ -150,17 +160,15 @@ async function pushToRemotes(repoPath, branch, remotes, logComponent) {
   const results = [];
   for (const remote of remotes) {
     try {
-      let credArgs = [];
-      let env;
-      const resolved = await resolveRemoteTokenFresh(CANONICAL_DATA, remote.name, remote.authType, remote.provider);
-      if (resolved?.token) {
-        const cred = buildGitCredential(CANONICAL_DATA, resolved.token);
-        credArgs = cred.args;
-        env = cred.env;
+      const { credArgs, env } = await credentialFor(remote);
+      const pushed = await pushWithRecovery(repoPath, remote.name, branch, { extraArgs: ["--follow-tags"], credArgs, env });
+      if (pushed?.upToDate) {
+        results.push({ remoteName: remote.name, status: "success", upToDate: true });
+        log(`push to ${remote.name} (${branch}): nothing to push — ${remote.name} already has every local commit`);
+      } else {
+        results.push({ remoteName: remote.name, status: "success" });
+        log(`push to ${remote.name} (${branch}): success`);
       }
-      await pushWithRecovery(repoPath, remote.name, branch, { extraArgs: ["--follow-tags"], credArgs, env });
-      results.push({ remoteName: remote.name, status: "success" });
-      log(`push to ${remote.name} (${branch}): success`);
     } catch (e) {
       const msg = e.message || String(e);
       results.push({ remoteName: remote.name, status: "failed", error: msg });
@@ -168,6 +176,53 @@ async function pushToRemotes(repoPath, branch, remotes, logComponent) {
     }
   }
   return results;
+}
+
+/** git args/env carrying `remote`'s credential (none when it has no token). */
+async function credentialFor(remote) {
+  const resolved = await resolveRemoteTokenFresh(CANONICAL_DATA, remote.name, remote.authType, remote.provider);
+  if (!resolved?.token) return { credArgs: [], env: undefined };
+  const cred = buildGitCredential(CANONICAL_DATA, resolved.token);
+  return { credArgs: cred.args, env: cred.env };
+}
+
+/**
+ * Bring `branch` up to date with the autoPush remote of `filesystemId` before a
+ * promote merges into it — FAST-FORWARD ONLY.
+ *
+ * The code base is synced with origin before every promote (promote.mjs); a
+ * coupled repo's base was not, so a promote merged onto whatever the canonical
+ * checkout last saw. When another clone of the same remote had pushed (the two
+ * spec stores share one repository), the merge created a real divergence and
+ * the auto-push that follows could never succeed (prod user-specs, 2026-10-16).
+ *
+ * Synced from the SAME remote that push will target. Never rebases, merges or
+ * resets: a base that has commits the remote lacks is left alone ("ahead" —
+ * the push publishes them; "diverged" — a human reconciles it).
+ *
+ * Returns { status: "none" } when nothing would be pushed anyway, else
+ * { status: "current" | "ahead" | "fast-forwarded" | "diverged", remote },
+ * or { status: "failed", remote?, error } — never throws.
+ */
+export async function fastForwardFromAutoPushRemote(repoPath, branch, filesystemId, { checkedOut }) {
+  const all = await remotesForFilesystem(filesystemId);
+  if (all === null) return { status: "failed", error: "could not read the git-remotes configuration" };
+  const remote = all.find((r) => r.autoPush);
+  if (!remote) return { status: "none" };
+  try {
+    const { credArgs, env } = await credentialFor(remote);
+    await git([...credArgs, "fetch", "--", remote.name, branch], repoPath, env);
+    const local = await git(["rev-parse", `refs/heads/${branch}`], repoPath);
+    const upstream = await git(["rev-parse", `${remote.name}/${branch}`], repoPath);
+    if (local === upstream) return { status: "current", remote: remote.name };
+    if (await isAncestorOf(repoPath, upstream, local)) return { status: "ahead", remote: remote.name };
+    if (!(await isAncestorOf(repoPath, local, upstream))) return { status: "diverged", remote: remote.name };
+    if (checkedOut) await git(["merge", "--ff-only", upstream], repoPath);
+    else await git(["update-ref", `refs/heads/${branch}`, upstream, local], repoPath);
+    return { status: "fast-forwarded", remote: remote.name, from: local, to: upstream };
+  } catch (e) {
+    return { status: "failed", remote: remote.name, error: e?.message || String(e) };
+  }
 }
 
 // Auto-push: for each remote belonging to `filesystemId` with autoPush ENABLED,

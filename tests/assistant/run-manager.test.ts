@@ -16,12 +16,12 @@ test.describe("run manager — ownership", () => {
     assert.ok(m.create("c1", "a1")); // finished run frees the slot
   });
 
-  test("activeFor only reports running runs", () => {
+  test("activeInThisProcess only reports running runs", () => {
     const m = new RunManager();
     const run = m.create("c1", "a1");
-    assert.equal(m.activeFor("c1")?.id, run.id);
+    assert.equal(m.activeInThisProcess("c1")?.id, run.id);
     m.finish(run, "cancelled");
-    assert.equal(m.activeFor("c1"), undefined);
+    assert.equal(m.activeInThisProcess("c1"), undefined);
   });
 
   test("finish is terminal and idempotent", () => {

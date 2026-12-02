@@ -14,7 +14,8 @@ mockup", "play the clip you found") and the window appears.
 
 - **HTML documents** — a mockup the assistant just wrote, a report, a page from
   your files. Shown in a sandboxed frame: the page can run its own scripts, but it
-  cannot reach into BrowserOS.
+  cannot reach into BrowserOS — and neither can a file of yours opened by its
+  address in a tab of its own.
 - **Images** — `png`, `jpg`, `jpeg`, `gif`, `webp`, `svg`, `avif`. Shown centered
   and scaled to fit the window, on a neutral dark background, so a wide chart or a
   tall screenshot is fully visible without cropping or scrolling.
@@ -35,7 +36,9 @@ Media from a web address is fetched **through BrowserOS** rather than by the
 window directly. You won't notice — it's the same picture and the same player,
 seek bar included — but it's what lets a clip from a plain `http://` machine on
 your own network (a render box, a camera) play inside a BrowserOS page served
-over `https://`, which browsers would otherwise refuse to show.
+over `https://`, which browsers would otherwise refuse to show. BrowserOS passes on
+only pictures (not SVG drawings), video and audio this way; a server that answers
+with anything else — a web page, say — gets "Could not load".
 
 Resize the window and the image or video re-fits itself. Large videos stream as
 they play rather than downloading in full first, so a long clip is playable

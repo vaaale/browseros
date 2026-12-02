@@ -37,13 +37,14 @@ test.describe("single-process scheduler (042 no-regression)", () => {
     resetSchedulerState();
     invalidateCache();
     const { dir, cleanup } = useTestDataDir("scheduler-single");
+    let restoreHandler = () => {};
     try {
       const jobId = "single-process-job";
       writeJobStore(dir, [
         dueJob(jobId, { scheduleConfig: { type: "recurring", interval: 1, unit: "minute" } }),
       ]);
       let runs = 0;
-      registerHandler("internal", async () => {
+      restoreHandler = registerHandler("internal", async () => {
         runs++;
         return { status: "success", output: "ok" };
       });
@@ -79,7 +80,8 @@ test.describe("single-process scheduler (042 no-regression)", () => {
       expect(existsSync(lockPath(DAEMON_LOCK_NAME))).toBe(false);
     } finally {
       stopDaemon();
-      cleanup();
+      restoreHandler();
+      await cleanup();
     }
   });
 
@@ -88,11 +90,12 @@ test.describe("single-process scheduler (042 no-regression)", () => {
     resetSchedulerState();
     invalidateCache();
     const { dir, cleanup } = useTestDataDir("scheduler-single-paused");
+    let restoreHandler = () => {};
     try {
       const jobId = "paused-job";
       writeJobStore(dir, [dueJob(jobId, { status: "paused", nextRunAt: null })]);
       let runs = 0;
-      registerHandler("internal", async () => {
+      restoreHandler = registerHandler("internal", async () => {
         runs++;
         return { status: "success" };
       });
@@ -106,7 +109,8 @@ test.describe("single-process scheduler (042 no-regression)", () => {
       expect(existsSync(lockPath(jobLockName(jobId)))).toBe(false);
     } finally {
       stopDaemon();
-      cleanup();
+      restoreHandler();
+      await cleanup();
     }
   });
 });

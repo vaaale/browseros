@@ -1,13 +1,11 @@
 import { NextResponse } from "next/server";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as exec } from "@/lib/process";
 import { getHarnessConfig } from "@/lib/devharness/harness-config";
 import { probeMcpServer } from "@/lib/mcp/client";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-const exec = promisify(execFile);
 
 // Connectivity check for the configured dev harness. For CLI mode it verifies the
 // selected binary (`claude` or `opencode`) is installed; for MCP modes it connects

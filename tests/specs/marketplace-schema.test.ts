@@ -15,6 +15,14 @@ test("URL allowlist: rejects dangerous transports", () => {
   }
 });
 
+test("URL allowlist: refuses a URL carrying credentials, in every mode, without repeating them", () => {
+  for (const bad of ["https://u:tok@github.com/x/y", "https://tok@github.com/x/y", "ssh://u:tok@github.com/x/y"]) {
+    assert.throws(() => validateMarketplaceUrl(bad, { allowLocal: true }), (err: Error) => /credentials/.test(err.message) && !err.message.includes("tok"), `expected reject: ${bad}`);
+  }
+  // The ssh user of scp-like syntax is not a credential.
+  assert.equal(validateMarketplaceUrl("git@github.com:x/y.git"), "git@github.com:x/y.git");
+});
+
 test("URL allowlist: allows local only when opted in (dev)", () => {
   assert.equal(validateMarketplaceUrl("/tmp/repo", { allowLocal: true }), "/tmp/repo");
   assert.equal(validateMarketplaceUrl("file:///tmp/repo", { allowLocal: true }), "file:///tmp/repo");

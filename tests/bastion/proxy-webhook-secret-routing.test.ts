@@ -129,10 +129,16 @@ function makeRes(): { res: Response; captured: CapturedResponse; done: Promise<v
   return { res, captured, done };
 }
 
+const TELEGRAM_RECEIVER = "/api/integrations/webhooks/telegram/bot";
+const GITLAB_RECEIVER = "/api/integrations/webhooks/gitlab/webhooks";
+
 /** A webhook delivery: no cookie, no Authorization, no Accept: text/html —
- *  only the provider's secret header (when given). */
-function makeWebhookReq(extraHeaders?: Record<string, string>): Request {
+ *  only the provider's secret header (when given), POSTed to the provider's
+ *  receiver route, the only one its secret may reach (proxy-secret-scope.test.ts). */
+function makeWebhookReq(extraHeaders?: Record<string, string>, url = TELEGRAM_RECEIVER): Request {
   return {
+    method: "POST",
+    url,
     headers: { ...extraHeaders },
     cookies: {},
   } as unknown as Request;
@@ -192,6 +198,28 @@ test.describe("createBosProxy — webhook secret-header routing (Telegram)", () 
       expect(captured.statusCode).toBe(401);
       expect(captured.redirectLocation).toBeUndefined();
     } finally {
+      await cleanup();
+    }
+  });
+
+  test("a users root that cannot be listed answers 503 (the provider retries) and logs why — never a 401", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    const originalError = console.error;
+    const logged: string[] = [];
+    console.error = (...args: unknown[]) => { logged.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(" ")); };
+    try {
+      const notADir = path.join(root, "users-root-is-a-file");
+      await fs.writeFile(notADir, "");
+      const middleware = createBosProxy(makeConfig({ volumeBase: notADir }));
+      const req = makeWebhookReq({ "x-telegram-bot-api-secret-token": "some-secret" });
+      const { res, captured, done } = makeRes();
+      middleware(req, res, noopNext);
+      await done;
+
+      expect(captured.statusCode).toBe(503);
+      expect(logged.join("\n")).toContain(notADir);
+    } finally {
+      console.error = originalError;
       await cleanup();
     }
   });
@@ -261,7 +289,7 @@ test.describe("createBosProxy — webhook secret-header routing (GitLab)", () =>
       const cfg = makeConfig({ volumeBase: root });
       const middleware = createBosProxy(cfg);
 
-      const req = makeWebhookReq({ "x-gitlab-token": secret });
+      const req = makeWebhookReq({ "x-gitlab-token": secret }, GITLAB_RECEIVER);
       const { res, captured, done } = makeRes();
       middleware(req, res, noopNext);
       await done;
@@ -289,7 +317,7 @@ test.describe("createBosProxy — webhook secret-header routing (GitLab)", () =>
       const cfg = makeConfig({ volumeBase: root });
       const middleware = createBosProxy(cfg);
 
-      const req = makeWebhookReq({ "x-gitlab-token": "revoked-token" });
+      const req = makeWebhookReq({ "x-gitlab-token": "revoked-token" }, GITLAB_RECEIVER);
       const { res, captured, done } = makeRes();
       middleware(req, res, noopNext);
       await done;

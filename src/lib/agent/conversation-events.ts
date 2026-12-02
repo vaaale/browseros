@@ -1,5 +1,6 @@
 import type { AnyMessage } from "./conversation-chunking";
 import { parseNested, type NestedEvent } from "./nested-events";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // A conversation as a TREE OF TOOL-CALL EVENTS, for indexing rather than
 // reading (the `conversation_query`/`conversation_event` pair in
@@ -58,13 +59,9 @@ function normalizeCall(raw: unknown): NormalizedCall | undefined {
   const rawInput = fn.arguments ?? c.input ?? c.arguments;
   let input: unknown = rawInput;
   if (typeof rawInput === "string") {
-    try {
-      input = JSON.parse(rawInput);
-    } catch {
-      // Not JSON — a tool whose arguments are a bare string is still worth
-      // indexing, so keep the text rather than dropping the event.
-      input = rawInput;
-    }
+    // Not JSON — a tool whose arguments are a bare string is still worth
+    // indexing, so keep the text rather than dropping the event.
+    input = parseJsonOrUndefined(rawInput) ?? rawInput;
   }
   const id = c.id ?? c.toolCallId;
   return { ...(typeof id === "string" ? { id } : {}), name, input };

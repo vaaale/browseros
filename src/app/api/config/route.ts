@@ -1,35 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { listConfigSchemas, getRegistration } from "@/lib/config/registry";
+import { logger } from "@/lib/logging";
+import { coerceMapField } from "@/lib/config/map-field";
+import { isBlankSecret, maskConfigValues } from "@/lib/config/mask";
 import type { ConfigField, ConfigSchemaView } from "@/lib/config/types";
 
 export const dynamic = "force-dynamic";
-
-function maskValues(fields: ConfigField[], raw: Record<string, unknown>) {
-  const values: Record<string, unknown> = {};
-  const secretsSet: Record<string, boolean> = {};
-  for (const f of fields) {
-    const v = raw[f.key];
-    if (f.secret) {
-      secretsSet[f.key] = !!v;
-      values[f.key] = "";
-    } else {
-      values[f.key] = v ?? "";
-    }
-  }
-  return { values, secretsSet };
-}
 
 function coerce(fields: ConfigField[], input: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const f of fields) {
     if (!(f.key in input)) continue;
     const v = input[f.key];
-    if (f.secret && (v === "" || v == null)) continue; // empty secret = keep existing
+    if (f.secret && isBlankSecret(v)) continue; // a blank secret keeps the stored one
     if (f.type === "number") {
       const n = Number(v);
       if (!Number.isNaN(n) && v !== "") out[f.key] = n;
     } else if (f.type === "boolean") {
       out[f.key] = !!v;
+    } else if (f.type === "map") {
+      out[f.key] = coerceMapField(f.key, v);
     } else {
       out[f.key] = v;
     }
@@ -45,8 +35,19 @@ export async function GET() {
     // stale). Skip rather than 500 the whole Settings page.
     const reg = getRegistration(schema.namespace);
     if (!reg) continue;
-    const raw = await reg.load();
-    schemas.push({ ...schema, ...maskValues(schema.fields, raw) });
+    let raw: Record<string, unknown>;
+    try {
+      raw = await reg.load();
+    } catch (err) {
+      // One namespace whose settings cannot be read must not take the whole
+      // Settings window down with it: the failure travels with that schema and
+      // its tab shows it, while every other namespace loads normally.
+      const loadError = (err as Error).message;
+      logger().error("config.api", `could not load settings namespace ${schema.namespace}`, undefined, { error: loadError });
+      schemas.push({ ...schema, values: {}, secretsSet: {}, loadError });
+      continue;
+    }
+    schemas.push({ ...schema, ...maskConfigValues(schema.fields, raw) });
   }
   return NextResponse.json({ schemas });
 }
@@ -60,7 +61,7 @@ export async function PATCH(req: NextRequest) {
     const patch = coerce(reg.schema.fields, (body.values ?? {}) as Record<string, unknown>);
     await reg.save(patch);
     const raw = await reg.load();
-    return NextResponse.json({ namespace, ...maskValues(reg.schema.fields, raw) });
+    return NextResponse.json({ namespace, ...maskConfigValues(reg.schema.fields, raw) });
   } catch (err) {
     return NextResponse.json({ error: (err as Error).message }, { status: 400 });
   }

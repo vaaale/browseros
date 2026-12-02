@@ -1,15 +1,20 @@
 import "server-only";
-import { promises as fs, createReadStream, createWriteStream } from "fs";
+import { promises as fs, createWriteStream } from "fs";
 import { Readable, PassThrough } from "stream";
 import path from "path";
-import { dataDir } from "./data-dir";
+import { dataDir, canonicalDataDir } from "./data-dir";
 import { writeFileAtomic, tempPathFor } from "./atomic-write";
 import type { VfsEntry } from "./types";
 import type { FSBackend } from "./fs-types";
 import { statDirEntries } from "./fs/dir-entries";
 import { resolveMountPath, normalizeMountPrefix } from "./mount-table";
+import { CHATS_DIR } from "./chats-dir";
+import { pathExists } from "./path-exists";
+import { fsErrorAt } from "./fs-error";
+import { jailResolveReal } from "./path-jail";
+import { logger } from "@/lib/logging";
 
-// Resolved per call, not cached at module load: dataDir()/BOS_CANONICAL_DATA are
+// Resolved per call, not cached at module load: dataDir()/canonicalDataDir() are
 // fixed for the lifetime of a real BOS process, but tests importing this module
 // override them (e.g. useTestDataDir()) after import — a frozen constant here
 // would silently ignore that override and fall through to the real data dir.
@@ -20,12 +25,12 @@ function vfsRoot(): string {
 // control, specs/005-self-modification), so they are rooted in CANONICAL data
 // rather than this version's per-process data dir. Chat conversations are the prime
 // case: history written while viewing a preview must not vanish when that preview's
-// clone is deleted on Stop. (Mirrors the canonical data root convention; outside
-// the Supervisor BOS_CANONICAL_DATA is unset and this is a no-op.)
+// clone is deleted on Stop. (canonicalDataDir() is the one place that rule is
+// stated; outside the Supervisor it is dataDir() and this is a no-op.)
 function canonicalVfsRoot(): string {
-  return path.join(process.env.BOS_CANONICAL_DATA?.trim() || dataDir(), "vfs");
+  return path.join(canonicalDataDir(), "vfs");
 }
-const CANONICAL_SUBPATHS = ["Documents/Chats"];
+const CANONICAL_SUBPATHS = [CHATS_DIR.replace(/^\//, "")];
 
 /** The fs root for a cleaned (leading-slash-stripped) POSIX path: canonical data for
  *  the cross-version subtrees above, otherwise this version's own VFS root. */
@@ -36,15 +41,18 @@ function rootForClean(clean: string): string {
   return vfsRoot();
 }
 
-/** Resolve a POSIX-style VFS path to a real fs path, refusing escapes. */
-function resolveSafe(vfsPath: string): string {
+/** Resolve a POSIX-style VFS path to its REAL fs location, refusing escapes —
+ *  by `..` or through a symbolic link (the one jail, src/os/path-jail.ts).
+ *  `entry`: the op acts on the entry itself (remove, a rename's source) and
+ *  never follows it, so a planted link can still be deleted. */
+function resolveSafe(vfsPath: string, opts: { entry?: boolean } = {}): Promise<string> {
   const clean = path.posix.normalize("/" + (vfsPath || "/")).replace(/^\/+/, "");
-  const root = rootForClean(clean);
-  const abs = path.resolve(root, clean);
-  if (abs !== root && !abs.startsWith(root + path.sep)) {
-    throw new Error("Path escapes the VFS root");
-  }
-  return abs;
+  return jailResolveReal(rootForClean(clean), clean, { what: "VFS root", where: "/" + clean, entry: opts.entry });
+}
+
+/** Whether a VFS path names the VFS root itself. */
+function isVfsRoot(vfsPath: string): boolean {
+  return normalizeVfsPath(vfsPath) === "/";
 }
 
 /** Normalize any input into a canonical POSIX VFS path beginning with "/". */
@@ -52,17 +60,53 @@ export function normalizeVfsPath(vfsPath: string): string {
   return path.posix.normalize("/" + (vfsPath || "/"));
 }
 
+/** Run one VFS operation so that a filesystem error it raises names the VFS
+ *  path(s) the caller addressed, not the host path behind them (fs-error.ts):
+ *  every backend, mounted or not, fails through here. */
+async function atVfsPath<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
+  try {
+    return await op();
+  } catch (err) {
+    throw fsErrorAt(err, paths.map((p) => `'${normalizeVfsPath(p)}'`).join(" -> "));
+  }
+}
+
 // Mount table (027-vfs-specfs). A registered mount routes a VFS sub-tree to an
 // FSBackend; unmounted paths fall through to the default local VFS behaviour
 // below (identical to pre-027). Mounts are registered once at server startup.
-const mounts: { vfsPrefix: string; backend: FSBackend }[] = [];
+const mounts: { vfsPrefix: string; backend: FSBackend; branchScoped: boolean }[] = [];
 
-/** Route a VFS sub-tree to a backend. Idempotent per prefix (last wins). */
-export function registerMount(vfsPrefix: string, backend: FSBackend): void {
+/** Namespaces whose every path needs a feature branch — `/Specs`, `/Projects` —
+ *  declared by the layer that owns them, whatever is mounted below them now. */
+const branchScopedNamespaces = new Set<string>();
+
+/** Route a VFS sub-tree to a backend. Idempotent per prefix (last wins).
+ *
+ *  `branchScoped`: the backend answers per feature branch (SpecFS, ProjectFS,
+ *  DocsFS), so a caller with no branch scope — an item's plugin, `sdk.vfs` —
+ *  may not use it (057 FR-015, S11). A property of the MOUNT, so a
+ *  branch-coupled mount added later is refused by being registered as one, not
+ *  by someone remembering a list. */
+export function registerMount(vfsPrefix: string, backend: FSBackend, opts: { branchScoped?: true } = {}): void {
   const prefix = normalizeMountPrefix(vfsPrefix);
+  const entry = { vfsPrefix: prefix, backend, branchScoped: opts.branchScoped === true };
   const existing = mounts.findIndex((m) => m.vfsPrefix === prefix);
-  if (existing >= 0) mounts[existing] = { vfsPrefix: prefix, backend };
-  else mounts.push({ vfsPrefix: prefix, backend });
+  if (existing >= 0) mounts[existing] = entry;
+  else mounts.push(entry);
+}
+
+/** A namespace every path of which is branch-scoped, mounted or not: a write
+ *  to `/Projects/x` with no project there would otherwise land in a local
+ *  directory no store reads. */
+export function registerBranchScopedNamespace(vfsPrefix: string): void {
+  branchScopedNamespaces.add(normalizeMountPrefix(vfsPrefix));
+}
+
+/** Every branch-scoped prefix — mounts registered as such, and the declared
+ *  namespaces — once the system mounts are in place. */
+export async function branchScopedPrefixes(): Promise<string[]> {
+  await ensureSpecMount();
+  return [...new Set([...branchScopedNamespaces, ...mounts.filter((m) => m.branchScoped).map((m) => m.vfsPrefix)])];
 }
 
 /** Remove a mount, so its paths fall back to default VFS behaviour.
@@ -97,20 +141,43 @@ function findMount(norm: string): { backend: FSBackend; rel: string } | null {
   return mount ? { backend: mount.backend, rel: res.rel } : null;
 }
 
-/** The real filesystem path backing a VFS path (refusing escapes). Use when a
- *  subsystem must operate on VFS-backed files at the host level — e.g. run_command
- *  bind-mounting the VFS workspace into its sandbox. */
-export function hostPath(vfsPath: string): string {
-  return resolveSafe(vfsPath);
+/** A VFS path with no folder on disk behind it: a mount serves it, a mount
+ *  lies below it, or it is in a branch-scoped namespace. The local directory
+ *  at that path is at most a stub that exists so the folder lists. */
+export class NoHostPathError extends Error {
+  constructor(readonly vfsPath: string, why: string) {
+    super(`${vfsPath} has no folder on disk: ${why}`);
+    this.name = "NoHostPathError";
+  }
 }
 
-async function exists(real: string): Promise<boolean> {
-  try {
-    await fs.stat(real);
-    return true;
-  } catch {
-    return false;
+/** Why `norm` has no host path, or undefined when it has one. */
+function noHostPathReason(norm: string): string | undefined {
+  const served = resolveMountPath(norm, mounts.map((m) => m.vfsPrefix));
+  if (served) return `it is served by the VFS mount ${served.prefix}`;
+  for (const ns of branchScopedNamespaces) {
+    if (norm === ns || norm.startsWith(ns + "/")) return `it is in ${ns}, which is served per feature branch`;
   }
+  const under = norm === "/" ? "/" : `${norm}/`;
+  const below = mounts.map((m) => m.vfsPrefix).filter((prefix) => prefix.startsWith(under));
+  if (below.length) return `the VFS mounts ${below.sort().join(", ")} lie below it, and on disk it holds only their stub folders`;
+  return undefined;
+}
+
+/** The real filesystem path backing a VFS path (refusing escapes, by `..` or
+ *  through a symbolic link). Use when a subsystem must operate on VFS-backed
+ *  files at the host level — e.g. run_command bind-mounting the VFS workspace
+ *  into its sandbox.
+ *
+ *  A path a mount serves has no such path, and answering the local directory
+ *  there handed out a stub: run_command bound `data/vfs/Specs/user-specs`, an
+ *  empty folder, instead of the spec store. Refused by name (NoHostPathError). */
+export async function hostPath(vfsPath: string): Promise<string> {
+  await ensureSpecMount();
+  const norm = normalizeVfsPath(vfsPath);
+  const why = noHostPathReason(norm);
+  if (why) throw new NoHostPathError(norm, why);
+  return resolveSafe(vfsPath);
 }
 
 // Register the system mounts (Specs/Docs/Methods) exactly once, before any
@@ -123,10 +190,13 @@ async function ensureSpecMount(): Promise<void> {
   try {
     const mod = await import("@/lib/specs/spec-mount");
     await mod.ensureSystemMounts();
-  } catch {
-    // If the spec layer fails to load, unmounted VFS behaviour still works;
-    // /Specs, /Docs, /Methods then fall through to local stub dirs.
+  } catch (err) {
+    // Contained on purpose: the rest of the VFS (Documents, Chats, …) must keep
+    // working when the spec layer cannot load, and the next op retries. It is
+    // logged with its cause — until it succeeds, /Specs, /Docs, /Methods and
+    // /Projects fall through to local stub dirs instead of their stores.
     systemMountsReady = false;
+    logger().error("vfs", "could not register the system mounts (Specs/Docs/Methods/Projects)", err);
   }
 }
 
@@ -157,7 +227,7 @@ async function ensureVfs(): Promise<void> {
     await fs.mkdir(path.join(root, dir), { recursive: true });
   }
   const welcome = path.join(root, "Documents", "welcome.txt");
-  if (!(await exists(welcome))) {
+  if (!(await pathExists(welcome))) {
     await writeFileAtomic(
       welcome,
       "Welcome to BrowserOS.\n\nThis is your virtual file system. The OS agent can read and write here too.\n",
@@ -167,31 +237,33 @@ async function ensureVfs(): Promise<void> {
 
 export async function list(vfsPath: string): Promise<VfsEntry[]> {
   await ensureVfs();
-  const norm = normalizeVfsPath(vfsPath);
-  const m = findMount(norm);
-  if (m) {
-    const entries = await m.backend.list(m.rel);
-    // Present canonical full VFS paths regardless of the backend's own rooting.
-    return entries.map((e) => ({ ...e, path: path.posix.join(norm, e.name) }));
-  }
-  // A mount's ANCESTORS are not themselves mounts and need not exist on disk, so
-  // listing one found nothing: `/Methods` looked empty while
-  // `/Methods/<pack>/templates` was mounted and readable. Browsing is how an
-  // agent finds a mount it was not told about, so the intermediate segments are
-  // synthesised from the mount table.
-  const synthetic = mountedChildrenOf(norm);
-  const real = resolveSafe(vfsPath);
-  const names = await fs.readdir(real).catch((err) => {
-    if (synthetic.length) return [] as string[];
-    throw err;
+  return atVfsPath([vfsPath], async () => {
+    const norm = normalizeVfsPath(vfsPath);
+    const m = findMount(norm);
+    if (m) {
+      const entries = await m.backend.list(m.rel);
+      // Present canonical full VFS paths regardless of the backend's own rooting.
+      return entries.map((e) => ({ ...e, path: path.posix.join(norm, e.name) }));
+    }
+    // A mount's ANCESTORS are not themselves mounts and need not exist on disk, so
+    // listing one found nothing: `/Methods` looked empty while
+    // `/Methods/<pack>/templates` was mounted and readable. Browsing is how an
+    // agent finds a mount it was not told about, so the intermediate segments are
+    // synthesised from the mount table.
+    const synthetic = mountedChildrenOf(norm);
+    const real = await resolveSafe(vfsPath);
+    const names = await fs.readdir(real).catch((err) => {
+      if (synthetic.length) return [] as string[];
+      throw err;
+    });
+    const entries = await statDirEntries(real, names, norm, rootForClean(norm.replace(/^\/+/, "")));
+    // Union, de-duplicated — a real directory may also contain mount points.
+    const seen = new Set(entries.map((e) => e.name));
+    for (const e of synthetic) if (!seen.has(e.name)) entries.push(e);
+    return entries.sort((a, b) =>
+      a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1,
+    );
   });
-  const entries = await statDirEntries(real, names, norm);
-  // Union, de-duplicated — a real directory may also contain mount points.
-  const seen = new Set(entries.map((e) => e.name));
-  for (const e of synthetic) if (!seen.has(e.name)) entries.push(e);
-  return entries.sort((a, b) =>
-    a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1,
-  );
 }
 
 /** The immediate child segments of `dir` implied by the mount table.
@@ -218,46 +290,56 @@ function mountedChildrenOf(dir: string): VfsEntry[] {
 
 export async function stat(vfsPath: string): Promise<VfsEntry> {
   await ensureVfs();
-  const norm = normalizeVfsPath(vfsPath);
-  const m = findMount(norm);
-  if (m) return { ...(await m.backend.stat(m.rel)), path: norm };
-  const real = resolveSafe(vfsPath);
-  const st = await fs.stat(real);
-  return {
-    name: path.posix.basename(norm) || "/",
-    path: norm,
-    type: st.isDirectory() ? "dir" : "file",
-    size: st.size,
-    modified: st.mtimeMs,
-  };
+  return atVfsPath([vfsPath], async () => {
+    const norm = normalizeVfsPath(vfsPath);
+    const m = findMount(norm);
+    if (m) return { ...(await m.backend.stat(m.rel)), path: norm };
+    const real = await resolveSafe(vfsPath);
+    const st = await fs.stat(real);
+    return {
+      name: path.posix.basename(norm) || "/",
+      path: norm,
+      type: st.isDirectory() ? "dir" : "file",
+      size: st.size,
+      modified: st.mtimeMs,
+    };
+  });
 }
 
 export async function readText(vfsPath: string): Promise<string> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return m.backend.readText(m.rel);
-  return fs.readFile(resolveSafe(vfsPath), "utf8");
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) return m.backend.readText(m.rel);
+    return fs.readFile(await resolveSafe(vfsPath), "utf8");
+  });
 }
 
 export async function readBuffer(vfsPath: string): Promise<Buffer> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return m.backend.readBuffer(m.rel);
-  return fs.readFile(resolveSafe(vfsPath));
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) return m.backend.readBuffer(m.rel);
+    return fs.readFile(await resolveSafe(vfsPath));
+  });
 }
 
 export async function writeText(vfsPath: string, content: string): Promise<void> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return m.backend.writeText(m.rel, content);
-  await writeFileAtomic(resolveSafe(vfsPath), content);
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) return m.backend.writeText(m.rel, content);
+    await writeFileAtomic(await resolveSafe(vfsPath), content);
+  });
 }
 
 export async function writeBuffer(vfsPath: string, data: Buffer): Promise<void> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return m.backend.writeBuffer(m.rel, data);
-  await writeFileAtomic(resolveSafe(vfsPath), data);
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) return m.backend.writeBuffer(m.rel, data);
+    await writeFileAtomic(await resolveSafe(vfsPath), data);
+  });
 }
 
 /**
@@ -267,13 +349,28 @@ export async function writeBuffer(vfsPath: string, data: Buffer): Promise<void> 
  * files), so a mounted path (`/Specs`, `/Docs`, `/Methods/**`) falls back to a
  * buffered read wrapped in a one-shot stream — fine for those, which are never
  * huge. The common, large-file case (plain `/Documents`, etc., unmounted) gets
- * a real `fs.createReadStream`.
+ * a real stream over an open file handle.
  */
-export async function readStream(vfsPath: string): Promise<NodeJS.ReadableStream> {
+export async function readStream(vfsPath: string, range?: ByteRange): Promise<NodeJS.ReadableStream> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return Readable.from(await m.backend.readBuffer(m.rel));
-  return createReadStream(resolveSafe(vfsPath));
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) {
+      const buf = await m.backend.readBuffer(m.rel);
+      return Readable.from(range ? buf.subarray(range.start, range.end + 1) : buf);
+    }
+    // Opened here, not by the stream: a stream that opens its own file reports
+    // a missing one later, as an `error` event naming the host path. A stream
+    // over an open handle has no path to name.
+    const handle = await fs.open(await resolveSafe(vfsPath), "r");
+    return handle.createReadStream(range ? { start: range.start, end: range.end } : undefined);
+  });
+}
+
+/** Bytes `start` to `end` of a file, both inclusive (an HTTP byte range). */
+export interface ByteRange {
+  start: number;
+  end: number;
 }
 
 /**
@@ -311,59 +408,69 @@ export async function writeStream(vfsPath: string): Promise<VfsWriteStream> {
         m.backend.writeBuffer(m.rel, Buffer.concat(chunks)).then(resolve, reject);
       });
     });
-    return { stream: pass, done };
+    return { stream: pass, done: atVfsPath([vfsPath], () => done) };
   }
 
-  const real = resolveSafe(vfsPath);
-  await fs.mkdir(path.dirname(real), { recursive: true });
+  const real = await atVfsPath([vfsPath], () => resolveSafe(vfsPath));
+  await atVfsPath([vfsPath], () => fs.mkdir(path.dirname(real), { recursive: true }));
   const tmp = tempPathFor(real);
   const fileStream = createWriteStream(tmp);
   const done = new Promise<void>((resolve, reject) => {
     fileStream.on("error", (err) => {
-      fs.rm(tmp, { force: true }).catch(() => {});
       reject(err);
+      // The write's own failure is what the caller gets; a temp file that
+      // could not be removed after it is logged, not lost.
+      fs.rm(tmp, { force: true }).catch((rmErr) =>
+        logger().warn("vfs", `could not remove the temp file ${tmp} after a failed write`, { error: (rmErr as Error).message }),
+      );
     });
     fileStream.on("finish", () => {
       fs.rename(tmp, real).then(resolve, reject);
     });
   });
-  return { stream: fileStream, done };
+  return { stream: fileStream, done: atVfsPath([vfsPath], () => done) };
 }
 
 export async function mkdir(vfsPath: string): Promise<void> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return m.backend.mkdir(m.rel);
-  await fs.mkdir(resolveSafe(vfsPath), { recursive: true });
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) return m.backend.mkdir(m.rel);
+    await fs.mkdir(await resolveSafe(vfsPath), { recursive: true });
+  });
 }
 
 export async function remove(vfsPath: string): Promise<void> {
   await ensureVfs();
-  const m = findMount(normalizeVfsPath(vfsPath));
-  if (m) return m.backend.remove(m.rel);
-  const real = resolveSafe(vfsPath);
-  if (real === vfsRoot()) throw new Error("Refusing to remove the VFS root");
-  await fs.rm(real, { recursive: true, force: true });
+  return atVfsPath([vfsPath], async () => {
+    const m = findMount(normalizeVfsPath(vfsPath));
+    if (m) return m.backend.remove(m.rel);
+    if (isVfsRoot(vfsPath)) throw new Error("Refusing to remove the VFS root");
+    // `fs.rm` removes a link, never its target: the entry is checked, not followed.
+    await fs.rm(await resolveSafe(vfsPath, { entry: true }), { recursive: true, force: true });
+  });
 }
 
 export async function rename(fromPath: string, toPath: string): Promise<void> {
   await ensureVfs();
-  const fromNorm = normalizeVfsPath(fromPath);
-  const toNorm = normalizeVfsPath(toPath);
-  const mFrom = findMount(fromNorm);
-  const mTo = findMount(toNorm);
-  // A rename that crosses the mount boundary (or between two different mounts)
-  // is not a simple fs.rename; refuse rather than silently corrupt.
-  if (mFrom || mTo) {
-    if (!mFrom || !mTo || mFrom.backend !== mTo.backend) {
-      throw new Error("Cannot rename across a VFS mount boundary");
+  return atVfsPath([fromPath, toPath], async () => {
+    const fromNorm = normalizeVfsPath(fromPath);
+    const toNorm = normalizeVfsPath(toPath);
+    const mFrom = findMount(fromNorm);
+    const mTo = findMount(toNorm);
+    // A rename that crosses the mount boundary (or between two different mounts)
+    // is not a simple fs.rename; refuse rather than silently corrupt.
+    if (mFrom || mTo) {
+      if (!mFrom || !mTo || mFrom.backend !== mTo.backend) {
+        throw new Error("Cannot rename across a VFS mount boundary");
+      }
+      return mFrom.backend.rename(mFrom.rel, mTo.rel);
     }
-    return mFrom.backend.rename(mFrom.rel, mTo.rel);
-  }
-  const from = resolveSafe(fromPath);
-  const to = resolveSafe(toPath);
-  await fs.mkdir(path.dirname(to), { recursive: true });
-  await fs.rename(from, to);
+    const from = await resolveSafe(fromPath, { entry: true });
+    const to = await resolveSafe(toPath, { entry: true });
+    await fs.mkdir(path.dirname(to), { recursive: true });
+    await fs.rename(from, to);
+  });
 }
 
 // --- collision-safe copy & move (008-files-multiselect-dragdrop) ---------------
@@ -431,35 +538,37 @@ async function uniqueSiblingInMount(
  *  listing and the rename on the local branch (R4). */
 export async function move(from: string, destFolder: string): Promise<string> {
   await ensureVfs();
-  const fromNorm = normalizeVfsPath(from);
-  const destNorm = normalizeVfsPath(destFolder);
-  const mFrom = findMount(fromNorm);
-  const mDest = findMount(destNorm);
-  if (mFrom || mDest) {
-    if (!mFrom || !mDest || mFrom.backend !== mDest.backend) {
-      throw new Error("Cannot move across a VFS mount boundary");
-    }
-    const { base, ext } = splitName(path.posix.basename(fromNorm));
-    const name = await uniqueSiblingInMount(mDest.backend, mDest.rel, base, ext);
-    await mFrom.backend.rename(mFrom.rel, path.posix.join(mDest.rel, name));
-    return path.posix.join(destNorm, name);
-  }
-  const fromReal = resolveSafe(from);
-  const destReal = resolveSafe(destFolder);
-  if (fromReal === vfsRoot()) throw new Error("Refusing to move the VFS root");
-  await fs.mkdir(destReal, { recursive: true });
-  const { base, ext } = splitName(path.posix.basename(fromNorm));
-  for (let attempt = 0; ; attempt++) {
-    const name = await uniqueSiblingInDir(destReal, base, ext);
-    const toReal = path.join(destReal, name);
-    try {
-      await fs.rename(fromReal, toReal);
+  return atVfsPath([from, destFolder], async () => {
+    const fromNorm = normalizeVfsPath(from);
+    const destNorm = normalizeVfsPath(destFolder);
+    const mFrom = findMount(fromNorm);
+    const mDest = findMount(destNorm);
+    if (mFrom || mDest) {
+      if (!mFrom || !mDest || mFrom.backend !== mDest.backend) {
+        throw new Error("Cannot move across a VFS mount boundary");
+      }
+      const { base, ext } = splitName(path.posix.basename(fromNorm));
+      const name = await uniqueSiblingInMount(mDest.backend, mDest.rel, base, ext);
+      await mFrom.backend.rename(mFrom.rel, path.posix.join(mDest.rel, name));
       return path.posix.join(destNorm, name);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5) continue;
-      throw err;
     }
-  }
+    if (isVfsRoot(from)) throw new Error("Refusing to move the VFS root");
+    const fromReal = await resolveSafe(from, { entry: true });
+    const destReal = await resolveSafe(destFolder);
+    await fs.mkdir(destReal, { recursive: true });
+    const { base, ext } = splitName(path.posix.basename(fromNorm));
+    for (let attempt = 0; ; attempt++) {
+      const name = await uniqueSiblingInDir(destReal, base, ext);
+      const toReal = path.join(destReal, name);
+      try {
+        await fs.rename(fromReal, toReal);
+        return path.posix.join(destNorm, name);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5) continue;
+        throw err;
+      }
+    }
+  });
 }
 
 /** Copy a VFS entry (recursively, bytes-safe) into `destFolder`, collision-safe
@@ -470,27 +579,29 @@ export async function move(from: string, destFolder: string): Promise<string> {
  *  (R5, consistent with `rename`'s cross-mount refusal). */
 export async function copy(from: string, destFolder: string): Promise<string> {
   await ensureVfs();
-  const fromNorm = normalizeVfsPath(from);
-  const destNorm = normalizeVfsPath(destFolder);
-  const mFrom = findMount(fromNorm);
-  const mDest = findMount(destNorm);
-  if (mFrom || mDest) {
-    throw new Error("Cannot copy into or out of a VFS mount");
-  }
-  const fromReal = resolveSafe(from);
-  const destReal = resolveSafe(destFolder);
-  if (fromReal === vfsRoot()) throw new Error("Refusing to copy the VFS root");
-  await fs.mkdir(destReal, { recursive: true });
-  const { base, ext } = splitName(path.posix.basename(fromNorm));
-  for (let attempt = 0; ; attempt++) {
-    const name = await uniqueSiblingInDir(destReal, base, ext);
-    const toReal = path.join(destReal, name);
-    try {
-      await fs.cp(fromReal, toReal, { recursive: true });
-      return path.posix.join(destNorm, name);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5) continue;
-      throw err;
+  return atVfsPath([from, destFolder], async () => {
+    const fromNorm = normalizeVfsPath(from);
+    const destNorm = normalizeVfsPath(destFolder);
+    const mFrom = findMount(fromNorm);
+    const mDest = findMount(destNorm);
+    if (mFrom || mDest) {
+      throw new Error("Cannot copy into or out of a VFS mount");
     }
-  }
+    if (isVfsRoot(from)) throw new Error("Refusing to copy the VFS root");
+    const fromReal = await resolveSafe(from);
+    const destReal = await resolveSafe(destFolder);
+    await fs.mkdir(destReal, { recursive: true });
+    const { base, ext } = splitName(path.posix.basename(fromNorm));
+    for (let attempt = 0; ; attempt++) {
+      const name = await uniqueSiblingInDir(destReal, base, ext);
+      const toReal = path.join(destReal, name);
+      try {
+        await fs.cp(fromReal, toReal, { recursive: true });
+        return path.posix.join(destNorm, name);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5) continue;
+        throw err;
+      }
+    }
+  });
 }

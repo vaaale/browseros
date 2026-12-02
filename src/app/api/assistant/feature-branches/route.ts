@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createFeatureBranch, deleteFeatureBranch, currentBranch } from "@/lib/system/git";
+import { deleteFeatureBranch, currentBranch } from "@/lib/system/git";
 import { featureBranchGroups } from "@/lib/agent/feature-branch-groups";
-import { normalizeFeatureBranch, BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
-import { supervisorEnabled, supervisorWorkspaceBeginOrThrow } from "@/lib/devharness/supervisor";
+import { normalizeFeatureBranch } from "@/lib/agent/feature-branch";
 import { setConversationActiveFeatureBranch } from "@/lib/assistant/conversation-store";
-import { setBranchScope, resolveMarketplaceItemId, normalizeItemId, type BranchScope } from "@/lib/specs/branch-scope";
-import { logger } from "@/lib/logging/server-logger";
+import type { BranchScope } from "@/lib/specs/branch-scope";
+import { resolveBranchScope, startFeatureBranch, type ScopeRequest } from "@/lib/agent/start-feature-branch";
 
 export const dynamic = "force-dynamic";
 
@@ -29,171 +28,62 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  let body: { name?: unknown; scope?: unknown; scopeId?: unknown };
+  let body: { name?: unknown; scope?: unknown; scopeId?: unknown; marketplaceId?: unknown };
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
   }
   const name = typeof body.name === "string" ? body.name : "";
-  // WHAT the branch is for, resolved BEFORE the branch exists — and now, before
-  // the branch is even NAMED. Validating after creating it meant a refused scope
-  // still left a branch behind; naming before resolving meant the prefix could
-  // not follow from the scope (053 FR-002), so a project's branch came out
-  // `bos/*` and every downstream consumer treated it as BrowserOS's. Nothing is
-  // written here; this only decides.
   const scopeKind = typeof body.scope === "string" ? body.scope : "";
   const scopeId = typeof body.scopeId === "string" ? body.scopeId : "";
-  let scope: BranchScope | undefined;
-  let scopeNote: string | undefined;
-  if (scopeKind === "bos-core") scope = { kind: "bos-core" };
+  const marketplaceId = typeof body.marketplaceId === "string" ? body.marketplaceId : "";
+
+  // Validation and dispatch only: what a scope MEANS — which repositories the
+  // branch touches, and which marketplace a new app goes to — is decided by
+  // resolveBranchScope, the one rule every caller shares (071 FR-020).
+  let request: ScopeRequest | undefined;
+  if (scopeKind === "bos-core") request = { scope: "bos-core" };
   else if (scopeKind === "marketplace-item") {
-    // `itemId` stays optional — every marketplace item couples the same two
-    // repos, so the picker never had to ask which. It matters for ATTRIBUTION:
-    // it is what tells the item being worked on from the ten others sharing
-    // user-apps.
-    //
-    // AN UNKNOWN ID IS NOT AN ERROR. This used to refuse anything not already
-    // installed, which made starting a NEW app impossible: the branch has to
-    // exist BEFORE the item does — every `app_spec_*` and `app_build` call is
-    // refused without one — so `dev_branch_request` for a new app necessarily
-    // names something that does not exist yet. A real session hit exactly that,
-    // `scopeId "follow-the-money" is not an installed marketplace item`, with no
-    // way forward at all.
-    //
-    // The scope is self-correcting: it points at nothing while the app does not
-    // exist, and at the app the moment it does, because `createItemSpec`
-    // slugifies the same name into the same id. So an unrecognised id is
-    // REPORTED rather than refused — a typo still surfaces, naming what IS
-    // installed, without blocking the work it was trying to start.
-    //
-    // Reported at INFO, not warn. The message's own content is "this is
-    // correct"; logging it as a warning would contradict it, and a warn level
-    // that routinely fires on the normal path is how real warnings stop being
-    // read.
-    if (!scopeId) scope = { kind: "marketplace-item" };
-    else {
-      const resolved = await resolveMarketplaceItemId(scopeId);
-      if (resolved.ok) scope = { kind: "marketplace-item", itemId: resolved.itemId };
-      else {
-        scope = { kind: "marketplace-item", itemId: normalizeItemId(scopeId) };
-        scopeNote =
-          `scopeId "${scopeId}" matches no installed marketplace item yet — recorded anyway, which is ` +
-          `correct for an app being created. Installed: ${resolved.known.join(", ") || "(none)"}. ` +
-          `If that was a typo, this branch will not be attributed to any item until one exists under that id.`;
-      }
-    }
-  } else if (scopeKind === "repository" && scopeId) {
-    // REFUSED when it names nothing, which is the opposite of the
-    // marketplace-item rule above — and deliberately so. An app is created ON
-    // the branch, so its id names nothing yet and must be recorded anyway; a
-    // project is REGISTERED before any work on it can start (050), so an
-    // unresolvable id is a typo, and recording it would cut a `prj/*` branch in
-    // a repository that does not exist. Reported with what IS registered, so
-    // the typo is correctable from the message.
-    const { listStores } = await import("@/lib/specs/stores");
-    const stores = await listStores();
-    const target = stores.find((s) => s.id === scopeId);
-    if (!target || target.owner === "item") {
-      const known = stores.filter((s) => s.writable && s.owner !== "item" && s.owner !== "system").map((s) => s.id).sort();
-      return NextResponse.json(
-        { ok: false, error: `scopeId "${scopeId}" is not a registered repository. Registered: ${known.join(", ") || "(none)"}.` },
-        { status: 400 },
-      );
-    }
-    if (!target.writable) {
-      return NextResponse.json(
-        { ok: false, error: `Repository "${scopeId}" is read-only and cannot carry a feature branch.` },
-        { status: 400 },
-      );
-    }
-    scope = { kind: "repository", repoId: scopeId };
-  } else if (scopeKind) {
+    request = { scope: "marketplace-item", ...(scopeId ? { itemId: scopeId } : {}), ...(marketplaceId ? { marketplaceId } : {}) };
+  } else if (scopeKind === "repository" && scopeId) request = { scope: "repository", repoId: scopeId };
+  else if (scopeKind) {
     return NextResponse.json(
-      { ok: false, error: `scope "${scopeKind}"${scopeId ? ` / "${scopeId}"` : ""} is not one of: bos-core, marketplace-item (with optional scopeId), repository (with scopeId).` },
+      { ok: false, error: `scope "${scopeKind}"${scopeId ? ` / "${scopeId}"` : ""} is not one of: bos-core, marketplace-item (with optional scopeId and marketplaceId), repository (with scopeId).` },
       { status: 400 },
     );
   }
 
-  // THE PREFIX FOLLOWS FROM THE SCOPE, and there is no parameter with which to
-  // say otherwise (053 D1). A caller cannot produce a `prj/` branch scoped to
-  // `bos-core`, or the reverse, because the scope is the prefix's only input —
-  // and an explicit prefix beats whatever the caller typed, so a name is never
-  // a place to re-decide which product a branch belongs to.
-  const prefix = scope?.kind === "repository" ? BRANCH_PREFIXES.project : BRANCH_PREFIXES.bos;
-  const branch = normalizeFeatureBranch(name, prefix);
-  if (!branch) {
-    return NextResponse.json(
-      { ok: false, error: `Invalid branch name "${name}": use a lowercase kebab name like "my-change" (1-4 words).` },
-      { status: 400 },
-    );
-  }
-
-  // A BrowserOS branch is created LAZILY: the Supervisor owns BOS's git, so the
-  // ref appears when the worktree does, at first delegation. A PROJECT branch is
-  // not — see below.
-  if (scope?.kind !== "repository") {
-    try {
-      // Under the Supervisor this throws (worktree provisioned at delegate time);
-      // in standalone dev mode it creates or checks out the branch.
-      await createFeatureBranch(branch);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      // Suppress the expected "Supervisor owns git" guard — the Supervisor handles
-      // branch creation itself, so from the UI's perspective this is still success.
-      if (!msg.includes("Supervisor")) {
-        return NextResponse.json({ ok: false, error: msg }, { status: 500 });
+  let scope: BranchScope | undefined;
+  // Returned to the caller, not merely logged: the branch card is the one place
+  // a mistyped item id can still be noticed and corrected. `note`, not
+  // `warning` — nothing went wrong.
+  let note: string | undefined;
+  if (request) {
+    const resolved = await resolveBranchScope(request);
+    if (!resolved.ok) {
+      // AMBIGUOUS is not a failure: the user is asked. 409 carries the choices
+      // the chat card renders as its picker.
+      if ("ambiguous" in resolved) {
+        return NextResponse.json(
+          { ok: false, error: "Which marketplace should the new app go in?", ambiguous: { marketplaces: resolved.ambiguous.marketplaces.map(({ id, label }) => ({ id, label })) } },
+          { status: 409 },
+        );
       }
+      return NextResponse.json({ ok: false, error: resolved.error }, { status: 400 });
     }
-  }
-  // Recorded where the Supervisor — a separate process — can read it. Without a
-  // scope a branch couples BOS's own repos only (coupled-repos.mjs), which is
-  // safe but not always right: a marketplace change would not get user-apps.
-  //
-  // Not inferred: a branch is created BEFORE anything is written to it, so there
-  // is nothing to infer from. The agent already decides what kind of change this
-  // is in order to load the right skills; this records that decision.
-  if (scope) await setBranchScope(branch, scope);
-  // Returned to the caller, not merely logged: the elicitation card is the one
-  // place a mistyped item id can still be noticed and corrected. `note`, not
-  // `warning` — nothing went wrong here.
-  if (scopeNote) logger().info("assistant.feature-branches", scopeNote, { branch });
-
-  // A PROJECT branch is created NOW, in that project's own repository (053
-  // FR-006d). The lazy story above exists because the Supervisor owns BOS's git
-  // and the ref appears with the worktree; a project ref costs one `worktree
-  // add` — no data clone, no port, no build — and the branch list is derived
-  // from refs that exist. A project branch that is only a NAME is in no
-  // repository and in no group: invisible to the picker, to the Repositories
-  // page, and to a second conversation.
-  //
-  // AFTER the scope is written, because the Supervisor reads the scope file to
-  // decide what a branch couples. Reported rather than suppressed: unlike the
-  // BrowserOS case there is no later step that makes this true, so a failure
-  // here means the branch does not exist and the user needs to know before they
-  // start writing into it.
-  let branchWarning: string | undefined;
-  if (scope?.kind === "repository" && supervisorEnabled()) {
-    try {
-      await supervisorWorkspaceBeginOrThrow(branch, scope.repoId);
-    } catch (e) {
-      branchWarning =
-        `The branch "${branch}" was recorded but could not be created in "${scope.repoId}": ${(e as Error).message}. ` +
-        `Work on it will fail until the Supervisor can provision its worktree.`;
-      logger().error("assistant.feature-branches", "project workspace provisioning failed", undefined, {
-        branch,
-        repoId: scope.repoId,
-        error: (e as Error).message,
-      });
-    }
+    scope = resolved.scope;
+    note = resolved.note;
   }
 
+  const started = await startFeatureBranch(name, scope);
+  if (!started.ok) return NextResponse.json({ ok: false, error: started.error }, { status: started.status });
   return NextResponse.json({
     ok: true,
-    branch,
+    branch: started.branch,
     groups: await featureBranchGroups(),
-    ...(scopeNote ? { note: scopeNote } : {}),
-    ...(branchWarning ? { warning: branchWarning } : {}),
+    ...(note ? { note } : {}),
+    ...(started.warning ? { warning: started.warning } : {}),
   });
 }
 

@@ -99,21 +99,26 @@ Configure later: **Settings → Data Isolation**.
 
 ## Step 4 — Repositories
 
-Connect BOS to its upstream git repositories. **All fields are optional** — leave a URL blank
-and BOS creates an empty local repository instead. Each row is a URL plus a branch.
+Connect BOS to its upstream git repositories. **Everything on this step is optional.** Each
+row is a URL plus a branch.
 
 ![Step 4 — Repositories, the three git remotes with their defaults](../../assets/setup-wizard-04-git-repos.png)
 
 | Repository | Description |
 |---|---|
 | **BOS Source** | The BrowserOS codebase itself. |
-| **BOS Central Specs** | The system spec store (replaces the local seed if a URL is given). |
-| **User Apps** | Your personal apps and artifacts. |
+| **BOS Central Specs** | The system spec store (replaces the local seed if a URL is given). Cloned here, during setup only — afterwards its remote is changed in **Settings → Repositories** (BOS specs → Show remotes). |
 
 If you enter a URL but not a branch, the row flags it in amber asking you to fill one in.
 These remotes drive live version control and self-modification.
 
-Configure later: **Settings → Versions**.
+**Your marketplaces** — where the apps you build live. Add as many as you like with
+**Add marketplace**, each either **Clone** (a URL and an optional branch) or **Create
+empty**, and each with an **Id** — its folder name, which cannot be changed later. Or add
+none and skip it: BOS never creates a marketplace you did not ask for, and you can add
+them any time. Before you build your first app you will need at least one.
+
+Configure later: **Settings → Repositories**.
 
 ---
 
@@ -155,10 +160,15 @@ The operations, in order:
 2. **Set up BOS Source remote** — registers the BOS Source repo as an `origin` remote
    (only if you gave it a URL).
 3. **Set up BOS Specifications** — sets up the specs store.
-4. **Set up User Apps** — sets up your personal app repository.
+4. **Clone your marketplace \<id\>** / **Create your marketplace \<id\>** — one per
+   marketplace you listed in step 4, in order (each is checked against the ones before
+   it: an app id may live in only one of your marketplaces).
 5. **Add marketplace: \<name\>** — one per checked marketplace, cloned in sequence.
 
-The first batch (provider + repos) runs in parallel; the marketplaces run sequentially. If any
+The repositories (BOS Source, BOS Specifications) run first, in parallel; then your AI
+provider is saved — saved credentials end the first run, and the system specs can only be
+cloned during it; then your marketplaces and the marketplaces you install from run
+sequentially. If any
 step fails, the screen tells you to **retry it later in Settings → Versions or
 Settings → Marketplace** — a failed step never blocks the rest, and the desktop opens
 regardless.

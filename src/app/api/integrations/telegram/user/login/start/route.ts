@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations"; // side-effect: register manifests
 import { startUserLogin } from "@/lib/integrations/services/telegram/auth";
 import {
@@ -20,15 +21,14 @@ interface Body {
 // (`+14155551234`). On success returns `{ codeSentTo: "app" | "sms", phone }`
 // and stores the phoneCodeHash in-process for the verify step.
 export async function POST(req: NextRequest) {
-  let body: Body;
-  try {
-    body = (await req.json()) as Body;
-  } catch {
+  const bodyResult = await readJsonBody<Body>(req);
+  if (!bodyResult.ok) {
     return NextResponse.json(
-      { error: { code: "bad_request", message: "invalid JSON body" } },
+      { error: { code: "bad_request", message: bodyResult.error } },
       { status: 400 },
     );
   }
+  const body: Body = bodyResult.body;
   const phone = String(body.phone ?? "").trim();
   if (!phone) {
     return NextResponse.json(

@@ -74,8 +74,25 @@ routed by `bastion/src/credential-routing.ts`'s `resolveCredential()`:
 for each provisioned username under the users-data root:
   read <username>/data/system/credentials-index.json
   if sha256(presented password) is a key in its entries:
-    return { username, service }
+    collect { username, service }
+exactly one match → route to it; none → 401; more than one → 401, logged by user
+no users root at all (ENOENT) → none; a users root that cannot be listed → 503, logged
 ```
+
+A hash present in **more than one** user's index is refused, never routed to
+whichever user sorts first: every user writes their own index, so one user can
+plant another's hash in theirs, and a secret that names two owners names none.
+The refusal is logged with the user names, never the hash
+(`tests/bastion/credential-routing.test.ts`).
+
+Each user's index is read **without following a link** at any component below
+their `data/` — `system/`, the file — through `readUserFile`
+(`bastion/src/user-files.ts`), and the user's own directory is taken only if it
+is a real directory. A user's
+`data/` is theirs to rewrite, and the Bastion runs as root: followed, a link
+from Alice's index to Bob's routed Bob's deliveries and headless requests,
+secrets in their headers, into Alice's container. An index reached through a
+link routes nothing and is logged (`tests/bastion/credential-routing-no-follow.test.ts`).
 
 The Basic-auth *username* the client sends is **never used for anything** —
 only the presented password (the raw secret) determines routing. On a match,
@@ -83,7 +100,11 @@ only the presented password (the raw secret) determines routing. On a match,
 and proxies to that user's container exactly as it would for a session-based
 request. On no match, it answers `401` with
 `WWW-Authenticate: Basic realm="BrowserOS"` — never a redirect to `/login`
-(a headless client can't follow that anyway).
+(a headless client can't follow that anyway). When the Bastion cannot check at
+all — its users root exists but cannot be listed — it answers `503` (HTTP and
+WebSocket upgrade alike; a webhook provider retries) and logs the cause: a `401`
+would tell the client its credential is wrong
+(`tests/bastion/proxy-headless-auth.test.ts`).
 
 **Bastion never decides whether the secret is valid.** It only decides
 *whose* container to send the request to. The target container's own
@@ -91,28 +112,48 @@ request. On no match, it answers `401` with
 revoked mid-flight fails safely: Bastion might still have a stale companion
 entry for an instant, but the container itself rejects it regardless.
 
-### Why this needs zero Bastion changes per new service
+### Where a routed secret may go — and why a new service still needs no Bastion change
 
-`credential-routing.ts` and `proxy.ts` contain **no protocol-specific
-constant or path check anywhere** — the trigger is exclusively "no session,
-Basic auth present." They never inspect `req.url`/`req.path`, and they never
-ask the configured identity provider (`AUTH_PROVIDER=simple` or
-`AUTH_PROVIDER=keycloak`) to resolve a username — which is also what makes
-this work behind Keycloak without ever granting Bastion an identity-provider
-admin-API credential. Adding your service's secret to the same companion
-index is enough; Bastion finds it the same way it finds every other
-service's.
+A service secret is a narrow credential, so a request routed by one reaches
+**only its own service's surface**; anything else is `403` and never reaches the
+container. The rule is `secretMayReach` in `bastion/src/gateway-contract.cjs`:
 
-This is proven, not just asserted, by `tests/services/second-service-generalization.test.ts`:
-it mints a secret under a brand-new, independent `service` namespace via the
-real `service-secrets.ts`, and drives it through the real
-`resolveCredential()` + `createBosProxy()` middleware to a path Bastion has
-never special-cased — with zero Bastion code touched beyond what this
-feature introduced. `tests/bastion/proxy-headless-auth.test.ts` separately
-proves the routing behaves identically under both `AUTH_PROVIDER=simple` and
-`AUTH_PROVIDER=keycloak` (parity, not two code paths — there's only one),
-and that revoking a secret's companion index entry makes the very next
-request using it fail.
+| The secret's service | May reach |
+|---|---|
+| a webhook provider's (`WEBHOOK_PROVIDERS`) | its one receiver route, e.g. `/api/integrations/webhooks/gitlab/webhooks` |
+| any other — an item service's, minted under its own id | `/__supervisor/services/<service>` and below — the service's own HTTP and WebSocket traffic through the Supervisor, which the service verifies itself |
+
+It used to be forwarded to **any** path: a laptop's WebDAV password or a GitLab
+project's webhook token could list and write every file, run the assistant, or
+`POST /__supervisor/promote`, because BOS checked the scope only on
+`/api/secrets`.
+
+The path is judged as the container resolves it (WHATWG URL parsing — dot
+segments, `%2e` included) and the request is re-addressed to that path, so what
+is forwarded is what was judged. It is enforced twice, by the one declaration:
+by the Bastion before forwarding (`proxy.ts`, `confineToSecretScope`, for Basic,
+webhook and WebSocket routing alike) and again by the container's front door
+(`tools/supervisor/lib/front-door.mjs`), which every route — Next's and
+`/__supervisor/*` — sits behind.
+
+**A new item service still needs no Bastion change**: the rule is generic in
+the service id, and `credential-routing.ts` never asks the identity provider to
+resolve a username — which is also what makes this work behind Keycloak without
+ever granting Bastion an identity-provider admin-API credential. A BOS core
+feature whose headless client must reach one of its **own Next routes** adds
+that route to `gateway-contract.cjs`; there is no other list.
+
+This is proven by `tests/services/second-service-generalization.test.ts`: it
+mints a secret under a brand-new, independent `service` namespace via the real
+`service-secrets.ts`, and drives it through the real `resolveCredential()` +
+`createBosProxy()` middleware to a path under its own surface the Bastion has
+never special-cased — and is refused outside it.
+`tests/bastion/proxy-secret-scope.test.ts` pins the scope end to end through a
+real gateway; `tests/bastion/proxy-headless-auth.test.ts` separately proves the
+routing behaves identically under both `AUTH_PROVIDER=simple` and
+`AUTH_PROVIDER=keycloak` (parity, not two code paths — there's only one), and
+that revoking a secret's companion index entry makes the very next request
+using it fail.
 
 ### The one exception: webhook deliveries ARE per-provider
 
@@ -126,8 +167,11 @@ point is provider-shaped; resolution is the same `resolveCredential()` scan.
 So a new echoed-secret provider is **two edits, and either one alone still
 yields a 401**:
 
-1. its (lowercase) header name in `WEBHOOK_SECRET_HEADERS`,
-   `bastion/src/webhook-secret-header.ts`;
+1. its entry in `WEBHOOK_PROVIDERS`, `bastion/src/gateway-contract.cjs` — the
+   (lowercase) header, the credentials-index service, and the one receiver
+   route its secret may reach (`webhook-secret-header.ts` derives its header
+   list from it; `tests/integrations/webhook-receivers-in-gateway-contract.test.ts`
+   holds the route and service to the registered handler);
 2. the container-side webhook handler recording `sha256(secret) → service` via
    `syncRoutingSecrets` in `src/lib/integrations/webhooks/routing-index.ts`,
    on enable, on rotate, and revoking on disable/delete.
@@ -167,9 +211,12 @@ every request before it ever reached the service's own check).
    and call `verifySecret(service, candidate)`.
 4. Offer `listSecrets(service)` / `revokeSecret(service, secretId)` wherever
    your feature manages issued credentials.
-5. Nothing else. If your clients need Basic auth specifically and run behind
-   Bastion, they already work — Bastion's generic routing covers you as soon
-   as step 2 has run (which is also what writes the companion index entry).
+5. Behind Bastion, a routed secret reaches only its own service's surface
+   (see "Where a routed secret may go"). An item service served at
+   `/__supervisor/services/<service>/` is covered as soon as step 2 has run
+   (which is also what writes the companion index entry); a core feature whose
+   client must reach its own Next route adds that route to
+   `bastion/src/gateway-contract.cjs`.
 
 ## Worker-thread services (marketplace-item `services/` facets)
 
@@ -204,17 +251,14 @@ just for `@/`-graph code.
 
 ### Why not under `/api/services/[id]/*`
 
-Bastion's headless routing resolves WHICH CONTAINER a presented secret
-belongs to — it never restricts WHICH PATH within that container the request
-is allowed to reach (`bastion/src/proxy.ts` forwards the original request
-path unchanged, regardless of which service's secret authenticated it). So a
-mint/list/revoke surface nested under the generically-service-scoped
-`/api/services/[id]/*` prefix would let a narrow-purpose secret (a WebDAV
-file-access token) also mint, list, or revoke secrets for every OTHER
-service in the same container — a real privilege-escalation path, not a
-naming nitpick. Putting admin operations at a separate `/api/secrets/*`
-prefix, gated on `hasSessionScope()`, closes that off structurally: no
-per-service secret, however "valid," ever satisfies it.
+The Bastion once forwarded a secret-routed request to ANY path in the
+container, so a mint/list/revoke surface nested under a service's own prefix
+would have let a narrow-purpose secret (a WebDAV file-access token) mint, list,
+or revoke secrets for every OTHER service in the same container. A routed
+secret is now confined to its own service's surface (above), but the admin
+operations stay at a separate `/api/secrets/*` prefix gated on
+`hasSessionScope()` regardless: no per-service secret, however "valid," ever
+satisfies it, whatever the routing rule.
 
 ### The trust-propagation mechanism (`x-bos-auth-scope`)
 
@@ -232,7 +276,10 @@ never be forged):
   per-service secret, never a session.
 - Absent entirely — the request never crossed Bastion at all (a genuine
   same-container loopback call, or this instance isn't running behind a
-  Supervisor/Bastion in the first place).
+  Supervisor/Bastion in the first place). That this means "loopback" is
+  enforced, not assumed: behind the Bastion the container's front door admits
+  only loopback and requests carrying the container's Bastion proof
+  ([deployment § "The container's front door"](../deployment.md#the-containers-front-door)).
 
 `src/lib/secrets/auth-scope.ts` exposes `hasSessionScope()` (only "session"
 passes) and `isLoopbackOnly()` (only "absent" passes) as the two checks any

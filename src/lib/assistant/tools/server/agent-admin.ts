@@ -42,7 +42,7 @@ export function agentAdminTools(): Record<string, AssistantTool> {
     // reviewer using this tool can inspect, never modify, what it finds.
     agent_definition_get: serverTool(
       "agent_definition_get",
-      "Read ANY named agent's current live definition (id, type, description, tools, skills, systemPrompt) from data/agents/<id>/AGENT.md — for auditing what an agent's actual current prompt says, not just the calling conversation's own agent. Read-only: there is no tool to write another agent's definition.",
+      "Read ANY named agent's current live definition (id, type, description, tools, skills, systemPrompt) — for auditing what an agent's actual current prompt says, not just the calling conversation's own agent. Its permissions are the EFFECTIVE ones: for an installed item's agent, the item's defaults with the user's changes from Settings → Agents applied. Read-only: there is no tool to write another agent's definition.",
       schema({ agentId: p.str('The agent id or name to look up, e.g. "build-studio", "architect".') }, ["agentId"]),
       async (input) => {
         const id = String(input.agentId ?? "").trim();

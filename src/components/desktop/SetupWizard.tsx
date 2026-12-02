@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { PROVIDERS, type ProviderType } from "@/lib/agent/provider-meta";
+import type { ReasoningEffort } from "@/lib/agent/reasoning";
 import { WizardShell } from "./setup-wizard/WizardShell";
 import { Step1AiProvider } from "./setup-wizard/Step1AiProvider";
 import { Step2DevHarness } from "./setup-wizard/Step2DevHarness";
@@ -14,7 +15,7 @@ import type { WizardStep, Step4Values, MarketplaceRow } from "./setup-wizard/wiz
 const DEFAULT_REPOS: Step4Values = {
   bosSource: { url: "https://github.com/vaaale/browseros.git", branch: "main" },
   bosSpecs: { url: "https://github.com/vaaale/bos-specs.git", branch: "master" },
-  userApps: { url: "", branch: "" },
+  marketplaces: [],
 };
 
 const DEFAULT_MARKETPLACES: MarketplaceRow[] = [
@@ -33,6 +34,9 @@ export function SetupWizard() {
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  // 065: "none" is what BOS has always sent, so an untouched wizard sets up
+  // exactly the provider it set up before.
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("none");
 
   // Step 4
   const [repos, setRepos] = useState<Step4Values>(DEFAULT_REPOS);
@@ -63,7 +67,9 @@ export function SetupWizard() {
           baseUrl={baseUrl}
           apiKey={apiKey}
           availableModels={availableModels}
+          reasoningEffort={reasoningEffort}
           onProvider={setProvider}
+          onReasoningEffort={setReasoningEffort}
           onModel={setModel}
           onBaseUrl={setBaseUrl}
           onApiKey={setApiKey}
@@ -80,6 +86,7 @@ export function SetupWizard() {
           model={model}
           baseUrl={baseUrl}
           apiKey={apiKey}
+          reasoningEffort={reasoningEffort}
           repos={repos}
           marketplaces={marketplaces}
           onComplete={() => setOpen(false)}

@@ -70,7 +70,7 @@ test("a project branch puts the agent at the root of that project's worktree", a
   } finally {
     if (prev === undefined) delete process.env.BOS_SUPERVISOR_URL;
     else process.env.BOS_SUPERVISOR_URL = prev;
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -101,7 +101,7 @@ test("the workspace note says standalone repository, and never says spec stores"
   } finally {
     if (prev === undefined) delete process.env.BOS_SUPERVISOR_URL;
     else process.env.BOS_SUPERVISOR_URL = prev;
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -139,7 +139,7 @@ test("a project delegation commits its work and never claims a build", async () 
   } finally {
     if (prev === undefined) delete process.env.BOS_SUPERVISOR_URL;
     else process.env.BOS_SUPERVISOR_URL = prev;
-    cleanup();
+    await cleanup();
   }
 });
 

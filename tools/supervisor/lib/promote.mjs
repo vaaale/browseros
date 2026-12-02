@@ -1,18 +1,19 @@
 import { promises as fs } from "node:fs";
+import { pathExists } from "./fsutil.mjs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { BASE_PORT, CANONICAL_DATA, REMOTE, REPO } from "./config.mjs";
+import { CANONICAL_DATA, REMOTE, REPO } from "./config.mjs";
 import { git, mutate, meaningfulDirtyLines, GIT_IDENTITY, tagStamp, requireFeatureBranch, deleteMergedBranch } from "./gitutil.mjs";
-import { coupledReposFor, commitCoupled, commitCoupledPrimary, resolveCoupledConflicts, promoteCoupled, clearCoupledBranchScope } from "./coupled-repos.mjs";
-import { buildAndStart, runBuild } from "./build.mjs";
+import { coupledReposFor, commitCoupled, commitCoupledPrimary, prepareCoupledForReview, assertPreparedCoupled, promoteCoupled, clearCoupledBranchScope, syncCoupledBase } from "./coupled-repos.mjs";
+import { buildAndStart } from "./build.mjs";
 import { assertRepoIntegrity } from "./worktree.mjs";
-import { regenApps, startBaseDevProc } from "./base.mjs";
-import { startProc, stopProc, waitHealthy } from "./proc.mjs";
+import { redeployBase } from "./base.mjs";
+import { stopProc } from "./proc.mjs";
 import { reconcileViaApi, requireReconciled } from "./reconcile-client.mjs";
+import { requireSpecReview } from "./spec-reconcile.mjs";
 import { pushPromotedBase } from "./push.mjs";
 import { clearActiveFeatureBranch } from "./conversations.mjs";
+import { announceMovedItems } from "./item-update-client.mjs";
 import { state, previews } from "./state.mjs";
 import { log, slog } from "./log.mjs";
 
@@ -54,9 +55,6 @@ async function isFastForwardable(repoPath, base, candidateCommit) {
 const DATA_LOSS_FILES = ["secret.json", "config.json"];
 const DATA_LOSS_FILE_LABEL = { "secret.json": "API key", "config.json": "settings" };
 
-async function pathExists(p) {
-  try { await fs.access(p); return true; } catch { return false; }
-}
 async function hashFile(p) {
   const buf = await fs.readFile(p);
   return createHash("sha256").update(buf).digest("hex");
@@ -77,8 +75,12 @@ export async function scanDataLossWarnings(candDataDir, baseDataDir) {
   let items = [];
   try {
     items = await fs.readdir(candConfigRoot, { withFileTypes: true });
-  } catch {
-    return []; // no config root in the preview — nothing could have been set there
+  } catch (err) {
+    // No config root in the preview: nothing could have been set there. One
+    // that exists but cannot be read is an ERROR — answering "nothing to warn
+    // about" would let the promote drop the very config this scan protects.
+    if (err?.code === "ENOENT") return [];
+    throw err;
   }
   const warnings = [];
   for (const item of items) {
@@ -140,81 +142,24 @@ async function deployToBase(mode, candidateCommit, branch, warnings) {
   await git(["merge", "--ff-only", candidateCommit], REPO);
   await git([...GIT_IDENTITY, "tag", "-a", tag, "-m", `promote ${branch}`], REPO);
   const pushResults = await pushPromotedBase(REPO, state.baseBranch);
-  state.base.commit = candidateCommit;
-  // Regenerate the built-in app registry so a merged built-in app (its
-  // generated manifest is gitignored, thus not in the merge) is actually
-  // registered on base.
-  await regenApps(warnings);
-  // `changed = null` (rather than "") on a diff failure specifically means
-  // "unknown" — deps/config below then default to true rather than false, so
-  // a diff failure can only ever cause an UNNECESSARY npm install, never a
-  // silently SKIPPED one for a base that genuinely needs it.
-  let changed = prevBaseCommit ? "" : null;
-  if (prevBaseCommit) {
-    try {
-      changed = await git(["diff", "--name-only", `${prevBaseCommit}..${candidateCommit}`], REPO);
-    } catch (e) {
-      slog("warn", "promote", `diff ${prevBaseCommit}..${candidateCommit} failed — assuming deps/config changed to be safe: ${e?.message || e}`, { branch });
-      changed = null;
-    }
-  }
-  const depsChanged = changed === null || /(^|\n)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock)/.test(changed);
-  const configChanged = changed === null || /(^|\n)(next\.config\.|tsconfig|\.env)/.test(changed);
-
-  if (mode === "reused") {
-    // Reused external server: the Supervisor can't restart it. next dev
-    // hot-reloads code edits; deps/config changes need the user to restart
-    // their dev server.
-    const needsRestart = depsChanged || configChanged;
-    log(`promoted ${branch} → base via live checkout (reused, tag ${tag})${needsRestart ? " — DEV SERVER RESTART REQUIRED (deps/config changed)" : ""}`);
-    return {
-      tag,
-      pushResults,
-      needsRestart,
-      worktree: REPO,
-      mode,
-      ...(needsRestart ? { message: "Dependencies or config changed. Restart your dev server (and run npm install) so base picks up the promoted code." } : {}),
-    };
-  }
-
-  // Supervisor-owned base (dev or prod): install deps first if they changed,
-  // then restart in REPO.
-  if (depsChanged) {
-    slog("info", "promote", `installing dependencies after promote (${state.baseBranch})`, { branch: state.baseBranch, versionLabel: "base" });
-    await promisify(execFile)("npm", ["install"], { cwd: REPO, timeout: 600_000, maxBuffer: 64 * 1024 * 1024 }).catch((e) => {
-      const msg = `npm install failed: ${e?.message || e}`;
-      slog("warn", "promote", msg, { branch: state.baseBranch, versionLabel: "base" });
-      warnings.push(msg);
+  let deployed;
+  try {
+    deployed = await redeployBase({
+      prevCommit: prevBaseCommit,
+      newCommit: candidateCommit,
+      warnings,
+      what: `after merging ${branch} onto ${state.baseBranch}`,
+      landed: "the merge already landed",
     });
+  } catch (e) {
+    throw new Error(`promote failed: ${e?.message || e}`, { cause: e });
   }
-
-  await stopProc(state.base);
-  state.base.state = "building";
-
-  if (mode === "dev") {
-    startBaseDevProc(state.base);
+  if (mode === "reused") {
+    log(`promoted ${branch} → base via live checkout (reused, tag ${tag})${deployed.needsRestart ? " — DEV SERVER RESTART REQUIRED (deps/config changed)" : ""}`);
   } else {
-    // "prod": REPO's checkout just moved forward — `next start` needs a
-    // fresh production build (dev's hot-reload doesn't apply here). A
-    // failure means base is DOWN until it's fixed (see the doc comment
-    // above) — logged loudly, never silently swallowed.
-    const build = await runBuild(REPO, state.baseBranch);
-    state.base.buildLog = build.relPath;
-    if (!build.ok) {
-      state.base.state = "failed";
-      state.base.buildError = build.reason;
-      slog("error", "promote", `base rebuild FAILED after merging ${branch} (exit ${build.code}) — base is DOWN`, { branch: state.baseBranch, versionLabel: "base", buildLog: build.relPath, err: { message: build.reason } });
-      throw new Error(`promote failed: base rebuild failed after merging ${branch} onto ${state.baseBranch} — the merge already landed and base is DOWN; fix the build and retry:\n${build.reason}`);
-    }
-    startProc(state.base);
+    log(`promoted ${branch} → base (tag ${tag}); base restarted${deployed.depsChanged ? " after npm install" : ""}`);
   }
-
-  state.base.state = (await waitHealthy(BASE_PORT, state.base)) ? "ready" : "failed";
-  if (state.base.state !== "ready") {
-    throw new Error(`promote failed: base did not become healthy on :${BASE_PORT} after merging ${branch} — the merge already landed and base is DOWN; check the logs and retry.`);
-  }
-  log(`promoted ${branch} → base (tag ${tag}); base restarted${depsChanged ? " after npm install" : ""}`);
-  return { tag, pushResults, needsRestart: false, worktree: REPO, mode };
+  return { tag, pushResults, needsRestart: deployed.needsRestart, worktree: REPO, mode, ...(deployed.message ? { message: deployed.message } : {}) };
 }
 
 // Promote the preview to BASE. Everything up through the candidate's own
@@ -241,7 +186,7 @@ export async function promote(branch) {
   const warnings = [];
   // Per-coupled-repo outcome, structured. A dedicated field rather than a line
   // in `warnings[]` for the same reason `dataLossWarnings` is one: the UI has
-  // to be able to tell "the code promoted but user-apps did not" from "a
+  // to be able to tell "the code promoted but the marketplace did not" from "a
   // worktree cleanup printed something", and a string cannot say which.
   const coupledResults = [];
   // ONE gate for "the live base checkout must be clean" — the same one startup
@@ -290,22 +235,19 @@ export async function promote(branch) {
     await mutate("discard package-lock.json drift", () => git(["checkout", "--", "package-lock.json"], REPO), warnings);
   }
 
-  // 020: coupled-repo work (specs + user-apps) promotes WITH the code.
+  // 020: coupled-repo work (specs + the branch's marketplace) promotes WITH the code.
   // Commit any pending worktree edits, then pre-check every merge — a
   // conflict in ANY coupled repo must fail the promote before anything
   // irreversible happens.
   const repos = await coupledReposFor(cand.worktree, cand.dataDir, cand.branch);
-  // 035 (FR-012a / the reported bug): a coupled-repo conflict no longer throws
-  // `promote blocked — …` with no agent. It is handed to the shared pipeline,
-  // which creates a resolution session, emits the auto-launch event, and runs
-  // the conflict-resolution agent against THAT repo. Nothing irreversible has
-  // happened at this point, so if the resolution genuinely fails the promote
-  // still stops here — now with a session id and a rollback tag (FR-018).
+  // Keep conflict resolutions on the candidate until its spec review clears.
   const onCoupledEscalate = (devopsConversationId, sessionId) => {
     cand.state = "escalated";
     cand.devopsConversationId = devopsConversationId;
     cand.conflictSessionId = sessionId;
   };
+  const coupledHeads = new Map();
+  const preparedCoupled = new Map();
   for (const repo of repos) {
     try {
       await commitCoupled(repo, repo.dst, cand.branch);
@@ -335,13 +277,18 @@ export async function promote(branch) {
     } catch (e) {
       throw new Error(`promote blocked — could not commit live edits in the ${repo.id} checkout (${repo.root}): ${e?.message || e}. Nothing was promoted; fix the issue and retry.`);
     }
-    const resolved = await resolveCoupledConflicts(repo, cand.branch, onCoupledEscalate);
-    if (resolved.sessionId) conflictSessionId = resolved.sessionId;
-    if (!resolved.ok) {
-      const err = new Error(`promote blocked — ${resolved.message}`);
-      err.sessionId = resolved.sessionId;
-      err.devopsConversationId = resolved.conversationId;
-      throw err;
+    // Where the canonical checkout is before this promote moves it (the sync
+    // below, the merge after the code promote): base runs the items it hosts
+    // from here, and is told what moved once the coupled repos have landed.
+    coupledHeads.set(repo.id, await git(["rev-parse", "HEAD"], repo.root));
+    // Merge onto what the remote has, not what this checkout last saw — the
+    // coupled counterpart of syncing base with origin below. Before the
+    // pre-check, so the conflict check runs against the base that will merge.
+    await syncCoupledBase(repo, warnings);
+    const prepared = await prepareCoupledForReview(repo, cand.branch, onCoupledEscalate);
+    if (prepared) {
+      preparedCoupled.set(repo, prepared);
+      if (prepared.sessionId) conflictSessionId = prepared.sessionId;
     }
     if (cand.state === "escalated") {
       // Resolved: clear the interim indicator so the promote continues in a
@@ -423,6 +370,20 @@ export async function promote(branch) {
     if (st !== "ready") throw new Error(`rebuilt preview ${cand.branch} failed its health check (state: ${st}); base unchanged.`);
   }
   const newCommit = await git(["rev-parse", "HEAD"], cand.worktree);
+  const baseCommit = await git(["rev-parse", `refs/heads/${state.baseBranch}`], REPO);
+  const review = await requireSpecReview(cand.branch);
+  const expected = [{ id: "bos", head: newCommit, baseCommit }, ...Array.from(preparedCoupled, ([repo, prepared]) => ({ id: repo.id, head: prepared.head, baseCommit: prepared.baseCommit }))];
+  for (const { id, head, baseCommit } of expected) {
+    if (!Array.isArray(review.repos) || !review.repos.some((r) => r?.id === id && r.head === head && r.baseCommit === baseCommit)) {
+      throw new Error(`promote blocked — spec reconciliation did not cover the prepared ${id} commits; retry Promote.`);
+    }
+  }
+  if (await git(["rev-parse", `refs/heads/${state.baseBranch}`], REPO) !== baseCommit ||
+      await git(["rev-parse", "HEAD"], cand.worktree) !== newCommit ||
+      cand.commit !== newCommit || await git(["status", "--porcelain"], cand.worktree)) {
+    throw new Error("promote blocked — the built source changed during spec reconciliation; rebuild and retry.");
+  }
+  for (const [repo, prepared] of preparedCoupled) await assertPreparedCoupled(repo, cand.branch, prepared);
 
   const mode = state.base?.dev ? "dev" : state.base?.reused ? "reused" : "prod";
   const deploy = await deployToBase(mode, newCommit, cand.branch, warnings);
@@ -448,8 +409,22 @@ export async function promote(branch) {
   // this refactor.
   await stopProc(cand); // the preview's pool-port server is now redundant — reap it so it doesn't leak
   for (const repo of repos) {
-    coupledResults.push(await promoteCoupled(repo, cand.branch, repo.dst, warnings, onCoupledEscalate));
+    const prepared = preparedCoupled.get(repo);
+    coupledResults.push(prepared
+      ? await promoteCoupled(repo, cand.branch, repo.dst, warnings, onCoupledEscalate, prepared)
+      : { id: repo.id, merged: false, nothingToMerge: true, reason: "no candidate changes to land" });
     if (cand.conflictSessionId) conflictSessionId = cand.conflictSessionId;
+  }
+  // Base (re)started in deployToBase — or, reused, never restarted — BEFORE
+  // the coupled repos moved, so the items it installed from them still run
+  // the old code. Tell it which moved (item-update-client.mjs).
+  await announceMovedItems(repos, coupledHeads, warnings, { branch: cand.branch });
+
+  if (coupledResults.some((result) => !result.merged && !result.nothingToMerge)) {
+    cand.state = "stopped";
+    previews.set(cand.branch, cand);
+    warnings.push("Code landed, but at least one reviewed coupled commit did not. The candidate and its data clone were kept for recovery.");
+    return promoteResult();
   }
 
   // Base never adopts the candidate's worktree — it always runs from REPO
@@ -480,5 +455,9 @@ export async function promote(branch) {
   // created kept an entry and a REUSED name silently inherited the old scope.
   await clearCoupledBranchScope(cand.branch, warnings);
 
-  return { tag: deploy.tag, branch: cand.branch, pushResults: deploy.pushResults, needsRestart: deploy.needsRestart, message: deploy.message, dev: deploy.mode === "dev", reused: deploy.mode === "reused", warnings, ...(coupledResults.length ? { coupled: coupledResults } : {}), ...(dataLossWarnings.length ? { dataLossWarnings } : {}), ...(conflictSessionId ? { sessionId: conflictSessionId } : {}) };
+  return promoteResult();
+
+  function promoteResult() {
+    return { tag: deploy.tag, branch: cand.branch, pushResults: deploy.pushResults, needsRestart: deploy.needsRestart, message: deploy.message, dev: deploy.mode === "dev", reused: deploy.mode === "reused", warnings, ...(coupledResults.length ? { coupled: coupledResults } : {}), ...(dataLossWarnings.length ? { dataLossWarnings } : {}), ...(conflictSessionId ? { sessionId: conflictSessionId } : {}) };
+  }
 }

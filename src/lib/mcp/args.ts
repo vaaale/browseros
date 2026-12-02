@@ -16,7 +16,8 @@ export function parseToolArgs(raw: unknown): { args?: Record<string, unknown>; e
   let value: unknown;
   try {
     value = JSON.parse(raw);
-  } catch {
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     // Name the cause and the remedy. `args` is ONE hand-escaped JSON string,
     // which is exactly the shape that breaks on a large, quote-heavy payload —
     // and the error is returned before any MCP round-trip, so there is no other
@@ -25,7 +26,7 @@ export function parseToolArgs(raw: unknown): { args?: Record<string, unknown>; e
     // succeeded on the third try by splitting the payload).
     return {
       error:
-        `args is not valid JSON: ${raw}` +
+        `args is not valid JSON: ${raw} (${err.message})` +
         " — `args` is a single hand-escaped JSON object string, which is fragile for large or quote-heavy payloads." +
         " Split the argument set across several smaller mcp_tool_call invocations (or shorten one long value), then re-call.",
     };

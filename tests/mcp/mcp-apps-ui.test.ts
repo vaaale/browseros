@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { useTestDataDir } from "../services/_test-env";
+import { createSubAgent, setAgentCapabilities } from "../../src/lib/agent/subagents/store";
 import { callServerTool, callServerToolRaw, readServerResource } from "../../src/lib/mcp/gateway";
-import { parseMcpUi } from "../../src/lib/mcp/ui";
 
 // MCP Apps (SEP-1865): a tool does NOT embed its UI in the tool result. It
 // declares `_meta.ui.resourceUri` pointing at a `ui://…` resource, and the HOST
@@ -36,11 +36,10 @@ import { parseMcpUi } from "../../src/lib/mcp/ui";
 //
 //     npm run test:unit -- tests/mcp/mcp-apps-ui.test.ts
 
-// An agent id that is NOT one of the seeded agents, so getAgent() returns
-// undefined and the allowlist is open ("unset/empty allowlist = all", gateway.ts).
-// Naming a seeded agent here would silently test the allowlist instead: `assistant`
-// ships with `mcp: [playwright, gitlab-mcp]` and denies every other server.
-const AGENT = "mcp-apps-test";
+// The caller: an agent this test creates, with no MCP list — BOS's own
+// reading of which is "every server". It used to be an id NO agent had, which
+// the gateway also let reach every server (062 A-2); that is refused now.
+const WHO = { agentId: "", caller: "test" };
 
 const UI_URI = "ui://demo/board.html";
 const UI_HTML = "<!doctype html><title>Board</title><h1>hello from the app</h1>";
@@ -136,6 +135,9 @@ test.describe("MCP Apps: the host fetches the declared ui:// resource", () => {
   test.beforeEach(async () => {
     server = await startMcpServer();
     env = useTestDataDir("mcp-apps-ui");
+    WHO.agentId = (await createSubAgent({ name: `mcp-apps-ui caller ${process.pid}`, description: "fixture", systemPrompt: "fixture", tools: [] })).id;
+    // 072: an agent reaches only the MCP servers its list names.
+    await setAgentCapabilities(WHO.agentId, { mcp: ["demo"] });
     writeFileSync(
       join(env.dir, "mcp-servers.json"),
       JSON.stringify([{ name: "demo", transport: "http", endpoint: server.endpoint }]),
@@ -143,21 +145,29 @@ test.describe("MCP Apps: the host fetches the declared ui:// resource", () => {
   });
 
   test.afterEach(async () => {
-    env.cleanup();
+    await env.cleanup();
     await server.close();
   });
 
   test("a tool declaring _meta.ui.resourceUri yields an mcp-ui payload naming that resource", async () => {
-    const res = await callServerTool("demo", "show-board", {}, AGENT);
+    const res = await callServerTool("demo", "show-board", {}, WHO);
     expect(res.error).toBeUndefined();
 
-    const ui = parseMcpUi(res.result ?? "");
-    expect(ui, "the tool result must be recognised as an MCP app").not.toBeNull();
+    const ui = res.mcpUi;
+    expect(ui, "the tool result must be recognised as an MCP app").toBeDefined();
     expect(ui!.resource).toEqual({ server: "demo", uri: UI_URI });
   });
 
+  test("the gateway separates app metadata from the result text", async () => {
+    const response = await callServerTool("demo", "show-board", {}, WHO);
+    expect(response).toMatchObject({
+      result: TOOL_TEXT,
+      mcpUi: { resource: { server: "demo", uri: UI_URI }, structured: STRUCTURED },
+    });
+  });
+
   test("the payload carries the tool's text so the model still sees the data", async () => {
-    const ui = parseMcpUi((await callServerTool("demo", "show-board", {}, AGENT)).result ?? "");
+    const ui = (await callServerTool("demo", "show-board", {}, WHO)).mcpUi;
     expect(ui!.text).toBe(TOOL_TEXT);
     expect(ui!.tool).toBe("show-board");
   });
@@ -165,21 +175,21 @@ test.describe("MCP Apps: the host fetches the declared ui:// resource", () => {
   test("the payload carries structuredContent, which is where the app reads its data", async () => {
     // Dropping this leaves the app framed, connected, and empty — the worst of
     // the failure modes, because everything looks wired up.
-    const ui = parseMcpUi((await callServerTool("demo", "show-board", {}, AGENT)).result ?? "");
+    const ui = (await callServerTool("demo", "show-board", {}, WHO)).mcpUi;
     expect(ui!.structured).toEqual(STRUCTURED);
   });
 
   test("the HTML is NOT inlined into the tool result", async () => {
     // The model reads this string. The police dashboard's document is 319 KB;
     // inlining it would spend the context window on markup the model cannot use.
-    const res = await callServerTool("demo", "show-board", {}, AGENT);
+    const res = await callServerTool("demo", "show-board", {}, WHO);
     expect(res.error).toBeUndefined();
     expect(res.result).not.toContain("hello from the app");
     expect(server.reads, "calling the tool must not read the resource").toHaveLength(0);
   });
 
   test("readServerResource fetches the document on demand", async () => {
-    const res = await readServerResource("demo", UI_URI, AGENT);
+    const res = await readServerResource("demo", UI_URI, WHO);
     expect(res.error).toBeUndefined();
     expect(res.html).toBe(UI_HTML);
     expect(server.reads).toEqual([UI_URI]);
@@ -191,7 +201,7 @@ test.describe("MCP Apps: the host fetches the declared ui:// resource", () => {
     // register an app-enhanced tool only for hosts that can render one — and a
     // text-only tool otherwise. A host that renders apps but never says so gets
     // the text-only branch and no UI, with nothing in either log to explain it.
-    await callServerTool("demo", "show-board", {}, AGENT);
+    await callServerTool("demo", "show-board", {}, WHO);
     expect(server.clientCaps.length).toBeGreaterThan(0);
     const ui = (server.clientCaps[0].extensions as Record<string, { mimeTypes?: string[] }> | undefined)?.[
       "io.modelcontextprotocol/ui"
@@ -200,11 +210,11 @@ test.describe("MCP Apps: the host fetches the declared ui:// resource", () => {
   });
 
   test("callServerToolRaw returns the untouched CallToolResult an app expects", async () => {
-    // The agent-facing path flattens a result to a string (extractText, or the
-    // MCP-UI marker). An APP is an MCP client: it parses `structuredContent` and
+    // The agent-facing path extracts result text. An APP is an MCP client:
+    // it parses `structuredContent` and
     // `isError` off the real result object, so the frame's proxy must not
     // flatten anything.
-    const res = await callServerToolRaw("demo", "show-board", {}, AGENT);
+    const res = await callServerToolRaw("demo", "show-board", {}, WHO);
     expect(res.error).toBeUndefined();
     expect(res.result).toMatchObject({
       content: [{ type: "text", text: TOOL_TEXT }],
@@ -216,12 +226,12 @@ test.describe("MCP Apps: the host fetches the declared ui:// resource", () => {
   test("callServerToolRaw enforces the same allowlist and validation as the agent path", async () => {
     // It is reached from inside a third-party document, so it must not be a
     // softer door into the same gateway.
-    expect((await callServerToolRaw("not-a-server", "show-board", {}, AGENT)).error).toContain("not-a-server");
-    expect((await callServerToolRaw("demo", "no-such-tool", {}, AGENT)).error).toContain("no-such-tool");
+    expect((await callServerToolRaw("not-a-server", "show-board", {}, WHO)).error).toContain("not-a-server");
+    expect((await callServerToolRaw("demo", "no-such-tool", {}, WHO)).error).toContain("no-such-tool");
   });
 
   test("readServerResource enforces the agent's server allowlist", async () => {
-    const res = await readServerResource("not-a-server", UI_URI, AGENT);
+    const res = await readServerResource("not-a-server", UI_URI, WHO);
     expect(res.html).toBeUndefined();
     expect(res.error).toContain("not-a-server");
   });

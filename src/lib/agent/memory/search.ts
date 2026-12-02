@@ -2,7 +2,7 @@ import "server-only";
 import * as vfs from "@/os/vfs";
 import { agentEpisodesDir } from "./paths";
 import { getTopic, listTopicSlugs, topicPath } from "./topics";
-import { embedQuery, getEmbedding } from "./embeddings";
+import { denseVectors } from "./embeddings";
 
 // Per-agent memory search (023-per-agent-memory, spec 021 FR-017; hybrid
 // dense+sparse ranking added by 028-memory-curation-retrieval, T3). Fuses
@@ -38,8 +38,8 @@ interface Candidate {
 // it behaves identically whether or not dense is available).
 const RELEVANCE_FLOOR = 0.15;
 // Bounded cold-cache dense burst (N2/R3): only the top-K sparse candidates get
-// an embedding computed on a cold cache, capping cost at 1 query embed + ≤K
-// corpus embeds per cold search. The rest join the dense signal once cached.
+// an embedding computed on a cold cache, capping a cold search at ONE call of
+// ≤ 1 + K texts (065). The rest join the dense signal once cached.
 const DENSE_BURST_K = 10;
 const FUSION_WEIGHTS = { dense: 0.4, sparse: 0.3, recency: 0.2, importance: 0.1 };
 const RECENCY_HALFLIFE_DAYS = 30;
@@ -81,17 +81,18 @@ export async function memorySearch(agentId: string, query: string, maxResults: n
 
   const denseScores: (number | null)[] = new Array(all.length).fill(null);
   if (denseSeedIdx.length > 0) {
-    const queryEmbedding = await embedQuery(query);
-    if (queryEmbedding) {
-      await Promise.all(
-        denseSeedIdx.map(async (i) => {
-          const cand = all[i];
-          if (!cand.entryId) return;
-          const vec = await getEmbedding(agentId, { id: cand.entryId, text: cand.content });
-          if (!vec) return;
-          denseScores[i] = Math.max(0, cosine(queryEmbedding, vec));
-        }),
-      );
+    // One call for the query and every seed's cache miss; null = degraded
+    // (decided in denseVectors, on the typed errors — FR-016).
+    const dense = await denseVectors(
+      agentId,
+      query,
+      denseSeedIdx.map((i) => ({ id: all[i].entryId as string, text: all[i].content })),
+    );
+    if (dense) {
+      for (const i of denseSeedIdx) {
+        const vec = dense.entries.get(all[i].entryId as string);
+        if (vec) denseScores[i] = Math.max(0, cosine(dense.query, vec));
+      }
     }
   }
 
@@ -222,8 +223,10 @@ async function collectEpisodeCandidates(agentId: string): Promise<Candidate[]> {
     let raw: string;
     try {
       raw = await vfs.readText(path);
-    } catch {
-      continue;
+    } catch (err) {
+      // Listed a moment ago and gone now (an archive pass moved it): absent.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
     }
     const filename = path.split("/").pop() ?? "";
     const dateMatch = /^(\d{4}-\d{2}-\d{2})-/.exec(filename);
@@ -258,16 +261,19 @@ function sectionAnchor(section: string): string {
 async function listMarkdownFiles(vfsDir: string): Promise<string[]> {
   const out: string[] = [];
   async function walk(p: string): Promise<void> {
+    let entries: Awaited<ReturnType<typeof vfs.list>>;
     try {
-      const entries = await vfs.list(p);
-      for (const e of entries) {
-        // Skip archive by convention (spec §Archive: episodes older than N days).
-        if (e.name === ".Archive") continue;
-        if (e.type === "dir") await walk(e.path);
-        else if (e.type === "file" && e.name.endsWith(".md")) out.push(e.path);
-      }
-    } catch {
-      /* dir doesn't exist yet — that's fine */
+      entries = await vfs.list(p);
+    } catch (err) {
+      // No Episodes directory yet: nothing to search. Anything else is an error.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    for (const e of entries) {
+      // Skip archive by convention (spec §Archive: episodes older than N days).
+      if (e.name === ".Archive") continue;
+      if (e.type === "dir") await walk(e.path);
+      else if (e.type === "file" && e.name.endsWith(".md")) out.push(e.path);
     }
   }
   await walk(vfsDir);

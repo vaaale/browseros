@@ -16,8 +16,9 @@ import {
   AlertTriangle, ChevronDown, ChevronUp, Code, Download, FilePlus2, FolderGit2, GitBranch,
   GitMerge, Lock, MoreHorizontal, Pencil, Plus, Send, Store, Trash2, ArrowUp, EyeOff, Loader2,
 } from "lucide-react";
-import { useGitRemotes, FilesystemCard, type GitFsInstance, type GitRemote } from "./versions/GitRemotesTab";
+import { useGitRemotes, FilesystemCard, RemoteActionResult, type GitFsInstance, type GitRemote } from "./versions/GitRemotesTab";
 import { useOSStore } from "@/store/os-provider";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
 
 interface Repo {
   id: string;
@@ -204,7 +205,7 @@ function RepoRow({ repo, remotes, busy, onRemove, onOpenMarketplace }: {
 
   const btn = "inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium disabled:opacity-40";
   return (
-    <div className={`rounded-lg border bg-white/[0.03] ${repo.broken || repo.problem ? "border-amber-400/20" : "border-white/10"}`}>
+    <div data-testid={`repository-${repo.id}`} className={`rounded-lg border bg-white/[0.03] ${repo.broken || repo.problem ? "border-amber-400/20" : "border-white/10"}`}>
       <div className={`flex items-start justify-between gap-3 p-3 ${expanded ? "border-b border-white/10" : ""}`}>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -232,6 +233,11 @@ function RepoRow({ repo, remotes, busy, onRemove, onOpenMarketplace }: {
               {repo.workflow && <> · <span className="text-white/50">{repo.workflow}</span></>}
             </div>
           )}
+          {/* The row's own Pull/Push (and every remote action inside it) report
+              HERE. Drawn only inside the expanded remotes card, as it was, every
+              outcome of the row's buttons — success or error — was invisible,
+              because rows start collapsed (prod, 2026-10-16). */}
+          {fs && <RemoteActionResult msg={remotes.msgByFs[fs.id] ?? null} testId={`repository-${repo.id}-result`} />}
           {repo.problem && (
             <div className="mt-2 flex items-center gap-2 rounded border border-amber-400/20 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-100">
               <AlertTriangle size={12} className="shrink-0" />
@@ -285,7 +291,7 @@ function RepoRow({ repo, remotes, busy, onRemove, onOpenMarketplace }: {
           fs={fs}
           remotes={mine}
           busyAction={remotes.busyAction}
-          msg={remotes.msgByFs[fs.id] ?? null}
+          msg={null /* shown on the row itself, above */}
           onAdd={() => remotes.openAdd(fs)}
           onEdit={(remote) => remotes.openEdit(fs, remote)}
           onAction={(action, remote) => remotes.remoteAction(fs.id, action, remote)}
@@ -301,6 +307,8 @@ export function RepositoriesTab() {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [error, setError] = useState("");
+  /** What a successful add found and did, worth saying (081: a detected workflow). */
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Repo | null>(null);
@@ -333,10 +341,11 @@ export function RepositoriesTab() {
         const r = await fetch("/api/methods");
         const d = (await r.json()) as { methods?: Array<{ id: string; label: string }> };
         if (alive) setWorkflows((d.methods ?? []).map((m) => ({ qualified: m.id, label: m.label })));
-      } catch {
+      } catch (err) {
         // The workflow list is a convenience on the Add dialog — an empty one
-        // still lets the user register with the default. Not silent: the add
-        // itself reports any real failure.
+        // still lets the user register with the default, and the add itself
+        // reports any real failure. The cause is still recorded.
+        console.error("[repositories] could not load the workflow list:", err);
         if (alive) setWorkflows([]);
       }
     })();
@@ -353,18 +362,20 @@ export function RepositoriesTab() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
         });
-        const d = (await r.json()) as { error?: string };
+        const d = (await r.json()) as { error?: string; repository?: { id?: string; detected?: string } };
         // Show the server's refusal verbatim — each one names WHY (already
         // registered, nested, not removable), and paraphrasing loses the part
         // that tells the user what to do instead.
-        if (!r.ok) { setError(d.error ?? "Failed."); return false; }
+        if (!r.ok) { setError(d.error ?? "Failed."); setNotice(""); return false; }
+        const found = d.repository?.detected;
+        setNotice(found ? `${d.repository?.id ?? "The repository"} is already laid out for ${workflows.find((w) => w.qualified.split(":")[0] === found)?.label ?? found} — it is bound to it.` : "");
         await load();
         return true;
       } finally {
         setBusy(false);
       }
     },
-    [load],
+    [load, workflows],
   );
 
   return (
@@ -384,6 +395,11 @@ export function RepositoriesTab() {
         </button>
       </div>
 
+      {notice && !error && (
+        <div className="flex shrink-0 items-start gap-2 border-b border-sky-400/20 bg-sky-400/10 px-3 py-2 text-xs text-sky-100" data-testid="repositories-notice">
+          <span className="flex-1">{notice}</span>
+        </div>
+      )}
       {error && (
         <div className="flex shrink-0 items-start gap-2 border-b border-amber-400/20 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
@@ -439,10 +455,65 @@ export function RepositoriesTab() {
         )}
       </div>
 
+      <HttpRemotesToggle />
+
       {adding && <AddDialog workflows={workflows} busy={busy} onClose={() => setAdding(false)} onAdd={op} />}
       {removing && <RemoveDialog repo={removing} busy={busy} onClose={() => setRemoving(null)} onRemove={op} />}
       {/* Adopt / force-push / add-remote / edit-remote, once for the page. */}
       {remotes.dialogs}
+    </div>
+  );
+}
+
+/** integrations/001 FR-011: an http:// remote is the user's explicit opt-in
+ *  (`allowHttpRemotes`, read by src/lib/gitops/remote-policy.ts). Not drawn
+ *  until the stored value is known — a failed read shown as "off" would let a
+ *  click save over the real setting. */
+function HttpRemotesToggle() {
+  const [allowed, setAllowed] = useState<boolean | null>(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    readConfigNamespace("self-modification")
+      .then(({ values }) => { if (alive) setAllowed(values.allowHttpRemotes === true); })
+      .catch((err: Error) => { if (alive) setError(`Could not load the http:// setting: ${err.message}`); });
+    return () => { alive = false; };
+  }, []);
+
+  const toggle = async (next: boolean) => {
+    setSaving(true);
+    setError("");
+    try {
+      await writeConfigNamespace("self-modification", { allowHttpRemotes: next });
+      setAllowed(next);
+    } catch (err) {
+      setError(`Not saved: ${(err as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="shrink-0 border-t border-white/10 px-4 py-2 text-[11px]">
+      {allowed !== null && (
+        <label className="flex items-start gap-2 text-white/60">
+          <input
+            type="checkbox"
+            checked={allowed}
+            disabled={saving}
+            onChange={(e) => void toggle(e.target.checked)}
+            className="mt-0.5"
+            data-testid="allow-http-remotes"
+          />
+          <span>
+            <span className="text-white/80">Allow http:// remotes</span> — for a self-hosted server that does not speak
+            https. Code and credentials then cross the network unencrypted. Off: only https://, ssh:// and git@host:path.
+          </span>
+        </label>
+      )}
+      {error && <p className="text-amber-200">{error}</p>}
     </div>
   );
 }
@@ -457,6 +528,13 @@ function AddDialog({ workflows, busy, onClose, onAdd }: {
   const [url, setUrl] = useState("");
   const [id, setId] = useState("");
   const [kind, setKind] = useState("arbitrary");
+  const isMarketplace = kind === "marketplace";
+  // A marketplace's id is its folder name — fixed for its life (071 FR-075) —
+  // so it is suggested from the repository's own name rather than left blank.
+  // Only until the user types one of their own.
+  const [idEdited, setIdEdited] = useState(false);
+  const suggestedId = (url.trim().replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() ?? "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[.-]+/, "");
+  const shownId = idEdited || !isMarketplace || mode !== "clone" ? id : suggestedId;
   const [provider, setProvider] = useState("");
   // Shown beside "Detect from URL" so the choice is visible before submitting,
   // rather than something the user discovers went wrong on the first pull.
@@ -491,10 +569,12 @@ function AddDialog({ workflows, busy, onClose, onAdd }: {
               <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="git@github.com:you/app.git" className={field} />
             </div>
           )}
-          <div className="grid grid-cols-[140px_1fr] items-center gap-2">
-            <label className="text-xs text-white/60">Name</label>
-            <input value={id} onChange={(e) => setId(e.target.value)} placeholder="my-app" className={field} />
-          </div>
+          {!isMarketplace && (
+            <div className="grid grid-cols-[140px_1fr] items-center gap-2">
+              <label className="text-xs text-white/60">Name</label>
+              <input value={id} onChange={(e) => setId(e.target.value)} placeholder="my-app" className={field} />
+            </div>
+          )}
           {mode === "clone" && (
             <div className="grid grid-cols-[140px_1fr] items-center gap-2">
               <label className="text-xs text-white/60">Provider</label>
@@ -513,25 +593,53 @@ function AddDialog({ workflows, busy, onClose, onAdd }: {
               <option value="marketplace">Marketplace</option>
             </select>
           </div>
-          <div className="grid grid-cols-[140px_1fr] items-center gap-2">
-            <label className="text-xs text-white/60">Workflow</label>
-            <select value={workflow} onChange={(e) => setWorkflow(e.target.value)} className={field}>
-              <option value="">Default</option>
-              {workflows.map((w) => <option key={w.qualified} value={w.qualified}>{w.label}</option>)}
-            </select>
-          </div>
+          {isMarketplace && (
+            <div className="grid grid-cols-[140px_1fr] items-start gap-2">
+              <label className="pt-1.5 text-xs text-white/60">Id</label>
+              <div>
+                <input
+                  value={shownId}
+                  onChange={(e) => { setIdEdited(true); setId(e.target.value); }}
+                  placeholder="my-apps"
+                  className={`${field} w-full`}
+                />
+                <p className="mt-1 text-[10px] text-white/35">
+                  {mode === "clone" ? "From the repository's name. " : ""}Its folder under user-marketplaces/ — it cannot be changed later. The name you see everywhere else comes from its marketplace.json.
+                </p>
+              </div>
+            </div>
+          )}
+          {/* A marketplace binds a workflow per ITEM, so a repository-wide one
+              would mean nothing for it. */}
+          {!isMarketplace && (
+            <div className="grid grid-cols-[140px_1fr] items-center gap-2">
+              <label className="text-xs text-white/60">Workflow</label>
+              <select value={workflow} onChange={(e) => setWorkflow(e.target.value)} className={field}>
+                {/* 081 D4: none chosen → the framework the repository is
+                    already laid out for, identified by its own files; else
+                    the default. */}
+                <option value="">Detect from the repository, else the default</option>
+                {workflows.map((w) => <option key={w.qualified} value={w.qualified}>{w.label}</option>)}
+              </select>
+            </div>
+          )}
         </div>
 
         <div className="mt-3 space-y-1.5 rounded border border-white/10 bg-black/20 px-2.5 py-2 text-[11px] text-white/50">
-          <p>
-            {kind === "marketplace"
-              ? "A marketplace holds many items, and each one picks its own workflow."
-              : "A project repository is one project, and picks one workflow for all of it."}
-          </p>
-          <p>
-            Specs are written into a folder the workflow chooses — the rest of the repository is left alone, and every
-            change lands on a feature branch.
-          </p>
+          {isMarketplace ? (
+            <>
+              <p>A marketplace holds many items, and each one picks its own workflow. Everything in it is yours: its apps run without a consent prompt.</p>
+              <p>Its item ids must not clash with another of your marketplaces — a fork and its upstream cannot both be added here.</p>
+            </>
+          ) : (
+            <>
+              <p>A project repository is one project, and picks one workflow for all of it.</p>
+              <p>
+                Specs are written into a folder the workflow chooses — the rest of the repository is left alone, and every
+                change lands on a feature branch.
+              </p>
+            </>
+          )}
           {provider !== "generic" && (provider || detected !== "Generic") && detected && (
             <p>Credentials come from <span className="text-white/70">Settings → Integrations → Git Providers</span>.</p>
           )}
@@ -540,15 +648,15 @@ function AddDialog({ workflows, busy, onClose, onAdd }: {
         <div className="mt-5 flex justify-end gap-2">
           <button onClick={onClose} className="rounded bg-white/10 px-3 py-1.5 text-xs hover:bg-white/20">Cancel</button>
           <button
-            disabled={busy || !id.trim() || (mode === "clone" && !url.trim())}
+            disabled={busy || !shownId.trim() || (mode === "clone" && !url.trim())}
             onClick={async () => {
               const ok = await onAdd({
                 op: "add",
-                id: id.trim(),
+                id: shownId.trim(),
                 kind,
                 url: mode === "clone" ? url.trim() : undefined,
                 provider: mode === "clone" && provider ? provider : undefined,
-                workflow: workflow || undefined,
+                workflow: !isMarketplace && workflow ? workflow : undefined,
               });
               if (ok) onClose();
             }}
@@ -570,7 +678,9 @@ function RemoveDialog({ repo, busy, onClose, onRemove }: {
   onClose: () => void;
   onRemove: (body: Record<string, unknown>) => Promise<boolean>;
 }) {
-  const [mode, setMode] = useState<"forget" | "delete">("forget");
+  // A marketplace's folder IS its registration (071): there is no forget.
+  const isMarketplace = repo.kind === "marketplace";
+  const [mode, setMode] = useState<"forget" | "delete">(isMarketplace ? "delete" : "forget");
   const go = async () => {
     if (await onRemove({ op: "remove", id: repo.id, mode })) onClose();
   };
@@ -578,16 +688,20 @@ function RemoveDialog({ repo, busy, onClose, onRemove }: {
     <div className="fixed inset-0 z-[200000] flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div className="w-[460px] max-w-[92vw] rounded-2xl border border-white/10 bg-[#15171e] p-6 text-sm shadow-2xl">
         <h4 className="text-[13px] font-semibold">Remove “{repo.label}”</h4>
-        <p className="mt-1 text-[11px] text-white/50">These are different. Choose deliberately.</p>
+        <p className="mt-1 text-[11px] text-white/50">
+          {isMarketplace ? "A marketplace lives inside BrowserOS, so removing it deletes it." : "These are different. Choose deliberately."}
+        </p>
 
         <div className="mt-4 space-y-2">
-          <button onClick={() => setMode("forget")} className={`w-full rounded border p-3 text-left ${mode === "forget" ? "border-white/30 bg-white/10" : "border-white/10 bg-black/30 hover:bg-white/5"}`}>
-            <div className="flex items-center gap-1.5 text-xs font-medium"><EyeOff size={14} /> Forget it</div>
-            <p className="mt-1 text-[11px] text-white/40">BrowserOS stops tracking it. <b className="text-white/70">The files stay on disk.</b></p>
-          </button>
+          {!isMarketplace && (
+            <button onClick={() => setMode("forget")} className={`w-full rounded border p-3 text-left ${mode === "forget" ? "border-white/30 bg-white/10" : "border-white/10 bg-black/30 hover:bg-white/5"}`}>
+              <div className="flex items-center gap-1.5 text-xs font-medium"><EyeOff size={14} /> Forget it</div>
+              <p className="mt-1 text-[11px] text-white/40">BrowserOS stops tracking it. <b className="text-white/70">The files stay on disk.</b></p>
+            </button>
+          )}
           <button onClick={() => setMode("delete")} className={`w-full rounded border p-3 text-left ${mode === "delete" ? "border-rose-500/40 bg-rose-500/15" : "border-rose-500/20 bg-rose-500/5 hover:bg-rose-500/10"}`}>
             <div className="flex items-center gap-1.5 text-xs font-medium text-rose-200"><Trash2 size={14} /> Delete it</div>
-            <p className="mt-1 text-[11px] text-rose-200/70">Removes the working copy from disk.</p>
+            <p className="mt-1 text-[11px] text-rose-200/70">{isMarketplace ? "Removes the repository from disk." : "Removes the working copy from disk."}</p>
           </button>
         </div>
 

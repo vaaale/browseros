@@ -1,5 +1,6 @@
 import "server-only";
 import type { Agent } from "./types";
+import { getAgent } from "./store";
 
 // ADR-12 (Workflow Manager service-tools): a headless EPHEMERAL agent is never
 // persisted (there is no data/agents/<id>), so `getAgent(id)` — and therefore
@@ -37,4 +38,16 @@ export function getInRunAgent(runId: string): Agent | undefined {
 /** Drop a run's registration (called from the run's `finally`). */
 export function clearInRunAgent(runId: string): void {
   store().delete(runId);
+}
+
+/** The agent a run's tool call acts as: the persisted agent `agentId`, or —
+ *  for a headless ephemeral run — the in-memory agent registered for `runId`
+ *  under that same id. Undefined: no such agent, which callers refuse, never
+ *  read as "every permission". The one resolution behind the MCP gateway's
+ *  allow-list and `agent_create`'s bound on what an agent may grant. */
+export async function agentOfRun(agentId: string, runId?: string): Promise<Agent | undefined> {
+  const persisted = await getAgent(agentId);
+  if (persisted) return persisted;
+  const inRun = runId ? getInRunAgent(runId) : undefined;
+  return inRun?.id === agentId ? inRun : undefined;
 }

@@ -9,8 +9,8 @@ import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import path from "path";
 import { promises as fs } from "fs";
-import { execFile } from "child_process";
-import { promisify } from "util";
+import { execFile as exec } from "@/lib/process";
+import { orAbsent, pathExists } from "@/os/path-exists";
 import { specsRoot } from "@/os/specs-dir";
 import { listStores } from "@/lib/specs/stores";
 import { kindOf, bindingScopeOf } from "@/lib/specs/store-kind";
@@ -20,7 +20,6 @@ import { BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
 
 const PROJECT_PREFIX = BRANCH_PREFIXES.project;
 
-const exec = promisify(execFile);
 const COMPONENT = "api.repositories";
 
 export interface RepositoryRow {
@@ -155,14 +154,14 @@ async function marketplaceItemCount(repoRoot: string): Promise<number | undefine
  *  these — correctly, they cannot be read — so they are collected separately. */
 async function brokenLinks(known: Set<string>): Promise<RepositoryRow[]> {
   const root = specsRoot();
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+  const entries = (await orAbsent(fs.readdir(root, { withFileTypes: true }))) ?? [];
   const out: RepositoryRow[] = [];
   for (const e of entries) {
     if (e.name.startsWith(".") || known.has(e.name)) continue;
     if (!e.isSymbolicLink()) continue;
     const link = path.join(root, e.name);
-    if (await fs.stat(link).then(() => true).catch(() => false)) continue;
-    const target = await fs.readlink(link).catch(() => "?");
+    if (await pathExists(link)) continue; // follows the link: a target that resolves is not broken
+    const target = await fs.readlink(link);
     out.push({
       id: e.name,
       label: e.name,
@@ -181,7 +180,7 @@ async function brokenLinks(known: Set<string>): Promise<RepositoryRow[]> {
 
 /** The repositories BOS knows about that are NOT spec stores.
  *
- *  `user-apps` (the local marketplace) and `bos-src` (BrowserOS's own checkout)
+ *  The user's marketplaces (071) and `bos-src` (BrowserOS's own checkout)
  *  are real git repositories with real remotes, and neither has a spec store:
  *  a marketplace's stores are its ITEMS, and BOS's source is code, not specs. So
  *  `listStores()` has never yielded them and a page built from it alone showed
@@ -209,9 +208,10 @@ async function nonStoreRepositories(known: Set<string>): Promise<RepositoryRow[]
       repoRoot: fs.root,
       ...(isSource ? {} : { itemCount: await marketplaceItemCount(fs.root) }),
       writable: true,
-      // BOS's own. Removing either from here would break the running system,
-      // and an action that always refuses is worse than no action (FR-007).
-      removable: false,
+      // BrowserOS's own source cannot be removed — that would break the
+      // running system, and an action that always refuses is worse than no
+      // action (FR-007). A marketplace is the user's, and is (071).
+      removable: !isSource,
       ...(await gitState(fs.root)),
     });
   }
@@ -298,13 +298,21 @@ export async function POST(req: NextRequest) {
     if (op === "detect") {
       return NextResponse.json({ method: await detectMethod(String(body.path ?? "")) });
     }
+    const provider = body.provider === "github" || body.provider === "gitlab" || body.provider === "generic" ? body.provider : undefined;
+    // A MARKETPLACE is one of the user's own (071): a repository under
+    // user-marketplaces/, not a spec store — see marketplace/writable-admin.ts.
+    if (op === "add" && body.kind === "marketplace") {
+      const { addWritableMarketplace } = await import("@/lib/marketplace/writable-admin");
+      const marketplace = await addWritableMarketplace({ id: String(body.id ?? ""), url: body.url ? String(body.url) : undefined, provider });
+      return NextResponse.json({ repository: { id: marketplace.id, repoRoot: marketplace.root, kind: "marketplace" } });
+    }
     if (op === "add") {
       const repo = await registerRepository({
         id: String(body.id ?? ""),
         label: body.label ? String(body.label) : undefined,
-        kind: body.kind === "marketplace" ? "marketplace" : "arbitrary",
+        kind: "arbitrary",
         url: body.url ? String(body.url) : undefined,
-        provider: body.provider === "github" || body.provider === "gitlab" || body.provider === "generic" ? body.provider : undefined,
+        provider,
         workflow: body.workflow ? String(body.workflow) : undefined,
       });
       return NextResponse.json({ repository: repo });
@@ -316,6 +324,16 @@ export async function POST(req: NextRequest) {
       // make on the user's behalf, so an unrecognised mode is not coerced.
       if (body.mode !== "delete" && body.mode !== "forget") {
         return NextResponse.json({ error: 'mode must be "forget" or "delete".' }, { status: 400 });
+      }
+      const id = String(body.id ?? "");
+      const { listWritableMarketplaces } = await import("@/lib/marketplace/writable");
+      if ((await listWritableMarketplaces()).some((m) => m.id === id)) {
+        // The folder IS the registration (071 Clarify Q3): forgetting it would
+        // be deleting it, so there is no forget to offer.
+        if (mode !== "delete") return NextResponse.json({ error: `"${id}" is one of your marketplaces: it can only be deleted, not forgotten.` }, { status: 400 });
+        const { removeWritableMarketplace } = await import("@/lib/marketplace/writable-admin");
+        await removeWritableMarketplace(id);
+        return NextResponse.json({ ok: true });
       }
       await deregisterRepository(String(body.id ?? ""), mode);
       return NextResponse.json({ ok: true });

@@ -4,7 +4,8 @@ import path from "path";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { dataDir } from "@/os/data-dir";
 import { typeMatches } from "./types";
-import type { EventRecord, EventState, EventSummaryView, HandlerRegistration, HandlerPreference } from "./types";
+import type { EventRecord, EventState, EventSummaryView, HandlerRegistration } from "./types";
+import { logger } from "@/lib/logging";
 
 // Persistence layer for the event kernel (034-event-notification-system,
 // design.md §3.4 / ADR-4). Layout under root (default dataDir()/events/):
@@ -13,7 +14,6 @@ import type { EventRecord, EventState, EventSummaryView, HandlerRegistration, Ha
 //   events/<YYYY-MM>.jsonl  — immutable event bodies, append-only (O(1) per emit)
 //   state/<YYYY-MM>.json    — mutable per-event state for that month
 //   handlers.json       — handler registry (written immediately — rare admin op)
-//   preferences.json    — default-UI-handler preferences (written immediately)
 //
 // Deliberate simplification vs. the literal design doc: EventState for EVERY
 // event (not just the current month) is held warm in memory alongside the
@@ -39,7 +39,6 @@ interface StoreShape {
   sequences: Map<string, number>;
   states: Map<string, EventState>;
   handlers: Map<string, HandlerRegistration>;
-  preferences: Map<string, HandlerPreference>;
   dirtyEventIds: Set<string>;
   indexDirty: boolean;
   changesSinceCheckpoint: number;
@@ -60,7 +59,6 @@ function freshState(root: string): StoreShape {
     sequences: new Map(),
     states: new Map(),
     handlers: new Map(),
-    preferences: new Map(),
     dirtyEventIds: new Set(),
     indexDirty: false,
     changesSinceCheckpoint: 0,
@@ -94,9 +92,6 @@ function indexPath(root: string): string {
 function handlersPath(root: string): string {
   return path.join(root, "handlers.json");
 }
-function preferencesPath(root: string): string {
-  return path.join(root, "preferences.json");
-}
 
 function stopCheckpointTimer(): void {
   const s = g.__bosEventStore;
@@ -111,6 +106,14 @@ function stopCheckpointTimer(): void {
 export function setStoreRoot(root: string): void {
   stopCheckpointTimer();
   g.__bosEventStore = freshState(root);
+}
+
+/** Test seam — forgets the store, root included, so the next use resolves
+ *  `dataDir()/events` afresh. A store left pointing at a test's removed root
+ *  is recreated there by the next caller (tests/events/fixture-cleanup.test.ts). */
+export function _forgetStoreForTests(): void {
+  stopCheckpointTimer();
+  delete g.__bosEventStore;
 }
 
 export function getStoreRoot(): string {
@@ -130,7 +133,6 @@ export async function initStore(): Promise<void> {
   await fs.mkdir(path.join(s.root, "state"), { recursive: true });
 
   await loadHandlers(s);
-  await loadPreferences(s);
 
   const loadedFromIndex = await tryLoadIndex(s);
   if (!loadedFromIndex) await rebuildFromShards(s);
@@ -144,18 +146,17 @@ export async function initStore(): Promise<void> {
 async function loadHandlers(s: StoreShape): Promise<void> {
   try {
     const raw = await fs.readFile(handlersPath(s.root), "utf8");
-    const arr = JSON.parse(raw) as HandlerRegistration[];
-    for (const h of arr) s.handlers.set(h.handlerId, h);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-}
-
-async function loadPreferences(s: StoreShape): Promise<void> {
-  try {
-    const raw = await fs.readFile(preferencesPath(s.root), "utf8");
-    const arr = JSON.parse(raw) as HandlerPreference[];
-    for (const p of arr) s.preferences.set(p.eventType, p);
+    const arr = JSON.parse(raw) as (HandlerRegistration | { mode: "ui"; handlerId: string })[];
+    // 034 persisted the UI handlers apps declared; 086 derives them per request, so
+    // they are not registrations. The Supervisor's migration removes the rows; any
+    // that are still here (data read before it ran) are not loaded — and it is said.
+    const legacy = arr.filter((h) => h.mode === "ui");
+    if (legacy.length) {
+      logger().warn("events.store", `ignoring ${legacy.length} UI handler row(s) in handlers.json left by 034 — app handlers are derived from the installed apps now (migration: node tools/migrate/086-app-associations.mjs)`, {
+        handlerIds: legacy.map((h) => h.handlerId),
+      });
+    }
+    for (const h of arr) if (h.mode === "headless") s.handlers.set(h.handlerId, h);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
@@ -552,24 +553,6 @@ export async function removeHandler(handlerId: string): Promise<HandlerRegistrat
 }
 async function flushHandlers(s: StoreShape): Promise<void> {
   await writeFileAtomic(handlersPath(s.root), JSON.stringify(Array.from(s.handlers.values()), null, 2));
-}
-
-// ── Preferences ──────────────────────────────────────────────────────────
-
-export function getPreference(eventType: string): HandlerPreference | undefined {
-  return state().preferences.get(eventType);
-}
-export function listPreferences(): HandlerPreference[] {
-  return Array.from(state().preferences.values());
-}
-export async function setPreference(eventType: string, preferredHandlerId: string | null): Promise<void> {
-  const s = state();
-  if (preferredHandlerId) s.preferences.set(eventType, { eventType, preferredHandlerId, ts: Date.now() });
-  else s.preferences.delete(eventType);
-  await flushPreferences(s);
-}
-async function flushPreferences(s: StoreShape): Promise<void> {
-  await writeFileAtomic(preferencesPath(s.root), JSON.stringify(Array.from(s.preferences.values()), null, 2));
 }
 
 // ── Checkpoint (R3): outside the emit mutex, dual cadence ──────────────────

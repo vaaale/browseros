@@ -12,8 +12,9 @@
 // run-command.ts) so Next.js dev recompiles don't orphan active runs.
 
 import type { ChatMessage } from "./messages";
-import type { RunEvent, RunEventInput, RunStatus, RunFinishReason } from "./run-events";
+import type { RunEvent, RunEventInput, RunStatus, RunFinishReason, RunFailure } from "./run-events";
 import type { AssistantTool, ToolDeclaration } from "./tools";
+import { logger } from "@/lib/logging";
 
 /** How long a finished run's event log stays attachable (late viewers, e2e). */
 const RETENTION_MS = 5 * 60_000;
@@ -36,6 +37,9 @@ export interface Run {
   startedAt: number;
   status: RunStatus;
   error?: string;
+  /** Why a hook failed the run, as fields (067 FR-004) — kept beside `error`
+   *  for whoever asks after the run. */
+  failure?: RunFailure;
   events: RunEvent[];
   seq: number;
   listeners: Set<(e: RunEvent) => void>;
@@ -86,10 +90,18 @@ export class RunManager {
   private runs = new Map<string, Run>();
   private byConversation = new Map<string, string>();
 
-  /** Create a run. Throws when the conversation already has an active run. */
-  create(conversationId: string, agentId: string): Run {
+  /** Create a run. Throws when the conversation already has an active run.
+   *
+   *  `claimsConversation: false` makes a run that is NOT "the conversation's
+   *  run": it does not take the slot and does not displace whatever holds it.
+   *  That is what a DRAFT is (059 FR-022) — it appends nothing and persists
+   *  nothing, so it neither races a live reply nor should steal the slot that
+   *  the reconnect probe, the active-run refusals and the desktop's list all
+   *  read. */
+  create(conversationId: string, agentId: string, opts: { claimsConversation?: boolean } = {}): Run {
+    const claims = opts.claimsConversation !== false;
     const activeId = this.byConversation.get(conversationId);
-    if (activeId && this.runs.get(activeId)?.status === "running") {
+    if (claims && activeId && this.runs.get(activeId)?.status === "running") {
       throw new ActiveRunError(activeId);
     }
     const run: Run = {
@@ -110,7 +122,7 @@ export class RunManager {
       inboxClosed: false,
     };
     this.runs.set(run.id, run);
-    this.byConversation.set(conversationId, run.id);
+    if (claims) this.byConversation.set(conversationId, run.id);
     return run;
   }
 
@@ -119,7 +131,16 @@ export class RunManager {
   }
 
   /** The conversation's active (still running) run, if any. */
-  activeFor(conversationId: string): Run | undefined {
+  /** Is a run active IN THIS PROCESS?
+   *
+   *  Named for what it can actually answer (063 FR-006a). The run manager
+   *  lives on `globalThis`, so this is per process: a "no" is only ever
+   *  optimistic about another process's run. Harmless for a status badge,
+   *  unacceptable for a decision to overwrite — those ask
+   *  `conversationRunActive` (`@/lib/locks/conversation-lock`).
+   *
+   *  G-2 happened because one name promised both. */
+  activeInThisProcess(conversationId: string): Run | undefined {
     const id = this.byConversation.get(conversationId);
     const run = id ? this.runs.get(id) : undefined;
     return run?.status === "running" ? run : undefined;
@@ -145,8 +166,11 @@ export class RunManager {
     for (const l of run.listeners) {
       try {
         l(event);
-      } catch {
-        /* a broken viewer never affects the run */
+      } catch (err) {
+        // Contained on purpose — a broken viewer must never stop the run or
+        // the other viewers — but reported with its cause (067 A-5): a viewer
+        // that threw on every event used to leave no trace at all.
+        logger().error("assistant.run", `a viewer of run ${run.id} failed on its ${event.type} event`, err, { runId: run.id, seq: event.seq });
       }
     }
     return event;
@@ -154,13 +178,14 @@ export class RunManager {
 
   /** Terminal transition. Emits run_finished, settles stragglers, schedules
    *  retention cleanup. Idempotent. */
-  finish(run: Run, reason: RunFinishReason, error?: string): void {
+  finish(run: Run, reason: RunFinishReason, error?: string, failure?: RunFailure): void {
     if (run.status !== "running") return;
     run.status = reason;
     run.error = error;
+    if (failure) run.failure = failure;
     for (const [, pending] of run.pendingFrontend) pending.settle({ kind: "cancelled" });
     run.pendingFrontend.clear();
-    this.emit(run, { type: "run_finished", reason, error });
+    this.emit(run, { type: "run_finished", reason, error, ...(failure ? { failure } : {}) });
     if (this.byConversation.get(run.conversationId) === run.id) {
       this.byConversation.delete(run.conversationId);
     }

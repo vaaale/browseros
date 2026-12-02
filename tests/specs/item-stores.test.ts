@@ -4,28 +4,50 @@
 // discovery (owner/writable/originLabel), pipeline single-implicit-feature
 // handling, and the git-safety fix (commitScoped) — a write inside one
 // item's spec/ must never sweep in or commit an unrelated item's dirty,
-// uncommitted files elsewhere in the same shared user-apps repo, and must
+// uncommitted files elsewhere in the same shared marketplace repo, and must
 // never `git init` a stray nested repo inside the spec/ subfolder.
+// 071: the user's own items live in one of their marketplaces,
+// `user-marketplaces/<id>/items/<item>` — here the marketplace `own`.
 //   npm run test:unit -- tests/specs/item-stores.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
-import { mkdirSync, writeFileSync, symlinkSync, appendFileSync } from "fs";
+import { mkdirSync, writeFileSync, symlinkSync, appendFileSync, existsSync } from "fs";
 import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
-import { listCatalog } from "../../src/lib/marketplace/client";
 import { listStores } from "../../src/lib/specs/stores";
 import { specTree, listSpecifications, getSpecification, nextFeatureId } from "../../src/lib/specs/pipeline";
 import * as specfs from "../../src/lib/dev/spec-fs";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 }
 
-/** Lays out a local item (under user-apps/items/<id>) with a spec/ facet,
- *  and — via the dataDir()/system/<id> symlink — installs it (035). */
+/** The user's own marketplace these tests' items live in (071). */
+const MARKETPLACE = "own";
+
+/** `<dataDir>/user-marketplaces/own` — a git repo, created on first use. */
+function ownMarketplace(dataDir: string): string {
+  const root = join(dataDir, "user-marketplaces", MARKETPLACE);
+  return existsSync(root) ? root : makeMarketplace(dataDir, MARKETPLACE);
+}
+
+/** Commit everything laid out in the marketplace — the user's committed state.
+ *  (Before 071 `listCatalog()` did this as a side effect of ensureRepo()ing
+ *  user-apps; a user's marketplace is now a repo they made, and BOS commits
+ *  nothing in it on read.) */
+function commitMarketplace(dataDir: string): string {
+  const root = ownMarketplace(dataDir);
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-q", "-m", "items"]);
+  return root;
+}
+
+/** Lays out a local item (under user-marketplaces/own/items/<id>) with a spec/
+ *  facet, and — via the dataDir()/system/<id> symlink — installs it (035). */
 function layOutLocalItemWithSpec(dataDir: string, id: string, specBody: string): string {
-  const itemPath = join(dataDir, "user-apps", "items", id);
+  const itemPath = join(ownMarketplace(dataDir), "items", id);
   mkdirSync(join(itemPath, "spec"), { recursive: true });
   writeFileSync(join(itemPath, "spec", "spec.md"), specBody);
   mkdirSync(join(dataDir, "system"), { recursive: true });
@@ -34,7 +56,7 @@ function layOutLocalItemWithSpec(dataDir: string, id: string, specBody: string):
 }
 
 function layOutLocalItemWithApp(dataDir: string, id: string): string {
-  const itemPath = join(dataDir, "user-apps", "items", id);
+  const itemPath = join(ownMarketplace(dataDir), "items", id);
   mkdirSync(join(itemPath, "app"), { recursive: true });
   writeFileSync(join(itemPath, "app", "index.html"), "<!doctype html><title>test app</title>");
   mkdirSync(join(dataDir, "system"), { recursive: true });
@@ -56,10 +78,7 @@ test("discovers an installed local item's spec/ facet as its own writable store"
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nDocuments the widget item.\n");
     layOutLocalItemWithApp(dir, "other");
-    // Discovering the local marketplace also ensureRepo()s user-apps/ — the
-    // repo boundary git's own `add -A` walk must stop at, both here and in
-    // the write-isolation test below.
-    await listCatalog();
+    commitMarketplace(dir);
 
     const stores = await listStores();
     const widget = stores.find((s) => s.id === "item-widget");
@@ -75,7 +94,7 @@ test("discovers an installed local item's spec/ facet as its own writable store"
     expect(other?.owner).toBe("item");
     expect(other?.writable).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -83,12 +102,12 @@ test("a local item is discoverable as a store even when never installed — edit
   const { dir, cleanup } = useTestDataDir("item-store-uninstalled");
   try {
     // No dataDir()/system/<id> symlink here — just the item sitting in the
-    // user's own user-apps/items/, e.g. from cloning a marketplace repo
-    // straight into user-apps outside BOS's install flow.
-    const itemPath = join(dir, "user-apps", "items", "widget");
+    // user's own marketplace's items/, e.g. from cloning a marketplace repo
+    // straight into user-marketplaces/ outside BOS's install flow.
+    const itemPath = join(ownMarketplace(dir), "items", "widget");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec.md"), "# Widget Spec\n\nDocuments the widget item.\n");
-    await listCatalog();
+    commitMarketplace(dir);
 
     const stores = await listStores();
     const widget = stores.find((s) => s.id === "item-widget");
@@ -97,7 +116,7 @@ test("a local item is discoverable as a store even when never installed — edit
     expect(widget?.writable).toBe(true);
     expect(widget?.originLabel).toBe("local");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -107,10 +126,10 @@ test("an item with neither an app/ nor a spec/ facet yet still gets a store — 
     // Just a bare folder — e.g. a freshly cloned marketplace repo whose items
     // haven't been scaffolded with app/ or spec/ yet, or a stray README-only
     // directory. It must still show up so it can be worked on.
-    const itemPath = join(dir, "user-apps", "items", "bare");
+    const itemPath = join(ownMarketplace(dir), "items", "bare");
     mkdirSync(itemPath, { recursive: true });
     writeFileSync(join(itemPath, "README.md"), "not an app or spec facet\n");
-    await listCatalog();
+    commitMarketplace(dir);
 
     const stores = await listStores();
     const bare = stores.find((s) => s.id === "item-bare");
@@ -118,25 +137,25 @@ test("an item with neither an app/ nor a spec/ facet yet still gets a store — 
     expect(bare?.owner).toBe("item");
     expect(bare?.writable).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("marketplace-sourced item is excluded from item stores entirely — User Apps only surfaces items that live in user-apps", async () => {
+test("marketplace-sourced item is excluded from item stores entirely — User Apps only surfaces items that live in the user's own marketplaces", async () => {
   const { dir, cleanup } = useTestDataDir("item-store-marketplace");
   try {
     layOutMarketplaceItemWithSpec(dir, "acme", "gadget", "# Gadget Spec\n");
     const stores = await listStores();
-    // "User Apps" means "lives in MY user-apps repo" — an item installed from
-    // a marketplace clone isn't in user-apps at all (a real report: an item
-    // named "terminal" showed up there despite not existing anywhere under
-    // user-apps), so it must not get its own store here at all, not merely a
-    // read-only one.
+    // "User Apps" means "lives in one of MY marketplace repos" — an item
+    // installed from a registered marketplace clone isn't in them at all (a
+    // real report: an item named "terminal" showed up there despite not
+    // existing anywhere under the user's own repo), so it must not get its own
+    // store here at all, not merely a read-only one.
     expect(stores.find((s) => s.id === "item-gadget")).toBeUndefined();
 
     await expect(specfs.writeFile("item-gadget/spec.md", "nope")).rejects.toThrow(/unknown spec store/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -144,7 +163,7 @@ test("specTree/listSpecifications treat an item store as one implicit feature", 
   const { dir, cleanup } = useTestDataDir("item-store-tree");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nDocuments the widget item.\n");
-    await listCatalog();
+    commitMarketplace(dir);
 
     const tree = await specTree();
     const group = tree.find((g) => g.path === "item-widget");
@@ -168,7 +187,7 @@ test("specTree/listSpecifications treat an item store as one implicit feature", 
     expect(direct?.title).toBe("Widget Spec");
     expect(direct?.path).toBe("item-widget");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -176,7 +195,7 @@ test("an item's spec write requires an active feature branch, like every other w
   const { dir, cleanup } = useTestDataDir("item-store-requires-branch");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nv1.\n");
-    await listCatalog(); // discovers the item, ensureRepo()s + commits user-apps/
+    commitMarketplace(dir);
 
     // The gate is UNCONDITIONAL — it does not depend on a Supervisor being
     // present (there is none in this test). Only branch ROUTING is
@@ -193,20 +212,18 @@ test("an item's spec write requires an active feature branch, like every other w
       /dev_branch_request/,
     );
 
-    const userAppsRoot = join(dir, "user-apps");
+    const userAppsRoot = ownMarketplace(dir);
     expect(git(userAppsRoot, ["show", "HEAD:items/widget/spec/spec.md"])).toContain("v1");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("an item's spec write lands on the shared user-apps repo's checkout once a branch is supplied", async () => {
+test("an item's spec write lands on its marketplace repo's checkout once a branch is supplied", async () => {
   const { dir, cleanup } = useTestDataDir("item-store-follows-checkout");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nv1.\n");
-    await listCatalog();
-
-    const userAppsRoot = join(dir, "user-apps");
+    const userAppsRoot = commitMarketplace(dir);
     // With no Supervisor there is no branch-coupled worktree to route into, so
     // the write lands in the base checkout — whichever branch that is.
     git(userAppsRoot, ["checkout", "-b", "bos/testfixture-some-feature"]);
@@ -215,11 +232,12 @@ test("an item's spec write lands on the shared user-apps repo's checkout once a 
     expect(git(userAppsRoot, ["log", "-1", "--pretty=%s"])).toContain("spec: write spec.md");
     expect(git(userAppsRoot, ["show", "bos/testfixture-some-feature:items/widget/spec/spec.md"])).toContain("v2");
 
-    // The write landed on that branch specifically — master never saw it.
-    git(userAppsRoot, ["checkout", "master"]);
-    expect(git(userAppsRoot, ["show", "master:items/widget/spec/spec.md"])).toContain("v1");
+    // The write landed on that branch specifically — main never saw it.
+    // 071: the marketplace fixture's default branch is `main`, not `master`.
+    git(userAppsRoot, ["checkout", "main"]);
+    expect(git(userAppsRoot, ["show", "main:items/widget/spec/spec.md"])).toContain("v1");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -227,10 +245,10 @@ test("nextFeatureId refuses to target an item-owned store", async () => {
   const { dir, cleanup } = useTestDataDir("item-store-next-feature-id-guard");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n");
-    await listCatalog();
+    commitMarketplace(dir);
     await expect(nextFeatureId("Some New Feature", "item-widget")).rejects.toThrow(/item-owned spec store/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -238,14 +256,14 @@ test("resolveInStore ACCEPTS a feature-branch context for an item-owned store", 
   const { dir, cleanup } = useTestDataDir("item-store-branch-guard");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n");
-    await listCatalog();
-    // user-apps is branch-coupled now, so an item store takes the same branch
+    commitMarketplace(dir);
+    // The marketplace is branch-coupled now, so an item store takes the same branch
     // context every other store does. Without a Supervisor there is no worktree
     // to route into, so this reads the base checkout rather than throwing —
     // it used to be refused outright ("does not support feature-branch context").
     expect(await specfs.readFile("item-widget/spec.md", { branch: "bos/testfixture-some-feature" })).toContain("Widget Spec");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -254,9 +272,7 @@ test("writing an item's spec commits only that item — a sibling item's unrelat
   try {
     const widgetPath = layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nv1.\n");
     const otherPath = layOutLocalItemWithApp(dir, "other");
-    await listCatalog(); // discovers both items, ensureRepo()s + commits user-apps/
-
-    const userAppsRoot = join(dir, "user-apps");
+    const userAppsRoot = commitMarketplace(dir);
     // Simulate an unrelated in-progress edit to a different item, left uncommitted.
     appendFileSync(join(otherPath, "app", "index.html"), "<p>wip</p>");
     const dirtyBefore = git(userAppsRoot, ["status", "--porcelain"]);
@@ -279,7 +295,7 @@ test("writing an item's spec commits only that item — a sibling item's unrelat
     const insideSpec = git(join(widgetPath, "spec"), ["rev-parse", "--show-toplevel"]);
     expect(insideSpec).toBe(userAppsRoot);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -307,7 +323,7 @@ test("an installed app with no spec/ yet lands in the User Apps group, never con
     mkdirSync(join(userSpecsDir, "workflow-manager"), { recursive: true });
     writeFileSync(join(userSpecsDir, "workflow-manager", "project.json"), JSON.stringify({ label: "Workflow Manager" }, null, 2));
 
-    await listCatalog();
+    commitMarketplace(dir);
     const stores = await listStores();
 
     const itemStore = stores.find((s) => s.id === "item-workflows");
@@ -326,7 +342,7 @@ test("an installed app with no spec/ yet lands in the User Apps group, never con
     expect(customizationsGroup.map((s) => s.id)).not.toContain("item-workflows");
     expect(customizationsGroup.map((s) => s.id)).toContain("user-specs");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -334,9 +350,7 @@ test("an item store's READS use the same branch as its writes — no read/write 
   const { dir, cleanup } = useTestDataDir("item-store-read-write-parity");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nv1.\n");
-    await listCatalog();
-
-    const userAppsRoot = join(dir, "user-apps");
+    const userAppsRoot = commitMarketplace(dir);
     git(userAppsRoot, ["checkout", "-b", "bos/testfixture-some-feature"]);
     const ctx = { branch: "bos/testfixture-some-feature" };
 
@@ -351,6 +365,6 @@ test("an item store's READS use the same branch as its writes — no read/write 
     const spec = listed.find((e) => e.name === "spec.md");
     expect(spec?.size).toBe((await specfs.readFile("item-widget/spec.md", ctx)).length);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -57,11 +57,11 @@ test("US1 — a provider's agents are discovered, with NO files emitted anywhere
     expect(analyst?.packId).toBe("bmad");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
-test("providers and directory roots share ONE ordering, sorted by pack id", () => {
+test("providers and directory roots share ONE ordering, sorted by pack id", async () => {
   // Not two tiers. A provider-backed pack and a file-backed one must interleave
   // deterministically, or "which agent did I get" depends on which mechanism
   // the pack happened to use.
@@ -79,7 +79,7 @@ test("providers and directory roots share ONE ordering, sorted by pack id", () =
     ]);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -110,7 +110,7 @@ test("SC-003 — a delegate-only provider is absent from the picker, still deleg
     expect((await getAgent("sm"))?.name).toBe("sm");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -152,7 +152,7 @@ test("US2 — a newly authored agent appears with NO restart, and the cache does
     expect(calls, "and the provider was actually re-invoked").toBeGreaterThan(afterFirst);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -185,7 +185,7 @@ test("R4 — an ambiguous mtime scan RE-RESOLVES rather than serving a stale res
     expect(calls, "an unreadable watch path is ambiguous ⇒ re-resolve").toBe(2);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -203,7 +203,7 @@ test("a throwing provider degrades to no agents rather than taking discovery dow
     expect((await listSubAgents()).every((a) => a.packId !== "broken")).toBe(true);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -221,6 +221,6 @@ test("unregistering a provider removes its agents", async () => {
     expect(unregisterAgentProvider("tmp"), "second removal reports nothing to remove").toBe(false);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });

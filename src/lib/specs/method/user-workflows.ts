@@ -22,15 +22,27 @@ import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
+import { writeFileAtomic } from "@/os/atomic-write";
 import { logger } from "@/lib/logging/server-logger";
-import { getMethod, registerMethod, methodPackRoot, MethodSchemaError } from "./registry";
+import { getMethod, registerMethod, unregisterMethod, methodPackRoot, methodReleasePack, MethodSchemaError } from "./registry";
+import { methodSource } from "./sources";
 import type { MethodDescriptor } from "./types";
 
 const COMPONENT = "specs.method.user-workflows";
 const FILE = "workflow.json";
 
 export const userWorkflowsRoot = (root?: string) => path.join(root ?? dataDir(), "workflows");
-const workflowDir = (id: string, root?: string) => path.join(userWorkflowsRoot(root), id);
+
+/** An id that is not a workflow id — refused before any path is built from it. */
+export class NotAWorkflowIdError extends Error {}
+
+/** `data/workflows/<id>` — the ONE place a user workflow's path is built, and
+ *  it refuses an id that is not one workflow-id segment (S5): `../vfs/x` here
+ *  once let DELETE /api/workflows remove `data/vfs/x`, and PATCH rewrite it. */
+function workflowDir(id: string, root?: string): string {
+  if (!isSafeId(id)) throw new NotAWorkflowIdError(`${JSON.stringify(id)} is not a workflow id — use lowercase letters, digits and dashes.`);
+  return path.join(userWorkflowsRoot(root), id);
+}
 
 /** One file with a DISCRIMINANT, not two file names every reader has to try in
  *  turn and then reconcile when both exist (design §3.2). */
@@ -69,6 +81,11 @@ function isSafeId(id: string): boolean {
 }
 
 export async function readUserWorkflow(id: string, root?: string): Promise<UserWorkflow | null> {
+  // No workflow of the user's can have an id that is not a workflow id —
+  // forkWorkflow refuses one and the listing skips one — so the answer is
+  // "none", and no path is built from it (S5). A pack's id with capitals or a
+  // dot then reads as "not yours", which is what it is.
+  if (!isSafeId(id)) return null;
   try {
     const raw = await fs.readFile(path.join(workflowDir(id, root), FILE), "utf8");
     return JSON.parse(raw) as UserWorkflow;
@@ -86,15 +103,19 @@ export async function listUserWorkflowIds(root?: string): Promise<string[]> {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   });
-  return entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  // A folder BOS could not have made (forkWorkflow refuses such an id) is not a
+  // workflow: named in the log, never read.
+  const foreign = dirs.filter((d) => !isSafeId(d));
+  if (foreign.length) logger().warn(COMPONENT, "folders in workflows/ whose names are not workflow ids were skipped", { folders: foreign });
+  return dirs.filter(isSafeId);
 }
 
 /** The ONE writer. `authoring.ts` edits through this rather than composing its
  *  own path and JSON, so "where a user workflow lives" is stated once. */
 export async function writeUserWorkflow(id: string, wf: UserWorkflow, root?: string): Promise<void> {
-  const dir = workflowDir(id, root);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(path.join(dir, FILE), JSON.stringify(wf, null, 2) + "\n", "utf8");
+  // Atomic, like every write under data/ (it makes the directory).
+  await writeFileAtomic(path.join(workflowDir(id, root), FILE), JSON.stringify(wf, null, 2) + "\n");
 }
 const write = writeUserWorkflow;
 
@@ -146,14 +167,27 @@ export async function forkWorkflow(sourceId: string, newId: string, label?: stri
   if (!isSafeId(newId)) throw new Error(`"${newId}" is not a valid workflow id — use lowercase letters, digits and dashes.`);
   const source = getMethod(sourceId);
   if (!source) throw new Error(`No workflow "${sourceId}" to fork.`);
+  // A method whose workflows live in the project forks there (085): a copy
+  // here is one its own tools never see.
+  const own = methodSource(methodReleasePack(sourceId))?.homeWorkflows;
+  if (own) {
+    throw new Error(
+      `${source.label} keeps its workflows in each project. Fork it there: Build Studio → Workflows → ${source.label} → ${own.label}.`,
+    );
+  }
   if (getMethod(newId)) throw new Error(`A workflow called "${newId}" already exists.`);
   if (await readUserWorkflow(newId, root)) throw new Error(`A workflow called "${newId}" already exists.`);
 
+  // A fork is a workflow chosen by its own name, never what a method's bare id
+  // means in some kind of home: it does not inherit its source's `flavor` (090)
+  // — two flavors claiming one kind would leave the choice to registration order.
+  const copied: MethodDescriptor = { ...source };
+  delete copied.flavor;
   const wf: UserWorkflow = {
     kind: "fork",
     from: sourceId,
     fromVersion: source.version,
-    descriptor: { ...source, id: newId, label: label?.trim() || `${source.label} (fork)`, builtin: false },
+    descriptor: { ...copied, id: newId, label: label?.trim() || `${source.label} (fork)`, builtin: false },
     baseline: source,
     rev: 1,
   };
@@ -163,10 +197,25 @@ export async function forkWorkflow(sourceId: string, newId: string, label?: stri
   return wf;
 }
 
-/** Delete a user workflow. The SOURCE pack is untouched — a fork owns its copy,
- *  and deleting the copy is the whole operation. */
+/** Refused: the id names no workflow the user owns — a pack's, or nothing. */
+export class NotYourWorkflowError extends Error {}
+
+/** Delete a user workflow and unregister it — THE delete, behind DELETE
+ *  /api/workflows. The SOURCE pack is untouched — a fork owns its copy, and
+ *  deleting the copy is the whole operation.
+ *
+ *  Refuses an id that is not a workflow id, and one that names no workflow of
+ *  the user's, BEFORE removing anything (S5). */
 export async function deleteUserWorkflow(id: string, root?: string): Promise<void> {
+  if (!(await readUserWorkflow(id, root))) {
+    throw new NotYourWorkflowError(
+      getMethod(id)
+        ? `"${id}" is not one of your workflows — it comes from a pack. Uninstall the pack to remove it.`
+        : `There is no workflow of yours called "${id}".`,
+    );
+  }
   await fs.rm(workflowDir(id, root), { recursive: true, force: true });
+  unregisterMethod(id);
   logger().info(COMPONENT, "user workflow deleted", { id });
 }
 
@@ -199,7 +248,7 @@ export async function registerUserWorkflows(root?: string): Promise<{ registered
       }
       // The SAME gate a pack goes through — schemaVersion, phases, sections,
       // storeRoot. A fork is not privileged for being local.
-      registerMethod(wf.descriptor, methodPackRoot(wf.from));
+      registerMethod(wf.descriptor, methodPackRoot(wf.from), wf.from, "user");
       registered.push(id);
     } catch (err) {
       const why = err instanceof MethodSchemaError ? err.message : (err as Error).message;

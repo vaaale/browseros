@@ -20,6 +20,9 @@ anything worth saving so the next session is better?"*
 - It **updates skills** when you corrected the assistant's style or a workflow, or
   when a useful technique/fix emerged — preferring to *patch an existing skill*
   over creating a new one.
+- It only changes **skills that conversation actually used**, and a skill it
+  creates never replaces one you already have. What it reads can come from web
+  pages or mail, so it cannot reach the rest of your skill library.
 - For a smooth session with nothing new, "**nothing to save**" is a perfectly valid
   outcome.
 

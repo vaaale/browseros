@@ -1,6 +1,6 @@
 import "server-only";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as exec } from "@/lib/process";
+import { pathExists } from "@/os/path-exists";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { logger } from "@/lib/logging/server-logger";
@@ -15,7 +15,6 @@ import { getGitIdentity } from "@/lib/config/store";
 //
 // Reuses the local-identity + init discipline of src/lib/gitfs/store.ts.
 
-const exec = promisify(execFile);
 const COMPONENT = "specfs.git";
 
 // A local identity so commits never fail on a machine with no global git
@@ -36,13 +35,20 @@ export async function git(cwd: string, args: string[]): Promise<string> {
     return stdout.trim();
   } catch (err) {
     logger().debug(COMPONENT, "git command failed", { cwd, args, err: String(err) });
-    throw new Error(`git ${args[0]} failed in ${cwd}: ${(err as Error).message}`);
+    // With context — and with what a caller needs to tell git's own "no" from
+    // a failure (exit code, stderr), which the bare re-wrap used to drop.
+    const e = err as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    throw Object.assign(new Error(`git ${args[0]} failed in ${cwd}: ${(err as Error).message}`, { cause: err }), {
+      code: e.code,
+      stdout: e.stdout,
+      stderr: e.stderr,
+    });
   }
 }
 
 /** Local branches present in the repo (short names). */
 export async function localBranches(repoRoot: string): Promise<string[]> {
-  const out = await git(repoRoot, ["branch", "--format=%(refname:short)"]).catch(() => "");
+  const out = await git(repoRoot, ["branch", "--format=%(refname:short)"]);
   return out.split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
@@ -50,8 +56,10 @@ export async function localBranches(repoRoot: string): Promise<string[]> {
 export async function defaultBranch(repoRoot: string): Promise<string> {
   try {
     return await git(repoRoot, ["symbolic-ref", "--short", "HEAD"]);
-  } catch {
-    return "main";
+  } catch (err) {
+    // git's own "no current branch": a detached HEAD, or no repository here.
+    if (/is not a symbolic ref|not a git repository/.test(String((err as { stderr?: unknown }).stderr ?? ""))) return "main";
+    throw err;
   }
 }
 
@@ -63,7 +71,8 @@ export async function defaultBranch(repoRoot: string): Promise<string> {
  *  code and its dirtiness is none of SpecFS's business. `git status` ignores the
  *  cwd unless given a pathspec, so this has to be asked for explicitly. */
 export async function hasUncommitted(dir: string, scoped = false): Promise<boolean> {
-  const out = await git(dir, ["status", "--porcelain", ...(scoped ? ["."] : [])]).catch(() => "");
+  // A status that fails is an error — read as "", it said "nothing uncommitted".
+  const out = await git(dir, ["status", "--porcelain", ...(scoped ? ["."] : [])]);
   return out.length > 0;
 }
 
@@ -81,10 +90,7 @@ export async function ensureWorktree(
   worktreePath: string,
   branch: string,
 ): Promise<string> {
-  const existing = await fs
-    .access(path.join(worktreePath, ".git"))
-    .then(() => true)
-    .catch(() => false);
+  const existing = await pathExists(path.join(worktreePath, ".git"));
   if (existing) {
     logger().debug(COMPONENT, "reusing existing worktree", { worktreePath, branch });
     return worktreePath;
@@ -110,12 +116,14 @@ export async function pruneWorktree(repoRoot: string, worktreePath: string): Pro
   await git(repoRoot, ["worktree", "remove", "--force", worktreePath]).catch((err) => {
     logger().warn(COMPONENT, "worktree remove failed; pruning anyway", { worktreePath, err: String(err) });
   });
-  await git(repoRoot, ["worktree", "prune"]).catch(() => {});
+  // Housekeeping after the removal above: a failed prune leaves stale metadata
+  // the next prune clears; logged, not fatal.
+  await git(repoRoot, ["worktree", "prune"]).catch((err: Error) => logger().warn(COMPONENT, "worktree prune failed", { repoRoot, err: err.message }));
 }
 
 /** Absolute paths of all worktrees registered for `repoRoot` (excludes the main one). */
 export async function listWorktrees(repoRoot: string): Promise<string[]> {
-  const out = await git(repoRoot, ["worktree", "list", "--porcelain"]).catch(() => "");
+  const out = await git(repoRoot, ["worktree", "list", "--porcelain"]);
   const paths: string[] = [];
   for (const line of out.split("\n")) {
     if (line.startsWith("worktree ")) {
@@ -144,5 +152,10 @@ export async function workingDiff(dir: string, scoped = false): Promise<string> 
   await git(dir, ["add", "-A", ...(scoped ? ["."] : [])]).catch((err) =>
     logger().debug(COMPONENT, "staging for commit message failed", { dir, err: String(err) }),
   );
-  return git(dir, ["diff", "--cached", ...pathspec]).catch(() => "");
+  // Contained, as the doc says: the message falls back to its deterministic
+  // form. The cause is logged.
+  return git(dir, ["diff", "--cached", ...pathspec]).catch((err: Error) => {
+    logger().warn(COMPONENT, "diff for the commit message failed; using the fallback message", { dir, err: err.message });
+    return "";
+  });
 }

@@ -7,7 +7,9 @@
 // surfaces over there, not here. One restore path, used by every caller.
 import { join } from "path";
 import { tmpdir } from "os";
-import { mkdirSync, writeFileSync, rmSync } from "fs";
+import { mkdirSync, writeFileSync } from "fs";
+import { pinDataDir } from "../_pin-data-dir";
+import { removeAfterLogs } from "../services/_test-env";
 
 /** A fake Chromium so detectPlaywright() reports a browser without one installed. */
 export function layBrowser(root: string): void {
@@ -34,20 +36,16 @@ export async function withSandbox(
   writeFileSync(join(data, "config", "browser-automation.json"), JSON.stringify(config));
   layBrowser(browsers);
 
-  const prev = {
-    data: process.env.BOS_DATA_DIR,
-    browsers: process.env.PLAYWRIGHT_BROWSERS_PATH,
-  };
-  process.env.BOS_DATA_DIR = data;
+  const prev = { browsers: process.env.PLAYWRIGHT_BROWSERS_PATH };
+  const unpin = pinDataDir(data);
   process.env.PLAYWRIGHT_BROWSERS_PATH = browsers;
   try {
     await fn({ data, browsers });
   } finally {
-    if (prev.data === undefined) delete process.env.BOS_DATA_DIR;
-    else process.env.BOS_DATA_DIR = prev.data;
+    unpin();
     if (prev.browsers === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
     else process.env.PLAYWRIGHT_BROWSERS_PATH = prev.browsers;
-    rmSync(root, { recursive: true, force: true });
+    await removeAfterLogs([root]);
   }
 }
 

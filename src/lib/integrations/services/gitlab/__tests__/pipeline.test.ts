@@ -65,7 +65,7 @@ test.describe("the per-issue ghost conversation", () => {
       expect(file.messages[0].role).toBe("user");
       expect(file.messages[0].content).toContain("A human commented on GitLab issue #17");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -83,7 +83,7 @@ test.describe("the per-issue ghost conversation", () => {
       const chats = (await vfs.list("/Documents/Chats")).filter((e) => e.name.endsWith(".json"));
       expect(chats.map((e) => e.name)).toEqual([`${id}.json`]);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -116,7 +116,7 @@ test.describe("the per-issue ghost conversation", () => {
         "approval-2 must run on approval-1's branch",
       ).toBe("bos/007-card-reader-guard");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 });

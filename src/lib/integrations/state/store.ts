@@ -1,9 +1,9 @@
 import "server-only";
-import { promises as fs } from "fs";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { ensureIntegrationDir, stateFile } from "../paths";
 import { getIntegration } from "../registry";
 import type { IntegrationState } from "../types";
+import { readJsonFile } from "@/os/json-file";
 
 // Per-integration state.json store. State is non-sensitive metadata (connect
 // status, per-service config, scope overrides, oauth metadata) — actual
@@ -52,13 +52,10 @@ function withDerivedConnected(integrationId: string, state: IntegrationState): I
 }
 
 export async function readState(integrationId: string): Promise<IntegrationState> {
-  let parsed: Partial<IntegrationState>;
-  try {
-    parsed = JSON.parse(await fs.readFile(stateFile(integrationId), "utf8")) as Partial<IntegrationState>;
-  } catch {
-    // Missing file or malformed JSON — treat as no state rather than crashing.
-    parsed = {};
-  }
+  // No file: not connected yet. A damaged one THROWS — read as "no state",
+  // the next mutateState would write a fresh state over the user's connection.
+  const parsed = ((await readJsonFile(stateFile(integrationId), `integration state file ${integrationId}/state.json`)) ??
+    {}) as Partial<IntegrationState>;
   return withDerivedConnected(integrationId, {
     ...defaultState(),
     ...parsed,

@@ -1,15 +1,22 @@
 import "server-only";
-import { promises as fs } from "fs";
+import { promises as fs, type Dirent } from "fs";
 import path from "path";
 import { searchTerms, lineMatchesTerms } from "./text-search";
+import { canonicalDataDir, dataClonesDir, dataDir } from "@/os/data-dir";
+import { isWithin, jailResolveReal, PathEscapeError, realLocation } from "@/os/path-jail";
 
-// Repo-scoped filesystem for the developer sub-agent. Unlike the VFS (sandboxed
-// to data/vfs), this operates on the actual BrowserOS source so the agent can
-// modify BOS itself. It is deliberately fenced:
-//   - every path is jailed to the repo root (no "..", no escapes);
-//   - reads are denied for secrets, VCS, deps, and build output;
-//   - writes are allowed only under known source directories.
-// Edits to src/** are hot-reloaded by `next dev`; some changes need a restart.
+// Read-only view of BOS's own source for the `bos_source_*` tools and
+// /api/dev/source. Unlike the VFS (sandboxed to data/vfs), this reads the
+// actual BrowserOS checkout. It is deliberately fenced:
+//   - every path is jailed to the repo root by the one jail
+//     (src/os/path-jail.ts): by text AND by real location, so a symbolic link
+//     in the checkout cannot lead out of it;
+//   - the data directory is refused — dataDir(), the canonical data dir and the
+//     data clones all sit inside the checkout by default, and they hold the
+//     user's secrets, tokens and conversations, which are not source;
+//   - VCS, deps, build output and `.env*` are refused by name.
+// It writes nothing: source changes go through the Developer agent on a
+// feature branch.
 
 const ROOT = process.cwd();
 
@@ -19,18 +26,6 @@ const READ_DENY: RegExp[] = [
   /(^|\/)\.next(\/|$)/,
   /(^|\/)\.env(\.[^/]+)?$/,
 ];
-
-// Writes are confined to source/content trees; never package.json, lockfiles,
-// next.config, .env, .git, etc. (which could break the build or leak secrets).
-// Note: `specs/` is intentionally absent — since 018 specs live in external
-// stores (not the BOS source repo), the developer harness must not write there;
-// spec edits go through Build Studio's spec-fs / the spec stores instead.
-// 046 FR-003/FR-004: `.specify/` is gone — the spec-kit engine moved into the
-// built-in method pack (seed/method-packs/spec-kit/). A grant for a path that
-// no longer exists is not harmless: it would silently re-create the directory
-// the moment anything wrote there, resurrecting the second engine location
-// this feature exists to remove.
-const WRITE_ALLOW_PREFIXES = ["src/", "seed/", "public/", "docs/", "data/"];
 
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SEARCH_RESULTS = 200;
@@ -47,28 +42,62 @@ function toRel(p: string): string {
   return rel;
 }
 
-function resolveInRepo(p: string): { rel: string; abs: string } {
-  const rel = toRel(p);
-  const abs = path.resolve(ROOT, rel);
-  if (abs !== ROOT && !abs.startsWith(ROOT + path.sep)) {
-    throw new Error(`Path escapes the repo root: ${p}`);
-  }
-  return { rel, abs };
+/** The repository and its data directories, as real locations — resolved per
+ *  call (a test, or a preview, sets the data dir after this module loads). */
+async function fences(): Promise<{ realRoot: string; data: string[] }> {
+  const realRoot = await realLocation(ROOT);
+  const data = await Promise.all(
+    [dataDir(), canonicalDataDir(), dataClonesDir(), path.join(ROOT, "data")].map((d) => fenceLocation(path.resolve(d))),
+  );
+  return { realRoot, data };
 }
 
-function assertReadable(rel: string): void {
+/** A data directory's real location — or, when it is a link to nothing, its
+ *  own path: nothing can be read through it then, and every other read must
+ *  still work. */
+async function fenceLocation(dir: string): Promise<string> {
+  try {
+    return await realLocation(dir);
+  } catch (err) {
+    if (err instanceof PathEscapeError) return dir;
+    throw err;
+  }
+}
+
+/** Why the real location `real` may not be read, or undefined when it may. */
+function refusal(real: string, f: { realRoot: string; data: string[] }): string | undefined {
+  if (f.data.some((d) => isWithin(real, d))) return "it is in BOS's data directory, which is not source";
+  const relReal = path.relative(f.realRoot, real).split(path.sep).join("/");
+  if (READ_DENY.some((re) => re.test(relReal))) return "it is a protected path";
+  return undefined;
+}
+
+async function resolveInRepo(p: string): Promise<{ rel: string; abs: string; fence: { realRoot: string; data: string[] } }> {
+  const rel = toRel(p);
   if (READ_DENY.some((re) => re.test(rel))) {
     throw new Error(`Reading "${rel}" is not allowed (protected path).`);
   }
+  const abs = await jailResolveReal(ROOT, rel, { what: "repo root", where: p });
+  const fence = await fences();
+  const why = refusal(abs, fence);
+  if (why) throw new Error(`Reading "${rel}" is not allowed: ${why}.`);
+  return { rel, abs, fence };
 }
 
-function assertWritable(rel: string): void {
-  assertReadable(rel);
-  if (!WRITE_ALLOW_PREFIXES.some((pre) => rel === pre.replace(/\/$/, "") || rel.startsWith(pre))) {
-    throw new Error(
-      `Writing "${rel}" is not allowed. Writes are confined to: ${WRITE_ALLOW_PREFIXES.join(", ")}.`,
-    );
+/** Whether a directory entry may be shown or read: not a protected name, and
+ *  — wherever it really is — inside the repository and outside its data. */
+async function entryAllowed(absDir: string, d: Dirent, fence: { realRoot: string; data: string[] }): Promise<boolean> {
+  const abs = path.join(absDir, d.name);
+  if (!d.isSymbolicLink()) return !refusal(abs, fence);
+  let real: string;
+  try {
+    real = await fs.realpath(abs);
+  } catch (err) {
+    // A link to nothing has nothing to show.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
   }
+  return isWithin(real, fence.realRoot) && !refusal(real, fence);
 }
 
 export interface RepoEntry {
@@ -79,19 +108,22 @@ export interface RepoEntry {
 }
 
 export async function listDir(p = "."): Promise<RepoEntry[]> {
-  const { rel, abs } = resolveInRepo(p || ".");
-  assertReadable(rel);
+  const { rel, abs, fence } = await resolveInRepo(p || ".");
   const names = await fs.readdir(abs, { withFileTypes: true });
   const out: RepoEntry[] = [];
   for (const d of names) {
     const childRel = path.posix.join(rel, d.name);
     if (READ_DENY.some((re) => re.test(childRel))) continue;
+    if (!(await entryAllowed(abs, d, fence))) continue;
     let size = 0;
     if (d.isFile()) {
       try {
         size = (await fs.stat(path.join(abs, d.name))).size;
-      } catch {
-        /* ignore */
+      } catch (err) {
+        // Gone since the readdir: not in the directory any more. Any other
+        // failure is one — a size of 0 would claim an empty file.
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
       }
     }
     out.push({ name: d.name, path: childRel, type: d.isDirectory() ? "dir" : "file", size });
@@ -100,35 +132,12 @@ export async function listDir(p = "."): Promise<RepoEntry[]> {
 }
 
 export async function readFile(p: string): Promise<string> {
-  const { rel, abs } = resolveInRepo(p);
-  assertReadable(rel);
+  const { abs } = await resolveInRepo(p);
   const buf = await fs.readFile(abs);
   if (buf.byteLength > MAX_READ_BYTES) {
     return buf.subarray(0, MAX_READ_BYTES).toString("utf8") + `\n…[truncated at ${MAX_READ_BYTES} bytes]`;
   }
   return buf.toString("utf8");
-}
-
-export async function writeFile(p: string, content: string): Promise<string> {
-  const { rel, abs } = resolveInRepo(p);
-  assertWritable(rel);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
-  await fs.writeFile(abs, content, "utf8");
-  return rel;
-}
-
-/** Replace the first occurrence of `find` with `replace` in a file. */
-export async function editFile(p: string, find: string, replace: string): Promise<string> {
-  const { rel, abs } = resolveInRepo(p);
-  assertWritable(rel);
-  const src = await fs.readFile(abs, "utf8");
-  const idx = src.indexOf(find);
-  if (idx === -1) throw new Error(`The search text was not found in ${rel}.`);
-  if (src.indexOf(find, idx + find.length) !== -1) {
-    throw new Error(`The search text appears more than once in ${rel}; include more surrounding context to make it unique.`);
-  }
-  await fs.writeFile(abs, src.slice(0, idx) + replace + src.slice(idx + find.length), "utf8");
-  return rel;
 }
 
 export interface SearchHit {
@@ -139,32 +148,37 @@ export interface SearchHit {
 
 export async function search(query: string, opts?: { dir?: string; caseSensitive?: boolean }): Promise<SearchHit[]> {
   if (!query) return [];
-  const start = resolveInRepo(opts?.dir || "src");
-  assertReadable(start.rel);
+  const start = await resolveInRepo(opts?.dir || "src");
   const terms = searchTerms(query, opts?.caseSensitive);
   if (!terms.length) return [];
   const hits: SearchHit[] = [];
 
   async function walk(absDir: string, relDir: string): Promise<void> {
     if (hits.length >= MAX_SEARCH_RESULTS) return;
-    let entries: import("fs").Dirent[];
+    let entries: Dirent[];
     try {
       entries = await fs.readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err) {
+      // Removed while the search walked; a directory it cannot read is an
+      // error — skipping it would report "no match" for files never looked at.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
     }
     for (const e of entries) {
       if (hits.length >= MAX_SEARCH_RESULTS) return;
       if (e.isDirectory()) {
         if (SEARCH_SKIP_DIRS.has(e.name) || e.name.startsWith(".")) continue;
+        if (!(await entryAllowed(absDir, e, start.fence))) continue;
         await walk(path.join(absDir, e.name), path.posix.join(relDir, e.name));
       } else if (SEARCH_TEXT_EXT.has(path.extname(e.name))) {
+        if (!(await entryAllowed(absDir, e, start.fence))) continue;
         const relFile = path.posix.join(relDir, e.name);
         let content: string;
         try {
           content = await fs.readFile(path.join(absDir, e.name), "utf8");
-        } catch {
-          continue;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // removed while the search walked
+          throw err;
         }
         const lines = content.split("\n");
         for (let i = 0; i < lines.length; i++) {

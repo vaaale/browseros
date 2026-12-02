@@ -6,6 +6,7 @@ import { setProposedEdit } from "@/lib/self-heal/intake";
 import { getCase } from "@/lib/self-heal/store";
 import { hasSourceCitation, isOwnership, isScopeClass } from "@/lib/self-heal/report";
 import { OWNERSHIPS, SCOPE_CLASSES, type ProposedEdit } from "@/lib/self-heal/types";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // `submit_diagnostics_report` — the Diagnostician's ONE write (031-self-healing
 // FR-007/FR-028, design ADR-2).
@@ -23,13 +24,10 @@ import { OWNERSHIPS, SCOPE_CLASSES, type ProposedEdit } from "@/lib/self-heal/ty
 
 function parseProposedEdit(raw: unknown): ProposedEdit | { error: string } | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
-  let value = raw;
+  let value: unknown = raw;
   if (typeof value === "string") {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return { error: "proposedEdit was a string that is not valid JSON" };
-    }
+    value = parseJsonOrUndefined(value);
+    if (value === undefined) return { error: "proposedEdit was a string that is not valid JSON" };
   }
   if (!value || typeof value !== "object") return { error: "proposedEdit must be an object" };
   const e = value as Record<string, unknown>;

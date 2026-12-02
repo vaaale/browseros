@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations";
 import { getIntegration } from "@/lib/integrations/registry";
 import { getSecretsStore } from "@/lib/integrations/secrets/store";
@@ -27,12 +28,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     return NextResponse.json({ error: "client_secrets payload too large" }, { status: 413 });
   }
 
-  let raw: unknown;
-  try {
-    raw = await req.json();
-  } catch {
-    return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
-  }
+  const rawResult = await readJsonBody<unknown>(req);
+  if (!rawResult.ok) return NextResponse.json({ error: rawResult.error }, { status: 400 });
+  const raw: unknown = rawResult.body;
 
   // Second-line size guard against a stringified body that grew unexpectedly.
   if (JSON.stringify(raw).length > MAX_BYTES) {

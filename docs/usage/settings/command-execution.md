@@ -8,9 +8,10 @@ files (e.g. building a PowerPoint with the `pptx` skill). It's **off by default*
 
 - **Enabled** — master switch. Off by default.
 - **Backend**
-  - **Docker (recommended)** — each browser-session + agent runs in its own
+  - **Docker (recommended)** — each conversation + agent runs in its own
     isolated container (non-root, no network by default), created on first use and
-    kept alive for the session.
+    removed once no command has run in it for 15 minutes. A long command is
+    never cut short by this — only the timeouts below end a running command.
   - **Local** — runs directly on the host. Only sensible if BOS itself runs inside
     a container.
 - **Docker image** — the image used for the sandbox. Default
@@ -25,6 +26,10 @@ files (e.g. building a PowerPoint with the `pptx` skill). It's **off by default*
   ```
   docker build -t browseros/run-command:latest docker/run-command
   ```
+  BOS never downloads the default image. Until you build it, commands fail with
+  a message that gives this build command. (Downloading it would fetch whatever
+  someone else published under that name.) A custom image is downloaded the
+  usual way if it isn't present.
 - **Workspace (VFS path)** — the folder mounted as the sandbox's working directory
   (default `/workspace`). **Files the assistant creates here — and command outputs
   — show up in your Files app**, so you can open the results. Only this folder is
@@ -40,7 +45,7 @@ files (e.g. building a PowerPoint with the `pptx` skill). It's **off by default*
 
 ## Notes
 
-- Installed packages persist for the life of the session's container, not across
-  restarts.
+- Installed packages persist for the life of the conversation's container, not
+  across restarts or 15 idle minutes.
 - Because it can run arbitrary code, keep it disabled unless you trust the
   assistant to run commands in this environment.

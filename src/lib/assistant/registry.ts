@@ -1,6 +1,7 @@
 import "server-only";
 import type { AssistantTool } from "./tools";
-import { serviceToolBridge } from "@/lib/agent/service-tool-bridge";
+import { toolBridge } from "@/lib/agent/tool-bridge";
+import { DISCOVERY_TOOLS } from "./tools";
 import { FRONTEND_TOOL_DECLARATIONS, PARALLEL_SAFE_FRONTEND_TOOLS } from "./tools/frontend-declarations";
 import { webSearchTools } from "./tools/server/web-search";
 import { fileToMarkdownTools } from "./tools/server/file-to-markdown";
@@ -10,6 +11,7 @@ import { memoryTools } from "./tools/server/memory";
 import { skillsTools } from "./tools/server/skills";
 import { fileTools } from "./tools/server/files";
 import { itemSpecTools, projectLifecycleTools } from "./tools/server/specs";
+import { speckitTools } from "./tools/server/speckit";
 import { gitTools } from "./tools/server/git";
 import { gitRemotesTools } from "./tools/server/git-remotes";
 import { gitPushTools } from "./tools/server/git-push";
@@ -36,6 +38,8 @@ import { conflictResolveTools } from "./tools/server/conflict-resolve";
 import { selfHealTools } from "./tools/server/self-heal";
 import { diagnosticsTools } from "./tools/server/diagnostics";
 import { gitlabFeatureBranchTools } from "./tools/server/gitlab-feature-branch";
+import { appTools } from "./tools/server/apps";
+import { associationsTools } from "./tools/server/associations";
 
 // The assistant tool registry (Milestone C). Server tools call their lib
 // functions in-process; frontend tools are declared here (single source of
@@ -66,14 +70,14 @@ function frontendTools(): Record<string, AssistantTool> {
   return out;
 }
 
-/** Service-declared tools (039-service-tool-exposure), surfaced as native
- *  `AssistantTool` entries with `execution: "server"`. Each `execute` simply
- *  hands off to the bridge, which validates args against the tool's declared
- *  schema and dispatches to the owning service. */
-function serviceAssistantTools(): Record<string, AssistantTool> {
+/** Bridge tools — a service's (039-service-tool-exposure) or an item's (062) —
+ *  surfaced as native `AssistantTool` entries with `execution: "server"`. Each
+ *  `execute` hands off to the bridge, which validates args against the tool's
+ *  declared schema and dispatches to its owner. */
+function bridgeAssistantTools(): Record<string, AssistantTool> {
   const out: Record<string, AssistantTool> = {};
-  for (const tool of serviceToolBridge().registry.values()) {
-    const { serviceId, declaration } = tool;
+  for (const tool of toolBridge().registry.values()) {
+    const { declaration } = tool;
     out[declaration.name] = {
       name: declaration.name,
       description: declaration.description,
@@ -85,24 +89,24 @@ function serviceAssistantTools(): Record<string, AssistantTool> {
       // The IPC layer already correlates concurrent invocations by callId; the
       // flag is the service's assertion about its own handler.
       ...(declaration.parallelSafe === true ? { parallelSafe: true as const } : {}),
-      // 039-service-tool-exposure T033: forward the per-call abort signal so
-      // a run-abort/idle-timeout (runServerTool's `callAbort`) cancels the
-      // pending worker-IPC waiter instead of leaking it (R10). The caller (run +
-      // agent) rides along so the service knows WHICH run is calling.
-      execute: (input, ctx) =>
-        serviceToolBridge().invoke(serviceId, declaration.name, input, ctx.signal, { runId: ctx.runId, agentId: ctx.agentId }),
+      // An item's in-process handler stops on its signal by contract (062
+      // FR-007); a service's worker is never told to stop, so its tool makes no
+      // such claim. It decides what the model is told when the call times out.
+      ...(tool.dispatch === "in-process" ? { stopsOnAbort: true as const } : {}),
+      // The whole tool context: the per-call abort signal (a run-abort or the
+      // loop's idle-timeout cancels the call instead of leaking it, R10), the
+      // run and agent calling, and — for an in-process handler — the progress
+      // sink and the conversation (062 FR-007).
+      execute: (input, ctx) => toolBridge().invoke(declaration.name, input, ctx),
     };
   }
   return out;
 }
 
-export function assistantTools(): Record<string, AssistantTool> {
-  const bridgeVersion = serviceToolBridge().version;
-  if (cache && cacheServiceToolsVersion === bridgeVersion) return cache;
-  const combined: Record<string, AssistantTool> = {
-    // Spread first so a service tool can never shadow a built-in of the same
-    // name — built-ins below always win a name collision.
-    ...serviceAssistantTools(),
+/** BOS's own tools — every tool the registry holds that no bridge owner
+ *  registered. */
+function builtinTools(): Record<string, AssistantTool> {
+  return {
     ...frontendTools(),
     ...webSearchTools(),
     ...fileToMarkdownTools(),
@@ -112,6 +116,8 @@ export function assistantTools(): Record<string, AssistantTool> {
     ...skillsTools(),
     ...fileTools(),
     ...itemSpecTools(),
+    ...speckitTools(),
+    ...appTools(),
     ...projectLifecycleTools(),
     ...gitTools(),
     ...gitRemotesTools(),
@@ -132,6 +138,7 @@ export function assistantTools(): Record<string, AssistantTool> {
     ...scratchpadTools(),
     ...integrationTools(),
     ...eventsTools(),
+    ...associationsTools(),
     ...schedulerTools(),
     ...conversationReviewTools(),
     ...conflictResolveTools(),
@@ -142,6 +149,26 @@ export function assistantTools(): Record<string, AssistantTool> {
     // from the gate the headless GitLab run computes at start-up, and the
     // agent would be told to call something it cannot see.
     ...gitlabFeatureBranchTools(),
+  };
+}
+
+let builtinNames: ReadonlySet<string> | undefined;
+
+/** The names BrowserOS's own tools hold — the static map and the discovery
+ *  pair. A bridge owner may not register one (062 FR-009). */
+export function builtinToolNames(): ReadonlySet<string> {
+  builtinNames ??= new Set([...Object.keys(builtinTools()), ...DISCOVERY_TOOLS]);
+  return builtinNames;
+}
+
+export function assistantTools(): Record<string, AssistantTool> {
+  const bridgeVersion = toolBridge().version;
+  if (cache && cacheServiceToolsVersion === bridgeVersion) return cache;
+  const combined: Record<string, AssistantTool> = {
+    // Spread first so a bridge tool can never shadow a built-in of the same
+    // name — built-ins below always win a name collision.
+    ...bridgeAssistantTools(),
+    ...builtinTools(),
   };
   cache = { ...combined, ...discoveryTools((id) => combined[id]) };
   cacheServiceToolsVersion = bridgeVersion;

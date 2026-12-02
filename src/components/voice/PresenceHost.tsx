@@ -57,7 +57,7 @@ export function PresenceHost() {
       if (!presenceWindow && !openedRef.current) {
         launch(
           "presence",
-          { engineId: engine.id, url: surfaceUrl, label: engine.surface?.label ?? engine.displayName },
+          { engineId: engine.id, label: engine.surface?.label ?? engine.displayName },
           placement(),
         );
         openedRef.current = true;

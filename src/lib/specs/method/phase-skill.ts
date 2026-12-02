@@ -8,12 +8,13 @@
 // carried a prompt, a template, a validation checklist, two references and a
 // declared customisation surface.
 //
-// WHY THIS READS `data/skills/` RATHER THAN THE PACK
+// WHERE THIS READS: THE METHOD'S OWN ROOT, THEN THE LIBRARY
 //
-// That is the copy the agent actually loads. Reading the pack root would show
-// the shipped text while the agent ran something else — and a skill the user has
-// edited locally is never overwritten by re-seeding, so the two genuinely differ.
-// Showing the pack's copy would be describing a skill nobody runs.
+// The copy the agent actually loads (073): a method's skills are read in place
+// from `<packRoot>/skills/` and nowhere else, so that is where a phase's skill
+// is described from. A phase may also name a skill the user authored into the
+// library (a builder's output, attached with `methods_edit setSkills`), which
+// is found second — the same order `resolveRunSkill` uses.
 //
 // WHY `customize.toml` IS SHOWN AND NOT PARSED
 //
@@ -30,9 +31,10 @@ import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { getMethod } from "./registry";
+import { methodSkillDir } from "@/lib/agent/skills/method-skills";
 
-/** Where a skill lives once seeded — the copy the agent loads. */
-const skillDir = (id: string, root?: string) => path.join(root ?? dataDir(), "skills", id);
+/** The library copy of a skill (`root`: a data dir other than the current one). */
+const librarySkillDir = (id: string, root?: string) => path.join(root ?? dataDir(), "skills", id);
 
 export interface PhaseSkill {
   id: string;
@@ -89,8 +91,8 @@ async function readIfPresent(abs: string): Promise<string | null> {
   }
 }
 
-async function readOne(id: string, root?: string): Promise<PhaseSkill> {
-  const dir = skillDir(id, root);
+async function readOne(workflowId: string, id: string, root?: string): Promise<PhaseSkill> {
+  const dir = (await methodSkillDir(workflowId, id)) ?? librarySkillDir(id, root);
   const raw = await readIfPresent(path.join(dir, "SKILL.md"));
   if (raw === null) {
     return { id, name: id, description: "", body: "", assets: [], references: [], customize: null, missing: true };
@@ -119,6 +121,6 @@ export async function readPhaseSkills(workflowId: string, phaseId: string, root?
   if (!phase) throw new Error(`Workflow "${workflowId}" has no phase "${phaseId}".`);
 
   const out: PhaseSkill[] = [];
-  for (const id of phase.skills ?? []) out.push(await readOne(id, root));
+  for (const id of phase.skills ?? []) out.push(await readOne(workflowId, id, root));
   return out;
 }

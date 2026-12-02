@@ -63,7 +63,27 @@ export async function getProviderOAuthToken(providerId: string): Promise<StoredO
 
 export async function deleteProviderOAuthToken(providerId: string): Promise<void> {
   await getSecretsStore().delete(STORE_ID, `oauth:${providerId}`);
+  await getSecretsStore().delete(STORE_ID, `account:${providerId}`);
   gitLogger().info({ op: "auth.deleteProviderOAuthToken", remote: providerId, success: true });
+}
+
+// ── The account a provider's OAuth token acts as ─────────────────────────────
+//
+// Read from the provider at connect (GitLab: `GET /api/v4/user`) and kept
+// beside the token, under its own key so a token refresh — which rewrites the
+// token entry — cannot drop it. Shown as "connected as" in Settings, and the
+// default Approver of GitLab triage (integrations/services/gitlab/approvers.ts).
+
+export interface ProviderAccount {
+  username: string;
+}
+
+export async function setProviderAccount(providerId: string, account: ProviderAccount): Promise<void> {
+  await getSecretsStore().set(STORE_ID, `account:${providerId}`, account);
+}
+
+export async function getProviderAccount(providerId: string): Promise<ProviderAccount | null> {
+  return getSecretsStore().get<ProviderAccount>(STORE_ID, `account:${providerId}`);
 }
 
 // ── Per-remote personal access token ─────────────────────────────────────────

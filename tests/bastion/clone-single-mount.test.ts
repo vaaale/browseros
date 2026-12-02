@@ -63,7 +63,7 @@ test("the clone root is no longer bound at its own separate path", () => {
   expect(specText()).not.toMatch(/`\$\{\w+\}:\/data-clones`/);
 });
 
-test("worktrees stay outside /app so chownSrc never walks them", () => {
+test("worktrees stay outside /app so the entrypoint's chown -R /app never walks them", () => {
   // Unrelated to the hardlink fix and easy to break while moving mounts
   // around: a worktree holds a full source tree plus node_modules.
   expect(specText()).toContain("`${worktreesPath}:/worktrees`");

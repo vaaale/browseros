@@ -6,8 +6,9 @@
 //
 // WHY THIS EXISTS
 //
-// Nothing in src/ short-circuits a model call when no provider is configured:
-// `src/lib/agent/llm.ts` builds a client with the literal api key "MISSING"
+// Nothing in src/ short-circuits a model call when no provider is configured
+// (outside BOS_E2E_SCRIPTED, whose unscripted calls callModel refuses):
+// `src/lib/agent/model-call/transport.ts` builds a client with the literal api key "MISSING"
 // and sends the request anyway. So a unit test that reaches runSubAgent makes
 // a REAL HTTP request, and which service it hits depends on the machine:
 //

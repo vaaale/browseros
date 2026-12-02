@@ -1,7 +1,7 @@
 // End-to-end US1 (MVP) integration: a REAL worker-thread service opted into
 // `deploymentMode: "tools"` declares a tool at startup; the tool surfaces in
 // the real `assistantTools()` registry; the real agent loop invokes it via
-// `runServerTool` (execution: "server") → ServiceToolBridge → ServiceManager's
+// `runServerTool` (execution: "server") → the tool bridge → ServiceManager's
 // dispatcher → worker IPC → the worker executes it and the result comes back
 // to the model. Also covers the schema-rejection path (FR-004): invalid args
 // never dispatch a `tool_call` to the worker.
@@ -11,18 +11,24 @@ import { test, expect } from "@playwright/test";
 import { readFileSync } from "fs";
 import { ServiceManager } from "../../src/core/service/ServiceManager";
 import { serviceRegistry } from "../../src/core/service/ServiceRegistry";
-import { serviceToolBridge } from "../../src/lib/agent/service-tool-bridge";
+import { toolBridge } from "../../src/lib/agent/tool-bridge";
 import { assistantTools } from "../../src/lib/assistant/registry";
 import { runAgentLoop } from "../../src/lib/assistant/agent-loop";
 import type { AgentLoopDeps, StreamTurn, TurnResult } from "../../src/lib/assistant/agent-loop";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 import type { RunEventInput } from "../../src/lib/assistant/run-events";
-import { visibleTools, type ToolGateConfig } from "../../src/lib/assistant/tools";
+import { visibleTools } from "../../src/lib/assistant/tools";
 import { gateFromAgent } from "../../src/lib/assistant/gate";
 import { listCapabilities } from "../../src/lib/agent/capabilities-registry";
 import type { ServiceManifest } from "../../src/core/service/types";
 import { useTestDataDir, resetServiceSingletons } from "./_test-env";
 import { installToolFixtureService, ECHO_TOOL_NAME } from "./_tool-service-fixtures";
+import { gateGranting } from "../assistant/_gate";
+
+const SVC = { kind: "service" as const, id: "svc" };
+const CTX = { signal: new AbortController().signal, runId: "run-test", agentId: "agent-test" };
+const hasTool = (name: string) => toolBridge().toolsOf(SVC).some((t) => t.declaration.name === name);
+
 
 /** Declares echo_tool and answers every call with the `caller` it was given. */
 const CALLER_ECHO_WORKER = `
@@ -44,6 +50,23 @@ if (parentPort) {
 }
 `;
 
+/** Declares echo_tool and never answers a call to it. */
+const SILENT_WORKER = `
+const { parentPort } = require("node:worker_threads");
+if (parentPort) {
+  parentPort.on("message", (msg) => {
+    if (!msg) return;
+    if (msg.type === "initialize") {
+      parentPort.postMessage({ type: "initialized" });
+      parentPort.postMessage({ type: "tool_declare", payload: { callId: "d", declaration: {
+        name: "echo_tool", description: "Never answers",
+        inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } } } });
+    }
+    if (msg.type === "dispose") parentPort.postMessage({ type: "disposed" });
+  });
+}
+`;
+
 // 041-tool-groups: a tools-mode manifest must declare the group(s) its tools
 // appear under — registerTool rejects anything that resolves to none, since the
 // old "Service Tools" fallback bucket is gone.
@@ -61,9 +84,6 @@ function manifest(id: string): ServiceManifest {
 
 // Same "everything visible" gate the existing agent-loop tests use — gating
 // of dynamically-registered service tools is Phase 3 (US2), out of scope here.
-function openGate(): ToolGateConfig {
-  return { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} };
-}
 
 function scriptedProvider(turns: TurnResult[]): StreamTurn {
   let i = 0;
@@ -85,8 +105,10 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 function safeRead(path: string): string {
   try {
     return readFileSync(path, "utf8");
-  } catch {
-    return "";
+  } catch (err) {
+    // Not written (yet) reads as empty; an unreadable file fails the test.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
   }
 }
 
@@ -96,9 +118,9 @@ function setupTest(label: string) {
   resetServiceSingletons();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       resetServiceSingletons();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -115,7 +137,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
 
       // tool_declare arrives asynchronously right after "initialized" — wait
       // for the bridge to actually have it before building the tool registry.
-      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
 
       const tools = assistantTools();
       expect(tools[ECHO_TOOL_NAME]).toBeTruthy();
@@ -135,7 +157,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
         ]),
         composeSystem: async () => "system prompt",
         tools,
-        gate: openGate(),
+        gate: gateGranting(tools),
         io: {
           loadMessages: async () => [...messages],
           saveMessages: async (m) => {
@@ -157,7 +179,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
 
       await manager.stop("svc");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -176,7 +198,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
       serviceRegistry().registerInstalled("svc", manifest("svc"), "/items/svc");
       const manager = new ServiceManager();
       await manager.start("svc", { startupTimeout: 5_000 });
-      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
 
       let messages: ChatMessage[] = [];
       await runAgentLoop(
@@ -192,7 +214,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
           ]),
           composeSystem: async () => "system prompt",
           tools: assistantTools(),
-          gate: openGate(),
+          gate: gateGranting(assistantTools()),
           io: { loadMessages: async () => [...messages], saveMessages: async (m) => { messages = [...m]; } },
           awaitFrontendResult: async () => ({ kind: "timeout" }),
           maxSteps: 5,
@@ -205,13 +227,59 @@ test.describe("service tool exposure — end to end (US1)", () => {
       expect(JSON.parse(String(reply))).toEqual({ runId: "headless-okf-ingest-1", agentId: "okf-ingest" });
       await manager.stop("svc");
     } finally {
-      dispose();
+      await dispose();
+    }
+  });
+
+  // T105: the loop's timeout aborts a service tool's per-call signal, but that
+  // only cancels BOS's IPC waiter — nothing tells the worker to stop, so its
+  // handler may well still be running. Only a tool that stops on its signal is
+  // told it was stopped; a service's tool keeps the warning, and the model is
+  // told to look before it retries.
+  test("a service tool that answers past the timeout: the model is told it may still be running (the worker is never told to stop)", async () => {
+    const { dir, dispose } = setupTest("tool-integration-timeout");
+    try {
+      installToolFixtureService(dir, "svc", { entrySource: SILENT_WORKER });
+      serviceRegistry().registerInstalled("svc", manifest("svc"), "/items/svc");
+      const manager = new ServiceManager();
+      await manager.start("svc", { startupTimeout: 5_000 });
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
+
+      let messages: ChatMessage[] = [];
+      await runAgentLoop(
+        {
+          runId: "run-timeout",
+          conversationId: "c-1",
+          agentId: "default_agent",
+          signal: new AbortController().signal,
+          emit: () => {},
+          streamTurn: scriptedProvider([
+            { text: "", toolCalls: [{ id: "c1", name: ECHO_TOOL_NAME, arguments: JSON.stringify({ text: "hi" }) }] },
+            { text: "done", toolCalls: [] },
+          ]),
+          composeSystem: async () => "system prompt",
+          tools: assistantTools(),
+          gate: gateGranting(assistantTools()),
+          io: { loadMessages: async () => [...messages], saveMessages: async (m) => { messages = [...m]; } },
+          awaitFrontendResult: async () => ({ kind: "timeout" }),
+          maxSteps: 5,
+          toolTimeoutMs: 1_000,
+        },
+        { userMessage: { content: "go" } },
+      );
+
+      expect(messages.find((m) => m.role === "tool")?.content).toBe(
+        `Error: ${ECHO_TOOL_NAME}: no result within 1s — the operation may still be running server-side; check its status before retrying`,
+      );
+      await manager.stop("svc");
+    } finally {
+      await dispose();
     }
   });
 
   // FR-005/US2: proves the REAL tool_declare → bridge → capability-registry
   // wiring, not just the manually-simulated capability used by
-  // gate.test.ts/tool-gate.test.ts. Without ServiceToolBridge also calling
+  // gate.test.ts/tool-gate.test.ts. Without the tool bridge also calling
   // registerAdditionalCapabilities on registration, a live service tool's name
   // never lands in listCapabilities(), so gate.ts/tool-gate.ts's `registryIds`
   // would never contain it and tool-gate.ts's "not in registry ⇒ always
@@ -225,7 +293,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
       serviceRegistry().registerInstalled("svc", manifest("svc"), "/items/svc");
       const manager = new ServiceManager();
       await manager.start("svc", { startupTimeout: 5_000 });
-      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
 
       // The capability registry (not just the bridge's own map) now knows
       // about the live tool, under the same id as its model-facing name.
@@ -266,7 +334,7 @@ test.describe("service tool exposure — end to end (US1)", () => {
       // name doesn't linger as a dangling "always allowed" registry entry.
       expect(listCapabilities().some((c) => c.id === ECHO_TOOL_NAME)).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -277,26 +345,53 @@ test.describe("service tool exposure — end to end (US1)", () => {
       serviceRegistry().registerInstalled("svc", manifest("svc"), "/items/svc");
       const manager = new ServiceManager();
       await manager.start("svc", { startupTimeout: 5_000 });
-      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
 
       const logsPath = serviceRegistry().getService("svc")!.logsPath;
 
       // Missing the required "text" field — rejected in the kernel before any
       // IPC round trip, so the worker's own "tool_call received" log line
       // (posted only once it actually handles a tool_call) must never appear.
-      await expect(serviceToolBridge().invoke("svc", ECHO_TOOL_NAME, {})).rejects.toThrow();
+      await expect(toolBridge().invoke(ECHO_TOOL_NAME, {}, CTX)).rejects.toThrow();
       expect(safeRead(logsPath)).not.toContain("tool_call received");
       expect(serviceRegistry().getService("svc")?.state).toBe("running");
 
       // A valid call afterward proves the tool (and the service) are still
       // fully functional — the rejection didn't corrupt any state.
-      const result = await serviceToolBridge().invoke("svc", ECHO_TOOL_NAME, { text: "hello" });
+      const result = await toolBridge().invoke(ECHO_TOOL_NAME, { text: "hello" }, CTX);
       expect(result).toBe("hello");
       await waitFor(() => safeRead(logsPath).includes("tool_call received"));
 
       await manager.stop("svc");
     } finally {
-      dispose();
+      await dispose();
+    }
+  });
+});
+
+// 062 FR-009, A-7, through a real worker: a service declaring a tool named like
+// a built-in is refused, and the user is told on the service — the built-in
+// stays what the agent calls. Before 062 the bridge registered it and the
+// registry silently let the built-in win (`...serviceAssistantTools()` spread
+// first), and the service's lastError spoke only of tool groups.
+test.describe("a declared name another owner holds (062)", () => {
+  test("a service tool named file_read lands in the service's lastError with the bridge's sentence; file_read is still BOS's", async () => {
+    const { dir, dispose } = setupTest("tool-integration-name-taken");
+    try {
+      const { TOOL_DECLARING_WORKER } = await import("./_worker-fixtures");
+      installToolFixtureService(dir, "svc", { entrySource: TOOL_DECLARING_WORKER.replace('name: "echo_tool"', 'name: "file_read"') });
+      serviceRegistry().registerInstalled("svc", manifest("svc"), "/items/svc");
+      const manager = new ServiceManager();
+      await manager.start("svc", { startupTimeout: 5_000 });
+
+      await waitFor(() => (serviceRegistry().getService("svc")?.lastError ?? "").includes("file_read"));
+      expect(serviceRegistry().getService("svc")?.lastError).toBe('tool "file_read" may not be registered by service "svc": it is BrowserOS\'s');
+      expect(hasTool("file_read")).toBe(false);
+      expect(assistantTools().file_read.description).not.toBe("Echoes the given text back");
+
+      await manager.stop("svc");
+    } finally {
+      await dispose();
     }
   });
 });

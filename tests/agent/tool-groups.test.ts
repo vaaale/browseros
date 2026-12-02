@@ -150,7 +150,7 @@ test("an override round-trips and reports the source values for reset", async ()
     expect(eff?.sourceDescription).toContain("Web operations");
     expect(eff?.overridden).toBe(true);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -169,7 +169,7 @@ test("an override written for a service group SURVIVES that group leaving the ca
     registerToolGroups([group("workflows", { name: "Workflows" })]);
     expect((await getEffectiveGroup("workflows"))?.description).toBe("Our own workflow engine.");
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -180,7 +180,7 @@ test("a value equal to the built-in default is not stored as an override", async
     await setGroupOverride("web", { description: web.description });
     expect(await readGroupOverrides()).toEqual({});
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -193,7 +193,7 @@ test("clearing an override restores the source description", async () => {
     expect(eff?.overridden).toBe(false);
     expect(eff?.description).toBe(eff?.sourceDescription);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -202,7 +202,7 @@ test("a malformed group id is rejected instead of silently written", async () =>
   try {
     await expect(setGroupOverride("Not A Slug", { description: "x" })).rejects.toThrow(/invalid group id/);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 

@@ -3,11 +3,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   useVoiceConfig,
+  useVoiceConfigError,
   useVoiceEngines,
+  useVoiceSecretsSet,
   loadVoiceConfig,
   patchVoiceConfig,
 } from "@/lib/voice/client/config-store";
-import type { VoiceConfig, OmnivoiceTTSConfig } from "@/lib/voice/types";
+import type { VoiceConfig, OmnivoiceTTSConfig, SpeakMode } from "@/lib/voice/types";
+import { fetchVoiceLibrary } from "@/lib/voice/client/voice-library";
+import { desktopSpeech } from "@/lib/voice/client/desktop-speech";
+import { previewPhase, speakSettingsPreview, type PreviewPhase } from "@/lib/voice/client/settings-preview";
+import { responseError } from "@/lib/http/response-error";
+import { EngineSettings } from "./EngineSettings";
+import { VoicesSection } from "./VoicesSection";
 
 type VoiceSource = "alias" | "design" | "clone";
 
@@ -31,6 +39,17 @@ const DESIGN_OPTIONS: Record<string, string[]> = {
   ],
   chineseDialect: ["河南话", "陕西话", "四川话", "贵州话", "云南话", "桂林话", "济南话", "石家庄话", "甘肃话", "宁夏话", "青岛话", "东北话"],
 };
+
+/** A picker's list, and why it is short when the route said so. Each route
+ *  answers `{ <key>: [...], error? }`; a failed request throws, so neither is
+ *  ever shown as an empty list with nothing said. */
+async function fetchPickerList<T>(url: string, key: string): Promise<{ items: T[]; error?: string }> {
+  const res = await fetch(url);
+  const body = (await res.json()) as Record<string, unknown>;
+  const items = Array.isArray(body[key]) ? (body[key] as T[]) : [];
+  const error = typeof body.error === "string" ? body.error : res.ok ? undefined : `HTTP ${res.status}`;
+  return { items, ...(error ? { error } : {}) };
+}
 
 function Slider({ label, value, min, max, step, onChange }: {
   label: string; value: number; min: number; max: number; step: number;
@@ -111,20 +130,26 @@ export function VoiceTab() {
   const [omniVoices, setOmniVoices] = useState<string[]>([]);
   const [omniVoicesLoading, setOmniVoicesLoading] = useState(false);
   const [languages, setLanguages] = useState<{ id: string; name: string }[]>([]);
+  // Why a picker's list is empty or partial, per list — shown beside it.
+  const [listErrors, setListErrors] = useState<{ stt?: string; voices?: string; languages?: string }>({});
   const [voiceSource, setVoiceSource] = useState<VoiceSource>("alias");
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [previewing, setPreviewing] = useState<"idle" | "fetching" | "playing">("idle");
-  const [previewError, setPreviewError] = useState<string>("");
+  // The preview is spoken by the desktop's one speaker (070 FR-015): this
+  // follows its run there — saving, waiting its turn, playing, or failed.
+  const [preview, setPreview] = useState<{ runId: string | null; phase: PreviewPhase | { phase: "saving" } } | null>(null);
+  // The active engine's own readiness (GET /api/voice/status), on demand.
+  const [engineCheck, setEngineCheck] = useState<{ state: "idle" | "checking" | "done"; ok?: boolean; detail?: string }>({ state: "idle" });
   const [seeded, setSeeded] = useState(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPatchRef = useRef<Partial<VoiceConfig>>({});
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Reads through the shared store, so a change made here is visible immediately
   // to the mic button and the presence host, and vice versa. `cfg` is only an
   // edit draft — typing must not round-trip to the server on every keystroke.
   const shared = useVoiceConfig();
   const engines = useVoiceEngines();
+  const secretsSet = useVoiceSecretsSet();
+  const loadError = useVoiceConfigError();
 
   const load = useCallback(async () => {
     await loadVoiceConfig();
@@ -148,10 +173,12 @@ export function VoiceTab() {
   const fetchSttModels = useCallback(async (url?: string) => {
     setSttModelsLoading(true);
     try {
-      const res = await fetch("/api/voice/models?service=stt").then((r) => r.json()) as { models: string[]; error?: string };
-      setSttModels(res.models ?? []);
-    } catch {
+      const { items, error } = await fetchPickerList<string>("/api/voice/models?service=stt", "models");
+      setSttModels(items);
+      setListErrors((e) => ({ ...e, stt: error }));
+    } catch (err) {
       setSttModels([]);
+      setListErrors((e) => ({ ...e, stt: (err as Error).message }));
     } finally {
       setSttModelsLoading(false);
     }
@@ -167,10 +194,15 @@ export function VoiceTab() {
   const fetchOmniVoices = useCallback(async () => {
     setOmniVoicesLoading(true);
     try {
-      const res = await fetch("/api/voice/voices").then((r) => r.json()) as { voices?: string[] };
-      setOmniVoices(Array.isArray(res.voices) ? res.voices : []);
-    } catch {
+      // OmniVoice's entry of the one voice library (066): its `alias:` voices
+      // are what this picker names.
+      const [omni] = (await fetchVoiceLibrary({ engine: "omnivoice" })).engines;
+      const items = (omni?.voices ?? []).filter((v) => v.id.startsWith("alias:")).map((v) => v.id.slice("alias:".length));
+      setOmniVoices(items);
+      setListErrors((e) => ({ ...e, voices: omni ? omni.error : "OmniVoice is not installed" }));
+    } catch (err) {
       setOmniVoices([]);
+      setListErrors((e) => ({ ...e, voices: (err as Error).message }));
     } finally {
       setOmniVoicesLoading(false);
     }
@@ -184,10 +216,12 @@ export function VoiceTab() {
 
   const fetchLanguages = useCallback(async () => {
     try {
-      const res = await fetch("/api/voice/languages").then((r) => r.json()) as { languages?: { id: string; name: string }[] };
-      setLanguages(Array.isArray(res.languages) ? res.languages : []);
-    } catch {
+      const { items, error } = await fetchPickerList<{ id: string; name: string }>("/api/voice/languages", "languages");
+      setLanguages(items);
+      setListErrors((e) => ({ ...e, languages: error }));
+    } catch (err) {
       setLanguages([]);
+      setListErrors((e) => ({ ...e, languages: (err as Error).message }));
     }
   }, []);
 
@@ -275,65 +309,62 @@ export function VoiceTab() {
     setTimeout(() => { setSttTestStatus("idle"); setSttTestDetail(""); }, 8000);
   }, [cfg, fetchSttModels]);
 
+  const checkEngine = useCallback(async () => {
+    if (!cfg) return;
+    setEngineCheck({ state: "checking" });
+    try {
+      // The check asks the server's active engine: save a just-changed choice first.
+      await flushSave(cfg);
+      const res = await fetch("/api/voice/status");
+      if (!res.ok) throw new Error(await responseError(res));
+      const s = (await res.json()) as { supported: boolean; ok?: boolean; detail?: string };
+      setEngineCheck(s.supported
+        ? { state: "done", ok: !!s.ok, detail: s.detail ?? "" }
+        : { state: "done", ok: true, detail: "This engine does not report its status — use Preview voice to try it." });
+    } catch (e) {
+      setEngineCheck({ state: "done", ok: false, detail: (e as Error).message });
+    }
+  }, [cfg, flushSave]);
+
+  const previewRun = preview?.runId ?? null;
+  useEffect(() => {
+    if (!previewRun) return;
+    return desktopSpeech().onState("bos", (state) =>
+      setPreview((p) => (p?.runId === previewRun && p.phase.phase !== "saving" ? { runId: p.runId, phase: previewPhase(previewRun, state, p.phase) } : p)),
+    );
+  }, [previewRun]);
+
+  const busy = preview && (preview.phase.phase === "saving" || preview.phase.phase === "waiting" || preview.phase.phase === "playing");
   const previewVoice = useCallback(async () => {
-    if (!cfg || previewing !== "idle") return;
-    setPreviewError("");
-    setPreviewing("fetching");
-
-    // Stop any currently-playing preview
-    previewAudioRef.current?.pause();
-    previewAudioRef.current = null;
-
+    if (!cfg || busy) return;
+    setPreview({ runId: null, phase: { phase: "saving" } });
     try {
       // Persist the current selection first — the TTS route reads server-side
       // config, so without this a just-changed voice would preview stale.
       await flushSave(cfg);
-
-      const res = await fetch("/api/voice/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: "Hello! I am your BOS voice assistant. How can I help you today?" }),
-      });
-
-      if (!res.ok) {
-        const body = await res.text().catch(() => `HTTP ${res.status}`);
-        // Try to parse JSON error from the route
-        let msg = body;
-        try { msg = (JSON.parse(body) as { error?: string }).error ?? body; } catch { /* raw text */ }
-        throw new Error(msg);
-      }
-
-      const result = await res.json() as { ok?: boolean; audioUrl?: string | null; routedTo?: string | null; error?: string };
-      if (!result.ok) throw new Error(result.error ?? "TTS failed");
-      if (!result.audioUrl) {
-        // Either an active sink (a connected Live Avatar) spoke it, or the model
-        // generated nothing — e.g. an unsupported voice-design instruct.
-        if (result.routedTo) { setPreviewing("idle"); return; }
-        throw new Error("TTS returned no audio — the voice settings may be unsupported by this Omnivoice model. Try different voice-design attributes.");
-      }
-
-      const audio = new Audio(result.audioUrl);
-      previewAudioRef.current = audio;
-
-      const cleanup = () => { setPreviewing("idle"); };
-      audio.onended = cleanup;
-      audio.onerror = () => { cleanup(); setPreviewError("Audio playback failed — browser could not decode the audio"); };
-
-      setPreviewing("playing");
-      await audio.play().catch((e: Error) => {
-        cleanup();
-        setPreviewError(`Playback blocked: ${e.message}`);
-      });
     } catch (e) {
-      setPreviewError((e as Error).message);
-      setPreviewing("idle");
+      setPreview({ runId: null, phase: { phase: "failed", error: (e as Error).message } });
+      return;
     }
-  }, [cfg, previewing, flushSave]);
+    // An expressive engine is previewed with the cues it understands; the
+    // speaker says it after anything already speaking (Q-4).
+    const runId = speakSettingsPreview(desktopSpeech(), engines.find((e) => e.id === cfg.ttsProvider)?.cues ?? []);
+    setPreview({ runId, phase: { phase: "waiting" } });
+  }, [cfg, busy, flushSave, engines]);
 
-  if (!cfg) return <p className="text-xs text-white/40">Loading…</p>;
+  const loadErrorBanner = loadError && (
+    <p data-testid="voice-config-error" className="mb-3 rounded bg-red-500/10 px-3 py-2 text-xs text-red-400">
+      Voice settings could not be loaded: {loadError}
+    </p>
+  );
+  if (!cfg) return loadErrorBanner || <p className="text-xs text-white/40">Loading…</p>;
+
+  // A plugin engine's settings are its item's panel, drawn below the picker.
+  const selectedSettings = engines.find((e) => e.id === cfg.ttsProvider)?.settingsNamespace;
 
   return (
     <div className="space-y-6 pb-4">
+      {loadErrorBanner}
 
       {/* Services — STT */}
       <section>
@@ -362,7 +393,11 @@ export function VoiceTab() {
               STT Model
               {sttModelsLoading && <span className="ml-2 text-white/30">Loading…</span>}
               {!sttModelsLoading && sttModels.length === 0 && (
-                <span className="ml-2 text-white/30">(enter manually — start Speaches and click Test to populate)</span>
+                <span className="ml-2 text-white/30">
+                  {listErrors.stt
+                    ? `(could not list models: ${listErrors.stt} — enter manually)`
+                    : "(enter manually — start Speaches and click Test to populate)"}
+                </span>
               )}
             </label>
             {sttModels.length > 0 ? (
@@ -428,10 +463,15 @@ export function VoiceTab() {
         <div className="space-y-3">
           <div>
             <label className={LABEL}>Provider</label>
+            <div className="flex gap-2">
             <select
+              data-testid="voice-tts-provider"
               className={INPUT}
               value={cfg.ttsProvider}
-              onChange={(e) => update("ttsProvider", e.target.value)}
+              onChange={(e) => {
+                setEngineCheck({ state: "idle" });
+                update("ttsProvider", e.target.value);
+              }}
             >
               {engines.length > 0
                 ? engines.map((e) => <option key={e.id} value={e.id}>{e.displayName}</option>)
@@ -442,7 +482,45 @@ export function VoiceTab() {
                   </>
                 )}
             </select>
+              <button
+                data-testid="voice-engine-check"
+                className={`${BTN} shrink-0`}
+                onClick={() => void checkEngine()}
+                disabled={engineCheck.state === "checking"}
+                title="Ask the engine whether it is ready"
+              >
+                {engineCheck.state === "checking" ? "Checking…" : "Check"}
+              </button>
+            </div>
+            {engineCheck.state === "done" && (
+              <p data-testid="voice-engine-status" className={`mt-1 text-xs ${engineCheck.ok ? "text-emerald-400" : "text-rose-400"}`}>
+                {engineCheck.ok ? "✓ " : "✗ "}{engineCheck.detail}
+              </p>
+            )}
           </div>
+
+          <div>
+            <label className={LABEL}>Speak</label>
+            <select
+              data-testid="voice-speak"
+              className={INPUT}
+              value={cfg.speak}
+              onChange={(e) => update("speak", e.target.value as SpeakMode)}
+            >
+              <option value="all">Everything</option>
+              <option value="quoted">Only “quoted” speech</option>
+              <option value="no-asterisks">Everything except *asterisk* text</option>
+            </select>
+            <p className="mt-1 text-[11px] text-white/35">
+              What is read aloud of a reply — the Assistant&apos;s and an app&apos;s. Text between asterisks is usually
+              narration or an action (*she looks away*); the asterisks themselves are never read.
+            </p>
+          </div>
+
+          {/* The engine's voices — listed, cloned, deleted (066). */}
+          <VoicesSection key={cfg.ttsProvider} engineId={cfg.ttsProvider} />
+
+          {selectedSettings && <EngineSettings key={selectedSettings} namespace={selectedSettings} />}
 
           {cfg.ttsProvider === "openai-compatible" && (
             <div className="space-y-3 rounded-lg border border-white/10 p-3">
@@ -452,7 +530,7 @@ export function VoiceTab() {
               </div>
               <div>
                 <label className={LABEL}>API Key</label>
-                <input type="password" autoComplete="new-password" className={INPUT} value={cfg.openai.apiKey} onChange={(e) => updateOpenAI("apiKey", e.target.value)} placeholder="sk-… (leave empty for self-hosted)" />
+                <input type="password" autoComplete="new-password" className={INPUT} value={cfg.openai.apiKey} onChange={(e) => updateOpenAI("apiKey", e.target.value)} placeholder={secretsSet["openai.apiKey"] ? "•••••••• (saved — type to replace)" : "sk-… (leave empty for self-hosted)"} />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -498,8 +576,10 @@ export function VoiceTab() {
                   <label className={LABEL}>
                     Voice
                     {omniVoicesLoading && <span className="ml-2 text-white/30">Loading…</span>}
-                    {!omniVoicesLoading && omniVoices.length === 0 && (
-                      <span className="ml-2 text-white/30">(enter manually — Omnivoice unreachable)</span>
+                    {!omniVoicesLoading && listErrors.voices && (
+                      <span data-testid="voice-list-error" className="ml-2 text-rose-400/80">
+                        ({listErrors.voices}{omniVoices.length ? " — saved voices not listed" : " — enter manually"})
+                      </span>
                     )}
                   </label>
                   {omniVoices.length > 0 ? (
@@ -563,7 +643,12 @@ export function VoiceTab() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className={LABEL}>Language</label>
+                  <label className={LABEL}>
+                    Language
+                    {listErrors.languages && (
+                      <span className="ml-2 text-rose-400/80">(could not list languages: {listErrors.languages})</span>
+                    )}
+                  </label>
                   {languages.length > 0 ? (
                     <select className={INPUT} value={cfg.omnivoice.language} onChange={(e) => updateOmnivoice("language", e.target.value)}>
                       <option value="">Auto</option>
@@ -677,13 +762,20 @@ export function VoiceTab() {
           <div className="space-y-1">
             <button
               className={BTN_PRIMARY}
+              data-testid="voice-preview"
               onClick={() => void previewVoice()}
-              disabled={previewing !== "idle"}
+              disabled={!!busy}
             >
-              {previewing === "fetching" ? "⏳ Synthesising…" : previewing === "playing" ? "▶ Playing…" : "▶ Preview voice"}
+              {preview?.phase.phase === "saving"
+                ? "⏳ Saving…"
+                : preview?.phase.phase === "waiting"
+                  ? "⏳ Waiting to speak…"
+                  : preview?.phase.phase === "playing"
+                    ? "▶ Playing…"
+                    : "▶ Preview voice"}
             </button>
-            {previewError && (
-              <p className="text-xs text-rose-400">{previewError}</p>
+            {preview?.phase.phase === "failed" && (
+              <p data-testid="voice-preview-error" className="text-xs text-rose-400">{preview.phase.error}</p>
             )}
           </div>
         </div>

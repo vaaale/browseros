@@ -4,10 +4,12 @@ import type { ToolGateConfig, ToolContext } from "./tools";
 import type { ChatMessage } from "./messages";
 import type { RunEventInput } from "./run-events";
 import { runManager, type Run } from "./run-manager";
+import { selectRunHooks } from "./run-hooks";
 import { streamModelTurn } from "./model-turn";
 import { e2eScriptedTurn } from "./e2e-provider";
 import { parseNested, type NestedEvent } from "@/lib/agent/nested-events";
 import { logger } from "@/lib/logging";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // The shared delegation execution primitive (025-agent-delegation-v2). Every
 // delegation kind (named, ephemeral, surface) runs through this — it is a
@@ -17,11 +19,21 @@ import { logger } from "@/lib/logging";
 // the SAME parentRun's tools/awaitFrontendResult/toolTimeoutMs so Tier-2
 // tools and Stop cascade for free (FR-007, FR-011).
 
+export type DelegationKind = "named" | "ephemeral" | "surface";
+
 export interface InnerLoopSpec {
   systemPrompt: () => Promise<string>;
   gate: ToolGateConfig;
   /** Named-agent model override only (FR-015). Undefined for ephemeral/surface. */
   model?: string;
+  /** Which kind of delegation this is — it selects the hook sets whose scope
+   *  names it (057 FR-006). */
+  kind: DelegationKind;
+  /** The agent the delegation's hooks are told about: the delegated agent for a
+   *  named delegation (057 FR-008); the parent's for an ephemeral or surface
+   *  agent, which has no persisted id. The delegation's TOOLS still act as the
+   *  parent (ToolContext is unchanged; see the Agent Delegation owner spec). */
+  hookAgentId: string;
 }
 
 export interface InnerLoopResult {
@@ -41,6 +53,8 @@ export interface InnerLoopResult {
    *  from `output`/`error`) so callers can log an exact "delegation finished:
    *  <reason>" record (FR-027) without guesswork. */
   reason: "completed" | "max_steps" | "cancelled" | "error";
+  /** The inner transcript at the end (080): what a continuation resumes from. */
+  messages: ChatMessage[];
 }
 
 /** Build Studio → Developer is one level of nesting; guard against more,
@@ -87,12 +101,15 @@ export async function runInnerLoop(
   spec: InnerLoopSpec,
   task: string,
   maxSteps: number,
+  /** A continued delegation's earlier transcript (080); blank otherwise
+   *  (025 FR-012). */
+  history: ChatMessage[] = [],
 ): Promise<InnerLoopResult> {
   const manager = runManager();
 
-  let messages: ChatMessage[] = [];
+  let messages: ChatMessage[] = history;
   const io: AgentLoopIO = {
-    loadMessages: async () => [],
+    loadMessages: async () => history,
     saveMessages: async (m) => {
       messages = m;
     },
@@ -108,17 +125,20 @@ export async function runInnerLoop(
   // the matching tool_result/tool_cancelled can also be forwarded (below).
   const frontendCallIds = new Set<string>();
   const emit = (e: RunEventInput): void => {
+    // 067 ADR-3: a delegation's preparation is the delegation tool's progress
+    // on the parent — which also re-arms that tool's idle timer, so a
+    // preparation that reports is not killed by the tool timeout.
+    if (e.type === "turn_preparing") {
+      ctx.onEvent(e);
+      return;
+    }
     if (e.type === "step_started") {
       steps = e.step + 1;
       return;
     }
     if (e.type === "tool_call") {
-      let input: unknown;
-      try {
-        input = e.args ? JSON.parse(e.args) : {};
-      } catch {
-        input = e.args;
-      }
+      // Arguments that are not JSON are kept as the raw text.
+      const input: unknown = e.args ? (parseJsonOrUndefined(e.args) ?? e.args) : {};
       // 045 US2: carry the INNER callId so the card's live projection can match a
       // nested result/cancel to its start exactly (not by tool name alone).
       const entry = { tool: e.name, input, callId: e.callId };
@@ -172,6 +192,16 @@ export async function runInnerLoop(
   const baseStreamTurn = e2eScriptedTurn(task) ?? streamModelTurn;
   const streamTurn: StreamTurn = (opts) => baseStreamTurn({ ...opts, model: spec.model });
 
+  // A delegation runs inside its parent's conversation, so it has the parent's
+  // owner; it gets the hook sets whose scope names its kind (057 FR-006).
+  const hooks = await selectRunHooks({
+    runId: parentRun.id,
+    conversationId: parentRun.conversationId,
+    agentId: spec.hookAgentId,
+    runKind: `${spec.kind}-delegation`,
+    signal: ctx.signal,
+  });
+
   const result = await runAgentLoop(
     {
       runId: parentRun.id,
@@ -183,11 +213,15 @@ export async function runInnerLoop(
       composeSystem: spec.systemPrompt,
       tools: parentRun.tools,
       gate: spec.gate,
+      hooks,
       io,
       awaitFrontendResult: (callId, ms) => manager.awaitFrontendResult(parentRun, callId, ms),
       maxSteps,
       toolTimeoutMs: parentRun.toolTimeoutMs,
       delegationDepth: (ctx.delegationDepth ?? 0) + 1,
+      // The delegating run's caller limits hold here too — and are handed on
+      // to this loop's own delegations (./tool-policy.ts).
+      ...(ctx.toolPolicy ? { toolPolicy: ctx.toolPolicy } : {}),
     },
     { userMessage: { content: task } },
   );
@@ -208,14 +242,14 @@ export async function runInnerLoop(
   });
 
   if (result.reason === "error") {
-    return { output: "", error: result.error ?? "unknown error", steps, toolCalls, results, reason: "error" };
+    return { output: "", error: result.error ?? "unknown error", steps, toolCalls, results, reason: "error", messages };
   }
   if (result.reason === "cancelled") {
-    return { output: "Delegation cancelled.", steps, toolCalls, results, reason: "cancelled" };
+    return { output: "Delegation cancelled.", steps, toolCalls, results, reason: "cancelled", messages };
   }
   // "completed" or "max_steps": runAgentLoop already appended the right final
   // assistant message (the model's own answer, or STEP_LIMIT_TEXT) — read it
   // back verbatim rather than reconstructing either string ourselves.
   const last = [...messages].reverse().find((m) => m.role === "assistant");
-  return { output: last?.content ?? "", steps, toolCalls, results, reason: result.reason };
+  return { output: last?.content ?? "", steps, toolCalls, results, reason: result.reason, messages };
 }

@@ -49,6 +49,9 @@ function makeCtx(overrides?: Partial<ToolContext>): { ctx: ToolContext; events: 
     agentId: "assistant",
     runId: "run-fake",
     onEvent: (e) => events.push(e),
+    elicit: async () => {
+      throw new Error("no elicitation in this suite");
+    },
     ...overrides,
   };
   return { ctx, events };
@@ -62,7 +65,7 @@ export async function testBlankSlateTaskSeeding(): Promise<void> {
   const run = makeRun();
   const { ctx } = makeCtx();
   const task = script([{ text: "Only what the task says." }]);
-  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate([]) }, task, 4);
+  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate([]), kind: "named", hookAgentId: "fixture-agent" }, task, 4);
   assert(result.output === "Only what the task says.", `expected verbatim final answer, got: ${result.output}`);
   assert(result.steps === 1, `expected exactly 1 step for a single no-tool turn, got ${result.steps}`);
 }
@@ -74,9 +77,12 @@ export async function testEventShapingReachesOnEvent(): Promise<void> {
     { text: "calling a tool", tools: [{ name: "memory_search", args: { query: "x" } }] },
     { text: "done" },
   ]);
-  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate(["memory_search"]) }, task, 4);
+  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate(["memory_search"]), kind: "named", hookAgentId: "fixture-agent" }, task, 4);
   assert(result.output === "done", `expected final answer 'done', got: ${result.output}`);
-  assert(events.length === 1, `expected exactly one shaped event, got ${events.length}`);
+  // Two shaped events for the one nested call: its start, then its result
+  // (045 US2 forwards nested results live, not only starts).
+  assert(events.length === 2, `expected two shaped events (start, result), got ${events.length}: ${JSON.stringify(events)}`);
+  assert((events[1] as { type?: string }).type === "tool_result", `expected the second event to be the nested result, got ${JSON.stringify(events[1])}`);
   const shaped = events[0] as { tool: string; input: unknown };
   assert(shaped.tool === "memory_search", `expected tool name memory_search, got ${shaped.tool}`);
   assert((shaped.input as { query?: string })?.query === "x", "expected parsed input.query === 'x'");
@@ -93,7 +99,7 @@ export async function testStepCapReturnsExactStepLimitText(): Promise<void> {
     tools: [{ name: "memory_search", args: { query: "x" } }],
   }));
   const task = script(turns);
-  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate(["memory_search"]) }, task, maxSteps);
+  const result = await runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate(["memory_search"]), kind: "named", hookAgentId: "fixture-agent" }, task, maxSteps);
   assert(result.output === STEP_LIMIT_TEXT(maxSteps), `expected the exact STEP_LIMIT_TEXT, got: ${result.output}`);
 }
 
@@ -103,7 +109,7 @@ export async function testAbortSettlesAsCancelled(): Promise<void> {
   const { ctx } = makeCtx({ signal: callAbort.signal });
   // A turn with an artificial delay so there is time to abort mid-flight.
   const task = script([{ text: "slow turn", deltas: 4, delayMs: 40 }, { text: "unreachable" }]);
-  const donePromise = runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate([]) }, task, 4);
+  const donePromise = runInnerLoop(run, ctx, { systemPrompt: async () => "sys", gate: makeGate([]), kind: "named", hookAgentId: "fixture-agent" }, task, 4);
   setTimeout(() => callAbort.abort(), 15);
   const result = await donePromise;
   assert(result.output === "Delegation cancelled.", `expected cancellation string, got: ${result.output}`);

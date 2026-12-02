@@ -1,4 +1,5 @@
 import { test, expect } from "./fixtures";
+import { openAssistantOnFreshConversation } from "./_chat";
 
 // Regression test for BOS's custom dark-themed A2UI catalog
 // (src/apps/ui-preview/catalog.tsx). Pushes a HANDCRAFTED operations envelope
@@ -65,10 +66,10 @@ test.describe("UI Preview catalog rendering", () => {
       if (msg.type() === "error" || msg.type() === "warning") consoleErrors.push(msg.text());
     });
 
-    await page.getByText("Assistant", { exact: true }).first().dblclick({ timeout: 20000 });
-    await expect(page.getByTestId("assistant-v2")).toBeVisible({ timeout: 20000 });
-    const textarea = page.getByTestId("chat-textarea");
-    await expect(textarea).toBeVisible({ timeout: 15000 });
+    // A conversation of its own (docs/dev/testing.md): on a shared one, this
+    // send could land in another test's run as a steer and never execute.
+    const assistant = await openAssistantOnFreshConversation(page);
+    const textarea = assistant.getByTestId("chat-textarea");
 
     // Push the handcrafted envelope through ui_preview_generate's `@@e2e`
     // deterministic bypass (see src/lib/a2ui/service.ts) so this stays an
@@ -81,7 +82,7 @@ test.describe("UI Preview catalog rendering", () => {
         { text: "Done." },
       ]),
     );
-    await page.getByTestId("chat-send-button").click();
+    await textarea.press("Enter");
 
     const win = page.getByTestId("window-ui-preview");
     await expect(win).toBeVisible({ timeout: 20000 });

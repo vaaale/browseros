@@ -63,7 +63,7 @@ test("branches are grouped by the repository they belong to, each group named", 
     // Named, so a user can tell which is which.
     expect(groupFor(groups, "fpsoffice")?.label).toBe("fpsoffice label");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -81,7 +81,7 @@ test("the SAME slug in two projects stays two distinct branches", async () => {
     expect(groupFor(groups, "beta")?.branches).toEqual(["prj/testfixture-core"]);
     expect(groupFor(groups, "alpha")).not.toBe(groupFor(groups, "beta"));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -103,7 +103,7 @@ test("a branch that no longer exists is ABSENT, even when a conversation still n
     expect(all).toContain("prj/testfixture-core");
     expect(all, "a project branch with no ref anywhere must not be listed").not.toContain("prj/testfixture-gone");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -126,7 +126,7 @@ test("a BrowserOS branch declared but not yet materialised is still offered", as
     const browserOS = groups.find((g) => g.repoId === "bos-src");
     expect(browserOS?.branches, "a declared BOS branch joins the BrowserOS group").toContain("bos/testfixture-pending");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -137,7 +137,7 @@ test("groups with no branches are omitted — the list shows what exists", async
     const groups = await featureBranchGroups();
     expect(groupFor(groups, "fpsoffice")).toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -153,6 +153,6 @@ test("the API returns groups and no flat list", async () => {
     expect(Array.isArray(body.groups)).toBe(true);
     expect(body.featureBranches, "the flat shape is gone, not kept alongside").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

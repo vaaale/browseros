@@ -49,12 +49,12 @@ function expectRejected(raw: string, tool: string, path: string): void {
   expect(raw).toContain("is a real on-disk container path, not a VFS path");
 }
 
-let env: { dir: string; cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 test.beforeEach(() => {
   env = useTestDataDir("files-crud-container-path");
 });
-test.afterEach(() => {
-  env.cleanup();
+test.afterEach(async () => {
+  await env.cleanup();
 });
 
 // ── The six CRUD tools reject a real container path ──────────────────────────

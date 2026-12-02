@@ -1,26 +1,30 @@
 import "server-only";
 import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
-import { listSkills, getSkill, saveSkill, patchSkill, readSkillFile, listSkillFiles } from "@/lib/agent/skills/store";
+import { listSkills, saveSkill, patchSkill, upsertSkillFile, readSkillFile, listSkillFiles, listSkillFilesIn, readSkillFileIn } from "@/lib/agent/skills/store";
+import { resolveRunSkill, selectRunSkills } from "@/lib/agent/skills/run-skills";
 import { touchSkill } from "@/lib/agent/skills/usage";
 import { logger } from "@/lib/logging";
 
 // Skill library tools, ported from SkillsActions.tsx: list skills, load a
 // skill's full instructions, read its bundled resource files (progressive
-// disclosure), and save new skills the assistant has learned.
+// disclosure), write/patch its bundled files, and save new skills the
+// assistant has learned.
 
 export function skillsTools(): Record<string, AssistantTool> {
   return {
     skill_list: serverTool(
       "skill_list",
-      "List available skills (id, name, description, when to use). The system prompt already includes this index; use this to refresh or when it isn't present.",
+      "List available skills (id, name, description, when to use): the skill library, then the skills of every method this run works in (073). The system prompt already includes the index; use this to refresh or when it isn't present.",
       schema(),
-      async () => {
-        const skills = await listSkills();
-        if (skills.length === 0) return "No skills available.";
-        return skills
-          .map((s) => `- ${s.id}: ${s.name} — ${s.description}${s.whenToUse ? ` (use when: ${s.whenToUse})` : ""}`)
-          .join("\n");
+      async (_input, ctx) => {
+        const line = (s: { id: string; name: string; description: string; whenToUse?: string }, tag = "") =>
+          `- ${s.id}: ${s.name} — ${s.description}${s.whenToUse ? ` (use when: ${s.whenToUse})` : ""}${tag}`;
+        const out = (await listSkills()).map((s) => line(s));
+        for (const m of await selectRunSkills({ agentId: ctx.agentId, conversationId: ctx.conversationId, runId: ctx.runId })) {
+          for (const s of m.skills) out.push(line(s, ` [method: ${m.label}]`));
+        }
+        return out.length ? out.join("\n") : "No skills available.";
       },
     ),
 
@@ -28,11 +32,13 @@ export function skillsTools(): Record<string, AssistantTool> {
       "skill_load",
       "Load the full instructions for a skill by name or id (the system prompt lists available skills). The returned SKILL.md may reference bundled files (references and scripts); open those with skill_read_file, and run scripts with run_command.",
       schema({ skill: p.str("Skill name or id") }, ["skill"]),
-      async (input) => {
+      async (input, ctx) => {
         const id = String(input.skill ?? "");
-        const s = await getSkill(id);
-        if (!s) return `No skill "${id}".`;
-        const files = await listSkillFiles(id).catch(() => [] as string[]);
+        const found = await resolveRunSkill(id, { agentId: ctx.agentId, conversationId: ctx.conversationId, runId: ctx.runId });
+        if (!found) return `No skill "${id}".`;
+        if ("refused" in found) return found.refused;
+        const s = found.skill;
+        const files = found.dir ? await listSkillFilesIn(found.dir, id) : await listSkillFiles(id);
         const filesNote = files.length > 0
           ? `\n\n---\nBundled files (read with skill_read_file):\n${files.map((f) => `- ${f}`).join("\n")}`
           : "";
@@ -50,7 +56,14 @@ export function skillsTools(): Record<string, AssistantTool> {
         },
         ["skill", "path"],
       ),
-      async (input) => readSkillFile(String(input.skill ?? ""), String(input.path ?? "")),
+      async (input, ctx) => {
+        const id = String(input.skill ?? "");
+        const rel = String(input.path ?? "");
+        const found = await resolveRunSkill(id, { agentId: ctx.agentId, conversationId: ctx.conversationId, runId: ctx.runId });
+        if (found && "refused" in found) return found.refused;
+        if (found?.dir) return readSkillFileIn(found.dir, rel, id);
+        return readSkillFile(id, rel);
+      },
     ),
 
     skill_save: serverTool(
@@ -80,14 +93,37 @@ export function skillsTools(): Record<string, AssistantTool> {
       },
     ),
 
+    skill_write_file: serverTool(
+      "skill_write_file",
+      "Write ONE bundled file inside an existing skill, by relative path (e.g. 'references/design.md', 'scripts/check.py') — created if absent, fully REPLACED if present. This is how a skill gains or rewrites a reference document or helper script; use skill_patch for a find/replace inside a file that already says most of what you want, and skill_save for the SKILL.md instructions themselves. `scripts/` and `references/` take a flat file name; any other path is kept as given.",
+      schema(
+        {
+          skill: p.str("Skill name or id"),
+          path: p.str("Relative path within the skill (e.g. 'references/design.md' or 'scripts/check.py')"),
+          content: p.str("Full new content of the file"),
+        },
+        ["skill", "path", "content"],
+      ),
+      async (input) => {
+        const id = String(input.skill ?? "");
+        const rel = String(input.path ?? "");
+        const r = await upsertSkillFile(id, rel, String(input.content ?? ""));
+        if ("error" in r) return `Error: ${r.error}`;
+        await touchSkill(r.id, "patch");
+        logger().info("skills", "skill file written", { id: r.id, name: r.name, path: rel });
+        return `Wrote ${rel} in "${r.name}".`;
+      },
+    ),
+
     skill_patch: serverTool(
       "skill_patch",
-      "Make a contained edit to an EXISTING skill's instructions — replaces the first occurrence of `find` with `replace` in its content. Use this instead of skill_save when only part of a skill needs correcting (e.g. after the user points out a mistake in it). `find` must be an exact substring copied verbatim from the skill's content (load it first with skill_load if you don't already have it verbatim).",
+      "Make a contained edit to an EXISTING skill — replaces the first occurrence of `find` with `replace` in its SKILL.md instructions, or, with `file`, inside one of its bundled files. Use this instead of skill_save when only part of a skill needs correcting (e.g. after the user points out a mistake in it). `find` must be an exact substring copied verbatim from the skill (load it first with skill_load, or read the bundled file with skill_read_file, if you don't already have it verbatim).",
       schema(
         {
           skill: p.str("Skill name or id"),
           find: p.str("Exact substring to replace (copy verbatim from the skill's content)"),
           replace: p.str("Replacement text"),
+          file: p.str("Optional: relative path of the bundled file to edit (e.g. 'references/design.md') when the text to replace is in one rather than in SKILL.md"),
         },
         ["skill", "find", "replace"],
       ),
@@ -95,7 +131,8 @@ export function skillsTools(): Record<string, AssistantTool> {
         const id = String(input.skill ?? "");
         const find = String(input.find ?? "");
         const replace = String(input.replace ?? "");
-        const r = await patchSkill(id, find, replace);
+        const file = input.file ? String(input.file) : undefined;
+        const r = await patchSkill(id, find, replace, file);
         if ("error" in r) return `Error: ${r.error}`;
         await touchSkill(r.id, "patch");
         logger().info("skills", "skill patched", { id: r.id, name: r.name });

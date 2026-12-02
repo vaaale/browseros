@@ -13,7 +13,6 @@ import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { useTestDataDir } from "../services/_test-env";
 import {
-  buildKbIndexBlock,
   buildMcpIndexBlock,
   buildSkillsIndexBlock,
   buildToolGroupsBlock,
@@ -73,7 +72,7 @@ function gate(allow: string[], deferred: string[] = []): ToolGateConfig {
 }
 
 test("the MCP index block names only real tools", () => {
-  const block = buildMcpIndexBlock(undefined, [
+  const block = buildMcpIndexBlock(["example"], [
     { name: "example", endpoint: "http://localhost:1", transport: "http", description: "An example server." } as never,
   ]);
   expect(block).not.toBe("");
@@ -84,18 +83,11 @@ test("the MCP index block names only real tools", () => {
   expect(block).toContain("mcp_tool_search");
 });
 
-test("the Knowledge Bases block names only real tools", () => {
-  const block = buildKbIndexBlock(undefined, [{ id: "kb1", name: "Handbook", description: "Company handbook." } as never]);
-  expect(block).not.toBe("");
-  expect(offenders(block)).toEqual([]);
-  expect(block).not.toContain("kbs_tool_search");
-  expect(block).toContain("kb_search");
-});
-
 test("the Skills index block names only real tools", () => {
-  const block = buildSkillsIndexBlock(undefined, [
+  const block = buildSkillsIndexBlock(["s1"], [
     { id: "s1", name: "A skill", description: "Does a thing.", whenToUse: "always" } as never,
   ]);
+  expect(block).not.toBe("");
   expect(offenders(block)).toEqual([]);
 });
 
@@ -106,7 +98,7 @@ test("the tool-groups block names only real tools", async () => {
     expect(block).not.toBe("");
     expect(offenders(block)).toEqual([]);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 

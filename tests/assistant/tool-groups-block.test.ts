@@ -36,9 +36,9 @@ function gate(allow: string[], deferred: string[] = []): ToolGateConfig {
   };
 }
 
-let env: { cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 test.beforeEach(() => { env = useTestDataDir("tool-groups-block"); });
-test.afterEach(() => { unregisterToolGroups(["zeta-group"]); env.cleanup(); });
+test.afterEach(async () => { unregisterToolGroups(["zeta-group"]); await env.cleanup(); });
 
 // ── FR-007: only groups the agent actually has ──────────────────────────────
 

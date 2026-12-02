@@ -48,7 +48,7 @@ export function containerPathDiagnostic(path: string): string {
   const base =
     `'${path}' is a real on-disk container path, not a VFS path — the file_* tools only see the VFS ` +
     `(paths like /Documents/…, /Specs/…, /Docs/…).`;
-  const item = /(?:^|\/)user-apps\/items\/([^/]+)\/(.+)$/.exec(path);
+  const item = /(?:^|\/)user-marketplaces\/[^/]+\/items\/([^/]+)\/(.+)$/.exec(path);
   if (item) {
     const artifact = item[2].replace(/^spec\//, "");
     return (
@@ -146,7 +146,7 @@ const SANDBOX = "This is the user's sandboxed data, NOT BrowserOS source code �
  *  branch-coupled mount (/Specs, /Docs) resolve that conversation's active
  *  feature branch instead of the base checkout. It is not optional plumbing:
  *  without it SpecFS sees no active feature, and every /Specs write fails with
- *  SpecFSNoContextError while every /Specs read silently resolves to base —
+ *  BranchRequiredError while every /Specs read silently resolves to base —
  *  the branch's content simply invisible. Route each tool through this rather
  *  than repeating the call, so a tool added later cannot forget it. */
 function inScope<T>(ctx: ToolContext, fn: () => Promise<T>): Promise<T> {

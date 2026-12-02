@@ -22,6 +22,7 @@
 // same fixture: run ACTIVE → untouched, run ENDED → inert as before.
 //   npm run test:unit -- tests/assistant/sanitize-run-active.test.ts
 import "../services/_stub-server-only";
+import { NextRequest } from "next/server";
 import { test, expect } from "@playwright/test";
 import { useTestDataDir } from "../services/_test-env";
 import { sanitizeLoadedMessages } from "../../src/lib/agent/conversations-sanitize";
@@ -115,7 +116,10 @@ test.describe("GET /api/assistant/conversations/[id]/messages", () => {
 
   async function readBack(): Promise<{ role?: string; content?: unknown }[]> {
     const { GET } = await import("../../src/app/api/assistant/conversations/[conversationId]/messages/route");
-    const res = await GET({} as never, { params: Promise.resolve({ conversationId: CONV }) });
+    // A real request: the route reads its headers to learn who is calling
+    // (059 FR-007). No x-bos-app header means BOS's own chat, which owns CONV.
+    const req = new NextRequest(`http://bos.test/api/assistant/conversations/${CONV}/messages`);
+    const res = await GET(req, { params: Promise.resolve({ conversationId: CONV }) });
     const body = (await res.json()) as { messages: { role?: string; content?: unknown }[] };
     return body.messages;
   }
@@ -130,7 +134,7 @@ test.describe("GET /api/assistant/conversations/[id]/messages", () => {
     const manager = runManager();
     const run = manager.create(CONV, "assistant");
     try {
-      expect(manager.activeFor(CONV)?.id).toBe(run.id);
+      expect(manager.activeInThisProcess(CONV)?.id).toBe(run.id);
 
       // Switching TO this conversation while its run is live.
       const live = await readBack();
@@ -139,13 +143,13 @@ test.describe("GET /api/assistant/conversations/[id]/messages", () => {
 
       // Same bytes on disk, run now over: the inert tail must come back.
       manager.finish(run, "completed");
-      expect(manager.activeFor(CONV)).toBeUndefined();
+      expect(manager.activeInThisProcess(CONV)).toBeUndefined();
       const ended = await readBack();
       expect(ended.length).toBe(midRun.messages.length + 1);
       expect(String(ended[ended.length - 1].content)).toMatch(NOTE_RE);
     } finally {
       manager.finish(run, "cancelled");
-      env.cleanup();
+      await env.cleanup();
     }
   });
 });

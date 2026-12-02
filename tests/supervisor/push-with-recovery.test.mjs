@@ -169,3 +169,47 @@ test("pushWithRecovery: shared history but genuinely diverged — refuses to gue
 });
 
 test.after(() => {});
+
+// Reproduction (production, 2026-10-16, promote of bos/spec-kit-clarify-grill):
+// prod's user-specs `master` was at cc1a242 while browserosspecs' master had
+// moved on to c04cb5d (another clone pushed it). The promote auto-pushed the
+// stale master, git rejected it ("fetch first"), and this function reported
+//
+//   push to origin/master rejected: local and the remote have genuinely
+//   diverged (not just a shallow-history artifact)
+//
+// — but nothing had diverged. Local was an ANCESTOR of the remote: every commit
+// it had was already published. "Behind" is not "diverged", and the error sent
+// the user hunting for a conflict that did not exist.
+//   node --test tests/supervisor/push-with-recovery.test.mjs
+test("pushWithRecovery: local merely BEHIND the remote is not a divergence — nothing to publish, nothing thrown", async () => {
+  const remote = mkdtempSync(join(tmpdir(), "push-recovery-remote-"));
+  git(remote, ["init", "-q", "--bare"]);
+  const local = mkdtempSync(join(tmpdir(), "push-recovery-local-"));
+  const other = mkdtempSync(join(tmpdir(), "push-recovery-other-"));
+  try {
+    git(local, ["init", "-q", "-b", "master"]);
+    writeFileSync(join(local, "f"), "base\n");
+    git(local, ["add", "-A"]);
+    git(local, ["commit", "-q", "-m", "base"]);
+    git(local, ["remote", "add", "origin", remote]);
+    git(local, ["push", "-q", "origin", "master"]);
+
+    // Another clone of the same remote moves master on.
+    git(process.cwd(), ["clone", "-q", "-b", "master", remote, other]);
+    writeFileSync(join(other, "g"), "published elsewhere\n");
+    git(other, ["add", "-A"]);
+    git(other, ["commit", "-q", "-m", "elsewhere"]);
+    git(other, ["push", "-q", "origin", "master"]);
+    const remoteTip = git(remote, ["rev-parse", "master"]);
+
+    const result = await pushWithRecovery(local, "origin", "master");
+
+    assert.equal(result?.upToDate, true, "the outcome must say the remote already has everything local has");
+    assert.equal(git(remote, ["rev-parse", "master"]), remoteTip, "the remote must not be touched");
+  } finally {
+    rmSync(remote, { recursive: true, force: true });
+    rmSync(local, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+});

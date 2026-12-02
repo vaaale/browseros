@@ -28,7 +28,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, ensureMarketplace, setBranchScope } from "./_data-helpers.mjs";
 
 // Every reconcile "succeeds" — the point being that promote must verify that
 // claim against git rather than believe it (035 / the escalation contract).
@@ -51,7 +51,7 @@ mkdirSync(join(env.repo, "node_modules"), { recursive: true });
 writeFileSync(join(env.repo, "node_modules", ".keep"), "");
 
 const { addWorktreeForBranch, provisionClone } = await import("../../tools/supervisor/lib/worktree.mjs");
-const { mountCoupled, ensureAppsRepo } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
+const { mountCoupled } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
 const { promote } = await import("../../tools/supervisor/lib/promote.mjs");
 const { state, previews } = await import("../../tools/supervisor/lib/state.mjs");
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
@@ -74,8 +74,9 @@ test("an uncommitted live edit that conflicts blocks the promote BEFORE the code
   };
 
   // A canonical user-apps with the item committed...
-  await ensureAppsRepo();
-  const appsRoot = join(env.dataDir, "user-apps");
+  ensureMarketplace(env.dataDir);
+  setBranchScope(env.dataDir, branch, { kind: "marketplace-item", marketplaceId: "user-apps" });
+  const appsRoot = join(env.dataDir, "user-marketplaces", "user-apps");
   mkdirSync(join(appsRoot, ITEM, ".."), { recursive: true });
   writeFileSync(join(appsRoot, ITEM), "the shipped version\n");
   git(appsRoot, ["add", "-A"]);
@@ -89,8 +90,8 @@ test("an uncommitted live edit that conflicts blocks the promote BEFORE the code
   git(worktree, ["commit", "-q", "-m", `BOS candidate (${branch})`]);
   const dataDir = join(env.clones, branch);
   await provisionClone(dataDir);
-  const dst = join(dataDir, "user-apps");
-  await mountCoupled({ id: "user-apps", root: appsRoot, kind: "user-apps" }, dst, branch);
+  const dst = join(dataDir, "user-marketplaces", "user-apps");
+  await mountCoupled({ id: "user-apps", root: appsRoot, kind: "marketplace" }, dst, branch);
   writeFileSync(join(dst, ITEM), "the feature's version\n");
   git(dst, ["add", "-A"]);
   git(dst, ["commit", "-q", "-m", "feature edit"]);

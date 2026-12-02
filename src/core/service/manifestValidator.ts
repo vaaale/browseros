@@ -1,7 +1,9 @@
+import { readEmits, DeclarationError } from "@/lib/associations/declarations";
 import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
-import { execFile } from "child_process";
+import { execFile, type ExecFileError } from "@/lib/process";
+import { pathExists } from "@/os/path-exists";
 import Ajv from "ajv";
 import type { ServiceManifest } from "./types";
 
@@ -72,6 +74,10 @@ export async function validateManifest(manifest: unknown, itemDir?: string): Pro
     }
   }
 
+  if (m.secretFields !== undefined && (!Array.isArray(m.secretFields) || m.secretFields.some((k) => typeof k !== "string" || !k))) {
+    errors.push("manifest.secretFields must be an array of config key strings");
+  }
+
   if (m.dependencies !== undefined) {
     if (!Array.isArray(m.dependencies) || m.dependencies.some((d) => typeof d !== "string")) {
       errors.push("manifest.dependencies must be an array of service id strings");
@@ -122,6 +128,14 @@ export async function validateManifest(manifest: unknown, itemDir?: string): Pro
     errors.push('manifest.toolGroups is only meaningful with deploymentMode "tools"');
   }
 
+  // 086: the event types it emits, judged by the same reader as app.json's.
+  try {
+    readEmits(m.emits, "service.json");
+  } catch (err) {
+    if (!(err instanceof DeclarationError)) throw err;
+    errors.push(err.message);
+  }
+
   if (m.settingsRegistration !== undefined) {
     if (typeof m.settingsRegistration !== "object" || m.settingsRegistration === null) {
       errors.push("manifest.settingsRegistration must be an object if provided");
@@ -135,8 +149,7 @@ export async function validateManifest(manifest: unknown, itemDir?: string): Pro
 
   if (errors.length === 0 && itemDir && typeof m.entry === "string") {
     const entryPath = path.resolve(itemDir, m.entry);
-    const exists = await fs.access(entryPath).then(() => true).catch(() => false);
-    if (!exists) {
+    if (!(await pathExists(entryPath))) {
       errors.push(`manifest.entry does not exist: ${entryPath}`);
     }
   }
@@ -195,8 +208,7 @@ const LOAD_CHECK_SCRIPT =
  */
 export async function validateManifestAtStart(manifest: ServiceManifest, serviceDirPath: string): Promise<ValidationResult> {
   const entryPath = path.resolve(serviceDirPath, manifest.entry);
-  const exists = await fs.access(entryPath).then(() => true).catch(() => false);
-  if (!exists) {
+  if (!(await pathExists(entryPath))) {
     return { valid: false, errors: [`entrypoint not found: ${entryPath}`] };
   }
   // No NODE_OPTIONS: a worker thread never re-applies it (it holds flags the
@@ -206,22 +218,23 @@ export async function validateManifestAtStart(manifest: ServiceManifest, service
   // real Worker resolves bare imports through it (tools/supervisor/lib/proc.mjs).
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
-  return await new Promise<ValidationResult>((resolve) => {
-    execFile(
-      process.execPath,
-      ["-e", LOAD_CHECK_SCRIPT, entryPath],
-      { cwd: serviceDirPath, env, timeout: LOAD_CHECK_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 256 * 1024 },
-      (err, _stdout, stderr) => {
-        if (!err) return resolve({ valid: true, errors: [] });
-        if (err.killed) {
-          return resolve({
-            valid: false,
-            errors: [`entrypoint did not finish loading within ${LOAD_CHECK_TIMEOUT_MS}ms: ${entryPath}`],
-          });
-        }
-        const detail = (stderr || err.message || "unknown error").trim().split("\n").slice(0, 20).join("\n");
-        resolve({ valid: false, errors: [`entrypoint failed to load: ${detail}`] });
-      },
-    );
-  });
+  try {
+    await execFile(process.execPath, ["-e", LOAD_CHECK_SCRIPT, entryPath], {
+      cwd: serviceDirPath,
+      env,
+      timeout: LOAD_CHECK_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: 256 * 1024,
+    });
+    return { valid: true, errors: [] };
+  } catch (err) {
+    // The check's answer: why the entrypoint does not load — or why it could
+    // not be checked at all — reported as the result, with its cause.
+    const e = err as ExecFileError;
+    if (e.killed) {
+      return { valid: false, errors: [`entrypoint did not finish loading within ${LOAD_CHECK_TIMEOUT_MS}ms: ${entryPath}`] };
+    }
+    const detail = (String(e.stderr ?? "") || e.message || "unknown error").trim().split("\n").slice(0, 20).join("\n");
+    return { valid: false, errors: [`entrypoint failed to load: ${detail}`] };
+  }
 }

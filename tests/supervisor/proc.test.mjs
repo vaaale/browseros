@@ -49,6 +49,15 @@ const logDir = mkdtempSync(join(tmpdir(), "proc-test-log-"));
 initLogStore(logDir);
 state.baseBranch = "claude";
 
+/** SIGKILL `pid` unless it is already gone (ESRCH); any other failure is the test's. */
+function killIfAlive(pid) {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (err) {
+    if (err?.code !== "ESRCH") throw err;
+  }
+}
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -253,10 +262,11 @@ test("stopProc: resolves only once the WHOLE group is gone — a graceful child 
   process.env.FAKE_SERVER_PID_FILE = pidFile;
   let serverPid = null;
   let stream = null;
+  let v = null;
   try {
     const port = await freePort();
     const worktree = mkdtempSync(join(tmpdir(), "proc-chain-wt-"));
-    const v = { role: "preview", branch: "bos/testfixture-chain", worktree, dataDir: worktree, port, state: "building", proc: null };
+    v = { role: "preview", branch: "bos/testfixture-chain", worktree, dataDir: worktree, port, state: "building", proc: null };
     startProc(v);
     assert.equal(await waitHealthy(port, v), true);
     serverPid = Number(readFileSync(pidFile, "utf8"));
@@ -273,7 +283,11 @@ test("stopProc: resolves only once the WHOLE group is gone — a graceful child 
     rmSync(worktree, { recursive: true, force: true });
   } finally {
     stream?.destroy();
-    if (serverPid) { try { process.kill(serverPid, "SIGKILL"); } catch { /* already gone */ } }
+    // A failure before stopProc ran — the health wait, under load — left the
+    // chain this test started running, and its handle kept the FILE from ever
+    // exiting: `npm run test:supervisor` hung on this test instead of failing.
+    if (v?.proc) await stopProc(v);
+    if (serverPid) killIfAlive(serverPid);
     delete process.env.FAKE_SERVER_PID_FILE;
     restore();
   }
@@ -340,7 +354,7 @@ test("reapOrphanedPreviewServers: kills a real orphaned server occupying a pool 
     for (let i = 0; i < 50 && (await probeOnce(orphanPort)); i++) await new Promise((r) => setTimeout(r, 100));
     assert.equal(await probeOnce(orphanPort), false, "the orphaned server must have been reaped");
   } finally {
-    try { process.kill(orphan.pid, "SIGKILL"); } catch { /* already gone */ }
+    killIfAlive(orphan.pid);
     rmSync(scriptDir, { recursive: true, force: true });
   }
 });

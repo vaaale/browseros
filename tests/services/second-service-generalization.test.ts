@@ -11,12 +11,15 @@
 //   2. resolve it via the real bastion/src/credential-routing.ts against that
 //      same file;
 //   3. present it via Basic auth to bastion/src/proxy.ts's real middleware,
-//      targeting an arbitrary path Bastion has never special-cased.
+//      targeting a path under its own service's surface that the Bastion has
+//      never special-cased.
 //
-// No Bastion code is touched or parameterized by this test beyond what Phase
-// 4 already introduced — proving FR-008/SC-003/SC-004: adding a new service
-// requires zero Bastion changes, and the triggering condition is exclusively
-// "Basic auth present, no session," never a path allowlist.
+// No Bastion code is touched or parameterized by this test — proving
+// FR-008/SC-003/SC-004: adding a new service requires zero Bastion changes.
+// The trigger is "Basic auth present, no session"; WHERE the secret may then
+// go is one generic rule, not a per-service list: its own service's routes,
+// /__supervisor/services/<service>/… (gateway-contract.cjs, secretMayReach —
+// a secret once reached the user's whole BOS, proxy-secret-scope.test.ts).
 import "./_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { promises as fs } from "node:fs";
@@ -29,6 +32,7 @@ import { createSecret, verifySecret } from "../../src/lib/secrets/service-secret
 import { resolveCredential } from "../../bastion/src/credential-routing";
 import { createBosProxy } from "../../bastion/src/proxy";
 import type { Config } from "../../bastion/src/config";
+import { pinDataDir } from "../_pin-data-dir";
 
 // A second, independent namespace — distinct from "test-example-protocol-a/b"
 // (service-secrets.test.ts), "standalone-test" (verify-secret-standalone.test.ts),
@@ -103,15 +107,17 @@ function makeRes(): { res: Response; captured: CapturedResponse; done: Promise<v
   return { res, captured, done };
 }
 
-// An arbitrary path Bastion has never special-cased for any protocol — the
-// point being that neither proxy.ts nor credential-routing.ts ever looks at
-// `req.url`/`req.path` at all when making this routing decision (FR-008).
-function makeReq(authorizationHeader: string): Request {
+// A path the Bastion has never special-cased for any protocol, under the new
+// service's own surface — nothing in proxy.ts or credential-routing.ts names
+// this service; the generic scope rule admits it.
+const NEVER_SEEN_PATH = `/__supervisor/services/${SECOND_SERVICE}/some/never/special-cased/path`;
+
+function makeReq(authorizationHeader: string, url = NEVER_SEEN_PATH): Request {
   return {
     headers: { authorization: authorizationHeader },
     cookies: {},
-    url: "/some/never/special-cased/path/that/proves/nothing/about/routing",
-    path: "/some/never/special-cased/path/that/proves/nothing/about/routing",
+    url,
+    path: url,
     method: "PROPFIND",
   } as unknown as Request;
 }
@@ -122,14 +128,14 @@ test.describe("a second, independent service generalizes with zero Bastion chang
   test("mint via service-secrets.ts -> resolveCredential() -> proxy.ts all agree, on a path Bastion has never seen", async () => {
     const usersRoot = path.join(os.tmpdir(), `bos-second-service-test-${randomBytes(6).toString("hex")}`);
     const username = "dora";
-    const previousDataDir = process.env.BOS_DATA_DIR;
+    let unpin: (() => void) | undefined;
 
     try {
       // 1. Mint the secret exactly as a real BOS service would: BOS_DATA_DIR
       // points at this fixture user's own data dir, so createSecret's real,
       // unaltered credentials-index.json write lands exactly where Bastion's
       // per-user scan expects it (usersRoot/<username>/data/system/...).
-      process.env.BOS_DATA_DIR = path.join(usersRoot, username, "data");
+      unpin = pinDataDir(path.join(usersRoot, username, "data"));
       _resetKeyCache();
 
       const created = await createSecret(SECOND_SERVICE, "second service label");
@@ -160,10 +166,16 @@ test.describe("a second, independent service generalizes with zero Bastion chang
       // — which only happens once resolveCredential has already matched.
       expect(captured.statusCode).toBe(503);
       expect(req.headers.authorization).toBe(`Bearer ${created.rawSecret}`);
+
+      // …and nowhere outside that surface, by the same generic rule.
+      const outside = makeReq(basicAuthHeader(created.rawSecret), "/api/fs?op=list&path=/");
+      const refused = makeRes();
+      middleware(outside, refused.res, noopNext);
+      await refused.done;
+      expect(refused.captured.statusCode).toBe(403);
     } finally {
       _resetKeyCache();
-      if (previousDataDir === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previousDataDir;
+      unpin?.();
       await fs.rm(usersRoot, { recursive: true, force: true });
     }
   });

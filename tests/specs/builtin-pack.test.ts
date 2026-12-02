@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { useTestDataDir } from "../services/_test-env";
 import { registerBuiltinPack, builtinPackRoot, loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
+import { loadSpeckitBos, SPEC_KIT_BOS_ROOT } from "./_speckit-bos";
 import { getMethod, methodPackRoot, __resetMethodsForTest } from "../../src/lib/specs/method/registry";
 import { uninstallMethodPack, BuiltinMethodUninstallError } from "../../src/lib/specs/method/install";
 import { ensureBuiltinMethod } from "../../src/lib/specs/method/resolve";
@@ -25,8 +26,13 @@ test("SC-005 — the pack reaches registration through the SAME sequence a marke
 
   expect(getMethod("spec-kit")?.id).toBe("spec-kit");
   expect(methodPackRoot("spec-kit"), "pack-relative paths resolve against the pack, not BOS's tree").toBe(builtinPackRoot());
-  expect(agentRoots().some((r) => r.packId === "spec-kit"), "the pack contributes an agent root").toBe(true);
-  expect(manifest.templates, "templates are pack-relative, like any pack's").toBe("templates");
+  // Since 089 the pack ships no agents (BOS's design roles are core), so the
+  // same sequence registers no agent root for it — an absence, not a failure.
+  expect(agentRoots().some((r) => r.packId === "spec-kit"), "a pack with no agents/ contributes no agent root").toBe(false);
+  expect(manifest.templates, "templates are pack-relative, like any pack's").toBe("runtime/templates");
+  // Its BOS flavor (090) registers in the same pass, rooted at its own folder.
+  expect(getMethod("spec-kit-bos")?.flavor?.of).toBe("spec-kit");
+  expect(methodPackRoot("spec-kit-bos")).toBe(SPEC_KIT_BOS_ROOT);
 });
 
 test("SC-004 — a builtin pack refuses uninstall, naming its dependant", async () => {
@@ -62,9 +68,11 @@ test("the descriptor is the pack's method.json — no TS module survives as a fa
   expect(existsSync(join(builtinPackRoot(), "method.json"))).toBe(true);
 
   const onDisk = JSON.parse(readFileSync(join(builtinPackRoot(), "method.json"), "utf8"));
-  const loaded = loadBuiltinDescriptor();
-  expect(loaded.id).toBe(onDisk.id);
-  expect(loaded.phases).toHaveLength(12); // 051 added ui-design, design and review
+  expect(loadBuiltinDescriptor().id).toBe(onDisk.id);
+  expect(loadBuiltinDescriptor().phases, "vanilla: upstream's nine commands (090)").toHaveLength(9);
+  // BOS's pipeline is the flavor since 090; 045's invariants hold there.
+  const loaded = loadSpeckitBos();
+  expect(loaded.phases).toHaveLength(13); // upstream's nine and BOS's four: ui-design, design, review, test (091)
   // The invariants 045's parity depends on, re-asserted against the RELOCATED
   // descriptor: any edge makes `blocked` reachable and flips 120 live features.
   expect(loaded.phases.filter((p) => p.requires.length > 0)).toEqual([]);
@@ -73,21 +81,24 @@ test("the descriptor is the pack's method.json — no TS module survives as a fa
   expect(loaded.constitution).toBe(".specify/memory/constitution.md");
 });
 
-test("the pack's agents are DISCOVERED from its root, not copied into data/agents/", async () => {
-  const { dir, cleanup } = useTestDataDir("builtin-pack-agents");
+test("BOS's design roles are core agents, not the pack's (089)", async () => {
+  // They were the pack's (046 T007) and named spec-kit's files, so no other
+  // method could use them. Now they are seeded like every BOS agent, the pack
+  // contributes none, and the retired Devil's Advocate resolves nowhere.
+  const { cleanup } = useTestDataDir("builtin-pack-agents");
   try {
     __resetMethodsForTest();
     __resetPackAgentRootsForTest();
     await registerBuiltinPack();
-
-    const ids = (await listSubAgents()).map((a) => a.id);
-    // After T007 the four process agents live only in the pack.
-    for (const id of ["architect", "architect-reviewer", "ui-designer", "devil-s-advocate"]) {
-      expect(ids, `${id} must resolve from the pack root`).toContain(id);
-      expect(existsSync(join(dir, "agents", id)), `${id} must NOT be copied into data/agents/`).toBe(false);
+    const agents = await listSubAgents();
+    for (const id of ["architect", "architect-reviewer", "ui-designer"]) {
+      const agent = agents.find((a) => a.id === id);
+      expect(agent, `${id} resolves`).toBeDefined();
+      expect(agent?.packId, `${id} belongs to no pack`).toBeUndefined();
     }
+    expect(agents.map((a) => a.id)).not.toContain("devil-s-advocate");
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });

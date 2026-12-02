@@ -3,7 +3,7 @@ import { installFixtureService, TOOL_DECLARING_WORKER } from "./_worker-fixtures
 
 // 039-service-tool-exposure — reusable fixture for a marketplace item whose
 // service opts into tool exposure (deploymentMode: "tools") and declares one
-// tool at startup. Shared across unit (ServiceToolBridge/ServiceManager),
+// tool at startup. Shared across unit (the tool bridge/ServiceManager),
 // integration, and e2e tests so they all install the exact same stub.
 
 export const ECHO_TOOL_NAME = "echo_tool";

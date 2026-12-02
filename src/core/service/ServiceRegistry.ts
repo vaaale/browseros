@@ -2,6 +2,7 @@ import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
+import { listWritableMarketplaces } from "@/lib/marketplace/writable";
 import { logger } from "@/lib/logging";
 import { isInstalled } from "@/system/marketplace/install/symlinkManager";
 import { listInstalledItems, itemConfigDir, itemLinkPath } from "@/system/items/installed";
@@ -65,18 +66,22 @@ export class ServiceRegistry {
   private seq = 0;
   private initialized = false;
 
-  /** Scan dataDir()/user-apps/ and dataDir()/marketplace/<id>/items/ for items
-   *  exposing services/service.json. Refreshes both the source-item list and,
-   *  for anything with an active dataDir()/system/services/<id> symlink, the
+  /** Scan the user's own marketplaces (071) and dataDir()/marketplace/<id>/items/
+   *  for items exposing services/service.json. Refreshes both the source-item
+   *  list and, for anything with an active dataDir()/system/<id> link, the
    *  installed definitions map (preserving live runtime fields on refresh). */
   async discoverServices(): Promise<void> {
     const found = new Map<string, SourceItem>();
 
-    // user-apps is a marketplace repo like any other: items under items/ (034 FR-001).
-    const userAppsRoot = path.join(dataDir(), "user-apps", "items");
-    for (const itemPath of await listDirs(userAppsRoot)) {
-      const manifest = await readManifestAt(itemPath);
-      if (manifest) found.set(manifest.id, { id: manifest.id, itemPath, manifest });
+    // Each of the user's marketplaces is a marketplace repo like any other:
+    // items under items/ (034 FR-001). Found through the one resolver, never a
+    // hardcoded path.
+    for (const mk of await listWritableMarketplaces()) {
+      if (!mk.isRepo) continue;
+      for (const itemPath of await listDirs(path.join(mk.root, "items"))) {
+        const manifest = await readManifestAt(itemPath);
+        if (manifest && !found.has(manifest.id)) found.set(manifest.id, { id: manifest.id, itemPath, manifest });
+      }
     }
 
     const marketplaceRoot = path.join(dataDir(), "marketplace");
@@ -149,6 +154,11 @@ export class ServiceRegistry {
         installed: true,
         itemPath,
         corruptedReason: undefined,
+        // Why a stopped service is stopped (a reserved port, a failed manifest
+        // check, no consent) survives the rescan every Settings poll runs — it
+        // used to be dropped here, so the reason vanished as the page loaded.
+        // A recovered manifest starts clean.
+        lastError: wasCorrupted ? undefined : existing?.lastError,
       });
       if (wasCorrupted) {
         logger().info(COMPONENT, `service "${id}" manifest restored — no longer corrupted`, { serviceId: id });
@@ -156,7 +166,7 @@ export class ServiceRegistry {
       }
     }
 
-    // Drop definitions whose symlink disappeared outside of uninstallService
+    // Drop definitions whose symlink disappeared outside of an uninstall
     // (e.g. manual filesystem edits) so getAllServices() stays accurate.
     for (const id of this.definitions.keys()) {
       if (!installedIds.has(id)) this.definitions.delete(id);
@@ -228,6 +238,7 @@ export class ServiceRegistry {
       boundHost: existing?.boundHost ?? null,
       installed: true,
       itemPath,
+      lastError: existing?.lastError,
     });
   }
 
@@ -254,6 +265,15 @@ export class ServiceRegistry {
     def.boundPort = port;
     def.boundHost = host;
     this.emit({ type: "service:bound", id, port, host });
+  }
+
+  /** The service is bound to nothing — its worker is gone or not yet bound. */
+  clearBound(id: string): void {
+    const def = this.definitions.get(id);
+    if (!def || (def.boundPort === null && def.boundHost === null)) return;
+    def.boundPort = null;
+    def.boundHost = null;
+    this.emit({ type: "service:unbound", id });
   }
 
   incrementRestart(id: string): number {

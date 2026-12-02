@@ -37,28 +37,26 @@ cp .env.example .env
 echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
 ```
 
-`bos-net` needs no manual setup — Compose creates it automatically on first `up`. It stays Compose-managed (not `external`), so a `docker compose down`/`up` cycle *will* recreate it with a new ID; the bastion detects and repairs any user container left pointing at the old ID automatically (at startup, and defensively before every restart), so this never requires operator intervention.
+No network needs manual setup. Compose creates `bos-net` on first `up`; it holds
+the bastion and the infrastructure it talks to (Keycloak, the voice services) —
+**no user container is on it**. Each user's container gets a network of its own,
+created by the bastion — see [User networks](#user-networks).
 
-### 4. Create an admin user (Simple auth)
+### 4. Set the admin password (Simple auth)
 ```bash
-# Start the bastion first, then create a user via the API:
 docker compose up -d bastion
-
-curl -s -X POST http://localhost/admin/users \
-  -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"changeme","isAdmin":true}'
-# Note: this requires a session cookie — seed users.yml directly for bootstrap:
+docker compose logs bastion | grep "First-run setup"
+# [bastion] First-run setup is open. Set the admin password at http://localhost/app/setup?token=…
 ```
 
-Or bootstrap by writing `bastion-data:/data/users.yml` directly:
-```bash
-docker compose exec bastion sh -c "cat > /data/users.yml" << 'EOF'
-users:
-  admin:
-    passwordHash: $(docker compose exec bastion node -e "const b=require('bcryptjs');console.log(b.hashSync('changeme',12))")
-    admin: true
-EOF
-```
+Open that link and choose the admin password (at least 8 characters); the
+admin is `ADMIN_USER` (default `admin`). First-run setup is open **only while
+`/data/users.yml` does not exist**, and only to whoever holds the one-time
+token the Bastion prints to its log at start — `POST /setup` is
+unauthenticated by nature, so without the token whoever reached a fresh,
+internet-facing deployment first would become its admin. The token lives in
+the Bastion's memory only (a restart prints a new one) and is spent once setup
+has created `users.yml`. See [First-run setup](#first-run-setup-and-the-last-admin).
 
 ### 5. Log in
 Visit `http://localhost` — you will be redirected to the login page.
@@ -86,6 +84,31 @@ node -e "const b = require('bcryptjs'); console.log(b.hashSync('mypassword', 12)
 ```
 
 The file is hot-reloaded by `chokidar` — changes take effect immediately without a bastion restart.
+The Bastion writes it temp-then-rename (mode `0600`), always read-modify-write
+against the file itself, so a hand edit is never lost to a stale in-memory copy.
+
+**A `users.yml` that cannot be read is an error, never "no users".** At start,
+a file that exists but cannot be read, does not parse, has no `users:` map, or
+has an entry without `passwordHash`/`admin`, stops the Bastion with an error
+naming the file — nothing is overwritten. A hot reload that fails the same way
+keeps the users last read and logs the cause (a half-saved edit must not sign
+everyone out); the next change made through the Bastion then fails naming the
+file. Names outside `[a-z0-9_-]` stay in the file but are never a user.
+
+### First-run setup and the last admin
+
+`GET /setup/state` answers `needsBootstrap: true`, and `POST /setup` accepts
+`{ password, token }`, **only while `users.yml` does not exist (`ENOENT`)** —
+never because it has no admin left, and never because it could not be read.
+The setup creates the file exclusively (`link(2)`, so a file that appeared in
+the meantime is refused with 409, never replaced). A wrong or missing token is
+403. If an operator removes `users.yml` on a running Bastion, setup reopens and
+a new token is printed.
+
+The last admin can be neither deleted nor demoted — both are refused naming
+them (`Cannot delete "root": they are the last admin …`) — so a live
+deployment can never fall back into first-run setup. Regression cover:
+`tests/bastion/setup-takeover.test.ts`.
 
 ### Login audit log
 
@@ -99,7 +122,8 @@ volume), one JSON object per line — `bastion/src/audit-log.ts`:
 
 - `event` — `login` (a credential check against `POST /login`) or
   `bootstrap_admin` (first-run setup minting the initial admin session, the one
-  path that grants a session without a credential check).
+  path that grants a session without a password check — it requires the
+  one-time setup token instead).
 - `reason` — on failure: `unknown_user`, `bad_password`, `missing_credentials`
   or `provider_error`. The HTTP response deliberately collapses the first two
   into a single "Invalid credentials" to avoid user enumeration; the log keeps
@@ -127,6 +151,71 @@ docker compose exec bastion tail -f /data/audit/login.log
 
 ---
 
+## Sessions
+
+A session is identity, never authority (`bastion/src/sessions.ts`):
+
+- **The cookie** `bos_session` is a JWT signed with `JWT_SECRET` carrying only
+  `{ username, sid }`. `sid` names a session the Bastion holds in
+  `/data/sessions.json` (keyed by its SHA-256, written temp-then-rename), so a
+  cookie is valid only while that session exists — and the store survives a
+  restart.
+- **Every request re-reads the user** from the one user store — `users.yml`
+  under Simple, the record of users Keycloak signed in
+  (`/data/keycloak-users.json`) under Keycloak. A user who no longer exists has
+  no session (and that session is dropped), and `isAdmin` — for `/admin/**`,
+  `/account/me` and the `x-bos-auth-role` claim the proxy asserts — is what the
+  store says *now*. Demoting or promoting a user takes effect on their next
+  request without signing them out.
+- **Ending a session is real.** `POST /logout` ends this session (the cookie
+  value is dead even if replayed); `POST /logout {"everywhere": true}` (the
+  account page's **Sign out everywhere**) ends all of the user's sessions.
+  Changing a password — by the user or an admin — ends every session the user
+  has (the user changing their own gets a fresh one), and deleting a user ends
+  theirs and stops their container (`bastion/src/user-admin.ts`).
+- **Rolling window.** A session idles out after 8 hours; a request past half
+  that re-issues the cookie and extends the server-side session. The re-issued
+  cookie carries no authority, so it can never outlive a deleted user.
+- **No instance for an unknown user.** `getOrProvision` (`lifecycle.ts`), the
+  one path that starts or provisions an instance — page requests by session or
+  by secret, the admin's **Start** — refuses a name the user store does not
+  know (`UnknownUserError`), and so does an admin re-provision; the admin API
+  answers 404.
+- **A stop that fails is an error, never "stopped".** Only Docker's absent
+  answers are absence — 404, and for a stop 304 "already stopped"
+  (`bastion/src/docker.ts`); a daemon that fails reaches the caller of
+  `stopInstance`: deleting a user, the admin's **Stop** and the account page's
+  **Wipe data** report it, and Wipe data deletes nothing under a container it
+  could not stop. Regression cover: `tests/bastion/docker-absence.test.ts`.
+- **Cookie attributes.** Every Bastion cookie (`bos_session`, `oidc_state`) is
+  `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` when the Bastion is served
+  over https: `PUBLIC_URL` starts with `https://`, or the request arrived over
+  TLS, or — behind Traefik/Dokploy, where TLS ends at the proxy —
+  `X-Forwarded-Proto: https`. The header is trusted in one direction only: it
+  can add `Secure`, never remove it, and a client spoofing it on plain http only
+  makes its own cookie unusable. Plain-http local development is unaffected.
+- **Under Keycloak**, the IdP owns users and roles and the Bastion holds no
+  admin-API credential, so a role or account change made in Keycloak reaches
+  the Bastion at the user's next sign-in; until then their session keeps the
+  admin flag of their last sign-in. To cut a Keycloak user off at once, end
+  their Keycloak session and remove their entry from `keycloak-users.json`:
+  the file is read on every request (never cached), so their next request has
+  no session (and it is ended), and lifecycle will not start their instance.
+  Setting an entry's `isAdmin` to `false` by hand likewise takes the admin
+  portal away on the next request, until their next sign-in records what
+  Keycloak says. A sign-in updates the file by read-merge-write of the file as
+  it is *now* (temp-then-rename), so it never writes a removed entry back. A
+  file that cannot be read or is not a version-1 record is an error naming it
+  — the request fails (500) and a sign-in is refused — never "no users", which
+  would end every session and let the next sign-in replace the record. The
+  admin portal cannot list or remove Keycloak users (`listUsers` answers `[]`,
+  delete answers 400); the file is the one place. Regression cover:
+  `tests/bastion/keycloak-login-flow.test.ts`.
+
+A session minted before server-side sessions (no `sid`) is refused, so
+deploying this signs every user out once. Regression cover:
+`tests/bastion/session-authority.test.ts`.
+
 ## Keycloak setup
 
 ### 1. Start with the Keycloak override
@@ -148,6 +237,24 @@ KEYCLOAK_CLIENT_SECRET=change-me-in-production
 ### 3. Add redirect URI in Keycloak admin
 Log in at `http://localhost:8080` (admin/admin), navigate to `Clients → bos-bastion → Settings`, add `http://localhost/auth/callback` to Valid redirect URIs.
 
+### How a Keycloak sign-in is protected
+
+`GET /auth/keycloak` starts one **login attempt** (`KeycloakProvider.beginLogin`,
+`bastion/src/auth/keycloak.ts`): a crypto-random `state`, `nonce` and PKCE
+`code_verifier` (openid-client's `generators`, 32 random bytes each). The
+verifier and nonce stay in the Bastion's memory, bound to the state; only the
+state (in the URL, and in the `httpOnly` `oidc_state` cookie that binds the
+browser to the attempt) and the S256 challenge leave it. `GET /auth/callback`
+completes only the attempt the browser's cookie names (`completeLogin`): the
+attempt is consumed whatever the outcome (single-use), refused when older than
+five minutes, and the ID token must carry the attempt's nonce. A refused
+sign-in is logged with its reason and sent to `/app/login?error=auth_failed`.
+
+Two consequences: a Bastion restart mid-login fails that login (sign in again),
+and the verifier is never derivable from anything in a URL — it once *was* the
+state, which travels to Keycloak and back in the URL, cancelling PKCE. Regression
+cover: `tests/bastion/keycloak-login-flow.test.ts` (a stub realm on loopback).
+
 ---
 
 ## Headless (non-browser) client auth
@@ -167,6 +274,12 @@ through `src/lib/secrets/service-secrets.ts`. Adding a new headless-auth
 service requires **no Bastion changes** — see
 `docs/dev/features/headless-client-auth.md` for the full mechanism and how a
 BOS feature adopts it.
+
+A request routed by a secret reaches **only its own service's surface** —
+`/__supervisor/services/<service>/…` for an item service, the one receiver route
+for a webhook provider — and is `403` anywhere else, at the Bastion and again at
+the container's front door (`secretMayReach`, `bastion/src/gateway-contract.cjs`;
+headless-client-auth.md § "Where a routed secret may go").
 
 ---
 
@@ -224,8 +337,9 @@ Everything an upgrade needs is therefore done explicitly by
 with the server the middleware is mounted on:
 
 1. Strip any client-supplied `x-bos-auth-scope`/`x-bos-auth-role` headers.
-2. Authenticate — the session JWT read straight out of the raw `Cookie`
-   header (`verifySessionToken` + `sessionTokenFromCookieHeader`), or a
+2. Authenticate — the session cookie read straight out of the raw `Cookie`
+   header (`authenticateToken` + `sessionTokenFromCookieHeader`, the same
+   verdict as HTTP: server-side session and user store included), or a
    headless per-service secret via the same `resolveCredential` path HTTP
    uses. There is no `/login` redirect fallback: a 302 means nothing to a
    WebSocket client, so an unauthenticated upgrade is refused outright with
@@ -261,10 +375,136 @@ plain HTTP), so the single upgrade listener is deliberately a catch-all.
 
 ---
 
+## User networks
+
+Every user's container is on a Docker network of its own, `bos-user-<username>`
+(`bastion/src/docker.ts`), whose only other member is the bastion. BOS has no
+login of its own — behind the bastion it trusts what arrives — so when every
+container shared `bos-net`, any user's container could drive any other's BOS:
+`curl 'http://bos-bob:8090/api/fs?op=list&path=/'` from Alice's `run_command`
+listed Bob's files, and writes and `/__supervisor/*` passed the same way.
+
+- **What a container can reach:** the bastion, and the internet — the user
+  network is an ordinary bridge (not `Internal`), so models, `npm` and
+  `run_command` keep working. Docker isolates bridge networks from one another,
+  so no other user's container. Keycloak and the voice services stay on
+  `bos-net`, which no user container is on: a user's BOS can no longer reach
+  `http://speaches:8082` or `http://omnivoice:7861` by name — point Settings →
+  Voice at a published host port instead.
+- **How the bastion reaches it:** the bastion joins every user's network
+  (`ensureUserNetwork`), so Docker's DNS still resolves `bos-<username>`. It
+  re-joins each one at startup, since a recreated bastion container starts on
+  `bos-net` alone. The bastion must therefore run in a container (it finds its
+  own by hostname, as `resolveOwnMountSource` does); outside one, creating a
+  user's container fails saying so.
+- **One start path:** every start of an existing container — login, restart and
+  every re-provision — goes through `startUserContainer`, which puts the
+  container on its own network and takes it off every other before starting
+  it.
+- **Migration:** a container an older bastion created is still on `bos-net`.
+  `reconcileOnStartup` moves every container — running ones live — onto its own
+  network when the bastion starts; a running container that cannot be moved is
+  **stopped** rather than left reachable, and its next start goes through the
+  one start path. The same move repairs a container whose network was
+  recreated with a new id (Docker refuses to start one whose stored id is gone).
+- **Only containers the Bastion created.** Every move, stop and eviction first
+  checks that the container is one the Bastion made for that user: named
+  `bos-<username>`, not the Bastion's own, with a Bastion env (`BOS_BASTION=1`,
+  or `/app/data` for one older than the flag). A name is not enough — Compose
+  names containers `<project>-<service>-N`, so under a project called `bos` the
+  Bastion's own container is `bos-bastion-1`; anything else named `bos-*` is
+  left alone (`listUserContainers`, `NotAUserContainerError`).
+- **Cleanup:** removing a user's container (deprovision) removes their network.
+- **Address pools.** Docker's default address pools hold about 30 bridge
+  networks; past that, creating a user's network fails with *could not find an
+  available, non-overlapping IPv4 address pool* and that user's provisioning
+  fails naming it. Hosting more users needs smaller pools in
+  `/etc/docker/daemon.json`, then a daemon restart:
+
+  ```json
+  { "default-address-pools": [{ "base": "10.200.0.0/16", "size": 24 }] }
+  ```
+
+  (256 networks of 254 addresses each — a user network needs two.)
+
+Regression cover: `tests/bastion/user-network-isolation.test.ts` (against an
+in-memory Docker, `tests/bastion/_fake-docker.ts`).
+
+---
+
+## What the Bastion forwards into a container
+
+Everything inside a user's container — item plugins, services, the agent's
+`run_command` — is code the Bastion does not control, so what it forwards there
+is decided in ONE place, `prepareForContainer` in `bastion/src/proxy.ts`, for
+HTTP (`routeToUser`) and WebSocket upgrades (`dispatchUpgrade`) alike:
+
+- **The Bastion's own cookies are removed.** The browser sends every cookie for
+  the Bastion's origin, and `bos_session` is the Bastion's session JWT — an
+  admin's unlocks `/admin/*`, which drives the Docker socket. Forwarded as-is,
+  code in the admin's container could read it off any request and replay it.
+  `BASTION_COOKIES` (`bastion/src/bastion-cookies.ts`) names every cookie the
+  Bastion sets; BOS's own cookies (`bos_pin`, an app's) pass. A test scans
+  `bastion/src` and fails on a cookie the Bastion sets that the list does not
+  name (`tests/bastion/proxy-strips-bastion-cookies.test.ts`).
+- **`x-bos-username`** is asserted, replacing anything the client sent.
+- **The container's Bastion proof** (`x-bos-bastion-proof`) is asserted,
+  replacing anything the client sent — see below.
+- **A request routed by a service secret** goes only to that service's own
+  routes, re-addressed to the path as the container resolves it; anything else
+  is refused `403` before forwarding (`confineToSecretScope`), and refused again
+  by the container's door.
+
+### The container's front door
+
+BOS has no login of its own: behind the Bastion it treats a request with no
+claim header as a trusted local call, and its same-origin guard passes anything
+without `Sec-Fetch-Site`. That is sound only if what reaches it came through
+the Bastion or from inside the container. Network isolation (above) keeps other
+containers off it; the front door is the wall behind that.
+
+- **The proof.** The Bastion gives each container a secret of its own at
+  creation — `BOS_BASTION_PROOF` in its env, an HMAC of the username under
+  `JWT_SECRET` (`bastion/src/bastion-proof.ts`), so it needs no store — and
+  presents it on everything it sends there: proxied HTTP, upgrades, and its own
+  health probes. One container's proof is worth nothing at another's door.
+- **The door** is the Supervisor's public port, the one place the TCP peer is
+  known (`tools/supervisor/lib/front-door.mjs`, asked first by
+  `public-server.mjs` for requests and upgrades alike). Behind the Bastion it
+  admits a request from **loopback** — recognised by the socket's peer address,
+  never a header: BOS calling itself, worker-thread services, the image's
+  `HEALTHCHECK` — or one carrying **this container's proof**; anything else is
+  `403`. The proof header goes no further than the door. It then confines a
+  secret-routed request (`x-bos-auth-scope: secret:<service>`) to its service's
+  own routes, by the same `secretMayReach` the Bastion uses.
+- **No way around it.** Behind the Bastion the Supervisor starts its own Next
+  servers (base, previews) with `-H 127.0.0.1` (`listenArgs`, `proc.mjs`):
+  Next listens on every interface by default, which would have let `:3000`
+  bypass the door.
+- **The contract is written once**, in `bastion/src/gateway-contract.cjs`: the
+  header and env names, and `behindBastion` — read by the Bastion (tsc,
+  `allowJs`), the Supervisor, and BOS (`src/lib/system/bastion.ts`).
+- **Migration.** A container created before the proof has none in its env, and
+  a container's env cannot change in place. Its door — once its source is
+  updated to code that has one — admits loopback only and says why. Every start
+  goes through `startUserContainer`, which **recreates** a container whose env
+  does not carry the current proof (`src/` and `data/` are bind mounts and are
+  kept); the Bastion stops every container when it shuts down, so after a
+  deploy each user's container is recreated at their next login. Changing
+  `JWT_SECRET` changes every proof the same way.
+
+Regression cover: `tests/bastion/bastion-proof.test.ts` (the Bastion's half),
+`tests/supervisor/front-door.test.mjs` and
+`tests/supervisor/next-listens-on-loopback.test.mjs` (the container's).
+
+---
+
 ## Volume layout
 
 ```
 VOLUME_BASE/               (default: ./user-data on the host)
+  .bos-src.git/             ←── the Bastion's bare mirror of /bos-src (read-only in
+                                 every git sandbox at /bos-src; no user container mounts it)
   {username}/               ←── bind → /bos   (covers data/ + data-clones/)
     src/          ←── git clone of BOS source (bind → /app)
     data/         ←── BOS_DATA_DIR       (bind → /app/data)
@@ -274,13 +514,19 @@ VOLUME_BASE/               (default: ./user-data on the host)
 
 Docker named volumes:
   bos-nm-{username}  ←── /app/node_modules (per user)
-  bastion-data       ←── /data inside bastion (users.yml, instances.json, config.json,
-                          logs/<user>.log provisioning logs, audit/login.log)
+  bastion-data       ←── /data inside bastion (users.yml, sessions.json, keycloak-users.json,
+                          instances.json, config.json, logs/<user>.log provisioning logs,
+                          audit/login.log)
 ```
 
 `worktrees/` and `data-clones/` sit outside `/app` so `chown -R /app` never walks
 them (a worktree is a full source tree plus `node_modules`; a clone is a full copy
-of `data/`).
+of `data/`). So nothing in the container hands them to `BOS_UID`: the Bastion makes
+them in the user's root-owned directory and gives them to the container's account
+before creating the container (`ensureContainerDir`, `bastion/src/user-files.ts`) —
+`lchown`, never through a link (a link there is refused, naming it), and a failure
+fails the start instead of leaving the Supervisor to hit `EACCES` on its first
+preview. Regression cover: `tests/bastion/container-dirs-ownership.test.ts`.
 
 > **Why the user's directory is bound a second time at `/bos`.** `link(2)`
 > refuses to cross a mount even when both paths are on one filesystem. With
@@ -308,6 +554,35 @@ a full disk and served the resulting `EDQUOT` stack trace to every user on every
 page. Failures are logged with their cause; see
 `tests/bastion/instances-persist-atomic.test.ts`.
 
+Reading it at start, only a missing file is "no registry yet". One that cannot be
+read, is not JSON or is not a list of instances is logged with its cause, naming
+the file, and the registry starts empty — deliberately not a start-up failure,
+since everything in it is rebuilt from Docker by `reconcileOnStartup` (which then
+persists a good one over it); see `tests/bastion/instances-registry-damaged.test.ts`.
+
+### Settings: `config.json`
+
+The portal's settings (`/data/config.json`: image, base ref, Keycloak client,
+public URL…) are read strictly (`readPersistedConfig`, `bastion/src/config.ts`):
+only a missing file is "no settings". A file that cannot be read, is not JSON or
+is not an object stops start-up naming it, is a 500 on the settings page, and
+fails a save — which is a read-merge-write of the file as it is,
+temp-then-rename, so it never writes one field over the rest; see
+`tests/bastion/persisted-config.test.ts`.
+
+### The host path of `/user-data`
+
+Docker resolves a bind mount's source on the host, so the Bastion asks Docker
+where its own `/user-data` comes from (`resolveVolumeBaseHost`,
+`bastion/src/docker.ts`), at start. Outside a container — no `/.dockerenv` or
+`/run/.containerenv` — the configured default (`./user-data` from the working
+directory) is the host path. In a container only Docker's answer will do: if the
+Bastion's own container cannot be inspected (a Docker error, or a hostname that
+is not its container id) or `/user-data` is not one of its mounts, the cause is
+logged and every container creation fails naming it — never a placeholder path
+bound into a user's container. Sign-in and the portal keep working; restart the
+Bastion once the cause is fixed. See `tests/bastion/own-mount-source.test.ts`.
+
 ### Ownership of the data mount
 
 The bastion creates `{username}/data/` as **root**; BOS inside the container runs as
@@ -330,6 +605,19 @@ the ordering is load-bearing:
 Anything else added to the entrypoint that creates a directory under the data mount as
 root carries the same obligation. `tests/bastion/docker-entrypoint-vfs-ownership.test.ts`
 enforces it by replaying the script's `mkdir`/`chown` sequence under shims.
+
+**Root never follows a link the user planted.** `user` owns the data mount, so
+anything BOS runs can replace `data/vfs` with `ln -s /etc data/vfs` and restart the
+instance — and a plain `chown` follows its target, which once handed `/etc` to `user`
+at the next start. `chown -R` (GNU, `-P` by default) does not follow the name it is
+given, but it does resolve every directory *above* that name. So every directory the
+entrypoint creates or chowns under the data mount is checked with `refuse_link`
+first — at every level below the mount — and the single-level chown is `chown -h`.
+A link there is a fatal misconfiguration: the container does not start, and its log
+names the link (`tests/bastion/docker-entrypoint-symlinks.test.ts`). The recursive
+chowns of `/app`, `/app/data` and `/app/node_modules` start at mount points the user
+cannot replace, and rely on the host's default `fs.protected_hardlinks=1` so a user
+cannot hard-link a file they do not own into their tree.
 
 ---
 
@@ -412,7 +700,7 @@ Users can self-service from `/app/account`. Admins can use `/app/admin`.
 | `restart` | Stop + start the container |
 | `pull-and-update-src` | `git fetch` + **merge** in `src/`, clear `.next/`, restart — **keeps** your local commits |
 | `update-src` | `git fetch` + **`reset --hard`** in `src/`, clear `.next/`, restart — **discards** your local commits |
-| `rebuild-nm` | Wipe `node_modules` volume, restart (npm install on startup) |
+| `rebuild-nm` | Remove the container, then wipe its `node_modules` volume (Docker refuses to remove a volume a container still mounts), recreate both and start (npm install on startup); `src/` and `data/` are kept |
 | `reset-data` | Wipe `data/`, restart |
 | `full` | Full deprovision + reprovision (destroys everything, requires confirm) |
 
@@ -433,21 +721,125 @@ checkout**. So the choice matters.
 
 Both clear `.next/` afterwards — `reset --hard` preserves gitignored directories,
 and a stale Turbopack cache from the previous installation makes certain API routes
-fail after an update — then fix ownership and restart.
+fail after an update — then restart. There is no chown: every git command (and the
+`.next/` removal) runs in the user's git sandbox as the container's account, so
+nothing it writes is root's (see "The Bastion is root" below).
 
 Implemented as one function with a `mode` parameter (`reprovisionUpdateSrc(user, cfg, "reset" | "pull")`)
 so the shared work — credential resolution, stopping the container, fetching,
-cache clearing, chown, restart — cannot drift between the two.
+cache clearing, restart — cannot drift between the two.
+
+The git half of `pull` — refuse a dirty tree, fast-forward, else merge, else abort
+and refuse — is `integrateByPull` in `bastion/src/source-git.ts`, apart from the
+Docker work so it runs against real repositories in `tests/bastion/source-git.test.ts`.
+It asks git whether a fast-forward is *possible* (`merge-base --is-ancestor`)
+instead of reading any failure of `merge --ff-only` as divergence, which once
+reported a held `index.lock` as a merge conflict; and it says the checkout was
+left untouched only after `merge --abort` succeeded.
+
+### Which source an update uses
+
+One rule, `resolveUpdateSource` in `bastion/src/update-source.ts`, read by both the
+update (`reprovisionUpdateSrc`) and the account page (`GET /account/update-source-config`):
+
+1. a saved choice — `data/bos-update-source.json`, written by the page's
+   **Save configuration** and removed by choosing **Automatic** (`remote: null`);
+2. otherwise the remote registered for `bos-src` in `data/config/git-remotes.json`
+   (`origin` if there are several), on its `defaultBranch` — the remote Settings →
+   Repositories → Pull uses, so the two agree by default;
+3. otherwise `bos-default` on `bosBaseRef`.
+
+It used to be two rules: the update followed 1–3 while the page answered
+`bos-default` whenever nothing was saved, so the page showed the deployment
+checkout selected and **Save configuration** pinned the instance to it. A pinned
+instance updates only as far as the server's last redeploy, and the in-app Pull
+then brings in everything pushed since. A damaged preference or remotes file is
+an error naming the file, never the default (`tests/bastion/update-source.test.ts`).
+
+### The Bastion is root; a user's files are the user's
+
+The Bastion runs as root (it holds the Docker socket — root on the host), and
+everything under `{username}/` is writable by that user's BOS — and by every agent
+and command BOS runs. So the Bastion treats a user's tree as hostile input:
+
+- **git never runs in the Bastion on a user's checkout.** git obeys the repository's
+  own `.git/config` — `core.fsmonitor`, hooks, filter drivers, `core.sshCommand`,
+  credential helpers, `include.path`, `core.worktree` — and no set of `-c` overrides
+  closes all of them. With `safe.directory '*'` and git run as root in `src/`, one
+  `git config core.fsmonitor '<anything>'` from inside BOS and one click on "Update
+  source" ran `<anything>` as root beside the Docker socket. Every git command on a
+  user's checkout — the provisioning clone, the validity check, the update's remote
+  edits, fetch, reset/checkout/merge, and the `.next/` removal — now runs in a
+  **git sandbox** (`bastion/src/user-sandbox.ts`, `withUserSandbox`): a one-shot
+  container of the user's image (`bosImage`), named `bastion-git-<user>-<hex>`
+  (never `bos-*`, which the registry adopts), with
+  - `User: BOS_UID:BOS_GID` and its own `Entrypoint` (`sleep`) — the image's
+    entrypoint runs as root, so it is never used here; `CapDrop: ALL`,
+    `no-new-privileges` (the image's sudo rule is dead), a read-only root
+    filesystem with a tmpfs `/tmp` as `HOME`;
+  - exactly two binds: the user's `src/` at `/app`, and the Bastion's **mirror** of
+    the deployment checkout, read-only, at `bosRepoPath` (`/bos-src`) — the path
+    every checkout's `bos-default` remote names;
+  - the user's own network (`bos-user-<user>`, [User networks](#user-networks)),
+    as the user's own container has — it can fetch remotes, and reaches no other
+    user's container nor anything on `bos-net`;
+  - `AutoRemove` and a 2-hour `sleep`, so one a crashed Bastion never removed goes
+    by itself; each command has a 10-minute limit (a timed-out one kills the sandbox).
+
+  Whatever a checkout's config makes git run, it runs there, as the user, over files
+  the user already owns. It is a separate container, not `docker exec` into the
+  user's own: an update stops that container first, and the account's single
+  **Update source** command can also run when BrowserOS will not start. It merges
+  (does not hard-reset); the account response reports the selected remote, branch,
+  fetched tip and resulting checkout, not readiness of the new build.
+  `tests/bastion/user-git-sandbox.test.ts` drives
+  the update and provisioning through a fake Docker daemon that executes each
+  sandboxed command locally, with a planted `core.fsmonitor` recording who ran it.
+- **The mirror, not the deployment checkout.** Dokploy clones `/bos-src` with an
+  OAuth token in `remote.origin.url`, and its tree holds whatever the platform wrote
+  there, so it is never mounted into a sandbox. `bastion/src/source-mirror.ts` keeps
+  `{VOLUME_BASE}/.bos-src.git`, a bare `git clone --mirror` of it (refs and objects,
+  its own config), refreshed (`fetch --prune --update-shallow`, deepened once the
+  checkout has history) before every sandbox; git on it and on `/bos-src` runs in
+  the Bastion, which owns both. Because the mirror is root's, the sandbox's own
+  global config marks `bosRepoPath` `safe.directory` (a `-c` setting does not reach
+  a local fetch's `upload-pack`). The Bastion image trusts only `/bos-src`
+  (`safe.directory /bos-src`, for a checkout the operator's account owns); if you
+  set `BOS_REPO_PATH` elsewhere to a checkout root does not own, add that path too.
+- **The fetch credential** is an inline `credential.helper=!f() { … }; f` with the
+  token in the git process's environment only — never on a command line, never in a
+  file. The Bastion used to write and `chmod` a helper script in the user's
+  `data/.git-cred/` as root, following any link there, and git then ran it as root.
+
+- **Files it reads or writes in `data/`** — the credential key and store
+  (`secrets-reader.ts`), `git-remotes.json` and `bos-update-source.json`
+  (`update-source.ts`) — go through `bastion/src/user-files.ts`. Every directory
+  below `data/` is opened `O_NOFOLLOW` and the next name resolved inside that open
+  directory (`/proc/self/fd/<fd>/<name>`, the `openat` Node lacks), so a link
+  anywhere — `data/integrations` → another user's, say, whose token the update
+  would then have sent to a remote of the linker's choosing — is an error naming
+  it, never followed. A write is a fresh, randomly named temp file created
+  `O_EXCL|O_NOFOLLOW`, handed to the container's account (`BOS_UID`/`BOS_GID`)
+  before its first byte, then renamed into place. The OAuth refresh during an
+  update therefore leaves `secrets.json` the container account's, `0600` — written
+  as root, BOS could no longer read its own secrets
+  (`tests/bastion/user-data-no-follow.test.ts`).
+- A damaged key or store is an error naming the file, as in BOS's own
+  `SecretsStore`: read as "no store", the update reported "no credential" and the
+  refresh wrote its one entry over every credential the user had.
 
 ### The source checkout must have history (the shallow-clone trap)
 
-Per-user clones fetch from **the deployment's own checkout**, not from GitHub/GitLab:
+With no remote of their own, per-user clones fetch from **the deployment's own
+checkout**, not from GitHub/GitLab:
 
 ```
-data/user-apps ... irrelevant here
+data/user-marketplaces/... irrelevant here
 {VOLUME_BASE}/{user}/src   remote "bos-default"  ->  /bos-src
 /bos-src                   bind mount of the platform's working copy
                            (Dokploy: /etc/dokploy/compose/<app>/code)
+                           — in a git sandbox, /bos-src is the Bastion's mirror of it,
+                           {VOLUME_BASE}/.bos-src.git, which is as shallow as it is
 ```
 
 If that checkout is **shallow**, every source update breaks:
@@ -533,12 +925,12 @@ Two operational notes from the field:
 
 | Variable | Default | Description |
 |---|---|---|
-| `JWT_SECRET` | — | **Required.** Signs session cookies. |
+| `JWT_SECRET` | — | **Required.** Signs session cookies (a cookie is valid only while its session is also in `/data/sessions.json`). |
 | `AUTH_PROVIDER` | `simple` | `simple` or `keycloak` |
 | `BOS_IMAGE` | `browseros:latest` | Docker image for user containers |
 | `BOS_BASE_REF` | `main` | Git ref to clone for new users' `src/` |
 | `BASTION_PORT` | `80` | Host port for the bastion |
-| `PUBLIC_URL` | `http://localhost` | Public URL (used for OIDC callback) |
+| `PUBLIC_URL` | `http://localhost` | Public URL (OIDC callback, the first-run setup link; an `https://` URL makes every cookie `Secure`) |
 | `VOLUME_BASE` | `./user-data` | Host path for per-user volumes |
 | `MAX_CONCURRENT_INSTANCES` | `50` | Max simultaneous running containers |
 | `KEYCLOAK_ISSUER` | — | OIDC issuer URL |
@@ -546,6 +938,19 @@ Two operational notes from the field:
 | `KEYCLOAK_CLIENT_SECRET` | — | OIDC client secret |
 | `KEYCLOAK_USERNAME_CLAIM` | `preferred_username` | JWT claim for BOS username |
 | `KEYCLOAK_ADMIN_ROLE` | `bos-admin` | Keycloak role that grants admin access |
+
+---
+
+## Host requirement: the shared-mime-info database
+
+BOS asks one resolver (`src/lib/mime/`) what type a file is, and the resolver reads
+the host's **shared-mime-info** database — the compiled `globs2`, `subclasses`,
+`aliases` and `magic` files in `/usr/share/mime` (or `$XDG_DATA_DIRS/mime`; override
+with `BOS_MIME_DIR`). BOS keeps no table of file types of its own, so a host
+without the database does not start: the `mime-database` boot step fails naming the
+package (`apt install shared-mime-info`). The Docker image installs it; a bare-metal
+`npm run dev` host needs it too. The package is GPL-2 *data*, read from the OS at
+runtime, not shipped in BOS.
 
 ---
 

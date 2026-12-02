@@ -11,6 +11,7 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
+import { pinDataDir } from "../_pin-data-dir";
 
 const CONFLICT_TOOL_IDS = [
   "conflict_read",
@@ -26,13 +27,11 @@ function useTempDataDir(): { data: string; cleanup: () => void } {
   // RESTORE the previous value on cleanup. Playwright runs several test FILES
   // in one worker process, so leaving BOS_DATA_DIR pointing at a directory
   // this test then deletes would break every later test in that worker.
-  const previous = process.env.BOS_DATA_DIR;
-  process.env.BOS_DATA_DIR = data;
+  const unpin = pinDataDir(data);
   return {
     data,
     cleanup: () => {
-      if (previous === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previous;
+      unpin();
       rmSync(data, { recursive: true, force: true });
     },
   };
@@ -75,7 +74,7 @@ test("the configured agent is resolved by ONE shared helper, defaulting to devop
   const store = readFileSync(join(__dirname, "..", "..", "src/lib/gitops/sessions/store.ts"), "utf8");
   expect(store).toContain('import("../conflict-agent")).conflictAgentId()');
   // And the conversation is created with the resolved agent, not the constant.
-  expect(src).toContain("createDevOpsConversation(\n      agentId,");
+  expect(src).toMatch(/createDevOpsConversation\(\s*agentId,/);
 });
 
 test("all six conflict tools are registered and gateable", async () => {

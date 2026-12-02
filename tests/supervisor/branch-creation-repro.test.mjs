@@ -49,10 +49,10 @@ const REPOS = {
   "police-mcp": store("police-mcp"),
 };
 
-// user-apps is not a spec store — it is the marketplace, mounted from the data
-// dir. ensureAppsRepo() creates it on first mount; create it up front so the
-// "does it have the branch" check below is asking a real repository either way.
-const APPS = join(env.dataDir, "user-apps");
+// user-apps is not a spec store — it is one of the user's marketplaces (071),
+// mounted from the data dir. Nothing creates a marketplace on demand any more,
+// so it exists up front, as it does for a real user.
+const APPS = join(env.dataDir, "user-marketplaces", "user-apps");
 mkdirSync(APPS, { recursive: true });
 git(APPS, ["init", "-q", "-b", "master"]);
 writeFileSync(join(APPS, "marketplace.json"), JSON.stringify({ items: [] }, null, 2));
@@ -96,7 +96,7 @@ state.baseBranch = env.baseBranch;
 
 test("THE REPORTED BUG: a marketplace change branches user-apps and BOS's source, and nothing else", async () => {
   const branch = "bos/testfixture-agentic-editor-background";
-  scope(branch, { kind: "marketplace-item", itemId: "agentic-text-editor" });
+  scope(branch, { kind: "marketplace-item", itemId: "agentic-text-editor", marketplaceId: "user-apps" });
   try {
     // Exactly what /begin does, in order. beginPreview is the call that mounts,
     // and mounting is what runs `git worktree add -b` — i.e. what CREATES the
@@ -144,7 +144,7 @@ test("the read-only system store is never branched, under any scope", async () =
   // across every scope at once so a new scope kind cannot quietly omit it.
   const seen = [];
   for (const [i, s] of [
-    { kind: "marketplace-item" },
+    { kind: "marketplace-item", marketplaceId: "user-apps" },
     { kind: "bos-core" },
     { kind: "repository", repoId: "police-mcp" },
     null,
@@ -171,7 +171,7 @@ test("the read-only system store is never branched, under any scope", async () =
 // a branch somewhere else later, and nothing here would have noticed.
 test("BUILD does not widen the set of repositories holding the branch", async () => {
   const branch = "bos/testfixture-build-stage";
-  scope(branch, { kind: "marketplace-item", itemId: "agentic-text-editor" });
+  scope(branch, { kind: "marketplace-item", itemId: "agentic-text-editor", marketplaceId: "user-apps" });
   try {
     await provisionPreview(branch);
     await beginPreview(branch);
@@ -194,7 +194,7 @@ test("a Supervisor RESTART does not re-create the branch in every store", async 
   // restorePreviews/reconcileWorktrees run at boot over whatever bos/* branches
   // exist. They mount, and mounting is what cuts a branch.
   const branch = "bos/testfixture-restart-stage";
-  scope(branch, { kind: "marketplace-item", itemId: "agentic-text-editor" });
+  scope(branch, { kind: "marketplace-item", itemId: "agentic-text-editor", marketplaceId: "user-apps" });
   try {
     await provisionPreview(branch);
     await beginPreview(branch);

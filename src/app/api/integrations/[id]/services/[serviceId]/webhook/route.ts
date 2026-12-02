@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations"; // side-effect: register manifests
 import { getService } from "@/lib/integrations/registry";
 import {
@@ -57,12 +58,9 @@ export async function POST(
   const svc = getService(id, serviceId);
   if (!svc) return NextResponse.json({ error: `Unknown service: ${id}/${serviceId}` }, { status: 404 });
 
-  let body: PostBody;
-  try {
-    body = (await req.json()) as PostBody;
-  } catch {
-    return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<PostBody>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body: PostBody = bodyResult.body;
 
   const origin = body.browserOrigin?.trim().replace(/\/+$/, "") || undefined;
   try {
@@ -109,12 +107,9 @@ export async function PATCH(
   const svc = getService(id, serviceId);
   if (!svc) return NextResponse.json({ error: `Unknown service: ${id}/${serviceId}` }, { status: 404 });
 
-  let body: Partial<WebhookConfig>;
-  try {
-    body = (await req.json()) as Partial<WebhookConfig>;
-  } catch {
-    return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<Partial<WebhookConfig>>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body: Partial<WebhookConfig> = bodyResult.body;
 
   const { writeWebhookConfig } = await import("@/lib/integrations/webhooks/store");
   await writeWebhookConfig(id, serviceId, body);

@@ -31,6 +31,8 @@ behind a stable **Supervisor**, so you can **preview** a change, then **promote*
 - The running version is the **base**, always on the base port. A code change is
   built as a **preview** on its own port — your base BOS keeps serving the whole
   time.
+- When BOS restarts, the Supervisor restores the preview list before the base
+  server starts. Restored previews are not automatically rebuilt or promoted.
 - You can build several feature branches at the same time, preview one in your own
   session, then **promote** it (make it the new base), **stop** it, or **discard**
   it.
@@ -54,10 +56,26 @@ When served through the Supervisor, the top bar shows:
     build broke,
   - **Preview** — point your session at the preview (and a **previewing** marker once
     you're on it),
-  - **Promote** — make the preview the new base version,
+  - **Specs** — whether the branch's specs still say what its code does. Building a
+    preview starts a check, beside the build: the Architect Reviewer compares what
+    the branch changed with the specs that describe it. While it runs you see
+    **specs: reconciling…**; then **Specs** with a check (nothing found), or with a
+    count per kind of finding — **spec updates** (blue: the code does something no
+    spec says, or a spec the branch contradicts; marked *agreed* when it traces to a
+    decision on the branch), **questions** (amber: intent or defect?) and **code
+    findings** (red: the code does not do what its spec says). Click it for the
+    report, and **Reconcile again** to run it again. A report compares specific
+    versions of the base and feature branches. A rebuild with no new changes
+    reuses the last check.
+  - **Promote** — make the preview the new base version. Promote waits for a
+    clean review of the commits it will land. If it reports a finding, fix the
+    code or spec on the feature branch, then retry. The reviewer never writes
+    spec changes itself.
   - **Stop** — stop the preview server but keep its worktree/branch, and
   - **Discard** — delete the preview worktree and branch.
 - Selecting an already-running preview switches to it immediately.
+- At startup, the Supervisor removes dangling links to retired marketplace
+  skills. This does not remove local skills or still-valid links.
 - Choosing the base branch again takes you **back to the base version**.
 - **Log** opens recent activity across all streams (builds, switches, failures).
   Click any row — or Tab to it and press Enter — to expand it **in place** into the

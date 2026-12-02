@@ -116,6 +116,17 @@ Behaviour that is **contract**, not incidental:
   errors; it does not return `[]`. A swallowed error that yields a plausible
   value is the worst failure mode this codebase has (AGENTS.md §1.2) — an agent
   told a file is empty will happily overwrite it.
+- **A failure names the VFS path, never the host path.** Node's own error says
+  `ENOENT: no such file or directory, open '/home/…/data/vfs/references/x.md'`;
+  an agent shown that took the host path to `file_read`, which §3.1 then
+  refused, and a workflow step stalled on it. Every exported `vfs.*` operation
+  runs through `atVfsPath` (`src/os/vfs.ts`), which re-raises a filesystem error
+  via `fsErrorAt` (`src/os/fs-error.ts`) as
+  `ENOENT: no such file or directory, open '/references/x.md'` — same `code`
+  (so `/api/fs` still answers 404), the original kept as `cause`. `readStream`
+  opens its file before streaming, so a missing one is reported the same way
+  rather than as a later `error` event; `writeStream` reports through `done`. `skill_read_file` does the same
+  in its own namespace: `'references/x.md' in skill "<id>"`.
 - **A real on-disk path is rejected before any of this applies** — it is a
   namespace error, not a missing file, and says so. See §3.1.
 
@@ -254,7 +265,26 @@ unrelated source changes.
 `resolveSafe()` normalises a POSIX path and refuses anything resolving outside
 the root. Traversal is therefore not an escape but a **no-op**:
 `/Documents/../../../etc/passwd` normalises to `/etc/passwd` *inside the VFS
-root*. Mounted backends jail independently via `jailResolve` (`LocalFS`).
+root*.
+
+The text is only half of it. A `run_command` sandbox has VFS folders mounted
+read-write, so a command can plant `ln -s /home/<user> /workspace/escape`, and
+every fs call follows that link. The jail therefore also resolves the path's
+**real location** — the symlinks of its existing prefix, for a new file those
+of its parent — and refuses it (`Path escapes the VFS root through a symbolic
+link: <path>`) when that lies outside the root's own real location. A link
+that stays inside keeps working; a link to nothing is refused rather than
+written through. `remove` and a rename's source act on the entry and never
+follow it, so a planted link can still be deleted. A listing describes a link
+out of the root by the link itself, never by its host target.
+
+It is ONE policy, `jailResolveReal` in `src/os/path-jail.ts`, used by the VFS,
+every mounted `LocalFS` (`/Specs/*`, `/Projects/*`, `/Docs`, method overlays),
+Build Studio's `src/lib/dev/spec-fs.ts` (`tests/os/vfs-symlink-escape.test.ts`)
+and the `bos_source_*` repo jail, `src/lib/dev/repo-fs.ts`
+(`tests/assistant/bos-source-jail.test.ts`). One limit is stated in the code: a
+process that swaps a directory for a link between the check and the fs call is
+not covered — Node offers no `openat2(RESOLVE_BENEATH)`.
 
 ### Cross-mount renames
 
@@ -284,27 +314,37 @@ function inScope<T>(ctx: ToolContext, fn: () => Promise<T>): Promise<T> {
 ```
 
 `withFeatureScope` binds the calling conversation into an `AsyncLocalStorage`
-that `getActiveBranch()` reads. `SpecFS` and `DocsFS` resolve their root from
-it:
+that `getActiveBranch()` reads. `SpecFS` resolves its root from it through
+`src/lib/specs/branch-route.ts` — the SAME route Build Studio's spec API takes
+([Build Studio](../build-studio.md) → "One route, two doors"):
 
-- **Write, branch active** → the branch's worktree.
-- **Write, no branch** → `SpecFSNoContextError` ("No active feature context…").
-  Refused, never redirected to base.
-- **Write, non-writable store** → `SpecFSReadOnlyError`, *regardless of branch*.
+- **Write, branch active** → the branch's copy of the store (the Supervisor's
+  mount, or without one a worktree of the store on the branch) — never base.
+- **Write, no branch** → `BranchRequiredError` ("…needs an active feature
+  branch…", code `branch_required`). Refused, never redirected to base.
+- **Write, non-writable store** → `StoreReadOnlyError`, *regardless of branch*.
   A branch is not a way into `bos-system-specs`.
-- **Read, branch active** → the branch's worktree if materialised, else base.
+- **Write, a store the branch does not couple** → `StoreNotOnBranchError`.
+- **Write, a loose file at a Project store's root, or into `.git`** → refused.
+- **Read, branch active** → the branch's copy; base only when the branch has
+  none of this store (a store it does not couple, a read-only store, or —
+  without a Supervisor — a branch not yet cut in it). A copy that should be
+  there and is not (a missing mount, a failed `begin`) FAILS the read, naming
+  the branch and the cause.
 - **Read, no branch** → base checkout.
 
 A tool that forgets the wrapper does not fail loudly. It gets the *silent* half
-of the failure matrix: every `/Specs` write throws "no active feature context"
-even though the conversation has a branch, and every `/Specs` read quietly
-resolves to base — so the branch's content is simply invisible. That is why the
+of the failure matrix: every `/Specs` write is refused for want of a branch
+even though the conversation has one, and every `/Specs` read quietly resolves
+to base — so the branch's content is simply invisible. That is why the
 wrapper is a shared helper rather than a line repeated eleven times.
 
 The scope is **per conversation**, never a process global. `ctx.conversationId`
-is the only channel an agent tool has; an explicit `branch` override exists on
-`FeatureScope` but is for apps (via the `x-bos-feature-branch` header on
-`/api/fs`), not for tools.
+is the only channel an agent tool has — and the only one a request has too: the
+`/api/fs*` routes read the `x-bos-conversation` header (or `?conversationId=`),
+and the server resolves that conversation's branch. `FeatureScope.branch` is
+bound by server code only; the `x-bos-feature-branch` header that once let a
+request name a branch outright is gone (005 FR-012).
 
 Writes through `SpecFS` are **debounced and auto-committed** (2 s) on the
 feature branch, with a startup sweep recovering anything left uncommitted by a

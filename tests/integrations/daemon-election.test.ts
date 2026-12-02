@@ -108,7 +108,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect((await readLock(INTEGRATIONS_POLL_LOCK_NAME))?.pid).toBe(process.pid);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -126,7 +126,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect(status.lastTickAt).toBeTruthy();
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -141,7 +141,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect(existsSync(lockPath(INTEGRATIONS_POLL_LOCK_NAME))).toBe(false);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -150,18 +150,21 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
   // manager, git repos and the self-heal spine — none of which belong in a
   // hermetic unit run). The omission this feature fixes was exactly a MISSING
   // line in this file, so the line is what the test pins.
-  test("instrumentation.ts boot hook starts the integrations poll daemon", () => {
-    const src = readFileSync(
-      path.join(__dirname, "..", "..", "src", "instrumentation.ts"),
-      "utf8",
-    );
-    const guardAt = src.indexOf('NEXT_RUNTIME !== "nodejs"');
-    const importAt = src.indexOf("@/lib/integrations/scheduler/daemon");
-    const callAt = src.indexOf("ensureSchedulerStarted()");
+  test("the boot hook starts the integrations poll daemon", () => {
+    // The hook (instrumentation.ts) runs the boot steps (src/lib/boot/steps.ts)
+    // only past its Node-runtime guard, and one of those steps starts the daemon.
+    const hook = readFileSync(path.join(__dirname, "..", "..", "src", "instrumentation.ts"), "utf8");
+    const guardAt = hook.indexOf('NEXT_RUNTIME !== "nodejs"');
+    const stepsAt = hook.indexOf("@/lib/boot/steps");
     expect(guardAt).toBeGreaterThan(-1);
     // FR-008: reachable only past the Node-runtime guard, so a static build
     // never ticks.
-    expect(importAt).toBeGreaterThan(guardAt);
+    expect(stepsAt).toBeGreaterThan(guardAt);
+
+    const steps = readFileSync(path.join(__dirname, "..", "..", "src", "lib", "boot", "steps.ts"), "utf8");
+    const importAt = steps.indexOf("@/lib/integrations/scheduler/daemon");
+    const callAt = steps.indexOf("ensureSchedulerStarted()");
+    expect(importAt).toBeGreaterThan(-1);
     expect(callAt).toBeGreaterThan(importAt);
   });
 
@@ -186,7 +189,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect((await readLock(INTEGRATIONS_POLL_LOCK_NAME))?.token).toBe(ownerToken);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -206,7 +209,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect((await readLock(INTEGRATIONS_POLL_LOCK_NAME))?.token).toBe(foreign.token);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -220,7 +223,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect((await readLock(INTEGRATIONS_POLL_LOCK_NAME))?.pid).toBe(process.pid);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -248,7 +251,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       await releaseLock(held!);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -262,7 +265,7 @@ test.describe("integrations poll daemon: boot-start + single-owner election (003
       expect(getSchedulerStatus().running).toBe(true);
     } finally {
       stopScheduler();
-      cleanup();
+      await cleanup();
     }
   });
 });

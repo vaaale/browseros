@@ -15,7 +15,7 @@ import { withFeatureScope, scopeFromRequest } from "@/lib/specs/feature-context"
 // which is this route again, serving the sibling file.
 //
 // So: this shape is for DOCUMENTS (html-viewer's iframe src, via `rawUrlFor` —
-// see src/os/file-handlers.ts). The query shape stays the general-purpose one
+// see src/os/associations.ts). The query shape stays the general-purpose one
 // for single-asset consumers (images, wallpapers, attachments, downloads), which
 // have no relative references and whose URLs are built in a dozen places.
 export const dynamic = "force-dynamic";
@@ -30,5 +30,5 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ path: strin
   // Scope travels as a query param here for the same reason as on the query
   // shape: this route is loaded by plain browser navigation (an <iframe src>),
   // which cannot set the header the fetch()-based fs client uses.
-  return withFeatureScope(scopeFromRequest(req.headers, searchParams), () => serveVfsFile(vfsPath));
+  return withFeatureScope(scopeFromRequest(req.headers, searchParams), () => serveVfsFile(vfsPath, req.headers.get("range")));
 }

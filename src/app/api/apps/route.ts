@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { listInstalledApps, installItem, uninstallApp, purgeApp } from "@/lib/apps/store";
+import { listInstalledApps, installItem } from "@/lib/apps/store";
+import { uninstallItem, purgeItem } from "@/system/items/uninstall";
 import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-server";
+import { decodeJsonItemFiles, type ItemFiles } from "@/lib/apps/item-files";
 
 export const dynamic = "force-dynamic";
 
@@ -14,10 +16,11 @@ export async function POST(req: NextRequest) {
     if (!body.name) return NextResponse.json({ error: "name is required" }, { status: 400 });
 
     // Accept a full item-root-relative files map (multi-facet: app/, services/,
-    // config/, ...) or a convenience single html string (wrapped as the app facet).
-    const files: Record<string, string> =
-      body.files && typeof body.files === "object"
-        ? (body.files as Record<string, string>)
+    // config/, ...) — a string value is text, { "base64": "…" } is bytes — or a
+    // convenience single html string (wrapped as the app facet).
+    const files: ItemFiles =
+      body.files != null
+        ? decodeJsonItemFiles(body.files)
         : body.html
           ? { "app/index.html": String(body.html) }
           : {};
@@ -51,15 +54,20 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// Soft uninstall by default (keeps files); ?purge=1 permanently deletes the files.
+// Uninstall by default — the ONE uninstall (057 FR-005c): plugin, hook sets,
+// service, consent and link; ?purge=1 also deletes an owned item's files.
+// Returns the remaining apps and any warnings — problems that did not stop the
+// uninstall but the user must hear about (055 D-5).
 export async function DELETE(req: NextRequest) {
   const url = new URL(req.url);
   const id = url.searchParams.get("id");
   if (!id) return NextResponse.json({ error: "id query param required" }, { status: 400 });
-  const purge = url.searchParams.get("purge") === "1" || url.searchParams.get("purge") === "true";
+  const flag = (name: string) => url.searchParams.get(name) === "1" || url.searchParams.get(name) === "true";
+  const purge = flag("purge");
+  const deleteData = flag("deleteData");
   try {
-    const apps = purge ? await purgeApp(id) : await uninstallApp(id);
-    return NextResponse.json({ apps });
+    const result = purge ? await purgeItem(id, { deleteData }) : await uninstallItem(id, { deleteData });
+    return NextResponse.json({ apps: await listInstalledApps(), ...result });
   } catch (err) {
     // e.g. purging an item whose service is still installed
     return NextResponse.json({ error: (err as Error).message }, { status: 400 });

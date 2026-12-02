@@ -14,7 +14,19 @@ interface HistoryEntry {
   message: string;
 }
 
-export function HistoryDialog({ path, onClose, onRestored }: { path: string; onClose: () => void; onRestored: () => void }) {
+export function HistoryDialog({
+  path,
+  conversationId,
+  onClose,
+  onRestored,
+}: {
+  path: string;
+  /** The window's conversation: a restore is a write, on ITS active branch,
+   *  which the server resolves (005 FR-012). */
+  conversationId?: string;
+  onClose: () => void;
+  onRestored: () => void;
+}) {
   const [entries, setEntries] = useState<HistoryEntry[] | null>(null);
   const [selected, setSelected] = useState<string>("");
   const [content, setContent] = useState<string>("");
@@ -34,8 +46,8 @@ export function HistoryDialog({ path, onClose, onRestored }: { path: string; onC
         setEntries(d.history ?? []);
         if (d.history?.[0]) setSelected(d.history[0].hash);
       })
-      .catch(() => {
-        setError("Could not load history.");
+      .catch((err: Error) => {
+        setError(`Could not load history: ${err.message}`);
         setEntries([]);
       });
   }, [path]);
@@ -46,8 +58,10 @@ export function HistoryDialog({ path, onClose, onRestored }: { path: string; onC
     setLoadingContent(true);
     fetch(`/api/specs/history?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(selected)}`)
       .then((r) => r.json())
-      .then((d: { content?: string }) => setContent(d.content ?? ""))
-      .catch(() => setContent("Could not load this version."))
+      // A refusal carries `error`, not `content`: shown as what it is, not as
+      // an empty version.
+      .then((d: { content?: string; error?: string }) => setContent(d.error ? `Could not load this version: ${d.error}` : (d.content ?? "")))
+      .catch((err: Error) => setContent(`Could not load this version: ${err.message}`))
       .finally(() => setLoadingContent(false));
   }, [path, selected]);
 
@@ -59,7 +73,7 @@ export function HistoryDialog({ path, onClose, onRestored }: { path: string; onC
       const r = await fetch("/api/specs/history", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path, ref: selected }),
+        body: JSON.stringify({ path, ref: selected, ...(conversationId ? { conversationId } : {}) }),
       });
       const res = await r.json();
       if (!r.ok) throw new Error(res.error || "Restore failed.");

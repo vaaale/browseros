@@ -32,6 +32,13 @@ previewing a feature branch of BOS. See
 [Live version control](../versions/live-version-control.md). When BOS is run
 normally, the version controls are simply hidden.
 
+**Recording for <app>** — a red pill at the right of the top bar whenever BOS is
+recording from your microphone for an app (for example, Role Play recording a voice
+to clone). It names the app and counts the time; **Stop** beside it ends the
+recording, and the app gets what was recorded so far. Apps never use your microphone
+themselves: BOS records for them, so nothing records without this pill showing. The
+first time, your browser asks whether BOS may use the microphone.
+
 ---
 
 ## Windows
@@ -48,6 +55,21 @@ Each open app lives in its own window.
 
 The three coloured buttons on a window are **close**, **minimize**, and
 **maximize**.
+
+### Windows an app opens of itself
+
+An installed app can open **a second window of itself** — for example Role
+Play's picture viewer, which shows a reference sheet large beside the chat. It
+is an ordinary window: move it, resize it, maximise it, pin it or close it like
+any other. It opens beside the window it came from when there is room.
+
+- An app keeps **one** such window per purpose: asking for it again brings the
+  same window to the front (restored if it was minimised, where you left it) and
+  switches what it shows — no second copy opens. An app can have at most four.
+- Closing the app's main window leaves the other one open; uninstalling the app
+  closes all of its windows.
+- The **Dock** always brings forward the app's main window — never the extra
+  one. With only the extra window open, the Dock opens the app again.
 
 ### Singleton apps
 

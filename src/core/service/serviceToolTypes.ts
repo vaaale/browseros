@@ -1,5 +1,5 @@
 // Service tool types — framework-free (no server-only import), shared between
-// the ServiceToolBridge (src/lib/agent/service-tool-bridge.ts), ServiceManager,
+// the tool bridge (src/lib/agent/tool-bridge.ts), ServiceManager,
 // worker entrypoints, and test fixtures. See
 // specs/user-specs/039-service-tool-exposure/design.md §4.1/§5 for the full
 // architecture — a service declares tools at startup (tool_declare, worker IPC)
@@ -61,18 +61,6 @@ export interface ToolDeclaration {
    *  handler touches. Never set it on a writer: two concurrent upserts to the
    *  same record, or any lazily-created shared resource, will corrupt state. */
   parallelSafe?: boolean;
-}
-
-/** A `ToolDeclaration` plus the service that owns it and how BOS reaches it.
- *  v1 (ADR-001/ADR-004) supports worker IPC only; `transport` is reserved so a
- *  future backend can extend it without changing the `AssistantTool` surface. */
-export interface ServiceTool {
-  declaration: ToolDeclaration;
-  serviceId: string;
-  transport: "worker-ipc";
-  /** The resolved tool-group id this tool was registered under (041). Kept on
-   *  the record so unregistration can drop a group once its last member goes. */
-  groupId: string;
 }
 
 /** A request to invoke a service-declared tool, sent Main→Worker as the

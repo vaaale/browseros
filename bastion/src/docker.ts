@@ -3,72 +3,318 @@ import http from "http";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { execFile } from "child_process";
-import { promisify } from "util";
 import type { Config } from "./config";
+import { volumeBaseHost } from "./config";
 import * as logStore from "./log-store";
+import { PROOF_ENV, PROOF_HEADER, behindBastion } from "./gateway-contract.cjs";
+import { proofFor } from "./bastion-proof";
+import { containerOwner, ensureContainerDir } from "./user-files";
 
-const execAsync = promisify(execFile);
+const realDocker = new Dockerode({ socketPath: "/var/run/docker.sock" });
+let docker: Dockerode = realDocker;
 
-const docker = new Dockerode({ socketPath: "/var/run/docker.sock" });
+/** The Docker client every function here — and user-sandbox.ts — uses: the
+ *  daemon on the socket, or a test's stand-in. The one Docker client seam. */
+export function dockerClient(): Dockerode {
+  return docker;
+}
+
+/** Tests only: stand a fake daemon in for the socket (`null` restores it), so
+ *  the provisioning paths run hermetically — the unit suite must never reach
+ *  a real Docker daemon. Returns the restore function, for `finally`. */
+export function _setDockerForTests(client: Dockerode | null): () => void {
+  const previous = docker;
+  docker = client ?? realDocker;
+  return () => { docker = previous; };
+}
 
 export function containerName(username: string): string {
   return `bos-${username}`;
+}
+
+/** The one place the Bastion's address for a user's container is decided —
+ *  the proxy and every probe (health, Supervisor health) reach the container
+ *  through it. Docker's embedded DNS resolves the container name on the
+ *  user's own network, which the Bastion is attached to. */
+let originFor = (username: string): string => `http://${containerName(username)}:8090`;
+
+export function containerOrigin(username: string): string {
+  return originFor(username);
+}
+
+/** Point the container origin elsewhere for a test (a loopback server standing
+ *  in for the container). Returns the restore function. */
+export function _setContainerOriginForTests(fn: (username: string) => string): () => void {
+  const previous = originFor;
+  originFor = fn;
+  return () => { originFor = previous; };
+}
+
+/** The user's own Docker network — its only other member is the Bastion. */
+export function userNetworkName(username: string): string {
+  return `bos-user-${username}`;
 }
 
 export function volumeName(username: string): string {
   return `bos-nm-${username}`;
 }
 
-/**
- * Discover the HOST-absolute path bind-mounted at `containerPath` inside our
- * OWN container, by inspecting our own container via the Docker SDK — Docker
- * sets a container's hostname to its own (short) ID by default, and the API
- * accepts ID prefixes, so `os.hostname()` reliably resolves to "this
- * container" without any operator configuration. Returns null when not
- * running in a container at all (e.g. local dev via `npm run dev` outside
- * Docker) or when `containerPath` isn't mounted, so callers can fall back
- * sensibly. This avoids trusting a second, independently-configurable env
- * var for a value Docker itself already knows authoritatively (024 FR-020) —
- * the operator-invocation-dependent equivalent of this variable was the
- * direct cause of a prior incident (a spawned container's bind mount source
- * silently pointed at the wrong host directory).
- */
-export async function resolveOwnMountSource(containerPath: string): Promise<string | null> {
-  try {
-    const info = await docker.getContainer(os.hostname()).inspect();
-    const mount = info.Mounts?.find((m) => m.Destination === containerPath);
-    return mount?.Source ?? null;
-  } catch {
-    return null;
+/** Whether this process runs in a container: the runtime's own marker —
+ *  Docker's /.dockerenv, Podman's /run/.containerenv. Only a missing file is
+ *  "no"; a marker that cannot be looked at is an error. */
+function runsInContainer(): boolean {
+  for (const marker of ["/.dockerenv", "/run/.containerenv"]) {
+    try {
+      fs.lstatSync(marker);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
   }
-}
-
-export async function ensureNetwork(networkName: string): Promise<void> {
-  try {
-    await docker.getNetwork(networkName).inspect();
-  } catch {
-    await docker.createNetwork({ Name: networkName, Driver: "bridge" });
-  }
+  return false;
 }
 
 /**
- * Compare a container's stored network endpoint ID for `networkName` against
- * the network's current ID and reconnect if they differ. Self-heals
- * containers whose network reference went stale after `bos-net` was
- * recreated with a new ID (e.g. by a `docker compose down`/`up` cycle) —
- * Docker refuses to start a container whose stored reference no longer
- * exists ("network <id> not found"), even though a network with the same
- * NAME is present. No-ops if already in sync or not attached to this network
- * at all. Cheap on the common case (just two inspects). (024 FR-019.)
+ * The HOST-absolute path bind-mounted at `containerPath` inside our OWN
+ * container, from Docker — Docker sets a container's hostname to its own
+ * (short) id by default and the API accepts id prefixes, so `os.hostname()`
+ * names "this container" without any operator configuration (024 FR-020: an
+ * operator-supplied equivalent once pointed a spawned container's bind mount
+ * at the wrong host directory). Throws, naming the cause, when Docker cannot
+ * say: an inspect that fails (a 404 included — the hostname is not the
+ * container's id), or a path that is not a mount.
  */
-export async function reconcileNetworkAttachment(containerId: string, networkName: string): Promise<void> {
-  const network = docker.getNetwork(networkName);
-  const netInfo = await network.inspect();
-  const containerInfo = await docker.getContainer(containerId).inspect();
-  const attached = containerInfo.NetworkSettings.Networks?.[networkName];
-  if (!attached || attached.NetworkID === netInfo.Id) return;
-  await network.connect({ Container: containerId });
+export async function resolveOwnMountSource(containerPath: string): Promise<string> {
+  const self = os.hostname();
+  let info: Dockerode.ContainerInspectInfo;
+  try {
+    info = await docker.getContainer(self).inspect();
+  } catch (err) {
+    throw new Error(`Docker could not inspect the Bastion's own container "${self}" (its hostname): ${errorMessage(err)}`, { cause: err });
+  }
+  const mount = info.Mounts?.find((m) => m.Destination === containerPath);
+  if (!mount?.Source) throw new Error(`${containerPath} is not a mount of the Bastion's container "${self}"`);
+  return mount.Source;
+}
+
+/**
+ * Set the host path of /user-data (`cfg.bosVolumeBaseHost`), once, at start.
+ * Outside a container (local dev) the host path and this process's own are
+ * the same, and the configured default stands. In a container only Docker's
+ * answer will do: when it cannot be had, the cause is recorded in
+ * `cfg.bosVolumeBaseHostError` and every container creation fails naming it
+ * (`volumeBaseHost`) — never a placeholder path bound into a user's container.
+ * Sign-in and the portal keep working, so the admin can read why.
+ */
+export async function resolveVolumeBaseHost(
+  cfg: Config,
+  opts: { inContainer?: () => boolean } = {},
+): Promise<void> {
+  if (!(opts.inContainer ?? runsInContainer)()) {
+    console.log(`[bastion] Not running in a container — using ${cfg.bosVolumeBaseHost} for host-side paths.`);
+    return;
+  }
+  try {
+    cfg.bosVolumeBaseHost = await resolveOwnMountSource(cfg.volumeBase);
+    cfg.bosVolumeBaseHostError = undefined;
+    console.log(`[bastion] Resolved host path for ${cfg.volumeBase}: ${cfg.bosVolumeBaseHost}`);
+  } catch (err) {
+    cfg.bosVolumeBaseHostError = errorMessage(err);
+    console.error(`[bastion] The host path of ${cfg.volumeBase} is unknown — no user container can be created until the Bastion restarts with it resolved:`, err);
+  }
+}
+
+/** A Docker "no such …" answer — the one failure that means "absent". */
+function isNotFound(err: unknown): boolean {
+  return (err as { statusCode?: number } | null)?.statusCode === 404;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+// ── Network isolation ─────────────────────────────────────────────────────────
+//
+// Every user's container lives on a Docker network of its OWN, whose only other
+// member is the Bastion. A Docker bridge lets its members talk to each other,
+// and BOS has no login of its own — behind the Bastion it trusts what arrives
+// — so when every user shared `bos-net`, any user's container could drive any
+// other's BOS (`curl http://bos-bob:8090/api/fs…`). On its own network a
+// container reaches the Bastion and, through the bridge's NAT, the internet
+// (models, npm, run_command) — an ordinary bridge, never `Internal` — and no
+// other user's container: Docker isolates bridge networks from each other.
+//
+// The Bastion is attached to every user's network, so it still reaches each
+// container by name, and stays on `bos-net` (compose's network) for the
+// infrastructure it talks to — Keycloak, voice services — which no user
+// container is on any more.
+
+/** The Bastion's own container. Docker sets a container's hostname to its own
+ *  short id by default and the API accepts id prefixes — the same
+ *  self-discovery resolveOwnMountSource relies on. */
+function ownContainerId(): string {
+  return os.hostname();
+}
+
+function envOf(info: Dockerode.ContainerInspectInfo): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const entry of info.Config?.Env ?? []) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+  }
+  return env;
+}
+
+/** A container named like `username`'s that the Bastion did not create. */
+export class NotAUserContainerError extends Error {}
+
+/**
+ * Did the Bastion create this container for `username`? Its name is the
+ * user's, it is not the Bastion's own, and its env says it runs behind the
+ * Bastion (behindBastion — BOS_BASTION=1, or /app/data for one older than the
+ * flag). A name alone is not enough: Compose names containers
+ * <project>-<service>-N, so under a project called "bos" the Bastion's own
+ * container (bos-bastion-1) and Keycloak's look like user containers — and
+ * moving one off bos-net, stopping or evicting it would cut the Bastion off.
+ */
+function isUserContainer(info: Dockerode.ContainerInspectInfo, username: string): boolean {
+  return info.Name === `/${containerName(username)}` && !info.Id.startsWith(ownContainerId()) && behindBastion(envOf(info));
+}
+
+function assertUserContainer(info: Dockerode.ContainerInspectInfo, username: string): void {
+  if (!isUserContainer(info, username)) {
+    throw new NotAUserContainerError(
+      `${info.Name.replace(/^\//, "")} is not a container the Bastion created for ${username} — refusing to touch it`,
+    );
+  }
+}
+
+/** Every user container the Bastion created, by user. */
+export async function listUserContainers(): Promise<Array<{ username: string; id: string; status: string }>> {
+  const found: Array<{ username: string; id: string; status: string }> = [];
+  for (const c of await listBosContainers()) {
+    const username = c.name.replace(/^bos-/, "");
+    if (!/^[a-z0-9_-]+$/.test(username)) continue;
+    const info = await inspectContainer(c.id);
+    if (info && isUserContainer(info, username)) found.push({ username, id: c.id, status: c.status });
+  }
+  return found;
+}
+
+/** Ensure `username`'s own network exists and the Bastion is attached to it. */
+export async function ensureUserNetwork(username: string): Promise<void> {
+  const name = userNetworkName(username);
+  let networkId: string;
+  try {
+    networkId = (await docker.getNetwork(name).inspect()).Id;
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+    try {
+      await docker.createNetwork({ Name: name, Driver: "bridge", CheckDuplicate: true, Labels: { "bos.user": username } });
+    } catch (createErr) {
+      // Docker's default address pools hold about 30 bridge networks; past that
+      // it answers "could not find an available, non-overlapping IPv4 address
+      // pool". docs/dev/deployment.md § "User networks" has the daemon setting.
+      throw new Error(`Could not create ${name}, ${username}'s own network: ${errorMessage(createErr)}`, { cause: createErr });
+    }
+    networkId = (await docker.getNetwork(name).inspect()).Id;
+  }
+
+  let own: Dockerode.ContainerInspectInfo;
+  try {
+    own = await docker.getContainer(ownContainerId()).inspect();
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+    throw new Error(
+      `The Bastion cannot join ${name}: it is not running in a Docker container (no container "${ownContainerId()}"), ` +
+        `so it could not reach ${containerName(username)} by name either.`,
+      { cause: err },
+    );
+  }
+  if (own.NetworkSettings.Networks?.[name]?.NetworkID === networkId) return;
+  await docker.getNetwork(name).connect({ Container: own.Id });
+}
+
+/**
+ * Put an existing container on its user's own network and take it off every
+ * other — `bos-net` for a container an older Bastion created. Works on a
+ * running container (Docker connects and disconnects live) and a stopped one.
+ * Also repairs an attachment whose network was recreated under the same name
+ * (Docker refuses to start a container whose stored network id is gone).
+ */
+export async function placeOnUserNetwork(containerId: string, username: string): Promise<void> {
+  const info = await docker.getContainer(containerId).inspect();
+  assertUserContainer(info, username);
+  await ensureUserNetwork(username);
+  const own = userNetworkName(username);
+  const ownId = (await docker.getNetwork(own).inspect()).Id;
+  const attached = info.NetworkSettings.Networks ?? {};
+  if (attached[own]?.NetworkID !== ownId) await docker.getNetwork(own).connect({ Container: containerId });
+  for (const name of Object.keys(attached)) {
+    if (name === own) continue;
+    try {
+      await docker.getNetwork(name).disconnect({ Container: containerId, Force: true });
+    } catch (err) {
+      // A network that no longer exists holds nobody; anything else is a
+      // container we could not isolate, and the caller must hear it.
+      if (!isNotFound(err)) {
+        throw new Error(`Could not take ${containerName(username)} off network ${name}: ${errorMessage(err)}`, { cause: err });
+      }
+    }
+  }
+}
+
+/** Remove `username`'s own network (after their container is gone), so a
+ *  deleted user does not keep one of the daemon's limited address pools. */
+export async function removeUserNetwork(username: string): Promise<void> {
+  const name = userNetworkName(username);
+  const network = docker.getNetwork(name);
+  try {
+    await network.disconnect({ Container: ownContainerId(), Force: true });
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+  }
+  try {
+    await network.remove();
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+  }
+}
+
+/** Was this container created with `username`'s current Bastion proof? */
+function carriesProof(info: Dockerode.ContainerInspectInfo, username: string, cfg: Config): boolean {
+  return (info.Config?.Env ?? []).includes(`${PROOF_ENV}=${proofFor(username, cfg)}`);
+}
+
+/**
+ * Start `username`'s container — the ONE path every start of an existing
+ * container takes (login, restart, every re-provision), so none of them can
+ * bring a container up the old way. With no container yet, one is created.
+ */
+export async function startUserContainer(
+  username: string,
+  cfg: Config,
+  onProgress?: (msg: string) => void,
+): Promise<string> {
+  const info = await inspectContainer(containerName(username));
+  if (info) assertUserContainer(info, username);
+  // A container's env cannot change in place, so one created without this
+  // Bastion's proof — by an older Bastion, or before JWT_SECRET changed — is
+  // recreated (bind mounts keep src/ and data/). Its front door would refuse
+  // the Bastion otherwise, or, running code older than the proof, check none.
+  if (!info || !carriesProof(info, username, cfg)) {
+    if (info) {
+      const msg = "Container was created without this Bastion's proof — recreating it (src/ and data/ are kept)…";
+      logStore.append(username, msg);
+      onProgress?.(msg);
+    }
+    const id = await createBosContainer(username, cfg, onProgress);
+    await startContainer(id);
+    return id;
+  }
+  await placeOnUserNetwork(info.Id, username);
+  await startContainer(info.Id);
+  return info.Id;
 }
 
 export async function createBosContainer(
@@ -77,6 +323,9 @@ export async function createBosContainer(
   onProgress?: (msg: string) => void,
 ): Promise<string> {
   const name = containerName(username);
+  // Before anything else (an image build can take minutes): with the host
+  // path of /user-data unknown there is nothing safe to bind.
+  const hostBase = volumeBaseHost(cfg);
   // The image is the one prerequisite a container cannot be created without,
   // and this is the only place cfg.bosImage is ever used — so establishing it
   // here covers every caller by construction rather than relying on each of
@@ -89,7 +338,7 @@ export async function createBosContainer(
   // (the bastion-internal path) for file ops. Every user is provisioned via
   // their own isolated clone — no direct/shared mount of the operator's own
   // checkout (024 FR-020).
-  const userPath      = `${cfg.bosVolumeBaseHost}/${username}`;
+  const userPath      = `${hostBase}/${username}`;
   const srcPath       = `${userPath}/src`;
   const dataPath      = `${userPath}/data`;
   const worktreesPath = `${userPath}/worktrees`;
@@ -97,38 +346,43 @@ export async function createBosContainer(
 
   // Worktrees and data-clones must live outside /app (the src bind-mount) so
   // that chown -R /app never traverses them (worktrees contain a full source
-  // tree + node_modules; clones contain a full copy of /app/data). Create and
-  // chown the host-side directories now — idempotent on re-runs, and cheap
-  // because they're always empty at container-create time.
-  const uid = cfg.containerUid ?? 1000;
-  const gid = cfg.containerGid ?? 1000;
+  // tree + node_modules; clones contain a full copy of /app/data). The
+  // Supervisor writes both as the container's account, and nothing in the
+  // container hands them over, so the Bastion makes them (as root, inside the
+  // user's root-owned directory) and gives them to that account — never
+  // through a link, and a failure is the caller's, before any container
+  // exists (tests/bastion/container-dirs-ownership.test.ts).
+  const userDir = path.join(cfg.volumeBase, username);
+  fs.mkdirSync(userDir, { recursive: true });
   for (const subdir of ["worktrees", "data-clones"]) {
-    const dir = path.join(cfg.volumeBase, username, subdir);
-    fs.mkdirSync(dir, { recursive: true });
-    await execAsync("chown", [`${uid}:${gid}`, dir]).catch(() => {});
+    ensureContainerDir(path.join(userDir, subdir), containerOwner(cfg));
   }
 
   // Derive allowed dev origins from PUBLIC_URL so Next.js dev accepts
   // cross-origin HMR/dev requests when BOS is reached via a LAN hostname.
   const publicHostname = (() => {
-    try { return new URL(cfg.publicUrl).hostname; } catch { return ""; }
+    try {
+      return new URL(cfg.publicUrl).hostname;
+    } catch (err) {
+      if (err instanceof TypeError) return ""; // not a URL: no origin to allow
+      throw err;
+    }
   })();
 
-  // Ensure the network exists before touching any containers.
-  await ensureNetwork(cfg.bosNet);
+  // The user's own network (and the Bastion on it) before any container.
+  await ensureUserNetwork(username);
 
   // Evict any existing container with this name (leftover from a failed
-  // provision or partial reprovision) before creating a fresh one.
-  const existing = docker.getContainer(name);
-  await existing.stop({ t: 5 }).catch(() => {});
-  await existing.remove({ force: true }).catch(() => {});
+  // provision or partial reprovision) before creating a fresh one — only ever
+  // one the Bastion created for this user.
+  await removeUserContainer(username);
 
   const container = await docker.createContainer({
     name,
     Image: cfg.bosImage,
     Env: [
       `BOS_DATA_DIR=/app/data`,
-      `BOS_WORKTREES=/worktrees`,     // outside /app — not traversed by chownSrc
+      `BOS_WORKTREES=/worktrees`,     // outside /app — not traversed by the entrypoint's chown -R /app
       `BOS_DATA_CLONES=/bos/data-clones`,
       // The SAME directory /app/data names, reached through the /bos bind so
       // it shares a mount with the clone root. link(2) refuses to cross a
@@ -141,12 +395,21 @@ export async function createBosContainer(
       // `data/system/<id>` symlinks in particular) has to change.
       `BOS_CLONE_SOURCE=/bos/data`,
       `BOS_PUBLIC_PORT=8090`,   // bastion proxies to this port
+      // "Behind Bastion" — src/lib/system/bastion.ts. Not BOS_PUBLIC_PORT: a
+      // locally supervised BOS sets that too (run-dev-supervisor.sh).
+      `BOS_BASTION=1`,
+      // This container's own Bastion proof — its front door refuses any
+      // non-loopback request without it (gateway-contract.cjs).
+      `${PROOF_ENV}=${proofFor(username, cfg)}`,
       `BOS_PORT_BASE=3000`,     // base server internal port
       // 0 → the Supervisor builds base and serves it with `next start`.
-      // NEVER set this to 1 here: `next dev` keeps Turbopack's compiler resident
-      // and leaks ~0.8 MB per request with no plateau (measured: 2.2 GB at boot,
-      // 7.1 GB after 4 min of light load, vs 130 MB / 249 MB steady-state for
-      // `next start`). On a shared host that ends in the kernel OOM killer
+      // NEVER set this to 1 here: `next dev` keeps Turbopack's compiler resident,
+      // and on Next 16.2.9 it leaked ~0.8 MB per page render with no plateau
+      // (React's dev-only async-debug tracking, react#36836; 16.4 bounds it —
+      // see DEV_MAX_OLD_SPACE_MB in tools/supervisor/lib/config.mjs). Measured
+      // then: 2.2 GB at boot, 7.1 GB after 4 min of light load, vs 130 MB /
+      // 249 MB steady-state for `next start`. Even without the leak, a dev
+      // server is a compiler kept resident per user. On a shared host that ends in the kernel OOM killer
       // reaping the base server and taking the whole box down with it.
       `BOS_BASE_DEV=0`,
       ...(publicHostname && publicHostname !== "localhost" ? [`BOS_DEV_ORIGINS=${publicHostname}`] : []),
@@ -154,14 +417,15 @@ export async function createBosContainer(
       ...(cfg.containerGid != null ? [`BOS_GID=${cfg.containerGid}`] : []),
     ],
     HostConfig: {
-      NetworkMode: cfg.bosNet,
+      // The user's own network — never the shared bos-net (see above).
+      NetworkMode: userNetworkName(username),
       Binds: [
         // Mount the full clone at /app so the Supervisor runs inside a real
         // git repo. /app/data and /app/node_modules shadow the subdirectories
         // inside that clone with their own per-user volumes.
         `${srcPath}:/app`,
         `${dataPath}:/app/data`,
-        // Supervisor ephemeral dirs — separate from /app so chownSrc is fast.
+        // Supervisor ephemeral dirs — separate from /app so the entrypoint's chown -R /app is fast.
         `${worktreesPath}:/worktrees`,
         // The user's own directory, covering `data/` and `data-clones/` in ONE
         // mount. This is what makes the DataFS hardlink farm possible at all
@@ -199,23 +463,51 @@ export async function startContainer(containerId: string): Promise<void> {
   await c.start();
 }
 
+/** Stop a container. Already stopped (304) or gone (404) is done; any other
+ *  answer is the caller's — read as "stopped", it once let a data wipe run
+ *  under a BOS that was still running (tests/bastion/docker-absence.test.ts). */
 export async function stopContainer(containerId: string): Promise<void> {
   const c = docker.getContainer(containerId);
-  await c.stop({ t: 10 }).catch(() => { /* already stopped */ });
+  await c.stop({ t: 10 }).catch((err: unknown) => {
+    const code = (err as { statusCode?: number } | null)?.statusCode;
+    if (code !== 304 && code !== 404) throw err;
+  });
 }
 
+/** Remove a container. Gone (404) is done; any other answer is the caller's. */
 export async function removeContainer(containerId: string): Promise<void> {
   const c = docker.getContainer(containerId);
-  await c.remove({ force: true }).catch(() => { /* already gone */ });
+  await c.remove({ force: true }).catch((err: unknown) => {
+    if (!isNotFound(err)) throw err;
+  });
 }
 
+/**
+ * Stop and remove `username`'s container — only ever one the Bastion created
+ * for them (NotAUserContainerError otherwise, before anything is touched). No
+ * container is done. Every removal of a user's container goes through here:
+ * the eviction before a create, a deprovision, and Rebuild dependencies, which
+ * must remove it before its node_modules volume — Docker refuses (409) to
+ * remove a volume any container still mounts, running or stopped.
+ */
+export async function removeUserContainer(username: string): Promise<void> {
+  const info = await inspectContainer(containerName(username));
+  if (!info) return;
+  assertUserContainer(info, username);
+  await stopContainer(info.Id);
+  await removeContainer(info.Id);
+}
+
+/** The container, or `null` when the daemon says there is none (404). A
+ *  daemon that fails is an error, never "no container". */
 export async function inspectContainer(
   nameOrId: string,
 ): Promise<Dockerode.ContainerInspectInfo | null> {
   try {
     return await docker.getContainer(nameOrId).inspect();
-  } catch {
-    return null;
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw err;
   }
 }
 
@@ -223,16 +515,19 @@ export async function createNmVolume(username: string): Promise<void> {
   const name = volumeName(username);
   try {
     await docker.getVolume(name).inspect();
-  } catch {
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
     await docker.createVolume({ Name: name });
   }
 }
 
+/** Remove the user's node_modules volume. Gone (404) is done. */
 export async function removeNmVolume(username: string): Promise<void> {
   try {
-    const vol = docker.getVolume(volumeName(username));
-    await vol.remove();
-  } catch { /* already gone */ }
+    await docker.getVolume(volumeName(username)).remove();
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+  }
 }
 
 export async function listBosContainers(): Promise<Array<{ name: string; id: string; status: string }>> {
@@ -509,10 +804,11 @@ export interface SupervisorHealth {
 }
 
 /** Ask the container's Supervisor for the truth about what it is serving. */
-export function fetchSupervisorHealth(username: string, timeoutMs = 5000): Promise<SupervisorHealth | null> {
+export function fetchSupervisorHealth(username: string, cfg: Config, timeoutMs = 5000): Promise<SupervisorHealth | null> {
   return new Promise((resolve) => {
     const req = http.get(
-      { hostname: containerName(username), port: 8090, path: "/__supervisor/health", timeout: timeoutMs },
+      `${containerOrigin(username)}/__supervisor/health`,
+      { timeout: timeoutMs, headers: { [PROOF_HEADER]: proofFor(username, cfg) } },
       (res) => {
         let body = "";
         res.on("data", (c) => (body += c));
@@ -661,17 +957,21 @@ export async function getHostInfo(): Promise<HostInfo> {
   }
 }
 
-export async function waitForHealthy(username: string, timeoutMs: number): Promise<void> {
+export async function waitForHealthy(username: string, cfg: Config, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const hostname = containerName(username);
 
   while (Date.now() < deadline) {
-    const ok = await probe(hostname);
+    const ok = await probe(username, cfg);
     if (ok) return;
 
     // Fail fast if the container has died instead of polling a dead container
     // for the full timeout (the "provisioning… with no feedback" symptom).
-    const info = await inspectContainer(hostname).catch(() => null);
+    // Not knowing is not dying: keep polling to the deadline, and say why.
+    const info = await inspectContainer(hostname).catch((err: unknown) => {
+      console.error(`[bastion] [${username}] could not inspect ${hostname} while waiting for it to become healthy:`, err);
+      return null;
+    });
     if (info && !info.State.Running && !info.State.Restarting &&
         info.State.Status !== "created") {
       const logs = await getContainerLogs(username, 60);
@@ -701,10 +1001,11 @@ export async function waitForHealthy(username: string, timeoutMs: number): Promi
   );
 }
 
-function probe(hostname: string): Promise<boolean> {
+function probe(username: string, cfg: Config): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get(
-      { hostname, port: 8090, path: "/api/health", timeout: 3000 },
+      `${containerOrigin(username)}/api/health`,
+      { timeout: 3000, headers: { [PROOF_HEADER]: proofFor(username, cfg) } },
       (res) => { resolve(res.statusCode === 200); },
     );
     req.on("error", () => resolve(false));

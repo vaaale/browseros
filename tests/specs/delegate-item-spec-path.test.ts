@@ -29,18 +29,22 @@ import { mkdirSync, writeFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
 import * as specfs from "../../src/lib/dev/spec-fs";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 }
 
-function initUserApps(root: string, branch?: string): string {
-  const apps = join(root, "user-apps");
+/** 071: the user's marketplace `own`, at `<root>/user-marketplaces/own` — in
+ *  base's data dir and, mounted the same way, in the branch's data clone. */
+const MARKETPLACE = "own";
+function initMarketplace(root: string, branch?: string): string {
+  const apps = join(root, "user-marketplaces", MARKETPLACE);
   mkdirSync(apps, { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
   writeFileSync(
     join(apps, "marketplace.json"),
-    JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [] }, null, 2),
+    JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [] }, null, 2),
   );
   git(apps, ["add", "-A"]);
   git(apps, ["commit", "-q", "-m", "init"]);
@@ -74,12 +78,15 @@ const BRANCH = "bos/testfixture-delegate-path";
 async function withAppOnBranch(fn: (clone: string) => Promise<void>): Promise<void> {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- a test fixture, not a hook
   const { dir, cleanup } = useTestDataDir("delegate-item-spec-path");
-  initUserApps(dir);
+  initMarketplace(dir);
+  // 071: the branch couples the marketplace it is scoped to — that is the one
+  // its data clone mounts, and the one a branch-only item is looked for in.
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: "follow-the-money" });
   const worktree = join(dir, "preview-worktree");
   mkdirSync(join(worktree, "specs"), { recursive: true });
   const clone = join(dir, "preview-data");
-  initUserApps(clone, BRANCH);
-  const spec = join(clone, "user-apps", "items", "follow-the-money", "spec");
+  const cloneMarketplace = initMarketplace(clone, BRANCH);
+  const spec = join(cloneMarketplace, "items", "follow-the-money", "spec");
   mkdirSync(spec, { recursive: true });
   for (const f of ["spec.md", "design.md", "plan.md", "tasks.md", "mockup.html"]) {
     writeFileSync(join(spec, f), `# ${f}\n`);
@@ -89,7 +96,7 @@ async function withAppOnBranch(fn: (clone: string) => Promise<void>): Promise<vo
     await fn(clone);
   } finally {
     restore();
-    cleanup();
+    await cleanup();
   }
 }
 
@@ -109,7 +116,7 @@ test("and resolves to the spec directory ON that branch, not a base path", async
     // base has no such directory at all, so a base-resolved path would point at
     // nothing and the Developer would report the spec as missing.
     const abs = await specfs.resolveAbsolutePath("item-follow-the-money", { branch: BRANCH });
-    expect(abs).toBe(join(clone, "user-apps", "items", "follow-the-money", "spec"));
+    expect(abs).toBe(join(clone, "user-marketplaces", MARKETPLACE, "items", "follow-the-money", "spec"));
   });
 });
 

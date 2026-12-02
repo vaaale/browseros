@@ -3,6 +3,7 @@ import type { APIRequestContext, Page } from "@playwright/test";
 import path from "node:path";
 import os from "node:os";
 import { promises as fs } from "node:fs";
+import { suiteDataDir } from "./rig/env.mjs";
 
 // E2E for 002-gitlab-integration.
 //
@@ -31,7 +32,12 @@ const WEBHOOK_URL = "/api/integrations/webhooks/gitlab/webhooks";
 const WEBHOOK_ADMIN = "/api/integrations/gitlab/services/webhooks/webhook";
 const HANDLER_ID = "gitlab-issue-triage";
 const SEEDED_AGENT_ID = "gitlab-issue-agent";
-const STUB_SERVER = "gitlab-stub-e2e";
+// The name the seeded agent's allowlist names (`mcp: [playwright, gitlab-mcp]`
+// in seed/agents/gitlab-issue-agent): the stub stands where a user's GitLab MCP
+// server stands. Registered as anything else, every call is refused with "No
+// MCP server … available to this agent" — which this suite could not see while
+// the panel test ahead of it failed (serial mode stops at the first failure).
+const STUB_SERVER = "gitlab-mcp";
 
 /** A per-run iid space, so a re-run never collides with the dedup ring (which
  *  is keyed on the body) or with a previous run's events. */
@@ -338,6 +344,15 @@ async function setTriageAgent(request: APIRequestContext, agentId: string) {
   expect(res.ok()).toBeTruthy();
 }
 
+/** Who may approve (Settings → Integrations → GitLab → Workflow → Approvers):
+ *  only an Approver's `/approve` comment unlocks the branch and the delegation. */
+async function setApprovers(request: APIRequestContext, approvers: string[]) {
+  const res = await request.patch("/api/integrations/gitlab", {
+    data: { services: { webhooks: { config: { approvers } } } },
+  });
+  expect(res.ok()).toBeTruthy();
+}
+
 async function markRead(request: APIRequestContext, eventId: string) {
   await request.post(`/api/events/${encodeURIComponent(eventId)}/read`);
 }
@@ -465,7 +480,10 @@ async function openGitLabPanel(page: Page) {
   const win = page.getByTestId("window-settings");
   await expect(win).toBeVisible();
   await win.getByRole("button", { name: "Integrations", exact: true }).click();
-  await win.getByText("GitLab", { exact: true }).first().click();
+  // The integration's own row, by role: while the list is still loading, the
+  // first text "GitLab" on the tab is the Git Providers card's label below it,
+  // which opens nothing.
+  await win.getByRole("button", { name: /^GitLab .*services enabled$/ }).click();
   await expect(win.getByTestId("gitlab-detail-view")).toBeVisible();
   return win;
 }
@@ -885,7 +903,30 @@ function feedbackScript(iid: number): string {
 /** The project and slug the approval fixture asks for. A project that does not
  *  exist would make `gitlab_start_feature` refuse, and the test would pass for
  *  the wrong reason — so the test asserts the project resolves first. */
-const R8_PROJECT = "integrations";
+// The suite's OWN Project (AGENTS.md §3: e2e bundles its fixtures). It was
+// "integrations", which exists only in a seeded store: on the rig, whose stores
+// start empty, `gitlab_start_feature` refused with `No project "integrations"`.
+const R8_PROJECT = "e2e-002-gitlab";
+const R8_PROJECT_DIR = path.join(suiteDataDir(process.env), "specs", "user-specs", R8_PROJECT);
+
+test.beforeAll(async () => {
+  // On base, where a Project lives; no BOS API writes base (every user-specs
+  // write needs a feature branch), so it is a fixture file, as in e2e/037.
+  await fs.mkdir(R8_PROJECT_DIR, { recursive: true });
+  await fs.writeFile(path.join(R8_PROJECT_DIR, "project.json"), JSON.stringify({ label: "E2E 002 GitLab" }) + "\n");
+});
+test.afterAll(async () => {
+  await fs.rm(R8_PROJECT_DIR, { recursive: true, force: true });
+});
+
+/** Whether user-specs lists the Project — the product's view, not the fixture's
+ *  file. A missing Project lists as empty, so a feature count cannot say. */
+async function projectListed(request: APIRequestContext, project: string): Promise<boolean> {
+  const res = await request.get(`/api/fs?op=list&path=${encodeURIComponent("/Specs/user-specs")}`);
+  if (!res.ok()) return false;
+  const { entries } = (await res.json()) as { entries?: { name: string; type: string }[] };
+  return (entries ?? []).some((e) => e.type === "dir" && e.name === project);
+}
 const R8_SLUG = "e2e-gitlab-approval";
 
 test("R8: an APPROVAL at a gate binds an ORDINARY feature branch to the issue's conversation", async ({
@@ -898,15 +939,19 @@ test("R8: an APPROVAL at a gate binds an ORDINARY feature branch to the issue's 
   const project = R8_PROJECT;
   // If this project is absent the tool refuses and the assertions below would
   // be vacuous. Assert the precondition rather than skipping on it.
-  expect(await featureDirCount(request, project), `the ${project} project exists`).toBeGreaterThanOrEqual(0);
+  expect(await projectListed(request, project), `the ${project} project exists`).toBe(true);
 
   try {
+    // An approval is the `/approve` command from an Approver — decided by the
+    // dispatcher, which then gives the run its branch tool. "ada" (the note's
+    // author) is made one here.
+    await setApprovers(request, ["ada"]);
     const noted = await deliver(
       request,
       noteBody({
         iid,
         issueLabels: ["Feature", "Spec Drafted"],
-        note: noteText(approvalScript(iid)),
+        note: ["/approve", noteText(approvalScript(iid))].join("\n"),
       }),
       { "X-Gitlab-Token": token },
     );
@@ -948,6 +993,7 @@ test("R8: an APPROVAL at a gate binds an ORDINARY feature branch to the issue's 
     // created (the ref is lazy, on the first dev_delegate) and no feature dir
     // was written, so dropping the conversation removes it entirely.
     await deleteGhostConversation(request, iid);
+    await setApprovers(request, []);
   }
 });
 

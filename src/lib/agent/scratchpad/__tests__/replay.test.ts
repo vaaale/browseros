@@ -139,14 +139,24 @@ export async function testEnsureInitializedHandlesEmptyHistory(): Promise<void> 
   assert(list.success === true && list.total === 0, "empty history yields empty scratchpad");
 }
 
-export async function testEnsureInitializedHandlesLoaderError(): Promise<void> {
+// A transcript that cannot be loaded is NOT an empty scratchpad. It used to
+// "degrade to empty state" and mark the conversation initialized, so the agent
+// read back no notes as the truth and never re-replayed. It now fails, and the
+// next call tries again.
+export async function testEnsureInitializedReportsLoaderError(): Promise<void> {
   reset();
   const CID = "conv-init-fail";
-  await ensureInitialized(CID, async () => {
-    throw new Error("boom");
-  });
-  const list = readNotes(CID);
-  assert(list.success === true && list.total === 0, "loader error should degrade to empty state");
+  let threw = false;
+  try {
+    await ensureInitialized(CID, async () => {
+      throw new Error("boom: transcript unreadable");
+    });
+  } catch (err) {
+    threw = (err as Error).message.includes("boom: transcript unreadable");
+  }
+  assert(threw, "a loader error must reach the caller, not become an empty scratchpad");
+  await ensureInitialized(CID, async () => [toolCallMsg("scratchpad_write", { title: "Kept", content: "1" }, "m1")]);
+  assert(readNotes(CID, "Kept").success === true, "a failed init is retried on the next call");
 }
 
 export async function runAll(): Promise<void> {
@@ -158,5 +168,5 @@ export async function runAll(): Promise<void> {
   await testReplayClearsPriorState();
   await testEnsureInitializedIsIdempotent();
   await testEnsureInitializedHandlesEmptyHistory();
-  await testEnsureInitializedHandlesLoaderError();
+  await testEnsureInitializedReportsLoaderError();
 }

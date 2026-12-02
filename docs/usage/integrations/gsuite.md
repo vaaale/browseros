@@ -212,25 +212,32 @@ need:
 
 1. A **Pub/Sub topic** in your Cloud project (`projects/<id>/topics/<name>`).
 2. A **push subscription** on that topic whose **push endpoint** is the
-   **Receiver URL** shown in the Webhooks section of BOS. Google authenticates
-   push requests with an OIDC JWT — during subscription creation set the
-   **Audience** to the same string you enter into the BOS "Audience" field,
-   and pick the service-account whose email you enter into "Push service
-   account".
+   **Receiver URL** shown in the Webhooks section of BOS, with
+   **authentication enabled**. Google authenticates push requests with an OIDC
+   JWT — during subscription creation set the **Audience** to the same string
+   you enter into the BOS "Audience" field, and pick the service account whose
+   email you enter into "Push service account". **Both are required**: BOS
+   refuses every push until both are set, because a Google signature alone
+   does not say who sent it (any Google service account can mint a token for
+   any audience).
 3. Grant the Gmail service account (`gmail-api-push@system.gserviceaccount.com`)
    permission to publish to your topic.
 
 Then in **GSuite → Gmail → Webhooks**:
 
 1. Fill in **Topic name** (the full `projects/<id>/topics/<name>` path),
-   **Audience**, **Push service account**, and **Label IDs** (default
-   `INBOX`).
+   **Audience** and **Push service account** (all three required), and
+   **Label IDs** (default `INBOX`).
 2. Click **Enable**. BOS calls `gmail.users.watch()` for you to start the push.
+   Without the audience or the push service account, enabling fails and says
+   which one is missing.
 3. **Copy** the Receiver URL and paste it into your Pub/Sub push subscription.
-4. Optionally **Rotate secret** — an HMAC secret used to verify requests. The
-   value is shown **once** on rotation; copy it immediately.
-5. **Test** drops a synthetic event straight into the notifications inbox so
+4. **Test** drops a synthetic event straight into the notifications inbox so
    you can verify BOS → UI wiring without waiting for real mail.
+
+The **Rotate secret** button plays no part in Gmail push: Google signs its
+pushes rather than sending a shared secret, so they are verified by the
+audience and push service account alone.
 
 Every Google push translates into a `new_email_history` event carrying the
 Gmail `historyId`; the assistant (or a follow-up poll) can then diff against
@@ -400,12 +407,14 @@ If GSuite isn't connected, `gws` simply reports that it has no credentials.
   → GSuite → <service> → Scopes** keeps the token but blocks BOS from using it.
   For a full revoke, disconnect or remove the app under
   <https://myaccount.google.com/permissions>.
-- Webhook receivers verify **Google-signed OIDC tokens** (via the tokeninfo
-  endpoint) and, if you set them, the expected **audience** and **push service
-  account** — random senders can't inject events into your inbox.
-- The webhook HMAC **secret** is shown exactly once on rotation. If you lose
-  it, rotate a new one; the old one still verifies during a short rotation
-  window so you don't drop events mid-cutover.
+- The Gmail push receiver verifies **Google-signed OIDC tokens** (via the
+  tokeninfo endpoint) and requires both the expected **audience** and **push
+  service account** — random senders can't inject events into your inbox, and
+  until both are configured every push is refused.
+- The webhook **secret** is shown exactly once on rotation. Gmail's pushes are
+  verified by Google's signed token above, not by this secret; for the
+  integrations that do echo theirs (GitLab, Telegram) a rotated-out secret
+  keeps working for one hour and is then refused.
 
 ---
 
@@ -441,8 +450,15 @@ attempt runs automatically when the timer expires. If failures pile up,
 inspect **Last error** below the status grid.
 
 **Webhook receiver returns 401** — the audience on the Google push
-subscription doesn't match the **Audience** field in BOS, or the push service
-account differs from what you configured. Update either side so they match.
+subscription doesn't match the **Audience** field in BOS, the push service
+account differs from what you configured, or one of the two is not set in BOS
+(the server log says which). Update either side so they match.
+
+**Webhook receiver returns 503 (`verify_failed`)** — BOS could not check the
+push at all, most often because Google's token-verification endpoint was
+unreachable or failing. Pub/Sub retries on its own; the server log
+(`integrations.webhooks`) names the cause. If it persists, check that BOS can
+reach `oauth2.googleapis.com`.
 
 **Test button reports success but the Dock badge doesn't move** — dismiss the
 existing notifications and try again; only **unread** items count toward the

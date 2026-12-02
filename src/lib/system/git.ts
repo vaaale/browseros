@@ -1,6 +1,5 @@
 import "server-only";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as exec } from "@/lib/process";
 import path from "node:path";
 
 // Scoped, non-destructive git helper. Read-only status is always allowed; the
@@ -11,7 +10,6 @@ import path from "node:path";
 // Switching/branching/staging here would corrupt the running base and block promote
 // (specs/005, 017 diagnosis). Outside the Supervisor (plain `npm run dev`) the
 // in-place behavior is preserved.
-const exec = promisify(execFile);
 const REPO = process.cwd();
 
 // True when this BOS process runs under the Supervisor (live version control).
@@ -25,9 +23,22 @@ const SUPERVISOR_OWNS_GIT =
   "Do not branch or stage the main checkout (it is the running base) — delegate the " +
   "change to the developer instead.";
 
-async function git(args: string[]): Promise<string> {
-  const { stdout } = await exec("git", args, { cwd: REPO, timeout: 20_000, maxBuffer: 4 * 1024 * 1024 });
+async function git(args: string[], cwd: string = REPO): Promise<string> {
+  const { stdout } = await exec("git", args, { cwd, timeout: 20_000, maxBuffer: 4 * 1024 * 1024 });
   return stdout.trim();
+}
+
+/** Does `ref` exist? `rev-parse --verify --quiet` exits 1 for exactly "no such
+ *  ref" — git's own no. Anything else (git cannot run, not a repository) is a
+ *  failure, not a missing ref. */
+async function refExists(ref: string, cwd: string = REPO): Promise<boolean> {
+  try {
+    await git(["rev-parse", "--verify", "--quiet", ref], cwd);
+    return true;
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 1) return false;
+    throw err;
+  }
 }
 
 export async function currentBranch(): Promise<string> {
@@ -44,7 +55,7 @@ export async function status(): Promise<{ branch: string; files: { status: strin
 }
 
 async function remoteNames(): Promise<string[]> {
-  const out = await git(["remote"]).catch(() => "");
+  const out = await git(["remote"]);
   return out ? out.split("\n").map((l) => l.trim()).filter(Boolean) : [];
 }
 
@@ -54,29 +65,10 @@ async function remoteNames(): Promise<string[]> {
 async function remoteFeatureBranchRefs(): Promise<string[]> {
   const refs: string[] = [];
   for (const remote of await remoteNames()) {
-    const out = await git(["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/bos`]).catch(() => "");
+    const out = await git(["for-each-ref", "--format=%(refname:short)", `refs/remotes/${remote}/bos`]);
     if (out) refs.push(...out.split("\n").map((l) => l.trim()).filter(Boolean));
   }
   return refs;
-}
-
-/** List existing `bos/*` feature branches — local refs (read-only, allowed
- *  under the Supervisor since the worktrees share one `.git`) PLUS every
- *  remote's already-fetched tracking refs, so a branch created elsewhere
- *  (another checkout, another contributor, a fresh clone of this repo) and
- *  pushed shows up here too, not just ones already checked out locally.
- *  Used to offer resumable branches in the Assistant. */
-export async function listFeatureBranches(): Promise<string[]> {
-  try {
-    const local = await git(["for-each-ref", "--format=%(refname:short)", "refs/heads/bos"]);
-    const localNames = local ? local.split("\n").map((l) => l.trim()).filter(Boolean) : [];
-    // A remote-tracking short name is "<remote>/bos/<slug>" — strip the
-    // leading remote-name segment to get the bare "bos/<slug>" branch name.
-    const remoteAsLocalNames = (await remoteFeatureBranchRefs()).map((r) => r.split("/").slice(1).join("/"));
-    return Array.from(new Set([...localNames, ...remoteAsLocalNames])).sort();
-  } catch {
-    return [];
-  }
 }
 
 function featureBranchName(name: string): string {
@@ -94,18 +86,10 @@ function featureBranchName(name: string): string {
 export async function createFeatureBranch(name: string): Promise<string> {
   if (supervised()) throw new Error(SUPERVISOR_OWNS_GIT);
   const branch = featureBranchName(name);
-  // Only the existence probe is allowed to fail silently (a missing branch
-  // is the expected, common case) — the checkout itself is NOT inside this
-  // try/catch, so a real checkout failure on an EXISTING branch surfaces as
-  // its own error instead of being masked and retried as "create", which
-  // then failed with a confusing "already exists" instead of the true cause.
-  let exists = true;
-  try {
-    await git(["rev-parse", "--verify", branch]);
-  } catch {
-    exists = false;
-  }
-  if (exists) {
+  // Only a missing branch is the probe's "no" — the checkout itself is not
+  // guarded, so a real checkout failure on an EXISTING branch surfaces as its
+  // own error instead of being retried as "create" ("already exists").
+  if (await refExists(branch)) {
     await git(["checkout", branch]);
     return branch;
   }
@@ -167,25 +151,28 @@ export async function stageAll(cwd: string = REPO): Promise<StageResult> {
 /** Head SHA of a local branch, or undefined when the ref does not exist.
  *  Read-only, so allowed under the Supervisor (the worktrees share one `.git`).
  *  Used to stamp `fixCommit` on a self-heal case at completeFix time (031
- *  FR-038). */
-export async function branchHeadSha(branch: string): Promise<string | undefined> {
-  try {
-    return await git(["rev-parse", "--verify", `refs/heads/${branch}`]);
-  } catch {
-    return undefined;
-  }
+ *  FR-038). `repo` is BOS's own by default; an app fix's branch is read in its
+ *  marketplace's repository (071). */
+export async function branchHeadSha(branch: string, repo: string = REPO): Promise<string | undefined> {
+  if (!(await refExists(`refs/heads/${branch}`, repo))) return undefined;
+  return git(["rev-parse", "--verify", `refs/heads/${branch}`], repo);
 }
 
 /** True when `sha` is an ancestor of `ref` (`git merge-base --is-ancestor`).
  *  Read-only. False covers both "not an ancestor" and "unknown sha/ref" — the
  *  callers (031 FR-038's boot reconcile) treat those the same: not provably
  *  merged. */
-export async function isAncestorOf(sha: string, ref: string): Promise<boolean> {
+export async function isAncestorOf(sha: string, ref: string, repo: string = REPO): Promise<boolean> {
   try {
-    await git(["merge-base", "--is-ancestor", sha, ref]);
+    await git(["merge-base", "--is-ancestor", sha, ref], repo);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // git's two "no"s: exit 1, not an ancestor; exit 128 naming an object it
+    // does not know. Anything else is a failure.
+    const e = err as { code?: unknown; stderr?: unknown };
+    if (e.code === 1) return false;
+    if (e.code === 128 && /Not a valid (object name|commit name)/.test(String(e.stderr ?? ""))) return false;
+    throw err;
   }
 }
 
@@ -216,12 +203,7 @@ export async function deleteFeatureBranch(name: string): Promise<{ branch: strin
   if (branch === (await currentBranch())) {
     throw new Error(`Refusing to delete "${branch}": it is the currently checked-out branch.`);
   }
-  let existed = true;
-  try {
-    await git(["rev-parse", "--verify", `refs/heads/${branch}`]);
-  } catch {
-    existed = false;
-  }
+  const existed = await refExists(`refs/heads/${branch}`);
   if (existed) await git(["branch", "-D", branch]);
   return { branch, existed };
 }

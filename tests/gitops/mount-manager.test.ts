@@ -1,6 +1,8 @@
+import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
-import { mkdirSync, writeFileSync, rmSync } from "fs";
+import { mkdirSync, writeFileSync } from "fs";
+import { useTestDataDir } from "../services/_test-env";
 import {
   _readMounts,
   _remoteHash,
@@ -8,21 +10,23 @@ import {
 } from "../../src/lib/gitops/mount-manager";
 import type { GitMountConfig } from "../../src/lib/gitops/mount-manager";
 
-const TMP = join(__dirname, ".tmp-mount-manager-test");
+// Each test reads and writes its OWN data dir. These used to write a fixture
+// to a shared ".tmp-mount-manager-test" that _readMounts never read (it reads
+// dataDir()), so they asserted the shape of whatever mounts the worker's data
+// held — and parallel workers deleted that directory under each other.
+let env: ReturnType<typeof useTestDataDir>;
+test.beforeEach(() => {
+  env = useTestDataDir("mount-manager");
+});
+test.afterEach(async () => {
+  await env.cleanup();
+});
 
 function setupTmpConfig(): string {
-  const configDir = join(TMP, "config");
+  const configDir = join(env.dir, "config");
   mkdirSync(configDir, { recursive: true });
   return join(configDir, "git-mounts.json");
 }
-
-test.beforeEach(() => {
-  rmSync(TMP, { recursive: true, force: true });
-});
-
-test.afterEach(() => {
-  rmSync(TMP, { recursive: true, force: true });
-});
 
 test.describe("validateMountPath", () => {
   test("allows paths inside data/vfs/", () => {
@@ -68,9 +72,7 @@ test.describe("_remoteHash", () => {
 
 test.describe("Mount config read/write (_readMounts)", () => {
   test("returns empty array when config file does not exist", () => {
-    const mounts = _readMounts();
-    expect(Array.isArray(mounts)).toBe(true);
-    // Should return [] or the existing mounts from the real config
+    expect(_readMounts()).toEqual([]);
   });
 
   test("returns array of GitMountConfig when config file exists", () => {
@@ -86,18 +88,9 @@ test.describe("Mount config read/write (_readMounts)", () => {
       },
     ];
     writeFileSync(configPath, JSON.stringify(fixture));
-    // Note: _readMounts uses a fixed CONFIG_PATH, so this test
-    // verifies the function returns a valid array shape.
-    const mounts = _readMounts();
-    expect(Array.isArray(mounts)).toBe(true);
-    for (const m of mounts) {
-      expect(m).toHaveProperty("remoteName");
-      expect(m).toHaveProperty("mountPath");
-      expect(m).toHaveProperty("branch");
-      expect(m).toHaveProperty("status");
-      expect(m).toHaveProperty("createdAt");
-      expect(m).toHaveProperty("updatedAt");
-    }
+    // _readMounts reads THIS test's data dir (dataDir() per call), so it
+    // answers exactly what was written — not a shape check over someone else's.
+    expect(_readMounts()).toEqual(fixture);
   });
 });
 

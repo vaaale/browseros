@@ -29,7 +29,8 @@ const ctx = { conversationId: RUN_ID, runId: RUN_ID, agentId: "ephemeral-test" }
 
 // The exact path shape from the original incident: an installed item's spec
 // artifact inside its /data-clones worktree.
-const ITEM_ARTIFACT = "/data-clones/bos/testfixture-follow-the-money/user-apps/items/follow-the-money/spec/design.md";
+// 071: an item lives in one of the user's marketplaces, user-marketplaces/<m>/.
+const ITEM_ARTIFACT = "/data-clones/bos/testfixture-follow-the-money/user-marketplaces/team-apps/items/follow-the-money/spec/design.md";
 const GENERIC_CONTAINER = "/app/data/system/notes/manifest.json";
 
 async function run(tool: string, input: Record<string, unknown>): Promise<string> {
@@ -37,12 +38,12 @@ async function run(tool: string, input: Record<string, unknown>): Promise<string
   return typeof raw === "string" ? raw : raw.text;
 }
 
-let env: { dir: string; cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 test.beforeEach(() => {
   env = useTestDataDir("file-container-path");
 });
-test.afterEach(() => {
-  env.cleanup();
+test.afterEach(async () => {
+  await env.cleanup();
 });
 
 // ── The shared classifier + diagnostic ───────────────────────────────────────

@@ -12,10 +12,11 @@ import net from "node:net";
 import { promises as fsp } from "node:fs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, makeMarketplace, setBranchScope, specReviewFixture } from "./_data-helpers.mjs";
 import { installFakeNpx } from "./_server-helpers.mjs";
 
 process.env.BOS_HEALTH_TIMEOUT_MS = "5000";
+process.env.BOS_RECONCILE_POLL_MS = "1";
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -255,6 +256,9 @@ test("POST /promote: missing branch -> 400; success returns a jobId immediately,
   // real "reused"-mode promote can complete quickly.
   const fakeBaseApi = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/api/specs/reconcile") {
+      return specReviewFixture(req, res, env, { pending: true, coupled: { "user-apps": join(env.dataDir, "user-marketplaces", "user-apps") } });
+    }
     if (url.pathname === "/api/gitfs/reconcile") {
       res.writeHead(200, { "Content-Type": "application/json" });
       if (req.method === "POST") return res.end(JSON.stringify({ jobId: "ctl-job" }));
@@ -270,15 +274,18 @@ test("POST /promote: missing branch -> 400; success returns a jobId immediately,
   const branch = "bos/testfixture-ctl-promote";
   git(env.repo, ["branch", branch]);
   const { addWorktreeForBranch, provisionClone } = await import("../../tools/supervisor/lib/worktree.mjs");
-  const { ensureAppsRepo, mountCoupled } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
+  const { coupledReposFor, mountCoupled } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
   const wt = await addWorktreeForBranch(branch);
   writeFileSync(join(wt, "feature.txt"), "a feature\n");
   git(wt, ["add", "-A"]);
   git(wt, ["commit", "-q", "-m", "feature"]);
   const dataDir = join(env.clones, branch);
   await provisionClone(dataDir);
-  await ensureAppsRepo();
-  await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-apps"), kind: "user-apps" }, join(dataDir, "user-apps"), branch);
+  makeMarketplace(env.dataDir, "user-apps");
+  setBranchScope(env.dataDir, branch, { kind: "marketplace-item", marketplaceId: "user-apps" });
+  for (const repo of await coupledReposFor(wt, dataDir, branch)) {
+    if (repo.kind === "marketplace") await mountCoupled(repo, repo.dst, branch);
+  }
   const commit = git(wt, ["rev-parse", "HEAD"]);
   previews.set(branch, { role: "preview", branch, worktree: wt, dataDir, port: 0, state: "ready", proc: null, commit });
   state.base = { role: "base", branch: state.baseBranch, reused: true, port: fakeBaseApi.address().port, state: "ready", proc: null, commit: git(env.repo, ["rev-parse", "HEAD"]) };
@@ -427,6 +434,69 @@ test("proxyServiceHttp: no runtime.json / malformed port -> 502; a valid port pr
   }
 });
 
+// REPRODUCTION — a service's own HTTP answers ran at BOS's origin:
+//   node --test tests/supervisor/control.test.mjs
+//
+// /__supervisor/services/<id>/… is served on BOS's one public origin, and
+// proxyServiceHttp relayed the service's answer verbatim (proxyTo:
+// `res.writeHead(upRes.statusCode, upRes.headers)`). The marketplace's
+// webdav-vfs-mount serves every VFS file there with its type — a `.html` as
+// text/html — so a link to /__supervisor/services/webdav-vfs-mount/Downloads/x.html
+// ran a downloaded page AS BOS: the same stored attack the raw routes had, through
+// a second door. Every service answer now carries the opaque-origin sandbox
+// (+ nosniff); its clients — WebDAV mounts, an app's fetch(), the broker's
+// services.call — read bytes and ignore both.
+test("proxyServiceHttp: every service answer is sandboxed, keeping a CSP of the service's own; the base proxy is not", async () => {
+  const dataDir = join(env.dataDir);
+  state.base = { role: "base", state: "ready", port: 1, dataDir };
+  const upstream = http.createServer((req, res) => {
+    const own = req.url === "/own-csp" ? { "Content-Security-Policy": "img-src 'self'" } : {};
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...own });
+    res.end("<script>fetch('/api/fs')</script>");
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const cfgDir = join(dataDir, "system", "config", "svc-page");
+  await fsp.mkdir(cfgDir, { recursive: true });
+  await fsp.writeFile(join(cfgDir, "runtime.json"), JSON.stringify({ port: upstream.address().port }));
+  const front = http.createServer((req, res) => { void proxyServiceHttp("svc-page", req.url, req, res); });
+  await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
+  const baseFront = http.createServer((req, res) => proxyTo(upstream.address().port, req, res));
+  await new Promise((resolve) => baseFront.listen(0, "127.0.0.1", resolve));
+  try {
+    const page = await fetch(`http://127.0.0.1:${front.address().port}/Downloads/x.html`);
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get("content-security-policy"), "sandbox allow-scripts allow-forms allow-popups");
+    assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(await page.text(), "<script>fetch('/api/fs')</script>");
+
+    const own = await fetch(`http://127.0.0.1:${front.address().port}/own-csp`);
+    assert.equal(own.headers.get("content-security-policy"), "img-src 'self', sandbox allow-scripts allow-forms allow-popups");
+
+    const basePage = await fetch(`http://127.0.0.1:${baseFront.address().port}/`);
+    assert.equal(basePage.headers.get("content-security-policy"), null);
+  } finally {
+    await new Promise((resolve) => front.close(resolve));
+    await new Promise((resolve) => baseFront.close(resolve));
+    await new Promise((resolve) => upstream.close(resolve));
+    state.base = null;
+  }
+});
+
+test("proxyServiceHttp: a service that is not running is answered sandboxed too", async () => {
+  state.base = { role: "base", state: "ready", port: 1, dataDir: env.dataDir };
+  const front = http.createServer((req, res) => { void proxyServiceHttp("svc-absent", "/x", req, res); });
+  await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
+  try {
+    const res = await fetch(`http://127.0.0.1:${front.address().port}/x`);
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get("content-security-policy"), "sandbox allow-scripts allow-forms allow-popups");
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  } finally {
+    await new Promise((resolve) => front.close(resolve));
+    state.base = null;
+  }
+});
+
 test("forwardUpgrade: relays a WebSocket-style upgrade handshake end to end", async () => {
   const upstreamPort = await freePort();
   const upstream = net.createServer((socket) => {
@@ -476,4 +546,25 @@ test("proxyServiceUpgrade: no resolvable service port destroys the client socket
 test.after(async () => {
   env.cleanup();
   await new Promise((resolve) => server.close(resolve));
+});
+
+// A control request whose body is not JSON used to be read as `{}` —
+// `readBody` resolved {} on any parse failure — so the operation ran with
+// DEFAULT arguments ("pin" with no version is "base"). Log ingestion read an
+// oversized or malformed batch as {} and acknowledged it, dropping the records.
+test("a control request with a body that is not JSON is refused, not run with defaults", async () => {
+  const res = await fetch(`${base}/pin`, { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"version":"bos/testfixture-x"' });
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /invalid JSON body/);
+});
+
+test("a log batch that is not JSON is refused, not acknowledged", async () => {
+  const res = await fetch(`${base}/logs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"records":[' });
+  assert.equal(res.status, 400);
+});
+
+test("a log batch larger than the cap is refused with 413, not silently dropped", async () => {
+  const big = JSON.stringify({ records: [{ msg: "x".repeat(3 * 1024 * 1024) }] });
+  const res = await fetch(`${base}/logs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: big });
+  assert.equal(res.status, 413);
 });

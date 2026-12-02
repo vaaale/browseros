@@ -47,15 +47,27 @@
 //    inherited — a developer machine — nothing is blocked, because there is no
 //    live deployment to protect.
 //
+// 3. Stops git from climbing into the checkout the suite runs from. Test data
+//    dirs live INSIDE it (tests/services/.tmp/…), and git finds a repository
+//    by walking up from its cwd — so a git command in a test dir that never
+//    became its own repo operated on BOS itself. It once switched a
+//    developer's checkout to a fixture branch and committed their whole
+//    uncommitted working tree as "spec: write spec.md". With the checkout's
+//    root in GIT_CEILING_DIRECTORIES (inherited by every git a test, or the
+//    code under test, spawns), that is "not a git repository" instead. Git
+//    run FROM the root still finds it; only the climb is refused.
+//
 // See tests/specs/unit-suite-never-reaches-live-supervisor.test.ts, which
 // exercises this from a CHILD process because the bug only exists across the
-// process boundary this guard is installed at.
+// process boundary this guard is installed at, and
+// tests/specs/unit-suite-never-commits-to-bos.test.ts for (3).
 
 // Deployment coordinates that must never be inherited. BOS_DATA_DIR /
 // BOS_CANONICAL_DATA / BOS_SPECS_ROOT are deliberately NOT in this list:
 // clearing them makes dataDir() fall back to `<cwd>/data`, which inside a
-// deployment is the very directory we are trying to protect. Those are pinned
-// per test by tests/services/_test-env.ts instead.
+// deployment is the very directory we are trying to protect. They are REPLACED
+// with a scratch root of the worker's own instead (below), and pinned per test
+// by tests/services/_test-env.ts.
 //
 // BOS_CLONE_SOURCE IS in the list, unlike its data-dir cousins: it is an
 // absolute second path to the live deployment's canonical data dir, and
@@ -84,6 +96,42 @@ for (const name of LIVE_DEPLOYMENT_VARS) {
     console.warn(`[test-guard] ignoring inherited ${name} — the unit suite must not address a live deployment`);
     delete process.env[name];
   }
+}
+
+// require(), not import: this file is loaded by `node --require`, which only
+// accepts CommonJS (same shape as _no-external-network.cjs beside it).
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const path = require("node:path");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const fs = require("node:fs");
+const CHECKOUT_ROOT = path.resolve(__dirname, "..");
+
+// The data roots: a scratch root of this process's own, unless one is already
+// inside the suite's sandbox (a child process a test spawned with its test's
+// data dir). useTestDataDir pins them per test and RESTORES them at cleanup —
+// and whatever resolves a data path between two tests resolves the restored
+// value: a log record the logger flushes on its timer after its test's cleanup,
+// above all. Restored to unset, that is `<cwd>/data`; restored to an inherited
+// value, a deployment's live data. 4,678 of this suite's log records were found
+// in a developer's data/logs that way
+// (tests/specs/unit-suite-never-writes-real-data.test.ts).
+const SANDBOX_ROOT = path.join(CHECKOUT_ROOT, "tests", "services", ".tmp");
+const DATA_ROOTS = ["BOS_DATA_DIR", "BOS_CANONICAL_DATA", "BOS_SPECS_ROOT"];
+const insideSandbox = (p) => {
+  const rel = path.relative(SANDBOX_ROOT, path.resolve(p));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+};
+if (!DATA_ROOTS.every((name) => process.env[name] && insideSandbox(process.env[name]))) {
+  const scratch = path.join(SANDBOX_ROOT, `worker-${process.pid}`);
+  fs.mkdirSync(scratch, { recursive: true });
+  process.env.BOS_DATA_DIR = scratch;
+  process.env.BOS_CANONICAL_DATA = scratch;
+  process.env.BOS_SPECS_ROOT = path.join(scratch, "specs");
+  process.on("exit", () => fs.rmSync(scratch, { recursive: true, force: true }));
+}
+const ceilings = (process.env.GIT_CEILING_DIRECTORIES || "").split(path.delimiter).filter(Boolean);
+if (!ceilings.includes(CHECKOUT_ROOT)) {
+  process.env.GIT_CEILING_DIRECTORIES = [...ceilings, CHECKOUT_ROOT].join(path.delimiter);
 }
 
 const CONTROL_PREFIX = "/__supervisor/";

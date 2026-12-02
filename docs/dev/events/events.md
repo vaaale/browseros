@@ -4,8 +4,11 @@ BOS's pub/sub event broker: a core event kernel (a `globalThis` singleton
 daemon, sibling to the scheduler daemon) that accepts events from any BOS
 component, stores them durably with indefinite retention, fans out to
 registered **headless handlers** automatically, and exposes a built-in
-**Event Viewer** app + topbar bell for user-facing triage. **UI handlers**
-make events actionable when the user clicks them.
+**Event Viewer** app + topbar bell for user-facing triage. Events are made
+actionable by **associations** (086): an app declares which events it can handle,
+and the user chooses which app *Open* uses for a type — see
+[App associations](../apps/associations.md) (the same two paths as files: Open
+uses one app; Open with lists every app that declared it).
 
 Source: `src/lib/events/` (kernel), `src/app/api/events/` (HTTP routes),
 `src/apps/event-viewer/` (built-in app), `src/components/desktop/EventBell.tsx`
@@ -28,16 +31,22 @@ Two orthogonal axes on every event:
   Event Viewer (or `mark_events_read`). The topbar bell shows the **unread**
   count — not pending.
 
-Two handler modes:
+Two different things are called "handler", and only one is in the kernel:
 
-- **Headless** — invoked automatically by the kernel on emission. Runtime-
+- **Headless handler** — invoked automatically by the kernel on emission. Runtime-
   declared by a running worker-thread service (`handler_declare` over
   worker IPC) or registered directly in-process by core code. Participates
   in the processing model: it must ack (or be retried to permanent failure)
-  before the event can complete.
-- **UI** — declared statically in an app's manifest (`AppManifest.eventHandlers`).
-  Invoked only when the user clicks a matching event in the Event Viewer.
-  Never acks, never affects `processing`.
+  before the event can complete. These are the kernel's *registrations*;
+  the Event Viewer's **Processing** tab switches them on and off.
+- **App handler** — an app's *declaration* (`AppManifest.eventHandlers`, an
+  `app.json` field) that it can open an event. It is **not registered**: since 086
+  the apps that can handle an event are derived from the installed apps on every
+  request (`src/lib/associations/events.ts`), so install and uninstall are
+  reflected with no restart, and nothing outlives its app. Invoked only when the
+  user opens an event; never acks, never affects `processing`. (034 registered
+  these at boot and persisted them in `handlers.json`; `register()` now refuses
+  `mode: "ui"`, and the migration removes the old rows.)
 
 ---
 
@@ -53,7 +62,7 @@ Two handler modes:
 
 The agent tools (`src/lib/assistant/tools/server/events.ts`) wrap the exact
 same operations: `emit_event`, `query_events`, `get_event`, `ack_event`,
-`mark_events_read`, `set_event_preference`, `list_event_handlers`.
+`mark_events_read`, `list_event_handlers` (the headless handlers).
 
 ### Operations
 
@@ -67,9 +76,8 @@ same operations: `emit_event`, `query_events`, `get_event`, `ack_event`,
 | Mark all read | `api.markAllRead()` | `POST /api/events/read?all=1` |
 | Register | `api.register({...})` | `POST /api/events/register` |
 | Unregister | `api.unregister(handlerId, ownerId)` | `POST /api/events/unregister` |
-| Set/clear preference | `api.setPreference(type, handlerId \| null)` | `POST /api/events/preference` |
 | Count (bell) | `api.count()` | `GET /api/events/count` |
-| List handlers (config) | `api.listHandlersGrouped()` | `GET /api/events/handlers` |
+| List headless handlers | `api.listHandlersGrouped()` | `GET /api/events/handlers` |
 | Enable/disable | `api.setEnabled(handlerId, ownerId, enabled)` | `POST /api/events/handlers` |
 | Live stream | — | `GET /api/events/stream?since=<seq>` (NDJSON, replay-then-tail) |
 
@@ -88,7 +96,6 @@ a matching HTTP status. In-process callers get a thrown `EventApiError`
 | `namespace-not-owned` | 403 | Retired by 037 — kept in the table, never thrown. |
 | `ack-forbidden` | 403 | Caller doesn't own the handler/registration. |
 | `already-settled` | 409 | Conflicting terminal ack (already permanently failed). |
-| `invalid-preference` | 400 | `preferredHandlerId` isn't a UI handler for the type. |
 | `not-found` | 404 | Unknown event/handler id. |
 
 ---
@@ -207,42 +214,59 @@ as a plain function and settles the ack synchronously — no ack call needed.
 
 ---
 
-## 5. Registering a UI handler (any app)
+## 5. Handling and emitting events from an app (086)
 
-Declare it statically in your app's manifest — no runtime call needed:
+Declare it in your app's manifest — no runtime call, no registration:
 
 ```ts
 // src/apps/my-app/manifest.ts (built-in) or app.json (installed)
 const manifest: AppManifest = {
   id: "my-app",
-  // ...
+  // …
   eventHandlers: [
     {
-      id: "my-handler",              // unique within this app
-      type: "com.bos.gsuite.email.received", // exact type or "prefix.*"
-      displayName: "Open in My App",
+      id: "open",                     // unique within this app
+      type: "com.bos.gsuite.email.received", // an exact type, a namespace "a.b.*", or "*"
+      displayName: "Open in My App",  // "Open with <this>"
       description: "Shows the full record",
-      icon: "Mail",                  // optional, defaults to the app's own icon
+      icon: "Mail",                   // optional, defaults to the app's own icon
     },
   ],
+  // what this app emits — lets Settings list the type before one has been emitted:
+  emits: [{ type: "com.bos.myapp.report.written", displayName: "A report was written", file: "path" }],
 };
 ```
 
-At boot, `src/lib/events/register-ui-handlers.ts` surfaces every built-in and
-installed app's `eventHandlers` into the registry (`handlerId` becomes
-`<appId>:<declaration.id>`, globally unique). When the user clicks a
-matching event with exactly one UI handler (or a user-set default), BOS
-`launch()`es your app's window with `params.event = { id, type, seq }` — read
-it and, if you need the full payload, `GET /api/events/:id`.
+`emits` may also be declared in a service's `service.json` and a plugin's
+`bos-plugin.json`; BOS core's own events are one catalogue
+(`src/lib/events/catalogue.ts`). `file` names the payload field that holds a VFS
+path: such an event also offers "Open the file" and "Open the file with …", by
+that file's own associations. Emitting an undeclared type is still allowed (037);
+Settings lists it, marked *undeclared*, once it has been seen.
 
-Your app doesn't need to import the events kernel at all to receive this —
-it's just a launch param, same as any other `launch(appId, params)` call.
-An installed (iframe) app receives the same `{id, type, seq}` via URL query
-params (`bosEvent`, `bosEventType`, `bosEventSeq`, `bosHandler`) since it
-can't receive arbitrary React props.
+**What a click does (Open).** The Event Viewer asks
+`GET /api/associations/event?id=…`. Open uses the app the user associated with
+the event's type — the exact type first, then its namespaces, most specific first
+(`com.bos.self-heal.*`) — or the file the event refers to (`@file`); with none set
+it shows the event's detail view. **Open with** (right-click, and in the detail
+view) lists every app with a handler for the event; picking one opens it once and
+changes nothing. Associations live in `app-associations`' `events` map and are
+set in Settings → Associations → Events.
 
-UI handlers **never** call `ack` and **never** affect `processing` — they
-are a pure display/interaction layer (FR-014).
+**What your app receives.** BOS `launch()`es your app's window with
+`params.event = { id, type, seq }` and `params.handler` (your handler's id) — read
+it and, if you need the full payload, `GET /api/events/:id`. An installed (iframe)
+app receives the same `{id, type, seq}` via URL query params (`bosEvent`,
+`bosEventType`, `bosEventSeq`, `bosHandler`), since it can't receive arbitrary React
+props. Your app doesn't import the events kernel to receive this.
+
+The built-in Assistant (`chat`) declares one handler for `*`: "Ask the assistant
+about this event" — launched with an event, it starts a conversation about it. It
+appears in Open with for every event, and can be a type's or namespace's
+association.
+
+App handlers **never** call `ack` and **never** affect `processing` — they are a
+pure display/interaction layer (FR-014).
 
 ---
 
@@ -289,8 +313,7 @@ data/events/
   index.json              # warm-in-memory projection, flushed on checkpoint only (30s / 500 changes)
   events/<YYYY-MM>.jsonl  # immutable event bodies, append-only (O(1) per emit)
   state/<YYYY-MM>.json    # mutable per-event state for that month
-  handlers.json           # handler registry (written immediately on register/unregister)
-  preferences.json        # default-UI-handler preferences (written immediately)
+  handlers.json           # headless handler registry (written immediately on register/unregister)
   .migrated-integrations  # marker file — legacy-inbox migration ran once
 ```
 
@@ -314,6 +337,6 @@ uses an isolated store root (`tests/events/_test-env.ts`'s
 never leak state into each other or pollute a real `data/events/`.
 
 E2E: `e2e/034-event-notification-system.spec.ts`, run via `npm run test:e2e`.
-Each test reverts what it created (events/handlers/preferences/UI state) in
+Each test reverts what it created (events/handlers/associations) in
 `afterEach` so the suite is order-independent and never pollutes the user's
 real event store.

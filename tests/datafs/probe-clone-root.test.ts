@@ -36,6 +36,7 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { mkdtempSync, rmSync, mkdirSync } from "fs";
 import { crossDeviceRoot } from "./_cross-device";
+import { pinDataDir } from "../_pin-data-dir";
 
 // Directories on OTHER filesystems that a test created and must take back out.
 const afterward: string[] = [];
@@ -47,9 +48,8 @@ function useDirs() {
   const root = mkdtempSync(join(process.cwd(), "test-results", "datafs-probe-"));
   const data = join(root, "data");
   mkdirSync(data, { recursive: true });
-  const prevData = process.env.BOS_DATA_DIR;
   const prevClones = process.env.BOS_DATA_CLONES;
-  process.env.BOS_DATA_DIR = data;
+  const unpin = pinDataDir(data);
   return {
     root,
     data,
@@ -57,8 +57,7 @@ function useDirs() {
       process.env.BOS_DATA_CLONES = dir;
     },
     cleanup() {
-      if (prevData === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = prevData;
+      unpin();
       if (prevClones === undefined) delete process.env.BOS_DATA_CLONES;
       else process.env.BOS_DATA_CLONES = prevClones;
       rmSync(root, { recursive: true, force: true });

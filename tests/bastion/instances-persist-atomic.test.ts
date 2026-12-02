@@ -31,17 +31,16 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync } from "fs";
 import { tmpdir } from "os";
+import { freshModule } from "../services/_fresh-module";
 
 type Lifecycle = typeof import("../../bastion/src/lifecycle");
 
 /** The registry lives in a module-level Map, and Playwright reuses worker
- *  processes across files — each test needs its own module instance. Same
- *  require-cache reset used by tests/agent/seed-sync.test.ts. */
-/* eslint-disable @typescript-eslint/no-require-imports */
+ *  processes across files — each test needs its own module instance. The
+ *  worker keeps the original one (tests/services/_fresh-module.ts). */
 const LIFECYCLE = "../../bastion/src/lifecycle";
 function freshLifecycle(): Lifecycle {
-  delete require.cache[require.resolve(LIFECYCLE)];
-  return require(LIFECYCLE) as Lifecycle;
+  return freshModule<Lifecycle>(require.resolve(LIFECYCLE));
 }
 
 const SEED = [
@@ -59,7 +58,8 @@ function useDataDir() {
     cfg: { dataDir: dir } as never,
     lifecycle() {
       const mod = freshLifecycle();
-      mod.initLifecycle(this.cfg);
+      // Nothing here starts an instance, so no user is known.
+      mod.initLifecycle(this.cfg, { getUser: async () => null });
       mod.stopHealthMonitor(); // no polling wanted in a unit test
       return mod;
     },

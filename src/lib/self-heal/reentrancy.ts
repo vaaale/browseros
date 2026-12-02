@@ -6,18 +6,20 @@ import { getConversationMeta, patchConversationMeta } from "@/lib/assistant/conv
 // FR-025 is satisfied primarily BY CONSTRUCTION, and this module is the backstop
 // for the two paths where construction isn't enough:
 //
-//  1. Headless self-heal runs never fire a plugin hook. `runLocalHeadless`
-//     (src/lib/agent/subagents/runner.ts) calls `runAgentLoop` WITHOUT a `hooks`
-//     argument — `composePluginHooks` is wired only into the main chat run
-//     (src/lib/assistant/start-run.ts). So a failing Diagnostician, or a tool
-//     error inside the BS pipeline it spawned, cannot reach the trigger-capture
-//     hook at all. Verified against those files; if that ever changes, guard (b)
-//     below still holds.
+//  1. Headless self-heal runs never fire the trigger-capture hooks — BY SCOPE
+//     (057 FR-009). Every run selects its hooks through one function,
+//     `selectRunHooks` (src/lib/assistant/run-hooks.ts), which keeps a set only
+//     where its scope applies; the self-heal plugin's declared scope is BOS-owned
+//     chat runs (src/plugins/self-heal/index.ts) and names no headless run, and
+//     nothing in Settings can change a scope. So a failing Diagnostician, or a
+//     tool error inside the BS pipeline it spawned, cannot reach the
+//     trigger-capture hook at all (pinned by tests/self-heal/no-headless-hooks
+//     .test.ts). If that ever changes, guard (b) below still holds.
 //
 //  2. A self-heal conversation CAN later be driven from the main chat UI (the
 //     user opens the pipeline conversation and types). That run does fire the
 //     hook, and the hook's only usable identity is `ctx.conversationId` — the
-//     HookContext is `{runId, conversationId, agentId}` and has no role field.
+//     HookContext names the run and its owner, but has no role field.
 //     Hence (a): a marker written onto the conversation record.
 //
 //  (a) CONVERSATION MARKER — every conversation the spine seeds carries
@@ -56,14 +58,15 @@ export async function getSelfHealConversationMarker(
   return { role, caseId: typeof caseId === "string" ? caseId : "" };
 }
 
-/** Guard (a): is this conversation one the spine created? Never throws — the
- *  caller is a hook, and a hook that throws must not affect the run. */
+/** Guard (a): is this conversation one the spine created?
+ *
+ *  Throws when the conversation cannot be read. It used to answer "no" then —
+ *  the UNSAFE direction, letting self-heal open a case about its own run. Its
+ *  callers are contained (a hook is guarded by the hook pipeline; a tool's
+ *  throw becomes its error result), so a throw here means "do not trigger",
+ *  which is the safe answer when we cannot tell. */
 export async function isSelfHealConversation(conversationId: string): Promise<boolean> {
-  try {
-    return (await getSelfHealConversationMarker(conversationId)) !== undefined;
-  } catch {
-    return false;
-  }
+  return (await getSelfHealConversationMarker(conversationId)) !== undefined;
 }
 
 /**

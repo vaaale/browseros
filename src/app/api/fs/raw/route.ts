@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
   // plain browser navigation (an <iframe src>, e.g. web_view's preview) which
   // cannot set custom headers, so scope travels as a query param instead —
   // see scopeFromRequest.
-  return withFeatureScope(scopeFromRequest(req.headers, searchParams), () => serveVfsFile(p));
+  return withFeatureScope(scopeFromRequest(req.headers, searchParams), () => serveVfsFile(p, req.headers.get("range")));
 }
 
 // Streaming write counterpart to GET — the request body streams straight into

@@ -35,18 +35,18 @@ test("US3 — an overlay agent SHADOWS the pack's own copy of the same id", asyn
   const { dir, cleanup } = useTestDataDir("overlay-shadows");
   try {
     reset();
-    await installWithAgent(dir, "fx", "architect");
-    expect((await listSubAgents()).find((a) => a.id === "architect")?.sourceRoot).toBe("Fixture Method");
+    await installWithAgent(dir, "fx", "fx-planner");
+    expect((await listSubAgents()).find((a) => a.id === "fx-planner")?.sourceRoot).toBe("Fixture Method");
 
     // BMB customises it.
-    writeOverlay(dir, "fx", { agents: ["architect"], body: () => "---\nname: My Architect\ntype: local\n---\n\nCustomised.\n" });
+    writeOverlay(dir, "fx", { agents: ["fx-planner"], body: () => "---\nname: My Architect\ntype: local\n---\n\nCustomised.\n" });
 
-    const architect = (await listSubAgents()).find((a) => a.id === "architect");
-    expect(architect?.name, "the overlay outranks the pack it customises").toBe("My Architect");
-    expect(architect?.sourceRoot).toBe("Fixture Method (customised)");
+    const fxPlanner = (await listSubAgents()).find((a) => a.id === "fx-planner");
+    expect(fxPlanner?.name, "the overlay outranks the pack it customises").toBe("My Architect");
+    expect(fxPlanner?.sourceRoot).toBe("Fixture Method (customised)");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -54,17 +54,17 @@ test("data/agents/ still outranks the overlay — a hand-written BOS agent is th
   const { dir, cleanup } = useTestDataDir("overlay-vs-local");
   try {
     reset();
-    await installWithAgent(dir, "fx", "architect");
-    writeOverlay(dir, "fx", { agents: ["architect"], body: () => "---\nname: Overlay\ntype: local\n---\n\nx\n" });
+    await installWithAgent(dir, "fx", "fx-planner");
+    writeOverlay(dir, "fx", { agents: ["fx-planner"], body: () => "---\nname: Overlay\ntype: local\n---\n\nx\n" });
 
     const { mkdirSync, writeFileSync } = await import("fs");
-    mkdirSync(join(dir, "agents", "architect"), { recursive: true });
-    writeFileSync(join(dir, "agents", "architect", "AGENT.md"), "---\nname: Local\ntype: local\n---\n\nx\n");
+    mkdirSync(join(dir, "agents", "fx-planner"), { recursive: true });
+    writeFileSync(join(dir, "agents", "fx-planner", "AGENT.md"), "---\nname: Local\ntype: local\n---\n\nx\n");
 
-    expect((await listSubAgents()).find((a) => a.id === "architect")?.name).toBe("Local");
+    expect((await listSubAgents()).find((a) => a.id === "fx-planner")?.name).toBe("Local");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -74,17 +74,17 @@ test("SC-005 — a pack-root UPGRADE leaves overlay content untouched and still 
   const { dir, cleanup } = useTestDataDir("overlay-survives-upgrade");
   try {
     reset();
-    await installWithAgent(dir, "fx", "architect");
-    writeOverlay(dir, "fx", { agents: ["architect"], body: () => "---\nname: Mine\ntype: local\n---\n\nMy careful edits.\n" });
+    await installWithAgent(dir, "fx", "fx-planner");
+    writeOverlay(dir, "fx", { agents: ["fx-planner"], body: () => "---\nname: Mine\ntype: local\n---\n\nMy careful edits.\n" });
 
     upgradePack(dir, "fx", { packId: "fx", version: "2.0.0" });
 
-    const body = readFileSync(join(overlayPath(dir, "fx"), "agents", "architect", "AGENT.md"), "utf8");
+    const body = readFileSync(join(overlayPath(dir, "fx"), "agents", "fx-planner", "AGENT.md"), "utf8");
     expect(body, "the overlay is untouched by the upgrade").toContain("My careful edits.");
-    expect((await listSubAgents()).find((a) => a.id === "architect")?.name, "and still wins").toBe("Mine");
+    expect((await listSubAgents()).find((a) => a.id === "fx-planner")?.name, "and still wins").toBe("Mine");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -105,7 +105,7 @@ test("SC-010 / FR-004a — an overlay whose pack is NOT installed brings nothing
     expect(await orphanOverlays(new Set(["never-installed"]))).toEqual([]);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -113,7 +113,7 @@ test("FR-005 — the overlay is writable through the VFS; the pack root is not",
   const { dir, cleanup } = useTestDataDir("overlay-mount");
   try {
     reset();
-    const pack = await installWithAgent(dir, "fx", "architect");
+    const pack = await installWithAgent(dir, "fx", "fx-planner");
     const vfs = await import("../../src/os/vfs");
 
     await vfs.writeText("/Methods/fx/overlay/agents/new-agent/AGENT.md", "---\nname: New\ntype: local\n---\n\nx\n");
@@ -131,7 +131,7 @@ test("FR-005 — the overlay is writable through the VFS; the pack root is not",
     expect(existsSync(join(packOverlayDir("fx", dir), "agents", "new-agent", "AGENT.md"))).toBe(true);
   } finally {
     reset();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -139,14 +139,36 @@ test("clearing an overlay reverts to the pack's own copy", async () => {
   const { dir, cleanup } = useTestDataDir("overlay-clear");
   try {
     reset();
-    await installWithAgent(dir, "fx", "architect");
-    writeOverlay(dir, "fx", { agents: ["architect"], body: () => "---\nname: Mine\ntype: local\n---\n\nx\n" });
-    expect((await listSubAgents()).find((a) => a.id === "architect")?.name).toBe("Mine");
+    await installWithAgent(dir, "fx", "fx-planner");
+    writeOverlay(dir, "fx", { agents: ["fx-planner"], body: () => "---\nname: Mine\ntype: local\n---\n\nx\n" });
+    expect((await listSubAgents()).find((a) => a.id === "fx-planner")?.name).toBe("Mine");
 
     clearOverlay(dir, "fx");
-    expect((await listSubAgents()).find((a) => a.id === "architect")?.sourceRoot).toBe("Fixture Method");
+    expect((await listSubAgents()).find((a) => a.id === "fx-planner")?.sourceRoot).toBe("Fixture Method");
   } finally {
     reset();
-    cleanup();
+    await cleanup();
+  }
+});
+
+// An unreadable overlay directory is a failure, not "no overlay" (AGENTS.md
+// §1.2). `exists` and `orphanOverlays` caught every error — a permissions or
+// I/O fault read as an absent overlay, so the user's customisations silently
+// stopped applying and nothing said why.
+test("an overlay that cannot be read is an error, not an absence", async () => {
+  const { dir, cleanup } = useTestDataDir("overlay-unreadable");
+  const { chmodSync, mkdirSync } = await import("fs");
+  const { hasOverlay } = await import("../../src/lib/specs/method/overlay");
+  const root = join(dir, "method-packs");
+  try {
+    expect(await hasOverlay("fx", dir), "nothing there is an absence").toBe(false);
+    expect(await orphanOverlays(new Set(), dir)).toEqual([]);
+    mkdirSync(join(root, "fx", "agents"), { recursive: true });
+    chmodSync(root, 0o000);
+    await expect(hasOverlay("fx", dir)).rejects.toMatchObject({ code: "EACCES" });
+    await expect(orphanOverlays(new Set(), dir)).rejects.toMatchObject({ code: "EACCES" });
+  } finally {
+    chmodSync(root, 0o755);
+    await cleanup();
   }
 });

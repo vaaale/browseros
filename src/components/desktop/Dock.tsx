@@ -1,6 +1,7 @@
 "use client";
 
 import { useOSStore } from "@/store/os-provider";
+import { userWindowOf } from "@/store/os-store";
 import { AppIcon } from "./icons";
 
 export function Dock() {
@@ -12,7 +13,9 @@ export function Dock() {
   const runningAppIds = new Set(windows.map((w) => w.appId));
 
   const onClick = (appId: string) => {
-    const existing = windows.find((w) => w.appId === appId);
+    // The app's own window — never one it opened of itself (069 FR-009): with
+    // only those open, the app is opened.
+    const existing = userWindowOf(windows, appId);
     if (existing) {
       focus(existing.id);
     } else {

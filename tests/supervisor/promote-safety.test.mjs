@@ -25,16 +25,33 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, ensureMarketplace, setBranchScope, specReviewFixture } from "./_data-helpers.mjs";
 
 // The fake server must be listening, and BOS_PORT_BASE set to its port,
 // BEFORE any tools/supervisor module is imported — config.mjs reads
 // BOS_PORT_BASE once, at first import, and freezes it for this process.
-const fakeBase = http.createServer((req, res) => {
+let findings = { specUpdates: 0, questions: 0, codeFindings: 0 };
+let conflictTarget;
+let beforeReview;
+const fakeBase = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/api/specs/reconcile") {
+    beforeReview?.();
+    return specReviewFixture(req, res, env, { findings, coupled: { "user-apps": join(env.dataDir, "user-marketplaces", "user-apps") } });
+  }
   if (url.pathname === "/api/gitfs/reconcile") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    if (req.method === "POST") return res.end(JSON.stringify({ jobId: "fake-job" }));
+    if (req.method === "POST") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { repoPath, sourceRef, repoKind } = JSON.parse(Buffer.concat(chunks).toString());
+      if (repoKind === "marketplace") {
+        conflictTarget = repoPath;
+        // Stand in for the conflict pipeline's successful merge commit.
+        git(repoPath, ["merge", "-q", "-s", "ours", "--no-edit", sourceRef]);
+      }
+      return res.end(JSON.stringify({ jobId: "fake-job" }));
+    }
     return res.end(JSON.stringify({ phase: "done", outcome: { status: "success", method: "fake-merge-squash" } }));
   }
   res.writeHead(404, { "Content-Type": "application/json" });
@@ -50,7 +67,7 @@ writeFileSync(join(env.repo, "node_modules", ".keep"), "");
 
 const { addWorktreeForBranch } = await import("../../tools/supervisor/lib/worktree.mjs");
 const { provisionClone } = await import("../../tools/supervisor/lib/worktree.mjs");
-const { mountCoupled, ensureAppsRepo } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
+const { mountCoupled } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
 const { promote } = await import("../../tools/supervisor/lib/promote.mjs");
 const { state, previews } = await import("../../tools/supervisor/lib/state.mjs");
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
@@ -70,9 +87,10 @@ async function makeCandidate(branch, { editFile = "feature.txt", editContent = "
 
   const dataDir = join(env.clones, branch);
   await provisionClone(dataDir);
-  await ensureAppsRepo();
-  const userAppsDst = join(dataDir, "user-apps");
-  await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-apps"), kind: "user-apps" }, userAppsDst, branch);
+  ensureMarketplace(env.dataDir);
+  setBranchScope(env.dataDir, branch, { kind: "marketplace-item", marketplaceId: "user-apps" });
+  const userAppsDst = join(dataDir, "user-marketplaces", "user-apps");
+  await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-marketplaces", "user-apps"), kind: "marketplace" }, userAppsDst, branch);
 
   const commit = git(worktree, ["rev-parse", "HEAD"]);
   const cand = { role: "preview", branch, worktree, dataDir, port: 0, state: "ready", proc: null, commit };
@@ -123,11 +141,70 @@ test("promote: a clean candidate merges code AND coupled content, advances base,
   assert.match(result.tag, /^bos\/v\d{4}-\d\d-\d\d-\d\d_\d\d_\d\d$/, "must leave a durable rollback tag");
   assert.equal(git(env.repo, ["rev-parse", state.baseBranch]), commit, "base must fast-forward to the candidate's commit");
   assert.equal(existsSync(join(env.repo, "success.txt")), true, "the merged code must be checked out in REPO");
-  assert.equal(existsSync(join(env.dataDir, "user-apps", "items", "widget", "app.json")), true, "the installed item must have merged into canonical user-apps");
+  assert.equal(existsSync(join(env.dataDir, "user-marketplaces", "user-apps", "items", "widget", "app.json")), true, "the installed item must have merged into canonical user-apps");
   assert.equal(existsSync(worktree), false, "the candidate's code worktree must be torn down");
   assert.equal(existsSync(dataDir), false, "the candidate's data clone must be torn down");
   assert.equal(previews.has(branch), false, "the preview must be gone from the registry");
   assert.throws(() => git(env.repo, ["rev-parse", "--verify", `refs/heads/${branch}`]), "the feature branch must be deleted");
+});
+
+test("a rejected review of a resolved conflict leaves all base refs and the candidate intact", async () => {
+  resetBaseToReused();
+  const branch = "bos/testfixture-review-conflict";
+  const { userAppsDst, worktree } = await makeCandidate(branch);
+  const canonical = join(env.dataDir, "user-marketplaces", "user-apps");
+  const baseSource = git(env.repo, ["rev-parse", "HEAD"]);
+  for (const [root, content] of [[canonical, "base"], [userAppsDst, "candidate"]]) {
+    writeFileSync(join(root, "shared.md"), content);
+    git(root, ["add", "--", "shared.md"]);
+    git(root, ["commit", "-qm", content]);
+  }
+  const baseItem = git(canonical, ["rev-parse", "HEAD"]);
+  findings = { specUpdates: 0, questions: 1, codeFindings: 0 };
+  try {
+    await assert.rejects(promote(branch), /spec reconciliation.*1 question/i);
+    assert.equal(conflictTarget, userAppsDst, "the resolver must run in the candidate");
+    assert.equal(git(env.repo, ["rev-parse", "HEAD"]), baseSource);
+    assert.equal(git(canonical, ["rev-parse", "HEAD"]), baseItem);
+    git(userAppsDst, ["merge-base", "--is-ancestor", baseItem, "HEAD"]);
+    assert.ok(existsSync(worktree));
+    assert.ok(previews.has(branch));
+  } finally {
+    findings = { specUpdates: 0, questions: 0, codeFindings: 0 };
+  }
+});
+
+test("a clean review for a different source commit cannot clear the built candidate", async () => {
+  resetBaseToReused();
+  const branch = "bos/testfixture-stale-review";
+  const { worktree } = await makeCandidate(branch);
+  const base = git(env.repo, ["rev-parse", "HEAD"]);
+  beforeReview = () => git(worktree, ["commit", "--allow-empty", "-qm", "edit while preparing review"]);
+  try {
+    await assert.rejects(promote(branch), /spec reconciliation did not cover the prepared bos commits/);
+    assert.equal(git(env.repo, ["rev-parse", "HEAD"]), base);
+    assert.ok(previews.has(branch));
+  } finally {
+    beforeReview = undefined;
+  }
+});
+
+test("a coupled worktree edited after approval is preserved if code has already landed", async () => {
+  resetBaseToReused();
+  for (const tag of git(env.repo, ["tag", "--list", "bos/v*"]).split("\n").filter(Boolean)) git(env.repo, ["tag", "-d", tag]);
+  const branch = "bos/testfixture-late-drift";
+  const { worktree, userAppsDst } = await makeCandidate(branch);
+  mkdirSync(join(worktree, "tools"));
+  const lateFile = join(userAppsDst, "late-work.md");
+  writeFileSync(join(worktree, "tools", "gen-apps.mjs"), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(lateFile)}, 'keep this edit');`);
+  git(worktree, ["add", "-A"]);
+  git(worktree, ["commit", "-qm", "simulate worktree change during base redeploy"]);
+  previews.get(branch).commit = git(worktree, ["rev-parse", "HEAD"]);
+  writeFileSync(join(userAppsDst, "feature-spec.md"), "coupled change");
+  const result = await promote(branch);
+  assert.equal(result.coupled[0].merged, false);
+  assert.equal(readFileSync(lateFile, "utf8"), "keep this edit");
+  assert.equal(previews.get(branch)?.state, "stopped");
 });
 
 test.after(async () => {

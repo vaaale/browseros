@@ -136,7 +136,26 @@ export const TELEGRAM_MANIFEST: IntegrationManifest = {
                 description:
                   "Sent verbatim on router error (agent missing, agent crashed). Empty means stay silent.",
               },
+              allowedUserIds: {
+                type: "array",
+                items: { type: "string" },
+                default: [],
+                description:
+                  "Numeric Telegram user ids whose messages are routed. Empty (with allowedChatIds empty) routes nobody — the bot is public, so nothing is answered until the user lists who may use it.",
+              },
+              allowedChatIds: {
+                type: "array",
+                items: { type: "string" },
+                default: [],
+                description:
+                  "Numeric chat ids (groups, channels) in which every message is routed, whoever sent it.",
+              },
             },
+          },
+          refusedSenders: {
+            type: "array",
+            description:
+              "Written by the router, not edited: the last senders auto-reply refused (ids and names, never the message), newest first, so Settings can offer to allow them.",
           },
         },
       },

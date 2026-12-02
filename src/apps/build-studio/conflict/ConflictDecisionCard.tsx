@@ -45,7 +45,7 @@ export function ConflictDecisionCard({ session, file, path, answerable, busy, on
       {suggestion !== undefined && (
         <div className="flex flex-col gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/12 px-2.5 py-2">
           <span className="flex items-center gap-1.5 text-[10px] font-bold text-emerald-300">
-            <Sparkles size={11} /> Agent&rsquo;s suggested resolution
+            <Sparkles size={11} />{" "}Agent&rsquo;s suggested resolution
           </span>
           {suggestion && (
             <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-black/35 p-2 font-mono text-[10.5px] text-white/70">
@@ -58,7 +58,7 @@ export function ConflictDecisionCard({ session, file, path, answerable, busy, on
             onClick={() => onAnswer("suggestion")}
             className="inline-flex w-fit items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
           >
-            <Check size={12} /> Accept agent&rsquo;s suggestion
+            <Check size={12} />{" "}Accept agent&rsquo;s suggestion
           </button>
         </div>
       )}

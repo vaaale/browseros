@@ -10,10 +10,9 @@ import { testConnection, type GitError } from "./git-ops";
 import { getProviderOAuthToken, setProviderOAuthToken, getRemoteToken, getRemoteSshKey, type StoredOAuthToken } from "./git-credential-helper";
 import { readRemoteConfigs, updateRemoteConfig } from "./remote-config";
 import { remoteHost } from "./remote-url";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as execFileAsync } from "@/lib/process";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
-const execFileAsync = promisify(execFile);
 
 // Auth resolution for git operations. Reads credentials from SecretsStore
 // and configures git auth env / URL-embedded tokens.
@@ -360,7 +359,8 @@ export async function refreshProviderOAuthToken(providerId: string): Promise<OAu
         client_secret: creds.clientSecret,
       }).toString(),
     });
-    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    // An error body that is not JSON is the one expected "no"; it reads as {}.
+    const body = ((parseJsonOrUndefined(await res.text()) ?? {}) as Record<string, unknown>);
 
     if (!res.ok) {
       const desc = (body.error_description as string) ?? (body.error as string) ?? `HTTP ${res.status}`;

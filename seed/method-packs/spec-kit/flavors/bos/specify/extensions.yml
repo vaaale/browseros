@@ -1,0 +1,32 @@
+installed:
+  - bos
+settings:
+  auto_execute_hooks: true
+hooks:
+  after_specify:
+    - extension: bos
+      command: speckit.bos.ui-design
+      enabled: true
+      optional: true
+      priority: 10
+      prompt: Design the screens as a mockup before planning?
+      description: A UI mockup, for a feature with screens
+      condition: null
+  before_plan:
+    - extension: bos
+      command: speckit.bos.design
+      enabled: true
+      optional: true
+      priority: 10
+      prompt: Write a structural design (and have it reviewed) before planning?
+      description: A design, for a feature with a service, several subsystems, or an unclear App Target
+      condition: null
+  after_implement:
+    - extension: bos
+      command: speckit.bos.test
+      enabled: true
+      optional: true
+      priority: 10
+      prompt: Run the tests now?
+      description: The project's tests, recorded
+      condition: null

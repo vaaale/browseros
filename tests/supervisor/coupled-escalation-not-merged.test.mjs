@@ -33,10 +33,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, ensureMarketplace } from "./_data-helpers.mjs";
 
 const env = makeSupervisorEnv("coupled-escalation-");
-const { ensureAppsRepo, mountCoupled, promoteCoupled, _setReconcileForTests } = await import(
+const { mountCoupled, promoteCoupled, _setReconcileForTests } = await import(
   "../../tools/supervisor/lib/coupled-repos.mjs"
 );
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
@@ -45,8 +45,8 @@ initLogStore(env.dataDir);
 /** A coupled user-apps repo with `main` and a feature branch that CONFLICTS
  *  with it on the same file — the shape the real promote hit. */
 async function makeConflictingBranch(branch) {
-  await ensureAppsRepo();
-  const root = join(env.dataDir, "user-apps");
+  ensureMarketplace(env.dataDir);
+  const root = join(env.dataDir, "user-marketplaces", "user-apps");
   // Diverge main...
   const f = `conflict-${branch.split("/").pop()}.txt`;
   writeFileSync(join(root, f), "main's version\n");
@@ -54,9 +54,9 @@ async function makeConflictingBranch(branch) {
   git(root, ["commit", "-q", "-m", "main edit"]);
   // ...and the branch, on the same file, from an earlier point.
   git(root, ["branch", branch, "HEAD~1"]);
-  const dst = join(env.clones, branch, "user-apps");
+  const dst = join(env.clones, branch, "user-marketplaces", "user-apps");
   mkdirSync(join(env.clones, branch), { recursive: true });
-  await mountCoupled({ id: "user-apps", root, kind: "user-apps" }, dst, branch);
+  await mountCoupled({ id: "user-apps", root, kind: "marketplace" }, dst, branch);
   writeFileSync(join(dst, f), "the feature's version\n");
   git(dst, ["add", "-A"]);
   git(dst, ["commit", "-q", "-m", "feature edit"]);
@@ -75,7 +75,7 @@ test("an 'escalated' reconcile does NOT delete the branch and does NOT claim a m
   _setReconcileForTests(async () => ({ status: "escalated", devopsConversationId: "c-devops-1", sessionId: "s-1" }));
 
   const warnings = [];
-  await promoteCoupled({ id: "user-apps", root, kind: "user-apps" }, branch, dst, warnings, () => {});
+  await promoteCoupled({ id: "user-apps", root, kind: "marketplace" }, branch, dst, warnings, () => {});
 
   // THE assertion. The branch is the only copy of the work.
   assert.equal(
@@ -103,7 +103,7 @@ test("a genuinely landed resolution still deletes the branch and advances base",
   });
 
   const warnings = [];
-  await promoteCoupled({ id: "user-apps", root, kind: "user-apps" }, branch, dst, warnings, () => {});
+  await promoteCoupled({ id: "user-apps", root, kind: "marketplace" }, branch, dst, warnings, () => {});
 
   assert.throws(
     () => git(root, ["rev-parse", "--verify", `refs/heads/${branch}`]),

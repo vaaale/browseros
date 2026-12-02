@@ -58,9 +58,9 @@ function setup(label: string) {
   _resetKeyCache();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       _resetKeyCache();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -164,7 +164,7 @@ test.describe("Telegram agent-router — sendReply uses MarkdownV2 with sanitiza
       expect(sent.parseMode).toBe("MarkdownV2");
       expect(sent.text).toBe("hello world");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -183,7 +183,7 @@ test.describe("Telegram agent-router — sendReply uses MarkdownV2 with sanitiza
         "state\\-of\\-the\\-art \\(v2\\.0\\)\\! *bold* [link](https://a.io)",
       );
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });

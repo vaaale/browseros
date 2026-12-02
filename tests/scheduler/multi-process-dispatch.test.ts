@@ -111,7 +111,7 @@ test.describe("multi-process dispatch (042)", () => {
       expect(await readLock(jobLockName(jobId))).toBeNull();
     } finally {
       for (const c of children) c.proc.kill("SIGKILL");
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -153,7 +153,7 @@ test.describe("multi-process dispatch (042)", () => {
       expect(await listHistory(jobId)).toHaveLength(1);
     } finally {
       for (const c of children) c.proc.kill("SIGKILL");
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -207,7 +207,7 @@ test.describe("multi-process dispatch (042)", () => {
       expect((await readLock(DAEMON_LOCK_NAME))?.pid).toBe(owners[0].proc.pid);
     } finally {
       for (const c of children) c.proc.kill("SIGKILL");
-      cleanup();
+      await cleanup();
     }
   });
 });

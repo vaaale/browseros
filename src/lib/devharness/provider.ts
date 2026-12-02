@@ -174,14 +174,31 @@ export function isNonDefaultOpenCodeProvider(cfg: OpenCodeProviderConfig): boole
 
 // OpenCode: the provider id to prefix `model` with, e.g. "amazon-bedrock/<model>"
 // or "<custom id>/<model>" — undefined when there's no provider selected at all
-// (credential-file, or Custom with no id typed yet). Shared by generate-config.ts
-// (writing opencode.json's `model` field) and harness-config.ts (the `--model` CLI
-// flag) — both must agree on the qualified id, or OpenCode can't resolve a bare
-// model id to the right provider and fails with a generic server error.
+// (credential-file, or Custom with no id typed yet). The qualified model id is
+// built from it in one place, openCodeModel() below.
 export function openCodeModelProviderId(cfg: OpenCodeProviderConfig): string | undefined {
   if (cfg.mode === "credential-file") return undefined;
   if (cfg.mode === "custom") return cfg.customProviderId;
   return cfg.mode; // amazon-bedrock / google-vertex / azure / one of the 9 generic ids — all literal ids
+}
+
+/**
+ * The model setting resolved against the selected provider: `bare` keys the
+ * provider's `models` block, `qualified` is what OpenCode is told to use (the
+ * `--model` flag and opencode.json's `model` — the ONE place either is built).
+ * The setting may hold either form: Settings → Dev Harness offers the list
+ * `opencode models` prints, which is already "<provider>/<model>", so a picked
+ * id must not be qualified again ("LocalOpenAI/LocalOpenAI/Qwen3.8-27B" made
+ * every delegation fail with a generic "Unexpected server error"). With no
+ * provider selected, the setting goes through untouched.
+ */
+export function openCodeModel(cfg: OpenCodeProviderConfig, model: string): { bare: string; qualified: string } | undefined {
+  if (!model) return undefined;
+  const providerId = openCodeModelProviderId(cfg);
+  if (!providerId) return { bare: model, qualified: model };
+  const prefix = `${providerId}/`;
+  const bare = model.startsWith(prefix) ? model.slice(prefix.length) : model;
+  return { bare, qualified: prefix + bare };
 }
 
 /**

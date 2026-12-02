@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { NextRequest } from "next/server";
 import type { AssistantTool, ToolContext } from "../../src/lib/assistant/tools";
 import type { Agent } from "../../src/lib/agent/subagents/types";
+import { pinDataDir } from "../_pin-data-dir";
 
 process.env.BOS_E2E_SCRIPTED = "1";
 
@@ -35,13 +36,11 @@ process.env.BOS_E2E_SCRIPTED = "1";
  *  worker process, so a stale BOS_DATA_DIR would break later tests). */
 function useTempDataDir(): { data: string; cleanup: () => void } {
   const data = mkdtempSync(join(tmpdir(), "eph-subagent-"));
-  const previous = process.env.BOS_DATA_DIR;
-  process.env.BOS_DATA_DIR = data;
+  const unpin = pinDataDir(data);
   return {
     data,
     cleanup: () => {
-      if (previous === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previous;
+      unpin();
       rmSync(data, { recursive: true, force: true });
     },
   };

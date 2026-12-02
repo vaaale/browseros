@@ -48,8 +48,8 @@ export function IntegrationDetailView({ item, onOpenService, onRefresh, onDiscon
       if (!res.ok) return;
       const body = (await res.json()) as WhoAmI;
       setWhoAmI(body);
-    } catch {
-      // best-effort
+    } catch (err) {
+      setError(`Could not read the connected account: ${(err as Error).message}`);
     }
   }, [item.manifest.id, item.state.connected]);
 
@@ -73,6 +73,8 @@ export function IntegrationDetailView({ item, onOpenService, onRefresh, onDiscon
 
       const listener = (ev: MessageEvent) => {
         const data = ev.data as { type?: string; ok?: boolean; error?: string } | null;
+        // Only the callback page BOS itself served — it posts to this origin.
+        if (ev.origin !== window.location.origin) return;
         if (!data || data.type !== "bos-oauth") return;
         window.removeEventListener("message", listener);
         if (!data.ok) setError(data.error ?? "Connection failed.");

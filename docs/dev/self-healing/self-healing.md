@@ -45,7 +45,8 @@ Two hard boundaries the mechanism never crosses:
 
 - It never promotes. It emits `fix_ready`; you promote (FR-024).
 - It never touches the Supervisor or the base version. Every code fix lands on
-  a feature-branch preview or as an `app_build` result (FR-023).
+  a feature branch — a BOS-source fix on its preview, an app fix as an
+  `app_build` into the app's own marketplace on that branch (FR-023, 071).
 
 ### Why the spine is not a workflow
 
@@ -62,19 +63,34 @@ spine's engine.
 
 ---
 
-## 2. The five triggers (FR-002 … FR-006)
+## 2. The six triggers (FR-002 … FR-006, FR-004a)
 
 | Trigger | Source | Default |
 |---|---|---|
 | `explicit` | `self_heal_request` tool, or "Report a problem" in Build Studio → Self-Heal | **on** |
 | `hard-error` | one non-environmental tool error, via the `bos-self-heal` plugin's `afterToolCall` | off |
 | `repeated-failure` | N consecutive same-signature failures of one tool inside a window | off |
-| `workflow-timeout` | a `com.bos.self-heal.trigger` event carrying a workflow id | off |
+| `workflow-timeout` | a `com.bos.self-heal.trigger` event declaring `trigger: "workflow-timeout"` (Workflow Manager, a step or run past its timeout) | off |
+| `workflow-loop-limit` | a `com.bos.self-heal.trigger` event declaring `trigger: "workflow-loop-limit"` (Workflow Manager, a step that would exceed its `maxRuns`) | **on** |
 | `log-events` | an error-level log from a BOS-owned component namespace | off |
 
 Each is independently toggleable; `selfHeal.enabled` disables all of them and
 the scheduled Diagnostician at once. A fresh install is deliberately
-conservative — only the explicit trigger is on.
+conservative — only the explicit trigger and `workflow-loop-limit` are on. The
+loop-limit trigger is on because what it reports is already a confirmed,
+bounded failure: a workflow ran a step to its limit and delivered nothing.
+
+**The declared trigger decides (FR-039).** `triggerContextFromEvent`
+(`spine-handler.ts`) classifies a trigger event by the `trigger` its payload
+names whenever that is a known type; only a payload that names none is
+classified by shape (a workflow id → timeout, a component → log event). A
+loop-limit payload carries the workflow id, run id, node, `maxRuns`, the routing
+node that kept returning (`returnedBy`), its last output (`reason`) and the run
+log's path (`runLog`) — all of it lands on `TriggerContext.workflow`, which the
+Diagnostician's brief passes through whole; it reads the run log with
+`file_read`. Its dedupe key hashes the **node id**, not the message: the reason
+text is a different review every run, and one case per looping node of a
+workflow per window is the intent (FR-004a).
 
 **The capture point is `afterToolCall`, not `onError`.** The agent loop turns
 every tool failure into an in-band `Error: <tool>: …` **result string** and
@@ -135,10 +151,24 @@ Both modes write **markdown** to `/Documents/BOS Improvements/` (clarification
 Q8; Mode 1's output changed from JSON — nothing reads these programmatically,
 and Mode 1's page-count recompute gate is untouched).
 
-The agent was already read-only everywhere except its report and already could
-not delegate (no `agent_delegate`/`dev_delegate` in its tools), so the
-extension is purely additive: `app_list`, `query_events`, `get_event`, and one
-new write, `submit_diagnostics_report`.
+Its `tools` are what its job needs and nothing else: the readers (the
+conversation-review tools, `bos_source_*`, `file_read`/`file_list`/`file_search`/
+`file_glob`, `skill_*`, `app_list`, `query_events`/`get_event`, `web_search`/
+`web_fetch`, `memory_recall`, `scratchpad_read`, `app_spec_list`/`app_spec_read`,
+`agent_definition_get`, `agent_list`), its two report writers
+(`submit_review_report`, `submit_diagnostics_report`) and `self_heal_request`.
+**No file, memory or scratchpad writer, no window opener, and neither
+`agent_delegate` nor `dev_delegate`.** Its prompt always said so, but the seed
+granted `file_write`, `file_edit`, `file_patch`, `agent_delegate`, `dev_delegate`,
+`app_spec_create`, `memory_save`, `scratchpad_*`, `bos_app_launch` and `web_view`
+— and a prompt is not a permission: the run's gate is the `tools` list, and the
+failure signature it diagnoses is text a tool error can shape. An installed copy
+loses them once, at the next start (`revokeAgentTools` in
+`src/lib/agent/subagents/store.ts`, marker `.reviewer-write-tools-revoked`):
+the seed refresh alone cannot reach it, because the self-heal and Mode-1
+backfills rewrite this file, which makes it read as edited. A tool the user
+added stays, and one granted back afterwards is kept
+(`tests/self-heal/diagnostician-read-only.test.ts`).
 
 ### A review ESCALATES; it never edits
 
@@ -220,12 +250,14 @@ almost-right report is rejected rather than coerced.
 
 ### Ownership is resolved server-side, not by the agent
 
-`app_list` cannot see an item's provenance, and a headless run cannot execute a
-frontend tool at all. So the spine computes the d-vs-d-bis facts from
-`listInstalledItems()` (a `data/system/<id>` symlink resolving into
-`data/user-apps/items/<id>` means the user owns it), hands them to the agent as
-fact, and **re-confirms them before routing** — correcting the agent's call in
-either direction (design §5).
+`app_list` does not report an item's provenance (only the marketplace id it comes
+from). So the spine computes the d-vs-d-bis facts from `listInstalledItems()` (a
+`data/system/<id>` symlink resolving into one of the user's marketplaces,
+`data/user-marketplaces/<m>/items/<id>`, means the user owns it — `origin:
+"local"`), hands them to the agent as fact, and **re-confirms them before
+routing** (`resolveAppCase`, `intake.ts`) — correcting the agent's call in either
+direction (design §5), and recording on the case **which marketplace** the item
+lives in (`marketplaceId`, derived, never asked).
 
 ### The scheduled pass (FR-021)
 
@@ -287,7 +319,7 @@ nothing.
 | `b` | a skill or memory mis-teaches a working tool | proposes one skill edit, consent-gated (FR-010) |
 | `c` | a workflow definition or its data is wrong | proposes one `/Workflows/*.json` edit, consent-gated (FR-011) |
 | `d` | a bug in a marketplace app the user does **not** own | notifies only, never modifies (FR-012) |
-| `d-bis` | a bug in an item the user **does** own | fixes it, delivers via `app_build` (FR-013) |
+| `d-bis` | a bug in an item the user **does** own | fixes it on a feature branch scoped to the item and its marketplace, delivers via `app_build` (FR-013, 071) |
 | `e` | a genuine gap in BOS's own source | fixes it on a feature-branch preview (FR-014) |
 
 Classes `b` and `c` are the only fixes applied **in place** — there is no
@@ -365,6 +397,21 @@ all FR-015b needs: it is what stops the agent from calling
 `dev_branch_request`, a frontend elicitation that would block an autonomous run
 until it timed out.
 
+**An app fix (`d-bis`) gets a branch too** (071), the same
+`bos/self-heal-<caseId>` — `app_build` refuses without an active feature branch,
+and a headless run cannot ask for one. Before the run starts, `escalateCase`
+records the branch's **scope** through the same `resolveBranchScope` every branch
+creator uses: `marketplace-item` with the case's `appId` and the marketplace it
+lives in, so the Supervisor couples that marketplace and nothing else. A case
+whose recorded marketplace contradicts where the item lives is failed, not
+obeyed. The brief (`appDelivery`, `brief.ts`) names the item's real path
+(`data/user-marketplaces/<m>/items/<id>/`), says the branch is already active and
+not to call `dev_branch_request`, and has the agent delegate the change
+(`agent_delegate` + `contentOnly`) and deliver it with `app_build` and the item's
+existing id. `app_build` and `app_list` are **server** tools (071) for exactly this:
+`headlessGate` drops every frontend tool from a headless run, so as frontend
+tools they could never be called here.
+
 `caseId` is one lowercase `[a-z0-9]+` segment (`0001`, `0141`) precisely so
 `bos/self-heal-<id>` satisfies `FEATURE_BRANCH_RE`'s four-segment limit. The UI
 renders it with an `EHS-` prefix (`EHS-0141`), which is presentation only and
@@ -415,8 +462,24 @@ the agent reports that tests passed (only it knows that), BOS checks that the
 build is real. A known state that isn't `ready` fails the case rather than
 notifying.
 
+An **app fix** (`d-bis`) skips the preview check: it is delivered by `app_build`
+into the branch's coupled marketplace and nothing builds a BOS preview for it, so
+the branch's preview staying `not-built` is not a failed fix — `app_build`'s own
+build and install are its check (071).
+
+The fix's commit (`fixCommit`, FR-038) is recorded at completion, while the
+branch still exists, **in the repository the fix is committed in**: BOS's own
+for a class-e fix, the item's marketplace for a class-d-bis fix (`fixRepoOf`,
+`intake.ts`) — promote merges an app fix there, and BOS's own ref for the branch
+never moves. Once the branch is gone, the boot reconcile settles the case
+`promoted` when that commit is an ancestor of base in the same repository
+(BOS's base as the Supervisor names it — never a guessed `main`; a marketplace's
+checked-out branch), else `dismissed`.
+
 Option B is kept as a *reconcile fallback*: a run killed after a healthy build
-but before it called the tool is recovered at boot.
+but before it called the tool is recovered at boot. It does not apply to an app
+fix, which has no preview to interrogate: a `d-bis` case found in `bs-pipeline`
+at boot is failed ("the pipeline run did not survive a restart").
 
 ---
 
@@ -427,7 +490,8 @@ Before this feature BOS did not know what its own agent runs cost —
 read `message_delta`. Enforcing a token cap honestly needed that fixed, so
 usage now propagates **turn → loop → run**:
 
-- `model-turn.ts` reads Anthropic's `message_start`/`message_delta`, OpenAI's
+- the model call's adapters (`src/lib/agent/model-call/`, extraction in `usage.ts`)
+  read Anthropic's `message_start`/`message_delta`, OpenAI's
   final chunk (`stream_options: {include_usage: true}`, sent only for the
   `openai` provider — some compatible servers reject unknown fields), and the
   Responses API's terminal response;
@@ -451,16 +515,34 @@ oversight.
 
 ## 10. Re-entrancy (FR-025, ADR-4)
 
-FR-025 holds **by construction** on the dominant path: `runLocalHeadless` calls
-`runAgentLoop` *without* a `hooks` argument (`composePluginHooks` is wired only
-into `start-run.ts`, the main chat run), so a failing Diagnostician — or a tool
-error inside the BS pipeline it spawned — cannot reach the trigger hook at all.
+FR-025 holds **by construction** on the dominant path — **by scope** (057
+FR-009). Every run that has an agent loop selects its hooks through one function,
+`selectRunHooks` (`src/lib/assistant/run-hooks.ts`), which keeps a set only where
+its scope applies to the run's owner and kind. The `bos-self-heal` plugin declares
+its scope in its `PluginDefinition` (`src/plugins/self-heal/index.ts`):
+
+```ts
+scope: {
+  owners: ["bos"],
+  runKinds: ["chat"],
+  reason: "Never in headless runs — the healing pipeline runs headless, so it can never trigger itself.",
+},
+```
+
+`runLocalHeadless` selects with `runKind: "headless"`, which that scope does not
+name, and nothing in Settings edits a scope — so a failing Diagnostician, or a tool
+error inside the BS pipeline it spawned (both headless), cannot reach the trigger
+hook at all; nor can a delegation. Settings → Hooks shows the `reason` under the
+set's scope. `tests/self-heal/no-headless-hooks.test.ts` pins it through the real
+starters, one run of each kind with the real plugin switched on. (Before 057 the
+same held only because the headless runner passed no hooks at all.)
 
 Two backstops cover the rest:
 
 - **(a) a conversation marker.** Every spine-seeded conversation carries
-  `selfHeal: {role, caseId}`. The hook — whose context is only
-  `{runId, conversationId, agentId}` — checks that and skips. This covers the
+  `selfHeal: {role, caseId}`. The hook's context names the run, its conversation,
+  agent, owner and run kind, but has no role field — so it reads the conversation
+  id, checks the marker and skips. This covers the
   one path where a self-heal-tainted run *does* fire hooks: a self-heal
   conversation later driven from the chat UI.
 - **(b) an event-payload filter** in the deterministic front door: any event
@@ -793,13 +875,12 @@ spine's fire-and-forget launches outlive the test that started them.
 
 ---
 
-## 14. Known dependency: the workflow-timeout trigger (design R7)
+## 14. The workflow triggers' producer (design R7 — resolved)
 
-FR-004 needs the 002 Workflow Manager service to **emit** a timeout event the
-spine subscribes to. It does not yet. The spine's handler reads only the three
-fields FR-004 names (workflow id, node, configured-vs-actual duration) and is
-tolerant of an unknown body, so the trigger works the moment 002 starts
-emitting; until then it simply has no source (and is off by default).
-
-Emitting that event is a **002-side addition**, tracked as a cross-spec
-dependency, out of scope for this bos-core change.
+FR-004 waited for the Workflow Manager to **emit** a timeout event. Since the
+Workflow Manager's loops scope-add (workflows 3.0.0, branch
+`bos/workflow-loops-inputs`), it emits `com.bos.self-heal.trigger` for both
+workflow triggers: `workflow-timeout` when a step or a run passes its timeout,
+and `workflow-loop-limit` when a step would run more often than its `maxRuns`.
+Each emit's outcome — the event id, or the emit error — is recorded in the run's
+own log as `workflow.self_heal_trigger`.

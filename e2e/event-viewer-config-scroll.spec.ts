@@ -1,7 +1,7 @@
 import { test, expect } from "./fixtures";
 import type { Page } from "@playwright/test";
 
-// Regression test for the Event Viewer Configuration tab scroll defect: with
+// Regression test for the Event Viewer Processing tab scroll defect: with
 // more handler groups than fit the tab height, the panel used to clip its
 // content (no scroll container) so lower groups were unreachable.
 //
@@ -27,28 +27,17 @@ function stubHandlers(): Record<string, unknown> {
           ownerId: "e2e-scroll",
         },
       ],
-      ui: [
-        {
-          handlerId: `scroll-ui-${i}`,
-          displayName: `Scroll UI ${i}`,
-          icon: "Puzzle",
-          description: "Stubbed UI handler",
-          isDefault: false,
-          ownerId: "e2e-scroll",
-          launch: { appId: "html-viewer" },
-        },
-      ],
     };
   }
   return groups;
 }
 
 async function stubEventApis(page: Page) {
-  // The config tab's own data source — the only response that matters here.
+  // The Processing tab's own data source — the only response that matters here.
   await page.route("**/api/events/handlers", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(stubHandlers()) }),
   );
-  // The Events tab's list + footer counts: empty, so nothing races the config tab.
+  // The Events tab's list + footer counts: empty, so nothing races the Processing tab.
   await page.route("**/api/events/count", (route) =>
     route.fulfill({
       status: 200,
@@ -72,8 +61,8 @@ async function stubEventApis(page: Page) {
 
 test.describe.configure({ mode: "serial" });
 
-test.describe("Event Viewer — Configuration tab scrolling", () => {
-  test("the Configuration tab scrolls when it has more handler groups than fit", async ({ page }) => {
+test.describe("Event Viewer — Processing tab scrolling", () => {
+  test("the Processing tab scrolls when it has more handler groups than fit", async ({ page }) => {
     await stubEventApis(page);
     // Re-load so the stubs apply from the desktop's very first fetch.
     await page.goto("/");
@@ -81,9 +70,9 @@ test.describe("Event Viewer — Configuration tab scrolling", () => {
     await page.getByTitle(/event/i).first().click();
     await expect(page.getByTestId("event-viewer")).toBeVisible();
 
-    await page.getByRole("button", { name: "Configuration" }).click();
+    await page.getByTestId("tab-processing").click();
 
-    const panel = page.getByTestId("config-panel");
+    const panel = page.getByTestId("processing-panel");
     await expect(panel).toBeVisible();
 
     const lastType = TYPES[TYPES.length - 1];

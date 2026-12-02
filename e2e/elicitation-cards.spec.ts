@@ -1,4 +1,5 @@
 import { test, expect } from "./fixtures";
+import { freshConversation } from "./_chat";
 
 // Elicitation cards (dev_branch_request → FeatureBranchCard) must appear in
 // the Build Studio chat on every path that can raise one: a direct model
@@ -25,6 +26,11 @@ async function openBuildStudio(page: import("@playwright/test").Page) {
   await expect(win).toBeVisible();
   const textarea = win.getByTestId("chat-textarea");
   await expect(textarea).toBeVisible({ timeout: 15000 });
+  // A conversation of this test's own (docs/dev/testing.md): these tests run
+  // side by side, and each used to send into whatever the build-studio agent
+  // last had open — another test's, with a run in flight, which folded the
+  // send into itself as a steer.
+  await freshConversation(page, win, "build-studio");
   return { win, textarea };
 }
 
@@ -80,6 +86,11 @@ test("minimized BS: a call arriving while minimized shows the card after restore
   await expect(page.getByTestId("window-build-studio").getByTestId("branch-card")).toBeVisible({ timeout: 15000 });
 });
 
+// A NAMED agent, whose own tools include dev_branch_request. This used to
+// delegate to an EPHEMERAL agent, which can never raise the card: an ephemeral
+// delegation's gate keeps only SERVER tools, by design
+// (src/lib/assistant/delegation-gate.ts, ephemeralDelegationGate) — so the
+// call was refused and the test failed on every run, on claude as on 071.
 test("inner-loop: a delegated local agent calling dev_branch_request shows the branch card", async ({ page }) => {
   const { win, textarea } = await openBuildStudio(page);
   const innerTask = script([
@@ -93,12 +104,7 @@ test("inner-loop: a delegated local agent calling dev_branch_request shows the b
         tools: [
           {
             name: "agent_delegate",
-            args: {
-              task: innerTask,
-              ephemeralName: "Repro Agent",
-              ephemeralType: "local",
-              ephemeralSystemPrompt: "You are a repro agent.",
-            },
+            args: { agent: "researcher", task: innerTask },
           },
         ],
       },

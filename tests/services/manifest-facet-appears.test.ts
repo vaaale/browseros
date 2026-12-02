@@ -44,9 +44,12 @@ function git(cwd: string, args: string[]): void {
   execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdio: "ignore" });
 }
 
+/** One of the user's own marketplaces (071: `user-marketplaces/<id>/`). */
+const ownRoot = (dataDir: string) => join(dataDir, "user-marketplaces", "own");
+
 /** A services-only item already catalogued, which has since grown an app/. */
 function layOut(dataDir: string): void {
-  const apps = join(dataDir, "user-apps");
+  const apps = ownRoot(dataDir);
   const item = join(apps, "items", "okf-knowledge-base");
   mkdirSync(join(item, "services"), { recursive: true });
   writeFileSync(join(item, "services", "service.json"), JSON.stringify({ id: "okf-knowledge-base", name: "OKF Knowledge Base", version: "1.0.0" }));
@@ -59,7 +62,7 @@ function layOut(dataDir: string): void {
     join(apps, "marketplace.json"),
     JSON.stringify(
       {
-        id: "user-apps", name: "My Apps", version: "1.0.0", description: "mine",
+        id: "own", name: "My Apps", version: "1.0.0", description: "mine",
         items: [{
           id: "okf-knowledge-base",
           name: "OKF Knowledge Base",
@@ -70,13 +73,13 @@ function layOut(dataDir: string): void {
       null, 2,
     ) + "\n",
   );
-  git(apps, ["init", "-q"]);
+  git(apps, ["init", "-q", "-b", "main"]);
   git(apps, ["add", "-A"]);
   git(apps, ["commit", "-q", "-m", "catalogued while services-only"]);
 }
 
 function manifestOf(dataDir: string): { items: Record<string, unknown>[] } {
-  return JSON.parse(readFileSync(join(dataDir, "user-apps", "marketplace.json"), "utf8")) as { items: Record<string, unknown>[] };
+  return JSON.parse(readFileSync(join(ownRoot(dataDir), "marketplace.json"), "utf8")) as { items: Record<string, unknown>[] };
 }
 
 test("a facet that appeared on disk is added to the existing entry", async () => {
@@ -96,7 +99,7 @@ test("a facet that appeared on disk is added to the existing entry", async () =>
     // from items[].app.icon.
     expect(app.icon, "no icon here is exactly why the app showed a generic one").toBe("Library");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -116,6 +119,6 @@ test("curated fields and already-declared facets are never overwritten", async (
     expect(entry.description).toBe("curated description the user wrote");
     expect((entry.services as Record<string, unknown>).version).toBe("1.0.0");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

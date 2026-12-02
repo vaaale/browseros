@@ -12,6 +12,7 @@
 
 import "server-only";
 import * as specfs from "@/lib/dev/spec-fs";
+import { orAbsent } from "@/os/path-exists";
 import type { MethodDescriptor } from "./types";
 
 export type ConstitutionOutcome =
@@ -58,7 +59,7 @@ export async function reconcileConstitution(
     // The new method reads principles from elsewhere. Whatever is at the old
     // path is now unreferenced; say so rather than moving it somewhere equally
     // unread.
-    const stale = fromPath && (await specfs.readFile(fromPath).catch(() => "")) ? fromPath : null;
+    const stale = fromPath && (await orAbsent(specfs.readFile(fromPath))) ? fromPath : null;
     return stale
       ? { kind: "unreferenced", path: stale, reason: `${to.label} reads its constitution from the ${to.constitutionRoot} store, not from ${storeId}.` }
       : { kind: "absent", expectedAt: `the ${to.constitutionRoot} store` };
@@ -66,9 +67,9 @@ export async function reconcileConstitution(
 
   if (fromPath === toPath) return { kind: "unchanged", path: toPath };
 
-  const body = fromPath ? await specfs.readFile(fromPath).catch(() => "") : "";
+  const body = fromPath ? ((await orAbsent(specfs.readFile(fromPath))) ?? "") : "";
   if (!body) {
-    const existing = await specfs.readFile(toPath).catch(() => "");
+    const existing = await orAbsent(specfs.readFile(toPath));
     return existing ? { kind: "unchanged", path: toPath } : { kind: "absent", expectedAt: toPath };
   }
 
@@ -78,8 +79,9 @@ export async function reconcileConstitution(
   await specfs.writeFile(toPath, body, ctx);
   // Remove the old copy only AFTER the new one is written. A failure between
   // the two leaves two copies, which is recoverable; the other order leaves
-  // none, which is not.
-  await specfs.remove(fromPath!, ctx).catch(() => {});
+  // none, which is not. Either way it is reported: an old copy left behind
+  // reads as the principles still, and nobody knows it is stale.
+  await orAbsent(specfs.remove(fromPath!, ctx));
   return { kind: "relocated", from: fromPath!, to: toPath };
 }
 

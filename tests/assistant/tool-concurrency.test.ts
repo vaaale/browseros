@@ -19,8 +19,9 @@ import {
 } from "../../src/lib/assistant/agent-loop";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 import type { RunEventInput } from "../../src/lib/assistant/run-events";
-import type { AssistantTool, ToolGateConfig } from "../../src/lib/assistant/tools";
+import type { AssistantTool } from "../../src/lib/assistant/tools";
 import type { FrontendOutcome } from "../../src/lib/assistant/run-manager";
+import { gateGranting } from "./_gate";
 
 function scriptedProvider(turns: TurnResult[]): StreamTurn {
   let i = 0;
@@ -31,9 +32,6 @@ function scriptedProvider(turns: TurnResult[]): StreamTurn {
   };
 }
 
-function openGate(): ToolGateConfig {
-  return { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} };
-}
 
 function harness(opts: { turns: TurnResult[]; tools: Record<string, AssistantTool>; maxParallelTools?: number }) {
   const store = { messages: [] as ChatMessage[] };
@@ -48,7 +46,7 @@ function harness(opts: { turns: TurnResult[]; tools: Record<string, AssistantToo
     streamTurn: scriptedProvider(opts.turns),
     composeSystem: async () => "system prompt",
     tools: opts.tools,
-    gate: openGate(),
+    gate: gateGranting(opts.tools),
     io: {
       loadMessages: async () => [...store.messages],
       saveMessages: async (m) => {

@@ -5,6 +5,7 @@ import { mountedSpecStoresIn, commitCoupled } from "./coupled-repos.mjs";
 import { assertRepoIntegrity } from "./worktree.mjs";
 import { startProc, waitHealthy, stopProc } from "./proc.mjs";
 import { slog, getLogStore } from "./log.mjs";
+import { notifySpecReconciliation } from "./spec-reconcile.mjs";
 
 // Run `npm run build` in a worktree, STREAMING stdout+stderr into a
 // build-log blob and keeping a tail as the failure reason. This is the fix
@@ -131,6 +132,10 @@ export async function buildAndStart(v, ctx = {}) {
   }
   v.state = "building";
   v.buildError = "";
+  // 093: base reconciles the branch's specs beside this build — on the head
+  // just committed, whether or not the build then succeeds. A notice, not a
+  // step: never awaited, and its failure is logged by it, not fatal here.
+  void notifySpecReconciliation(v);
   const lctx = { branch: v.branch, versionLabel: v.role, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}) };
   slog("info", "build", `building ${v.branch} @ ${v.worktree} (commit ${String(v.commit).slice(0, 8)})`, lctx);
   const build = await runBuild(v.worktree, v.branch, lctx);

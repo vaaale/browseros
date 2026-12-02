@@ -1,16 +1,18 @@
 import { test, expect } from "./fixtures";
+import { e2eMarketplace } from "./_fixtures/marketplace";
+import { freshConversation } from "./_chat";
 import { join } from "path";
 import { mkdirSync, writeFileSync, symlinkSync, rmSync } from "fs";
 import { suiteDataDir } from "./rig/env.mjs";
 
-// 048 T002 — an item with a `spec/` facet, so the "grouped under User Apps"
+// 048 T002 — an item with a `spec/` facet, so the "grouped under its marketplace"
 // assertion below has something to assert on regardless of what the deployment
 // has installed. Namespaced `e2e-` and removed in afterAll.
 const ITEM_ID = "e2e-fixture-spec-item";
 const dataDir = () => suiteDataDir(process.env);
 
 function writeSpecItem(): void {
-  const p = join(dataDir(), "user-apps", "items", ITEM_ID);
+  const p = join(e2eMarketplace(dataDir()).root, "items", ITEM_ID);
   mkdirSync(join(p, "spec"), { recursive: true });
   writeFileSync(join(p, "spec", "spec.md"), "# E2E fixture item\n\nBundled by build-studio.spec.ts.\n");
   mkdirSync(join(dataDir(), "system"), { recursive: true });
@@ -20,7 +22,7 @@ function writeSpecItem(): void {
 
 function purgeSpecItem(): void {
   rmSync(join(dataDir(), "system", ITEM_ID), { force: true });
-  rmSync(join(dataDir(), "user-apps", "items", ITEM_ID), { recursive: true, force: true });
+  rmSync(join(e2eMarketplace(dataDir()).root, "items", ITEM_ID), { recursive: true, force: true });
 }
 
 // Deterministic smoke test for the Build Studio app. Asserts the window opens and
@@ -65,10 +67,15 @@ test.describe("Build Studio", () => {
     expect(after.width).toBeGreaterThan(before.width + 40);
   });
 
-  test("installed marketplace items are grouped under one 'User Apps' heading, with a working file context menu", async ({ page }) => {
+  // 071: one heading PER marketplace of the user's, not one "User Apps".
+  test("installed items are grouped under their marketplace's heading, with a working file context menu", async ({ page }) => {
     await page.getByTestId("dock-build-studio").click();
     const win = page.getByTestId("window-build-studio");
     await expect(win).toBeVisible();
+    // Its own conversation, so no branch another test left selected applies:
+    // through a branch the tree reads the item from that branch's marketplace
+    // worktree, which this uncommitted fixture is not in.
+    await freshConversation(page, win, "build-studio");
     const tree = win.getByTestId("build-studio-tree");
     await expect(tree.locator('[data-node-type="project"], [data-node-type="feature"]').first()).toBeVisible({ timeout: 20000 });
 
@@ -84,9 +91,11 @@ test.describe("Build Studio", () => {
     const itemFeature = tree.locator('[data-node-type="feature"][data-key^="item-"]').first();
     await expect(itemFeature, "the bundled item fixture must be present").toBeVisible({ timeout: 20000 });
 
-    await expect(tree.getByText("User Apps", { exact: true })).toBeVisible();
+    await expect(tree.getByTestId(`marketplace-heading-${e2eMarketplace(dataDir()).id}`)).toBeVisible();
     await itemFeature.scrollIntoViewIfNeeded();
-    await itemFeature.click(); // expand it — collapsed by default
+    // Open it if it is closed: a node that arrives after the first tree load
+    // starts open, and a blind click closes it.
+    if ((await itemFeature.getAttribute("aria-expanded")) === "false") await itemFeature.click();
     const itemFile = tree.locator('[data-node-type="file"][data-key^="item-"]').first();
     await itemFile.scrollIntoViewIfNeeded();
     await itemFile.click({ button: "right" });

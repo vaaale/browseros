@@ -46,11 +46,11 @@ Never `/mockups/…`, `/workspace/…`, `/Documents/…` or anywhere else in the
 
 Three sessions in a row lost a finished mockup this way — `/mockups/<app>.html`, then `/workspace/<app>/mockup.html`. Each time the design work was real and the file simply was not part of the app.
 
-If a write is refused because no feature branch is active, that applies to BOTH routes (`data/user-apps` is branch-coupled exactly as `/Specs` is). Call `dev_branch_request({ task: "<one line>" })`, wait for the user to confirm the name, then retry the same write — do not fall back to describing the mockup in prose, and do not save it somewhere unguarded to get past the error.
+If a write is refused because no feature branch is active, that applies to BOTH routes (an item's marketplace is branch-coupled exactly as `/Specs` is). Call `dev_branch_request({ task: "<one line>" })`, wait for the user to confirm the name, then retry the same write — do not fall back to describing the mockup in prose, and do not save it somewhere unguarded to get past the error.
 
 `web_view`'s live preview resolves `/Specs` (VFS) paths only, so it cannot preview an `item-<id>/mockup.html`. Write the file anyway and point the user at it, rather than moving the file somewhere previewable.
 
-The `ui-designer` agent's own prompt carries the rest of the HTML workflow — the edit-and-refresh discipline, the style-guide rules, and the output contract — for methods that ship that agent. This skill covers the A2UI half of that choice in depth, because A2UI is the part with a fixed catalog you cannot discover by reading BOS's source; and it carries the rule above because it must hold under EVERY method, including those with no ui-designer agent at all.
+The `bos-ui-design` skill carries the rest of the HTML workflow — the edit-and-refresh discipline, following the project's design system, proving the mockup against the real component, and the receipt — under every method. This skill covers the A2UI half of that choice in depth, because A2UI is the part with a fixed catalog you cannot discover by reading BOS's source; and it carries the rule above because it must hold wherever a mockup is made, with or without the `ui-designer` agent.
 
 ═══════════════════════════════
 HARD RULES

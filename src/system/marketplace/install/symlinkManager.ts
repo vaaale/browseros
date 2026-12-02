@@ -3,12 +3,14 @@ import { promises as fs } from "fs";
 import path from "path";
 import { itemLinkPath, itemConfigDir, isItemInstalled, itemProvenanceKey, RESERVED_ITEM_IDS } from "@/system/items/installed";
 import { dataDir } from "@/os/data-dir";
-import { seedItemBundledAssets, removeItemSkillLinks, type SeedBundledAssetsResult } from "./bundledAssets";
+import { orAbsent, pathExists } from "@/os/path-exists";
+import { RUNTIME_STATE_FILE } from "@/core/service/types";
+import { seedItemBundledAssets, removeItemSkillLinks, removeItemAgentCopies, type SeedBundledAssetsResult } from "./bundledAssets";
 
 /**
  * Installing = ONE symlink, plus seeding config (035-install-by-symlink).
  *
- *   dataDir()/system/<item-id>        -> the item directory (marketplace clone or user-apps/items)
+ *   dataDir()/system/<item-id>        -> the item directory (marketplace clone or user-marketplaces/<m>/items)
  *   dataDir()/system/config/<item-id> -> a REAL directory, copied from the item's config/ defaults
  *
  * Nothing else is created and no item content is copied. This replaces the
@@ -21,10 +23,6 @@ import { seedItemBundledAssets, removeItemSkillLinks, type SeedBundledAssetsResu
  * when it binds a port, and that must never land inside a read-only marketplace
  * clone that BOS later `git pull`s.
  */
-
-async function pathExists(p: string): Promise<boolean> {
-  return fs.access(p).then(() => true).catch(() => false);
-}
 
 function wrapFsError(err: unknown, action: string, target: string): Error {
   const e = err as NodeJS.ErrnoException;
@@ -40,6 +38,11 @@ function wrapFsError(err: unknown, action: string, target: string): Error {
  * Never overwrites: on reinstall the user's existing settings win over the
  * item's defaults, and uninstall deliberately leaves this directory behind so a
  * reinstall keeps them.
+ *
+ * Never seeds `runtime.json`, even when an item ships one: it is the service
+ * manager's record of a port bound RIGHT NOW, and the Supervisor routes the
+ * service's socket by it. Terminal shipped `{ port: 3001 }`, and every open of
+ * its app was forwarded to a port nothing listened on.
  */
 export async function seedItemConfig(itemPath: string, itemId: string, root?: string): Promise<void> {
   const dest = itemConfigDir(itemId, root);
@@ -48,7 +51,8 @@ export async function seedItemConfig(itemPath: string, itemId: string, root?: st
   const src = path.join(itemPath, "config");
   try {
     await fs.mkdir(dest, { recursive: true });
-    if (await pathExists(src)) await fs.cp(src, dest, { recursive: true });
+    const runtimeState = path.join(src, RUNTIME_STATE_FILE);
+    if (await pathExists(src)) await fs.cp(src, dest, { recursive: true, filter: (file) => file !== runtimeState });
   } catch (err) {
     throw wrapFsError(err, "seeding config into", dest);
   }
@@ -75,11 +79,23 @@ export async function installItemLink(itemPath: string, itemId: string, root?: s
   if (!(await pathExists(itemPath))) {
     throw new Error(`Cannot install "${itemId}": item directory does not exist: ${itemPath}`);
   }
+  // An item id that another source's METHOD holds: the two would share
+  // system/config/<id>/ (security) — refused, naming both.
+  const { assertItemIdIsNoOtherMethod } = await import("@/lib/specs/method/install");
+  await assertItemIdIsNoOtherMethod(itemId);
 
   // Two marketplaces can offer the same item id, but the flat system/ namespace
   // holds only one. Refuse rather than silently rebinding an existing install.
   const link = itemLinkPath(itemId, root);
-  const existing = await fs.readlink(link).catch(() => null);
+  let existing: string | undefined;
+  try {
+    existing = await orAbsent(fs.readlink(link));
+  } catch (err) {
+    // EINVAL: something that is not a link sits where the item link goes — a
+    // real directory nobody should replace by installing over it.
+    if ((err as NodeJS.ErrnoException).code === "EINVAL") throw new Error(`${link} exists and is not an item link; refusing to replace it.`);
+    throw err;
+  }
   if (existing) {
     const resolved = path.resolve(path.dirname(link), existing);
     // By provenance, not absolute path — see itemProvenanceKey. `root` is the
@@ -118,13 +134,18 @@ export async function installItemLink(itemPath: string, itemId: string, root?: s
  * them. This order fails safe — a crash after the sweep leaves an installed
  * item that simply re-seeds its links on the next reconcile pass.
  */
-export async function uninstallItemLink(itemId: string): Promise<void> {
+/** Uninstall the item's link and what it brought: its skill links, and the
+ *  agent copies the user never edited — the edited ones are kept and returned
+ *  (057 FR-018). */
+export async function uninstallItemLink(itemId: string): Promise<{ keptAgents: { id: string; name: string }[] }> {
   await removeItemSkillLinks(itemId);
+  const keptAgents = await removeItemAgentCopies(itemId);
   try {
     await fs.rm(itemLinkPath(itemId), { force: true });
   } catch (err) {
     throw wrapFsError(err, "removing item symlink at", itemLinkPath(itemId));
   }
+  return { keptAgents };
 }
 
 /** True when `dataDir()/system/<id>` exists — the definition of "installed". */

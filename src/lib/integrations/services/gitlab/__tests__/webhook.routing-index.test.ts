@@ -74,9 +74,9 @@ function setup(label: string) {
   _resetKeyCache();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       _resetKeyCache();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -111,7 +111,7 @@ test.describe("GitLab webhook — Bastion routing index", () => {
       expect(await routes(dir, token)).toBe(true);
       expect(await routes(dir, "not-the-token")).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -137,7 +137,7 @@ test.describe("GitLab webhook — Bastion routing index", () => {
       expect(await routes(dir, first)).toBe(false);
       expect(Object.keys(await readIndexEntries(dir))).toHaveLength(2);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -152,7 +152,7 @@ test.describe("GitLab webhook — Bastion routing index", () => {
       await enable();
       expect(await routes(dir, token)).toBe(true);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -169,7 +169,7 @@ test.describe("GitLab webhook — Bastion routing index", () => {
       expect(await routes(dir, first)).toBe(false);
       expect(await routes(dir, second)).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -185,7 +185,7 @@ test.describe("GitLab webhook — Bastion routing index", () => {
       expect(await routes(dir, token)).toBe(false);
       expect(await readWebhookSecrets(INTEGRATION, SERVICE)).toBeNull();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -197,7 +197,7 @@ test.describe("GitLab webhook — Bastion routing index", () => {
       const token = await rotate();
       expect(await routes(dir, token)).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });

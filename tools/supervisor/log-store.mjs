@@ -16,12 +16,25 @@
 
 import { promises as fs, createWriteStream } from "node:fs";
 import path from "node:path";
+import { redactSecrets } from "./redact.cjs";
 
 const LEVELS = ["debug", "info", "warn", "error"];
 const STREAMS = ["frontend", "backend", "supervisor"];
 const MAX_LINE_BYTES = 64 * 1024; // hard cap per JSONL line
 
 function z(n) { return String(n).padStart(2, "0"); }
+
+/** `op`'s value, or `absent` when it failed because the file or directory is
+ *  not there (yet). Any other failure is thrown: a log that cannot be READ is
+ *  not a log with nothing in it. */
+async function absentAs(op, absent) {
+  try {
+    return await op;
+  } catch (err) {
+    if (err?.code === "ENOENT") return absent;
+    throw err;
+  }
+}
 function dayStamp(d) { return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`; }
 
 export class LogStore {
@@ -50,8 +63,9 @@ export class LogStore {
     return path.join(this.dir, `timeline-${dayStamp(new Date(ts))}.jsonl`);
   }
 
-  // Canonicalize an incoming (possibly untrusted) record. `defaults` fills fields the
-  // emitter omitted (e.g. a session id from the request header).
+  // Canonicalize an incoming (possibly untrusted) record, its secrets redacted.
+  // `defaults` fills fields the emitter omitted (e.g. a session id from the
+  // request header).
   _normalize(rec, defaults) {
     const r = rec && typeof rec === "object" ? rec : {};
     const now = Date.now();
@@ -68,6 +82,7 @@ export class LogStore {
     const versionLabel = r.versionLabel ?? defaults.versionLabel;
     if (versionLabel) out.versionLabel = String(versionLabel).slice(0, 40);
     if (r.branch) out.branch = String(r.branch).slice(0, 200);
+    if (r.conversation) out.conversation = String(r.conversation).slice(0, 200);
     if (r.buildLog) out.buildLog = String(r.buildLog).slice(0, 300);
     if (r.data !== undefined) out.data = r.data;
     if (r.err) {
@@ -76,7 +91,9 @@ export class LogStore {
         ...(r.err.stack ? { stack: String(r.err.stack).slice(0, 8000) } : {}),
       };
     }
-    return out;
+    // Before it is stored, never after (FR-005): a secret-named key's value
+    // and a URL's userinfo, anywhere in the record.
+    return redactSecrets(out);
   }
 
   _enqueue(fn) {
@@ -89,7 +106,11 @@ export class LogStore {
     const out = this._normalize(rec, defaults || {});
     let line;
     try { line = JSON.stringify(out); }
-    catch { line = JSON.stringify({ ts: out.ts, rxts: out.rxts, level: "warn", stream: out.stream, component: out.component, msg: "[unserializable log record]" }); }
+    catch (err) {
+      // `data` the caller handed over cannot be serialised (a cycle, a BigInt):
+      // the record is kept, without it, and says why.
+      line = JSON.stringify({ ts: out.ts, rxts: out.rxts, level: "warn", stream: out.stream, component: out.component, msg: `[unserializable log record: ${err?.message || err}]` });
+    }
     if (Buffer.byteLength(line) > MAX_LINE_BYTES) line = line.slice(0, MAX_LINE_BYTES);
     line += "\n";
     return this._enqueue(async () => {
@@ -115,28 +136,41 @@ export class LogStore {
   }
 
   // Read a time-ordered slice. With `session`, reads that session's file; otherwise
-  // the recent day timelines. Filters: stream, level (minimum), since (ms), limit.
-  async query({ session, stream, level, since, limit } = {}) {
+  // the recent day timelines. Filters: stream, level (minimum), component and
+  // conversation (case-insensitive substrings), since (ms), limit — the SAME
+  // contract as src/lib/logging/local-reader.ts, the no-Supervisor reader.
+  async query({ session, stream, level, component, conversation, since, limit } = {}) {
     await this._ready;
     const cap = Number(limit) > 0 ? Number(limit) : 1000;
     const minLevel = LEVELS.indexOf(level);
+    const componentQ = component ? String(component).toLowerCase() : "";
+    const conversationQ = conversation ? String(conversation).toLowerCase() : "";
     let files;
     if (session) {
       files = [path.join(this.sessionsDir, this._safe(session) + ".jsonl")];
     } else {
-      const entries = await fs.readdir(this.dir).catch(() => []);
+      const entries = (await absentAs(fs.readdir(this.dir), [])) ?? [];
       files = entries.filter((f) => f.startsWith("timeline-") && f.endsWith(".jsonl")).sort().slice(-7).map((f) => path.join(this.dir, f));
     }
     const out = [];
     for (const f of files) {
-      let content;
-      try { content = await fs.readFile(f, "utf8"); } catch { continue; }
+      // A file not written yet (a session that logged nothing) holds no
+      // records; one that cannot be READ is an error, not an empty day.
+      const content = await absentAs(fs.readFile(f, "utf8"), "");
       for (const ln of content.split("\n")) {
         if (!ln) continue;
         let rec;
-        try { rec = JSON.parse(ln); } catch { continue; }
+        try {
+          rec = JSON.parse(ln);
+        } catch (err) {
+          // A torn line — the tail of a write a crash cut short. Skipped.
+          if (err instanceof SyntaxError) continue;
+          throw err;
+        }
         if (stream && rec.stream !== stream) continue;
         if (minLevel > 0 && LEVELS.indexOf(rec.level) < minLevel) continue;
+        if (componentQ && !String(rec.component ?? "").toLowerCase().includes(componentQ)) continue;
+        if (conversationQ && !String(rec.conversation ?? "").toLowerCase().includes(conversationQ)) continue;
         if (since && rec.ts < since) continue;
         out.push(rec);
       }
@@ -147,11 +181,12 @@ export class LogStore {
 
   async listSessions(limit = 200) {
     await this._ready;
-    const entries = await fs.readdir(this.sessionsDir, { withFileTypes: true }).catch(() => []);
+    const entries = await absentAs(fs.readdir(this.sessionsDir, { withFileTypes: true }), []);
     const sessions = [];
     for (const e of entries) {
       if (!e.isFile() || !e.name.endsWith(".jsonl")) continue;
-      const st = await fs.stat(path.join(this.sessionsDir, e.name)).catch(() => null);
+      // Pruned between the listing and here: gone, so not listed.
+      const st = await absentAs(fs.stat(path.join(this.sessionsDir, e.name)), null);
       if (st) sessions.push({ id: e.name.replace(/\.jsonl$/, ""), size: st.size, mtime: st.mtimeMs });
     }
     sessions.sort((a, b) => b.mtime - a.mtime);
@@ -169,12 +204,12 @@ export class LogStore {
     const dirs = [this.dir, this.sessionsDir, this.buildsDir];
     const all = [];
     for (const d of dirs) {
-      const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => []);
+      const entries = await absentAs(fs.readdir(d, { withFileTypes: true }), []);
       for (const e of entries) {
         if (!e.isFile()) continue;
         if (d === this.dir && e.name === todayTimeline) continue;
         const full = path.join(d, e.name);
-        const st = await fs.stat(full).catch(() => null);
+        const st = await absentAs(fs.stat(full), null); // removed since the listing
         if (!st) continue;
         if (st.mtimeMs >= activeCutoff) continue; // skip likely-active files
         all.push({ full, mtimeMs: st.mtimeMs, size: st.size });

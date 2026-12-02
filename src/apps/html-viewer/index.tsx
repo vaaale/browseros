@@ -1,29 +1,31 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ImageOff, VideoOff } from "lucide-react";
+import { ImageOff, VideoOff, VolumeX } from "lucide-react";
 import { useOSStore } from "@/store/os-provider";
 import { mediaTargetLabel, type MediaType } from "@/lib/apps/media";
 import type { AppProps } from "@/components/apps/types";
+import { viewerModeOf } from "./mode";
+import { FILE_DOCUMENT_SANDBOX } from "@/os/app-sandbox";
 
 // Sandboxed preview surface for HTML the agent or apps want to render. Accepts
 // either a full HTML document (rendered via iframe srcdoc) or a URL/VFS path
 // (rendered via iframe src). No allow-same-origin: previewed content cannot
 // reach BrowserOS APIs on the parent origin.
 //
-// Media targets (params.mode = "image" | "video", classified by the web_view
-// handler, never here) instead render as a native <img>/<video> on a neutral
-// stage — a raster image or video stream carries no executable code, so the
+// Media targets instead render as a native <img>/<video>/<audio> on a neutral
+// stage — a raster image, video or audio stream carries no executable code, so the
 // iframe buys nothing there while it *costs* the video's native fullscreen
-// button. The document path below is untouched by media mode.
+// button. The web_view handler TELLS the viewer (params.mode + src); launched as a
+// file handler (086) it is given the file's type and works the mode out itself
+// (./mode.ts). The document path below is untouched by media mode.
 export default function HtmlViewer({ windowId, params }: AppProps) {
   const setTitle = useOSStore((s) => s.setTitle);
 
   const html = typeof params?.html === "string" ? (params.html as string) : "";
   const url = typeof params?.url === "string" ? (params.url as string) : "";
   const title = typeof params?.title === "string" ? (params.title as string) : "";
-  const mode = params?.mode === "image" || params?.mode === "video" ? (params.mode as MediaType) : null;
-  const src = typeof params?.src === "string" ? (params.src as string) : "";
+  const media = viewerModeOf(params);
 
   useEffect(() => {
     if (title) setTitle(windowId, title);
@@ -35,11 +37,11 @@ export default function HtmlViewer({ windowId, params }: AppProps) {
     return { srcDoc: EMPTY_DOC } as const;
   }, [html, url]);
 
-  if (mode && src) {
+  if (media) {
     return (
       <MediaStage
-        mode={mode}
-        src={src}
+        mode={media.mode}
+        src={media.src}
         poster={typeof params?.poster === "string" ? (params.poster as string) : ""}
         autoplay={params?.autoplay === true}
         loop={params?.loop === true}
@@ -52,7 +54,9 @@ export default function HtmlViewer({ windowId, params }: AppProps) {
     <iframe
       {...iframeProps}
       className="h-full w-full border-0 bg-white"
-      sandbox="allow-scripts"
+      // The raw routes send the same tokens as their CSP, so a previewed file
+      // opened outside this frame is sandboxed alike.
+      sandbox={FILE_DOCUMENT_SANDBOX}
       title={title || "HTML Preview"}
     />
   );
@@ -89,7 +93,7 @@ function MediaStage({
   }, [muted, src]);
 
   const fit = "h-auto max-h-full w-auto max-w-full rounded-lg object-contain shadow-2xl";
-  const Icon = mode === "video" ? VideoOff : ImageOff;
+  const Icon = mode === "video" ? VideoOff : mode === "audio" ? VolumeX : ImageOff;
 
   return (
     <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#1a1a1a] p-4">
@@ -100,7 +104,7 @@ function MediaStage({
             Could not load: <span className="break-all font-mono text-white/50">{mediaTargetLabel(src)}</span>
           </p>
           <p className="text-xs text-white/40">
-            The file may be missing, or the browser may not support this {mode === "video" ? "codec" : "image format"}.
+            The file may be missing, or the browser may not support this {mode === "image" ? "image format" : "codec"}.
           </p>
         </div>
       ) : mode === "image" ? (
@@ -108,6 +112,8 @@ function MediaStage({
         // reusing the previously decoded frame.
         // eslint-disable-next-line @next/next/no-img-element
         <img key={src} src={src} alt={mediaTargetLabel(src)} className={fit} onError={() => setFailedSrc(src)} />
+      ) : mode === "audio" ? (
+        <audio key={src} src={src} controls autoPlay={autoplay} loop={loop} muted={muted} className="w-full max-w-md" onError={() => setFailedSrc(src)} />
       ) : (
         <video
           key={src}

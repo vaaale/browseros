@@ -19,29 +19,11 @@ import { test, expect } from "@playwright/test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes, createHash, createHmac } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
 import { createBosProxy } from "../../bastion/src/proxy";
 import type { Config } from "../../bastion/src/config";
-
-// bastion/ is a standalone sub-project with its own node_modules (including
-// `jsonwebtoken`), not reachable from this root-level test file — rather than
-// adding it as a root dependency for one test, hand-roll a minimal,
-// spec-compliant HS256 signer (base64url(header).base64url(payload).HMAC-SHA256)
-// good enough for sessions.ts's real `jwt.verify(token, cfg.jwtSecret)` to
-// accept, without needing the library at all.
-function base64url(input: Buffer | string): string {
-  return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function signHS256Jwt(payload: Record<string, unknown>, secret: string, expiresInSeconds = 8 * 60 * 60): string {
-  const header = { alg: "HS256", typ: "JWT" };
-  const now = Math.floor(Date.now() / 1000);
-  const fullPayload = { ...payload, iat: now, exp: now + expiresInSeconds };
-  const signingInput = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(fullPayload))}`;
-  const signature = base64url(createHmac("sha256", secret).update(signingInput).digest());
-  return `${signingInput}.${signature}`;
-}
+import { useSessions } from "./_sessions";
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -164,6 +146,9 @@ function makeReq(
   return {
     headers,
     cookies: cookies ?? {},
+    // Where a headless client of the test service goes: its own service's
+    // routes — the only ones its secret may reach (proxy-secret-scope.test.ts).
+    url: "/__supervisor/services/test-example-protocol-a/",
   } as unknown as Request;
 }
 
@@ -173,12 +158,9 @@ function makeReq(
 // internal constant purely for test convenience.
 const SESSION_COOKIE_NAME = "bos_session";
 
-function makeSessionReq(
-  payload: { username: string; isAdmin: boolean },
-  jwtSecret: string,
-  extraHeaders?: Record<string, string>,
-): Request {
-  const token = signHS256Jwt(payload, jwtSecret);
+/** A request carrying a real session for `username` (see ./_sessions: a
+ *  session is valid only while the Bastion holds it and its user exists). */
+function makeSessionReq(token: string, extraHeaders?: Record<string, string>): Request {
   return makeReq(undefined, undefined, extraHeaders, { [SESSION_COOKIE_NAME]: token });
 }
 
@@ -237,6 +219,29 @@ test.describe("createBosProxy headless Basic-auth routing — AUTH_PROVIDER pari
         expect(captured.headers["WWW-Authenticate"]).toBe('Basic realm="BrowserOS"');
       }
     } finally {
+      await cleanup();
+    }
+  });
+
+  test("a users root that cannot be listed answers 503 and logs why — never a 401 telling the client its credential is wrong", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    const originalError = console.error;
+    const logged: string[] = [];
+    console.error = (...args: unknown[]) => { logged.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(" ")); };
+    try {
+      const notADir = path.join(root, "users-root-is-a-file");
+      await fs.writeFile(notADir, "");
+      const middleware = createBosProxy(makeConfig({ volumeBase: notADir }));
+      const req = makeReq(basicAuthHeader("some-secret"));
+      const { res, captured, done } = makeRes();
+      middleware(req, res, noopNext);
+      await done;
+
+      expect(captured.statusCode).toBe(503);
+      expect(captured.headers["WWW-Authenticate"]).toBeUndefined();
+      expect(logged.join("\n")).toContain(notADir);
+    } finally {
+      console.error = originalError;
       await cleanup();
     }
   });
@@ -329,9 +334,10 @@ test.describe("createBosProxy headless Basic-auth routing — AUTH_PROVIDER pari
 test.describe("createBosProxy — trusted x-bos-auth-scope/x-bos-auth-role claim propagation", () => {
   test("a verified non-admin session gets x-bos-auth-scope: session, no role header", async () => {
     const cfg = makeConfig({ authProvider: "simple" });
+    const sessions = await useSessions(cfg, { alice: false });
     const middleware = createBosProxy(cfg);
 
-    const req = makeSessionReq({ username: "alice", isAdmin: false }, cfg.jwtSecret);
+    const req = makeSessionReq(sessions.tokenFor("alice"));
     const { res, captured, done } = makeRes();
     middleware(req, res, noopNext);
     await done;
@@ -342,13 +348,15 @@ test.describe("createBosProxy — trusted x-bos-auth-scope/x-bos-auth-role claim
     // signal used throughout this file to confirm routing actually proceeded
     // (rather than dying earlier in the middleware).
     expect(captured.statusCode).toBe(503);
+    await sessions.cleanup();
   });
 
   test("a verified ADMIN session additionally gets x-bos-auth-role: admin", async () => {
     const cfg = makeConfig({ authProvider: "simple" });
+    const sessions = await useSessions(cfg, { alice: true });
     const middleware = createBosProxy(cfg);
 
-    const req = makeSessionReq({ username: "alice", isAdmin: true }, cfg.jwtSecret);
+    const req = makeSessionReq(sessions.tokenFor("alice"));
     const { res, captured, done } = makeRes();
     middleware(req, res, noopNext);
     await done;
@@ -356,6 +364,7 @@ test.describe("createBosProxy — trusted x-bos-auth-scope/x-bos-auth-role claim
     expect(req.headers["x-bos-auth-scope"]).toBe("session");
     expect(req.headers["x-bos-auth-role"]).toBe("admin");
     expect(captured.statusCode).toBe(503);
+    await sessions.cleanup();
   });
 
   test("a routed headless secret gets x-bos-auth-scope: secret:<service>, never 'session'", async () => {

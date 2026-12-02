@@ -1,56 +1,52 @@
-import { NextResponse } from "next/server";
-import { loadVoiceConfig } from "@/lib/voice/config";
+import { NextRequest, NextResponse } from "next/server";
+import { callerFromRequest } from "@/lib/assistant/conversation-access";
+import { readJsonBody } from "@/lib/http/json-body";
+import { withFeatureScope, scopeFromHeaders } from "@/lib/specs/feature-context";
+import { cloneVoice, listVoices, settingsVoice, VoiceLibraryError, type CloneRequest } from "@/lib/voice/voices";
 
 export const dynamic = "force-dynamic";
 
-// Built-in OpenAI-compatible voice aliases Omnivoice always accepts.
-const BUILTIN_ALIASES = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
+// The voice library (066 ADR-8) — a thin delegate over src/lib/voice/voices.ts.
+//
+// GET  ?engine=<id>&usage=1 → { engines: EngineVoices[], settings: SettingsVoice }
+//      (usage: Settings only; settings: what Settings → Voice speaks with, 067)
+// POST { engine, label, transcript, audio: { path } | { path, bytes, mimeType? } }
+//      → { voice: { engine, id, label } }
 
-// Omnivoice endpoints return voices/speakers in a few possible shapes
-// (array of strings, array of {name|id}, or {voices:[...]}). Normalize any of
-// them into a flat list of voice-name strings.
-function extractNames(payload: unknown): string[] {
-  const arr = Array.isArray(payload)
-    ? payload
-    : Array.isArray((payload as { voices?: unknown[] })?.voices)
-      ? (payload as { voices: unknown[] }).voices
-      : Array.isArray((payload as { speakers?: unknown[] })?.speakers)
-        ? (payload as { speakers: unknown[] }).speakers
-        : [];
-  const names: string[] = [];
-  for (const item of arr) {
-    if (typeof item === "string") names.push(item);
-    else if (item && typeof item === "object") {
-      const o = item as { name?: unknown; id?: unknown; voice?: unknown };
-      const n = o.name ?? o.id ?? o.voice;
-      if (typeof n === "string") names.push(n);
-    }
-  }
-  return names;
+function refusal(err: unknown): NextResponse {
+  if (err instanceof VoiceLibraryError) return NextResponse.json({ error: err.message }, { status: err.status });
+  return NextResponse.json({ error: (err as Error).message }, { status: 500 });
 }
 
-export async function GET() {
-  const cfg = await loadVoiceConfig();
-  const baseUrl = cfg.omnivoice.url;
-
-  // Saved voice profiles + built-in aliases. Reachability is best-effort:
-  // if Omnivoice is down we still return the built-in aliases so the dropdown
-  // is never empty.
-  let profiles: string[] = [];
+export async function GET(req: NextRequest) {
+  const params = new URL(req.url).searchParams;
   try {
-    const res = await fetch(`${baseUrl}/tts/voices`, { signal: AbortSignal.timeout(5000) });
-    if (res.ok) profiles = extractNames(await res.json());
-  } catch {
-    /* unreachable — fall back to built-ins only */
+    const [engines, settings] = await Promise.all([
+      listVoices({
+        ...(params.get("engine") ? { engine: params.get("engine")! } : {}),
+        usage: params.get("usage") === "1",
+        caller: callerFromRequest(req),
+      }),
+      settingsVoice(),
+    ]);
+    return NextResponse.json({ engines, settings });
+  } catch (err) {
+    return refusal(err);
   }
+}
 
-  // Dedupe, aliases first, then any custom profiles.
-  const seen = new Set<string>();
-  const voices: string[] = [];
-  for (const v of [...BUILTIN_ALIASES, ...profiles]) {
-    const t = v.trim();
-    if (t && !seen.has(t.toLowerCase())) { seen.add(t.toLowerCase()); voices.push(t); }
-  }
-
-  return NextResponse.json({ voices, profiles });
+export async function POST(req: NextRequest) {
+  const bodyResult = await readJsonBody<CloneRequest | null>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  if (!bodyResult.body || typeof bodyResult.body !== "object") return NextResponse.json({ error: "the body must be an object" }, { status: 400 });
+  const body = bodyResult.body;
+  // The reference is a VFS path, read (and with bytes, written) inside the
+  // caller's feature scope, exactly as /api/fs does.
+  return withFeatureScope(scopeFromHeaders(req.headers), async () => {
+    try {
+      return NextResponse.json({ voice: await cloneVoice(body, callerFromRequest(req)) });
+    } catch (err) {
+      return refusal(err);
+    }
+  });
 }

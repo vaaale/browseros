@@ -44,6 +44,24 @@ The election is inside the engine, not open-coded in `instrumentation.ts`, so
 every entry point (routes, tests, the `daemon.ts` façade) gets the same
 guarantee.
 
+### The daemon starts last at boot
+
+The winner ticks **the moment it is elected**, and a job that is already
+overdue — every recurring job, on the first start after a redeploy — runs on
+that first tick. So the `scheduler` boot step (`src/lib/boot/steps.ts`) is the
+**last** step: every step that registers a job handler runs above it. It used
+to start the daemon before `self-heal-diagnostician-job` registered the
+Diagnostician's `internal` ref, and the first start after a redeploy logged
+`No internal handler registered for ref "self-heal.diagnostician"` — or, with
+nothing yet installed for the `internal` kind (the memory plugin off), recorded
+`No handler registered for kind "internal"` and **auto-paused** the job, which
+then never ran again. `tests/boot/scheduler-ticks-after-registration.test.ts`
+drives the real step list with every later step held until the first tick.
+
+A job dispatched with no handler for its kind is recorded as failed and paused
+in one store write (`recordExecution(…, { pause: true })`), so the pause cannot
+fail on its own.
+
 ### Layer 2 — atomic per-job dispatch locks
 
 Every dispatch (`tick()` **and** `runJobNow()`) first takes
@@ -55,7 +73,7 @@ remains as a free in-process fast path, but the **disk lock is the authority**.
 
 ## Why the locks live in `BOS_CANONICAL_DATA`
 
-`src/lib/scheduler/lock.ts` roots itself at
+`src/lib/scheduler/lock.ts` roots its names at
 `(BOS_CANONICAL_DATA ?? dataDir())/scheduler`. This matters: a preview runs with
 its **own** `BOS_DATA_DIR` (a throwaway hardlink clone of the data dir —
 `tools/supervisor/lib/proc.mjs`) while sharing one `BOS_CANONICAL_DATA` with
@@ -66,7 +84,14 @@ uses for `Documents/Chats`, and it sidesteps hardlink-clone aliasing. Outside
 the Supervisor, `BOS_CANONICAL_DATA` is unset and the path is simply
 `dataDir()/scheduler` — one lock scope per user container.
 
-## Lock mechanics (`src/lib/scheduler/lock.ts`)
+## Lock mechanics (`src/lib/locks/file-lock.ts`)
+
+> **The implementation moved in 063**, so conversations could use the same
+> mechanism rather than a second one. `src/lib/scheduler/lock.ts` is now a thin
+> namespaced wrapper over it, and **the lock files did not move**: they are
+> still `<canonical>/scheduler/…`. That matters because a promote runs an old
+> process and a new one at once, and a lock whose location changed between
+> versions is not a lock (`tests/scheduler/lock-paths.test.ts`).
 
 - **Acquire = one atomic step.** A record is written to a staging file, then
   `fs.link(staged, lockFile)` publishes it. `link(2)` fails with `EEXIST` if the
@@ -151,6 +176,11 @@ depending on which process answered.
 | `multi-process-dispatch.test.ts` | Spawns real Node processes (bundled with esbuild via `_bundle.ts`) against one data dir: 5 processes ticking one due job dispatch it **once**; same for `runJobNow`; one owner is elected and a `SIGKILL`ed owner is taken over. All three fail on the pre-fix engine (5 dispatches, no lock). |
 | `daemon-lock.test.ts` | The lock primitive: atomic acquisition, refusal while held, reclaim on dead PID / aged heartbeat / garbage record, `EPERM` handling, never releasing someone else's lock. |
 | `single-process.test.ts` | No regression for a lone process: it elects itself, fires the due job once, `nextRunAt` math is unchanged, locks are released. |
+| `engine-failures.test.ts` | The engine's failures are reported: a history that cannot be removed fails `deleteJob` with the job kept, a history line that is not JSON is skipped with a warning, and a job with no handler is recorded and paused in one write. |
+
+`tests/boot/scheduler-ticks-after-registration.test.ts` pins the boot order: an
+overdue Diagnostician job, with every step after `scheduler` held until the
+daemon's first tick, still finds its handler.
 
 `tests/integrations/daemon-election.test.ts` covers the integrations poll daemon:
 the boot entry point takes the `integrations-poll` lock (and *not* `daemon`), a

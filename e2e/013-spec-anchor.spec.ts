@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "./fixtures";
+import { activeConversation, freshConversation, sendAndWaitForFinish } from "./_chat";
 
 // Deterministic smoke test for buildstudio_artifact_highlight (013-build-studio-agentic
 // V2). Drives the scripted e2e provider to open an in-repo spec, then highlight a real
@@ -40,23 +41,31 @@ const SPEC_CONTENT = [
   "",
 ].join("\n");
 
-// user-specs writes require a real feature branch (the same `bos/*` branch
-// used for BOS's own source — there is no more per-Project activation call).
-// No Supervisor runs in this e2e environment, so the branch doesn't actually
-// mount a live worktree — the write still lands on the base checkout, same
-// as it always has; the branch string here only needs to be non-empty to
-// satisfy dev/spec-fs.ts's prepareWrite gate.
+// user-specs writes require a real feature branch — a `bos/*` name the server
+// accepts (FEATURE_BRANCH_RE) — and the rig runs the Supervisor, which mounts
+// that branch's worktree for the write. A fixture branch is
+// `bos/testfixture-<name>` (tests/specs/test-branch-naming.test.ts). It was
+// `<projectId>-work`, which the server refuses outright: a leftover from when
+// no Supervisor ran in e2e and any non-empty string passed.
+const FIXTURE_BRANCH = "bos/testfixture-e2e-013";
+
 async function writeSpec(page: Page, path: string, content: string): Promise<void> {
-  const [, projectId] = path.split("/");
-  const res = await page.request.put("/api/specs", { data: { path, content, branch: `${projectId}-work` } });
-  expect(res.ok()).toBeTruthy();
+  const res = await page.request.put("/api/specs", { data: { path, content, branch: FIXTURE_BRANCH } });
+  expect(res.ok(), `PUT ${path}: ${res.status()} ${await res.text()}`).toBeTruthy();
 }
 
+const AGENT = "build-studio";
+
+/** Build Studio, on a conversation of this test's own (docs/dev/testing.md: a
+ *  chat e2e test owns its conversation). Its chat opens on the last one the
+ *  build-studio agent had — another test's, with a run still in flight, which
+ *  folded this test's send into it as a steer. */
 async function openBuildStudio(page: Page) {
   await page.getByTestId("dock-build-studio").click();
   const win = page.getByTestId("window-build-studio");
   await expect(win).toBeVisible();
   await expect(win.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+  await freshConversation(page, win, AGENT);
   return win;
 }
 
@@ -91,8 +100,7 @@ test.describe("Build Studio spec anchors", () => {
     await writeSpec(page, SPEC_PATH, SPEC_CONTENT);
     const win = await openBuildStudio(page);
 
-    await win.getByTestId("chat-textarea").fill(
-      script([
+    await sendAndWaitForFinish(page, win, AGENT, script([
         {
           text: "opening the spec and highlighting a section",
           tools: [
@@ -101,9 +109,7 @@ test.describe("Build Studio spec anchors", () => {
           ],
         },
         { text: "Done." },
-      ]),
-    );
-    await win.getByTestId("chat-send-button").click();
+      ]));
 
     const heading = win.locator("#clarifications");
     await expect(heading).toBeVisible({ timeout: 30000 });
@@ -120,7 +126,13 @@ test.describe("Build Studio spec anchors", () => {
     await page.waitForTimeout(2000);
     await expect(heading).toHaveClass(/bg-amber-400\/15/);
 
-    // Clicking anywhere inside the highlighted section clears it.
+    // Clicking anywhere inside the highlighted section clears it — a real
+    // click, so nothing may lie over it. Before freshConversation switched it,
+    // this page's chat was on another test's conversation and may have served
+    // that run's ui_preview_open (any attached page may serve a frontend tool):
+    // a UI Preview window over Build Studio takes the click. Closed first.
+    const preview = page.getByTestId("window-ui-preview");
+    if (await preview.count()) await preview.getByLabel("Close").click();
     await heading.click();
     await expect(win.locator(HIGHLIGHT_CLASS)).toHaveCount(0);
   });
@@ -128,21 +140,29 @@ test.describe("Build Studio spec anchors", () => {
   test("buildstudio_artifact_highlight errors on an unknown anchor or no open artifact", async ({ page }) => {
     test.setTimeout(60_000);
     await writeSpec(page, SPEC_PATH, SPEC_CONTENT);
-    const win = await openBuildStudio(page);
-
-    // No artifact open yet in this fresh conversation. Wait for the scripted
-    // run's final text (not stop-button absence, which can false-positive
-    // before a near-instant run has even started) to know it's done.
-    await win.getByTestId("chat-textarea").fill(
-      script([{ text: "highlighting with nothing open", tools: [{ name: "buildstudio_artifact_highlight", args: { anchor: "clarifications" } }] }, { text: "Done1." }]),
-    );
-    await win.getByTestId("chat-send-button").click();
-    await expect(win.getByText("Done1.")).toBeVisible({ timeout: 30000 });
+    const first = await openBuildStudio(page);
+    // "Nothing open" has to be made true. Until freshConversation switched it,
+    // this window's chat was on the build-studio agent's most recent
+    // conversation — a sibling test's, with a run in flight — and this page
+    // served that run's buildstudio_artifact_open (any page attached to a run
+    // may serve its frontend tools). A reload brings the window back on this
+    // test's own idle conversation, with no artifact open — once that
+    // conversation exists: one written only on its first message, so a turn
+    // without tools goes first.
+    await sendAndWaitForFinish(page, first, AGENT, script([{ text: "Ready." }]));
+    const own = await activeConversation(page, AGENT);
+    await page.reload();
+    await page.getByTestId("dock-build-studio").click();
+    const win = page.getByTestId("window-build-studio");
+    await expect(win.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+    await expect.poll(() => activeConversation(page, AGENT)).toBe(own);
+    await expect(win.getByText("Intro paragraph for the test fixture.")).toHaveCount(0);
+    await sendAndWaitForFinish(page, win, AGENT, script([{ text: "highlighting with nothing open", tools: [{ name: "buildstudio_artifact_highlight", args: { anchor: "clarifications" } }] }, { text: "Done1." }]));
+    await expect(win.getByText("Done1.", { exact: true })).toBeVisible({ timeout: 30000 });
     expect(await hasToolResultContaining(page, "No artifact is open")).toBeTruthy();
 
     // Now open the spec, then ask for a heading that doesn't exist.
-    await win.getByTestId("chat-textarea").fill(
-      script([
+    await sendAndWaitForFinish(page, win, AGENT, script([
         {
           text: "opening then highlighting a bogus anchor",
           tools: [
@@ -151,10 +171,8 @@ test.describe("Build Studio spec anchors", () => {
           ],
         },
         { text: "Done2." },
-      ]),
-    );
-    await win.getByTestId("chat-send-button").click();
-    await expect(win.getByText("Done2.")).toBeVisible({ timeout: 30000 });
+      ]));
+    await expect(win.getByText("Done2.", { exact: true })).toBeVisible({ timeout: 30000 });
     expect(await hasToolResultContaining(page, 'No section with anchor "does-not-exist"')).toBeTruthy();
   });
 
@@ -172,8 +190,7 @@ test.describe("Build Studio spec anchors", () => {
     await writeSpec(page, testPath, content);
 
     const win = await openBuildStudio(page);
-    await win.getByTestId("chat-textarea").fill(
-      script([
+    await sendAndWaitForFinish(page, win, AGENT, script([
         {
           text: "opening then highlighting the fenced-in fake heading",
           tools: [
@@ -182,10 +199,8 @@ test.describe("Build Studio spec anchors", () => {
           ],
         },
         { text: "Done3." },
-      ]),
-    );
-    await win.getByTestId("chat-send-button").click();
-    await expect(win.getByText("Done3.")).toBeVisible({ timeout: 30000 });
+      ]));
+    await expect(win.getByText("Done3.", { exact: true })).toBeVisible({ timeout: 30000 });
     expect(await hasToolResultContaining(page, 'No section with anchor "not-a-real-heading"')).toBeTruthy();
   });
 });

@@ -1,6 +1,9 @@
 import "server-only";
 import { createHash } from "crypto";
+import { promises as fs } from "fs";
+import path from "path";
 import * as vfs from "@/os/vfs";
+import { conversationLocation, type ConversationLocation } from "./conversation-location";
 import type { Attachment, ChatMessage } from "./messages";
 
 // Where a tool-produced image lives, and how it gets there.
@@ -25,6 +28,34 @@ import type { Attachment, ChatMessage } from "./messages";
 // the model.
 
 const ATTACHMENTS_DIR = "/Attachments";
+
+// WHERE an attachment's bytes go follows WHERE its conversation goes (059
+// FR-002a). The two are below the storage seam together, because a transcript
+// stored privately whose images sit in the user's Files app is not private.
+//
+// The ref in the transcript says which: ABSOLUTE (`/Attachments/<digest>.png`)
+// is the VFS — every value written before 059 — and RELATIVE
+// (`attachments/<digest>.png`) is inside the conversation's own directory.
+// Backward-compatible by construction: no migration, no version field, and the
+// field keeps its name, since renaming it would touch the UI, the sanitizer and
+// every tool that builds an attachment for no behavioural gain (design ADR-3).
+
+const ITEM_ATTACHMENTS_SUBDIR = "attachments";
+
+function isVfsRef(ref: string): boolean {
+  return ref.startsWith("/");
+}
+
+/** Resolve a relative ref against its conversation's own directory, refusing
+ *  one that climbs out. A ref BOS wrote can never contain "..", so one that
+ *  does is a corrupt or hand-edited transcript — a failure, not an absence. */
+function itemRefToPath(loc: Extract<ConversationLocation, { kind: "item" }>, ref: string): string {
+  const abs = path.resolve(loc.dir, ref);
+  if (abs !== loc.dir && !abs.startsWith(loc.dir + path.sep)) {
+    throw new Error(`attachment ref ${JSON.stringify(ref)} escapes conversation directory ${loc.dir}`);
+  }
+  return abs;
+}
 
 // Extension by MIME, so the file is openable from the Files app and the raw
 // route serves it with the right Content-Type (src/lib/files/serve.ts reads the
@@ -58,9 +89,12 @@ function extensionFor(mimeType: string): string {
  * inline-only attachment would instead produce a transcript that looks fine
  * and is megabytes larger than it claims to be.
  */
-export async function persistAttachments(attachments: Attachment[]): Promise<Attachment[]> {
+export async function persistAttachments(attachments: Attachment[], conversationId: string): Promise<Attachment[]> {
   if (!attachments.length) return attachments;
-  await vfs.mkdir(ATTACHMENTS_DIR);
+  const loc = await conversationLocation(conversationId);
+  if (loc.kind === "item") await fs.mkdir(loc.attachmentsDir, { recursive: true });
+  else await vfs.mkdir(ATTACHMENTS_DIR);
+
   const out: Attachment[] = [];
   for (const a of attachments) {
     if (a.vfsPath || !a.data) {
@@ -69,9 +103,15 @@ export async function persistAttachments(attachments: Attachment[]): Promise<Att
     }
     const bytes = Buffer.from(a.data, "base64");
     const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
-    const vfsPath = `${ATTACHMENTS_DIR}/${digest}.${extensionFor(a.mimeType)}`;
-    await vfs.writeBuffer(vfsPath, bytes);
-    out.push({ ...a, vfsPath });
+    const name = `${digest}.${extensionFor(a.mimeType)}`;
+    if (loc.kind === "item") {
+      await fs.writeFile(path.join(loc.attachmentsDir, name), bytes);
+      out.push({ ...a, vfsPath: `${ITEM_ATTACHMENTS_SUBDIR}/${name}` });
+    } else {
+      const vfsPath = `${ATTACHMENTS_DIR}/${name}`;
+      await vfs.writeBuffer(vfsPath, bytes);
+      out.push({ ...a, vfsPath });
+    }
   }
   return out;
 }
@@ -115,8 +155,9 @@ export function withoutPersistedBytes(messages: ChatMessage[]): ChatMessage[] {
  * reported as "the image simply isn't there any more" is the kind of plausible
  * wrong answer that hides a real fault.
  */
-export async function withRehydratedBytes(messages: ChatMessage[]): Promise<ChatMessage[]> {
+export async function withRehydratedBytes(messages: ChatMessage[], conversationId: string): Promise<ChatMessage[]> {
   if (!messages.some((m) => m.attachments?.some((a) => a.vfsPath && !a.data))) return messages;
+  const loc = await conversationLocation(conversationId);
   return Promise.all(
     messages.map(async (m) => {
       if (!m.attachments?.some((a) => a.vfsPath && !a.data)) return m;
@@ -124,7 +165,11 @@ export async function withRehydratedBytes(messages: ChatMessage[]): Promise<Chat
         m.attachments.map(async (a) => {
           if (!a.vfsPath || a.data) return a;
           try {
-            return { ...a, data: (await vfs.readBuffer(a.vfsPath)).toString("base64") };
+            const bytes =
+              isVfsRef(a.vfsPath) || loc.kind !== "item"
+                ? await vfs.readBuffer(a.vfsPath)
+                : await fs.readFile(itemRefToPath(loc, a.vfsPath));
+            return { ...a, data: bytes.toString("base64") };
           } catch (err) {
             if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return a;
             throw err;

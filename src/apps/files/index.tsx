@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, RefreshCw, FolderPlus, FilePlus, UploadCloud, X, Save, ImagePlus } from "lucide-react";
 import type { VfsEntry } from "@/os/types";
-import { fsClient, fileHandlersClient } from "@/lib/os-client";
-import { buildLaunchParams, fileBaseMime, type FileHandlerView } from "@/os/file-handlers";
-import { useOSStore } from "@/store/os-provider";
+import { fsClient, associationsClient } from "@/lib/os-client";
+import type { CapableApp, FileAnswer } from "@/os/associations";
+import { launchFileIn, makeOpener } from "@/lib/open-client";
+import { useOSStore, useOSStoreApi } from "@/store/os-provider";
 import type { AppProps } from "@/components/apps/types";
 import {
   emptySelection,
@@ -33,7 +34,8 @@ import { FileList, type FreshReason } from "./FileList";
 import { ContextMenu } from "./ContextMenu";
 import { FolderPicker } from "./FolderPicker";
 
-const IMAGE_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
+/** An image, by the type its name gives it (086) — the list route sends it. */
+const isImage = (e: VfsEntry): boolean => e.mime?.startsWith("image/") === true;
 
 export default function FileBrowser({ windowId, params }: AppProps) {
   const startPath = typeof params?.path === "string" ? (params.path as string) : "/";
@@ -53,9 +55,10 @@ export default function FileBrowser({ windowId, params }: AppProps) {
 
   // Context menu now anchors to the selection, not a single entry.
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  // Handlers for the single file the menu is open on (open-with). Fetched when
-  // the menu opens; an empty list renders the menu exactly as before 036.
-  const [handlers, setHandlers] = useState<FileHandlerView[]>([]);
+  // What Open uses and what Open with lists for the single file the menu is
+  // open on (086). Fetched when the menu opens; null renders the menu without the
+  // "Open with" group.
+  const [answer, setAnswer] = useState<FileAnswer | null>(null);
   // The "Move…" destination chooser. Holds the paths captured when it opened,
   // so a background refresh (another instance moving something) cannot change
   // what "Move here" acts on between opening and confirming.
@@ -78,6 +81,10 @@ export default function FileBrowser({ windowId, params }: AppProps) {
   const setTitle = useOSStore((s) => s.setTitle);
   const applySettings = useOSStore((s) => s.applySettings);
   const launch = useOSStore((s) => s.launch);
+  // What opens a file or event in an app: the app's running window when it takes opens
+  // there (`opensInRunningWindow`, 086), else a launch.
+  const storeApi = useOSStoreApi();
+  const opener = useMemo(() => makeOpener(() => storeApi.getState()), [storeApi]);
 
   const refresh = useCallback(async (path: string) => {
     setLoading(true);
@@ -170,17 +177,20 @@ export default function FileBrowser({ windowId, params }: AppProps) {
 
   const openMenuAt = (x: number, y: number, targetFile: VfsEntry | null) => {
     setMenu({ x, y });
-    // Cleared first so a slow lookup can never show the previous file's
-    // handlers. Directories have none by definition (FR-012).
-    setHandlers([]);
+    // Cleared first so a slow lookup can never show the previous file's apps.
+    // Directories have none by definition.
+    setAnswer(null);
     if (targetFile && targetFile.type === "file") {
       const req = ++handlerReq.current;
-      void fileHandlersClient
-        .list(fileBaseMime(targetFile.path))
-        .then((view) => {
-          if (handlerReq.current === req) setHandlers(view.handlers);
+      void associationsClient
+        .file(targetFile.path)
+        .then((a) => {
+          if (handlerReq.current === req) setAnswer(a);
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          // The menu still opens, without the "Open with" group — and says why it is missing.
+          if (handlerReq.current === req) setError(`Could not look up the apps that can open this file: ${(err as Error).message}`);
+        });
     }
   };
 
@@ -462,7 +472,7 @@ export default function FileBrowser({ windowId, params }: AppProps) {
 
   const openInApp = async (entry: VfsEntry) => {
     setOpen(entry);
-    if (IMAGE_RE.test(entry.name)) return;
+    if (isImage(entry)) return;
     try {
       setText(await fsClient.read(entry.path));
       setDirty(false);
@@ -471,36 +481,50 @@ export default function FileBrowser({ windowId, params }: AppProps) {
     }
   };
 
-  /** Hand a file to a registered handler via the open-file launch contract.
-   *  Returns false if the app turned out not to be launchable, so the caller
-   *  can fall back rather than leave the user staring at nothing (R-3). */
-  const launchHandler = (handler: FileHandlerView, entry: VfsEntry, action: "open" | "edit"): boolean =>
-    launch(handler.appId, buildLaunchParams(handler.decl, entry.path, action)) !== null;
+  // Launched with `params.openFile` (086): another app — the Event Viewer's "Open the
+  // file" — asked for this file in the Files app's own preview/editor, which is what
+  // Open does when no default app is set. `params.path` is its folder.
+  const openFileParam = typeof params?.openFile === "string" ? (params.openFile as string) : null;
+  useEffect(() => {
+    if (!openFileParam) return;
+    const id = setTimeout(() => {
+      const parent = openFileParam.slice(0, openFileParam.lastIndexOf("/")) || "/";
+      fsClient.list(parent).then(
+        (listed) => {
+          const entry = listed.find((e) => e.path === openFileParam);
+          if (entry) void openInApp(entry);
+          else setError(`Could not open ${openFileParam}: it is not in ${parent}`);
+        },
+        (err: Error) => setError(`Could not open ${openFileParam}: ${err.message}`),
+      );
+    }, 0);
+    return () => clearTimeout(id);
+  }, [openFileParam]);
 
-  /** An "Open with <App>" pick. A render-capable choice is also an "always open
-   *  with" — it becomes the type's selected handler, so double-click follows it
-   *  from now on. An edit-only one is a one-shot. */
-  const pickHandler = (handler: FileHandlerView, entry: VfsEntry) => {
-    const renders = handler.capabilities.includes("render");
+  /** An "Open with <App>" pick: open the file in that app, once. It changes no
+   *  default — the default is set in Settings → Associations (086). An app that
+   *  turned out not to be launchable falls back to the Files app's own viewer
+   *  rather than leave the user staring at nothing. */
+  const pickHandler = (app: CapableApp, entry: VfsEntry) => {
     setMenu(null);
-    if (!launchHandler(handler, entry, renders ? "open" : "edit")) {
-      void openInApp(entry);
-      return;
-    }
-    if (renders) void fileHandlersClient.setSelected(fileBaseMime(entry.path), handler.appId).catch(() => {});
+    if (!answer || launchFileIn(opener, app, answer) === null) void openInApp(entry);
   };
 
+  /** Open: the file's default app from Settings → Associations, or — when none is
+   *  set — the Files app's own preview/editor, as before. */
   const openEntry = async (entry: VfsEntry) => {
     if (entry.type === "dir") {
       setCwd(entry.path);
       return;
     }
     try {
-      const view = await fileHandlersClient.list(fileBaseMime(entry.path));
-      const selected = view.handlers.find((h) => h.appId === view.selected);
-      if (selected && launchHandler(selected, entry, "open")) return;
-    } catch {
-      // Registry unreachable — opening the file still has to work.
+      const a = await associationsClient.file(entry.path);
+      if (a.configError) setError(`Your file associations could not be read, so this opened here: ${a.configError}`);
+      if (a.open && launchFileIn(opener, a.open, a) !== null) return;
+    } catch (err) {
+      // The lookup failed. The file still opens, in the Files app itself — and the
+      // reason it did not open in its own app is shown.
+      setError(`Could not look up the app for this file, so it opened here: ${(err as Error).message}`);
     }
     await openInApp(entry);
   };
@@ -675,8 +699,8 @@ export default function FileBrowser({ windowId, params }: AppProps) {
           y={menu.y}
           selection={selection}
           singleEntry={singleEntry}
-          handlers={handlers}
-          contentKey={handlers.length}
+          answer={answer}
+          contentKey={answer?.capable.length ?? 0}
           onOpen={doOpen}
           onRename={doRename}
           onCopy={() => void doCopy()}
@@ -684,6 +708,15 @@ export default function FileBrowser({ windowId, params }: AppProps) {
           onDownload={doDownload}
           onDelete={() => void doDelete()}
           onPickHandler={pickHandler}
+          onChangeDefault={(entry) => {
+            setMenu(null);
+            // Settings → Associations, opened with this file already in "Check a file".
+            launch("settings", { link: { tab: "app-associations", item: entry.path, seq: Date.now() } });
+          }}
+          onOpenHere={(entry) => {
+            setMenu(null);
+            void openInApp(entry);
+          }}
         />
       )}
 
@@ -706,7 +739,7 @@ export default function FileBrowser({ windowId, params }: AppProps) {
               <X size={16} />
             </button>
             <span className="flex-1 truncate text-xs text-white/70">{open.path}</span>
-            {IMAGE_RE.test(open.name) ? (
+            {isImage(open) ? (
               <button onClick={() => setAsWallpaper(open)} className="flex items-center gap-1 rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20">
                 <ImagePlus size={14} /> Set as wallpaper
               </button>
@@ -717,7 +750,7 @@ export default function FileBrowser({ windowId, params }: AppProps) {
             )}
           </div>
           <div className="min-h-0 flex-1 overflow-auto">
-            {IMAGE_RE.test(open.name) ? (
+            {isImage(open) ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={fsClient.rawUrl(open.path)} alt={open.name} className="mx-auto max-h-full max-w-full object-contain p-3" />
             ) : (

@@ -21,7 +21,7 @@ src/apps/<id>/
 
 - The folder name MUST equal the app id.
 - There is NO central registry to edit — `tools/gen-apps.mjs` discovers any folder under `src/apps/` containing both files and generates `_manifests.generated.ts`/`_components.generated.ts` on `predev`/`prebuild`/`npm run gen:apps`. Do not ask the Developer to register the app anywhere else.
-- A built-in app is never installed via `app_install`/`app_build`, never gets a `data/system/<id>` symlink, and never lives under `data/user-apps/`. If you find yourself reaching for those tools, you've picked the wrong target — go to `references/target-marketplace-item.md`.
+- A built-in app is never installed via `app_install`/`app_build`, never gets a `data/system/<id>` symlink, and never lives under `data/user-marketplaces/`. If you find yourself reaching for those tools, you've picked the wrong target — go to `references/target-marketplace-item.md`.
 - If the app exposes assistant tools, that's a separate registration in the capabilities inventory (`docs/dev/guides/features-and-components.md`) — mention it in the delegation brief if the spec calls for it.
 
 ## Delegating implementation

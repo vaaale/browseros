@@ -4,7 +4,8 @@
 // file covers what that one doesn't: the read side entirely (list/stat/
 // readText/readBuffer/exists, manifest filtering, every root-resolution
 // branch), the standalone-dev (no Supervisor) write path, the two error
-// classes, the commit-message DI hook, flushPending(), and the startup
+// classes (the shared gate's — src/lib/specs/branch-route.ts), the
+// commit-message DI hook, flushPending(), and the startup
 // crash-recovery sweep.
 //   npm run test:unit -- tests/specs/spec-fs-core.test.ts
 import "../services/_stub-server-only";
@@ -14,11 +15,13 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from "fs";
 import { execFileSync } from "child_process";
-import { SpecFS, SpecFSNoContextError, SpecFSReadOnlyError } from "../../src/os/fs/spec-fs";
+import { SpecFS } from "../../src/os/fs/spec-fs";
+import { BranchRequiredError, StoreReadOnlyError } from "../../src/lib/specs/branch-route";
 import { withFeatureScope } from "../../src/lib/specs/feature-context";
 import { ensureRepo } from "../../src/lib/gitfs/store";
 import { ensureWorktree } from "../../src/os/fs/git-fs";
 import { STORE_MANIFEST, PROJECT_MANIFEST } from "../../src/lib/specs/stores";
+import { encodeBranchDir } from "../../src/lib/specs/feature-id";
 
 // Real git repos MUST live outside browseros' own working tree — see
 // tests/specs/git-fs.test.ts for why (git walks up to the enclosing .git).
@@ -55,24 +58,24 @@ function stubSupervisor(worktree: string, opts?: { fail?: boolean }): () => void
 
 // ---- Error classes ----
 
-test("writes to a non-writable store always throw SpecFSReadOnlyError, branch or not", async () => {
+test("writes to a non-writable store always throw StoreReadOnlyError, branch or not", async () => {
   const { dir, cleanup } = scratchDir("spec-fs-readonly");
   try {
     const fs = new SpecFS(join(dir, "repo"), "bos-system-specs", join(dir, ".worktrees"), false);
-    await expect(fs.writeText("a.md", "x")).rejects.toThrow(SpecFSReadOnlyError);
+    await expect(fs.writeText("a.md", "x")).rejects.toThrow(StoreReadOnlyError);
     await expect(
       withFeatureScope({ branch: "bos/testfixture-x" }, () => fs.writeText("a.md", "x")),
-    ).rejects.toThrow(SpecFSReadOnlyError);
+    ).rejects.toThrow(StoreReadOnlyError);
   } finally {
     cleanup();
   }
 });
 
-test("writes to a writable store with no active feature context throw SpecFSNoContextError", async () => {
+test("writes to a writable store with no active feature context throw BranchRequiredError", async () => {
   const { dir, cleanup } = scratchDir("spec-fs-no-context");
   try {
     const fs = new SpecFS(join(dir, "repo"), "user-specs", join(dir, ".worktrees"), true);
-    await expect(fs.writeText("a.md", "x")).rejects.toThrow(SpecFSNoContextError);
+    await expect(fs.writeText("a.md", "x")).rejects.toThrow(BranchRequiredError);
   } finally {
     cleanup();
   }
@@ -88,27 +91,30 @@ test("standalone dev: writes self-provision a worktree, reads see them, flushPen
     const fs = new SpecFS(repoRoot, "user-specs", worktreesBase, true);
 
     await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-      await fs.writeText("page.md", "content");
-      await fs.mkdir("sub");
-      await fs.writeBuffer("blob.bin", Buffer.from([1, 2, 3]));
+      // Inside a Project: a loose file at the store root is refused
+      // (tests/specs/spec-doors-contract.test.ts).
+      await fs.writeText("proj/page.md", "content");
+      await fs.mkdir("proj/sub");
+      await fs.writeBuffer("proj/blob.bin", Buffer.from([1, 2, 3]));
       // Manifests and dotfiles are hidden from the listing.
       await fs.writeText(STORE_MANIFEST, "{}");
-      await fs.writeText(PROJECT_MANIFEST, "{}");
+      await fs.writeText(`proj/${PROJECT_MANIFEST}`, "{}");
 
-      const names = (await fs.list("")).map((e) => e.name).sort();
+      expect((await fs.list("")).map((e) => e.name)).toEqual(["proj"]);
+      const names = (await fs.list("proj")).map((e) => e.name).sort();
       expect(names).toEqual(["blob.bin", "page.md", "sub"]);
 
-      expect(await fs.exists("page.md")).toBe(true);
-      expect(await fs.readText("page.md")).toBe("content");
-      expect(await fs.readBuffer("blob.bin")).toEqual(Buffer.from([1, 2, 3]));
-      expect((await fs.stat("page.md")).type).toBe("file");
+      expect(await fs.exists("proj/page.md")).toBe(true);
+      expect(await fs.readText("proj/page.md")).toBe("content");
+      expect(await fs.readBuffer("proj/blob.bin")).toEqual(Buffer.from([1, 2, 3]));
+      expect((await fs.stat("proj/page.md")).type).toBe("file");
 
-      await fs.rename("page.md", "renamed.md");
-      expect(await fs.exists("page.md")).toBe(false);
-      expect(await fs.exists("renamed.md")).toBe(true);
+      await fs.rename("proj/page.md", "proj/renamed.md");
+      expect(await fs.exists("proj/page.md")).toBe(false);
+      expect(await fs.exists("proj/renamed.md")).toBe(true);
 
-      await fs.remove("renamed.md");
-      expect(await fs.exists("renamed.md")).toBe(false);
+      await fs.remove("proj/renamed.md");
+      expect(await fs.exists("proj/renamed.md")).toBe(false);
 
       await fs.flushPending("bos/testfixture-feature");
     });
@@ -189,7 +195,11 @@ test("readRoot(): resolves through the Supervisor's mounted worktree when one ex
   }
 });
 
-test("readRoot(): falls back to the base checkout when the Supervisor's begin call fails", async () => {
+// It used to answer with BASE here — the branch's content silently replaced by
+// the default branch's, while Build Studio's door threw for the same read (038
+// FR-015: reads go through the same branch as writes;
+// tests/specs/spec-doors-contract.test.ts).
+test("readRoot(): a read fails, naming the branch and the cause, when the Supervisor's begin call fails", async () => {
   const { dir, cleanup } = scratchDir("spec-fs-read-supervisor-fail");
   try {
     const repoRoot = join(dir, "repo");
@@ -202,7 +212,7 @@ test("readRoot(): falls back to the base checkout when the Supervisor's begin ca
     try {
       const fs = new SpecFS(repoRoot, "user-specs", join(dir, ".worktrees"), true);
       await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-        expect(await fs.readText("base.md")).toBe("base content");
+        await expect(fs.readText("base.md")).rejects.toThrow(/not mounted on branch "bos\/testfixture-feature": begin failed \(test\)/);
       });
     } finally {
       restore();
@@ -221,11 +231,43 @@ test("writeRoot(): under the Supervisor, writes land in its mounted worktree", a
     try {
       const fs = new SpecFS(join(dir, "repo"), "user-specs", join(dir, ".worktrees"), true);
       await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-        await fs.writeText("page.md", "content");
+        await fs.writeText("proj/page.md", "content");
       });
-      const written = join(worktree, "specs", "user-specs", "page.md");
+      const written = join(worktree, "specs", "user-specs", "proj", "page.md");
       expect(existsSync(written)).toBe(true);
       expect(readFileSync(written, "utf8")).toBe("content");
+    } finally {
+      restore();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("hand-off: a self worktree whose edits could not be committed is kept, and the write fails with why", async () => {
+  // handOffSelfWorktree logged a failed flush and went on to
+  // `git worktree remove --force` — deleting exactly the edits the flush had
+  // failed to commit.
+  const { dir, cleanup } = scratchDir("spec-fs-handoff-flush-fails");
+  try {
+    const repoRoot = join(dir, "repo");
+    await ensureRepo(repoRoot);
+    const branch = "bos/testfixture-handoff";
+    const self = join(dir, ".worktrees", encodeBranchDir(branch));
+    await ensureWorktree(repoRoot, self, branch);
+    writeFileSync(join(self, "unsaved.md"), "a crash's edit\n");
+    // The flush's `git add` cannot take the worktree's index.
+    const adminDir = sysGit(self, ["rev-parse", "--absolute-git-dir"]);
+    writeFileSync(join(adminDir, "index.lock"), "");
+    const worktree = join(dir, "fake-worktree");
+    mkdirSync(join(worktree, "specs", "user-specs"), { recursive: true });
+    const restore = stubSupervisor(worktree);
+    try {
+      const fs = new SpecFS(repoRoot, "user-specs", join(dir, ".worktrees"), true);
+      await withFeatureScope({ branch }, async () => {
+        await expect(fs.writeText("proj/page.md", "content")).rejects.toThrow(/index\.lock/);
+      });
+      expect(readFileSync(join(self, "unsaved.md"), "utf8"), "the uncommitted edit survives").toBe("a crash's edit\n");
     } finally {
       restore();
     }
@@ -244,7 +286,7 @@ test("writeRoot(): under the Supervisor, throws with the mount-error cause when 
     try {
       const fs = new SpecFS(join(dir, "repo"), "user-specs", join(dir, ".worktrees"), true);
       await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-        await expect(fs.writeText("page.md", "content")).rejects.toThrow(/not mounted on branch/);
+        await expect(fs.writeText("proj/page.md", "content")).rejects.toThrow(/not mounted on branch/);
       });
     } finally {
       restore();
@@ -262,7 +304,7 @@ test("setCommitMessageFn(): a successful custom message is used verbatim (trimme
     const fs = new SpecFS(join(dir, "repo"), "user-specs", join(dir, ".worktrees"), true);
     fs.setCommitMessageFn(async () => "  custom message  ");
     await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-      await fs.writeText("page.md", "content");
+      await fs.writeText("proj/page.md", "content");
       await fs.flushPending("bos/testfixture-feature");
     });
     const worktreePath = join(dir, ".worktrees", "bos__testfixture-feature");
@@ -278,7 +320,7 @@ test("setCommitMessageFn(): an empty or throwing custom message falls back to th
     const fsEmpty = new SpecFS(join(dir, "repo-empty"), "user-specs", join(dir, ".worktrees-empty"), true);
     fsEmpty.setCommitMessageFn(async () => "   ");
     await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-      await fsEmpty.writeText("page.md", "content");
+      await fsEmpty.writeText("proj/page.md", "content");
       await fsEmpty.flushPending("bos/testfixture-feature");
     });
     const emptyMsg = sysGit(join(dir, ".worktrees-empty", "bos__testfixture-feature"), ["log", "-1", "--format=%s"]);
@@ -290,7 +332,7 @@ test("setCommitMessageFn(): an empty or throwing custom message falls back to th
       throw new Error("model unavailable");
     });
     await withFeatureScope({ branch: "bos/testfixture-feature" }, async () => {
-      await fsThrow.writeText("page.md", "content");
+      await fsThrow.writeText("proj/page.md", "content");
       await fsThrow.flushPending("bos/testfixture-feature");
     });
     const throwMsg = sysGit(join(dir, ".worktrees-throw", "bos__testfixture-feature"), ["log", "-1", "--format=%s"]);
@@ -308,7 +350,7 @@ test("runStartupSweep(): no-ops when nothing is uncommitted, and only runs once"
     const repoRoot = join(dir, "repo");
     const fs = new SpecFS(repoRoot, "user-specs", join(dir, ".worktrees"), true);
     await fs.runStartupSweep();
-    await fs.runStartupSweep(); // second call must be a true no-op (sweptOnce)
+    await fs.runStartupSweep(); // second call shares the first run: a true no-op
     expect(sysGit(repoRoot, ["log", "-1", "--format=%s"])).toBe("init content repo");
   } finally {
     cleanup();
@@ -340,7 +382,7 @@ test("runStartupSweep(): recovers uncommitted edits left on the base checkout an
   }
 });
 
-test("runStartupSweep(): swallows a failure (e.g. an unusable repo root) instead of throwing", async () => {
+test("runStartupSweep(): contains a failure (e.g. an unusable repo root): logged, not thrown, so the store stays readable", async () => {
   const { dir, cleanup } = scratchDir("spec-fs-sweep-failure");
   try {
     // A plain FILE where SpecFS expects to mkdir a repo directory — ensureRepo's

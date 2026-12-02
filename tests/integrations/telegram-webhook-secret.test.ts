@@ -79,10 +79,10 @@ function setup(label: string) {
   _resetDeliveryRing();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       _resetKeyCache();
       _resetDeliveryRing();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -151,7 +151,7 @@ test.describe("Telegram bot webhook — secret registration and routing index", 
       expect(entries[sha256(primary)]?.service).toBe("telegram-webhook");
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 
@@ -176,7 +176,7 @@ test.describe("Telegram bot webhook — secret registration and routing index", 
       expect(entries[sha256("user-chosen-token_123")]?.service).toBe("telegram-webhook");
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 
@@ -195,7 +195,7 @@ test.describe("Telegram bot webhook — secret registration and routing index", 
       expect((await readCredentialsIndex(dir))[sha256(primary)]).toBeUndefined();
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 });
@@ -230,7 +230,7 @@ test.describe("Telegram bot webhook — receiver verification (simulated Telegra
       expect(body.ok).toBe(true);
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 
@@ -252,7 +252,7 @@ test.describe("Telegram bot webhook — receiver verification (simulated Telegra
       expect(missing.status).toBe(401);
     } finally {
       api.restore();
-      dispose();
+      await dispose();
     }
   });
 });

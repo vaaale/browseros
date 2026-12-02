@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "./fixtures";
+import { freshConversation, sendAndWaitForFinish } from "./_chat";
 
 // End-to-end regression test for 033-fix-pane-resize (P1/P2 acceptance
 // scenarios). Drives real pointer input against Build Studio's right
@@ -29,11 +30,16 @@ async function openBuildStudioWithMockup(page: Page) {
   // (same pattern as e2e/013-spec-anchor.spec.ts) rather than clicking through
   // the tree: the containing Project node starts collapsed on a fresh window,
   // and this tool call expands every ancestor of the opened file itself.
-  await win.getByTestId("chat-textarea").fill(
+  // On a conversation of this test's own, and waiting for the run itself: the
+  // text "Opened." is also in the sent message, so waiting for it returned at
+  // once, mid-run (docs/dev/testing.md: a chat e2e test owns its conversation).
+  await freshConversation(page, win, "build-studio");
+  await sendAndWaitForFinish(
+    page,
+    win,
+    "build-studio",
     script([{ text: "opening the mockup", tools: [{ name: "buildstudio_artifact_open", args: { path: HTML_PATH } }] }, { text: "Opened." }]),
   );
-  await win.getByTestId("chat-send-button").click();
-  await expect(win.getByText("Opened.")).toBeVisible({ timeout: 30000 });
 
   const iframe = win.locator("iframe");
   await expect(iframe).toBeVisible({ timeout: 20000 });
@@ -121,5 +127,63 @@ test.describe("033 fix pane resize", () => {
     const { records } = (await res.json()) as { records?: Array<{ msg?: string }> };
     const resizeLoopRecords = (records ?? []).filter((r) => (r.msg ?? "").includes("ResizeObserver loop"));
     expect(resizeLoopRecords).toEqual([]);
+  });
+});
+
+test.describe("window drags across an iframe", () => {
+  // The same capture-only drag moves and resizes windows (Window.tsx). A fast
+  // drag puts the pointer over another window's iframe before the dragged
+  // window catches up; a sandboxed iframe runs out of process, and the move —
+  // and the pointerup — went to it instead of the page, so the window froze
+  // and then followed the pointer after release (pointer-drag-guard.ts).
+  test("a window dragged over the mockup's iframe follows the pointer and lets go on release", async ({ page }) => {
+    test.setTimeout(90_000);
+    await writeMockup(page);
+    const { iframe } = await openBuildStudioWithMockup(page);
+    await page.getByTestId("dock-settings").click();
+    const settings = page.getByTestId("window-settings");
+    await expect(settings).toBeVisible();
+
+    const titleBar = settings.locator("> div").first();
+    const frame = (await iframe.boundingBox())!;
+    // Out of the way first — slid right, by the middle of its title (the
+    // traffic-light buttons do not start a drag) — so the iframe's left side
+    // is uncovered to drag onto.
+    const viewport = page.viewportSize()!;
+    const bar = (await titleBar.boundingBox())!;
+    await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(viewport.width - 10, bar.y + bar.height / 2, { steps: 20 });
+    await page.mouse.up();
+
+    const start = (await titleBar.boundingBox())!;
+    const before = (await settings.boundingBox())!;
+    // A point on the iframe that the Settings window does not cover.
+    const covered = (p: { x: number; y: number }) =>
+      p.x >= before.x && p.x <= before.x + before.width && p.y >= before.y && p.y <= before.y + before.height;
+    const corners = [
+      { x: frame.x + 30, y: frame.y + frame.height - 30 },
+      { x: frame.x + 30, y: frame.y + 30 },
+      { x: frame.x + frame.width - 30, y: frame.y + frame.height - 30 },
+      { x: frame.x + frame.width - 30, y: frame.y + 30 },
+    ];
+    const target = corners.find((p) => !covered(p));
+    expect(target, "some corner of the iframe must be outside the dragged window").toBeTruthy();
+
+    const grab = { x: start.x + start.width / 2, y: start.y + start.height / 2 };
+    await page.mouse.move(grab.x, grab.y);
+    await page.mouse.down();
+    await page.mouse.move(target!.x, target!.y); // one jump: the pointer lands on the iframe first
+    await page.mouse.move(target!.x + 5, target!.y - 5, { steps: 2 });
+    await page.mouse.up();
+
+    const after = (await settings.boundingBox())!;
+    expect(Math.abs(after.x - before.x) + Math.abs(after.y - before.y), "the window followed the pointer").toBeGreaterThan(100);
+
+    // Released: moving on does not drag it any further.
+    await page.mouse.move(target!.x + 120, target!.y - 120, { steps: 5 });
+    await page.waitForTimeout(200);
+    const later = (await settings.boundingBox())!;
+    expect({ x: later.x, y: later.y }).toEqual({ x: after.x, y: after.y });
   });
 });

@@ -26,10 +26,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, ensureMarketplace, specReviewFixture } from "./_data-helpers.mjs";
 
 const fakeBase = http.createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/api/specs/reconcile") return specReviewFixture(req, res, env);
   if (url.pathname === "/api/gitfs/reconcile") {
     res.writeHead(200, { "Content-Type": "application/json" });
     if (req.method === "POST") return res.end(JSON.stringify({ jobId: "fake-job" }));
@@ -47,7 +48,7 @@ mkdirSync(join(env.repo, "node_modules"), { recursive: true });
 writeFileSync(join(env.repo, "node_modules", ".keep"), "");
 
 const { addWorktreeForBranch, provisionClone } = await import("../../tools/supervisor/lib/worktree.mjs");
-const { mountCoupled, ensureAppsRepo } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
+const { mountCoupled } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
 const { promote } = await import("../../tools/supervisor/lib/promote.mjs");
 const { state, previews } = await import("../../tools/supervisor/lib/state.mjs");
 const { initLogStore } = await import("../../tools/supervisor/lib/log.mjs");
@@ -66,10 +67,10 @@ async function makeCandidate(branch) {
 
   const dataDir = join(env.clones, branch);
   await provisionClone(dataDir);
-  await ensureAppsRepo();
+  ensureMarketplace(env.dataDir);
   await mountCoupled(
-    { id: "user-apps", root: join(env.dataDir, "user-apps"), kind: "user-apps" },
-    join(dataDir, "user-apps"),
+    { id: "user-apps", root: join(env.dataDir, "user-marketplaces", "user-apps"), kind: "marketplace" },
+    join(dataDir, "user-marketplaces", "user-apps"),
     branch,
   );
   const commit = git(worktree, ["rev-parse", "HEAD"]);

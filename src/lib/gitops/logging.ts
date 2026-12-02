@@ -4,10 +4,14 @@ import path from "node:path";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { dataDir } from "@/os/data-dir";
 import { logger } from "@/lib/logging";
+// The one log redaction — the Supervisor's store and BOS's local sink use it too.
+import { isSecretKey, redactSecrets } from "../../../tools/supervisor/redact.cjs";
+import { redactHeldSecrets } from "@/lib/config/secret-values";
 
 // GitLogger — structured logger for all git operations. Writes JSONL to
-// data/logs/git-ops.log with rotation, URL sanitization, and sensitive-data
-// redaction. Also forwards warn+ to the central BOS logger so entries appear
+// data/logs/git-ops.log with rotation and the one log redaction (URL userinfo,
+// secret-named values — tools/supervisor/redact.cjs — and the value of every
+// secret BOS holds, src/lib/config/secret-values.ts). Also forwards warn+ to the central BOS logger so entries appear
 // in the Logs viewer.
 
 export type GitLogLevel = "debug" | "info" | "warn" | "error" | "critical";
@@ -42,17 +46,6 @@ interface FullLogRecord {
   error?: GitLogError;
 }
 
-// Sensitive field names that must never appear in log output.
-const SENSITIVE_KEYS = new Set([
-  "token", "tokens", "access_token", "refresh_token", "accessToken",
-  "refreshToken", "pat", "password", "passphrase", "secret",
-  "sshKey", "sshKeyData", "sshKeyPath", "privateKey", "private_key",
-  "credentials", "authorization",
-]);
-
-// Regex matching URLs with embedded credentials (user:pass@host).
-const URL_CREDENTIAL_RE = /(https?:\/\/)[^:]+:[^@]+@/gi;
-
 // Max size per log file before rotation (10 MB).
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 // Retention period in ms (7 days).
@@ -73,10 +66,6 @@ function gitLogFile(): string {
   return path.join(gitLogsDir(), "git-ops.log");
 }
 
-function sanitizeUrl(url: string): string {
-  return url.replace(URL_CREDENTIAL_RE, "$1****@");
-}
-
 function isSensitiveValue(v: unknown): boolean {
   if (typeof v !== "string") return false;
   // Reject keys that look like PEM-encoded data or long hex/base64 tokens.
@@ -85,35 +74,10 @@ function isSensitiveValue(v: unknown): boolean {
   return false;
 }
 
-function redactSensitiveStrings(obj: unknown): unknown {
-  if (typeof obj === "string") {
-    return sanitizeUrl(obj);
-  }
-  if (Array.isArray(obj)) {
-    return obj.map(redactSensitiveStrings);
-  }
-  if (obj && typeof obj === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (SENSITIVE_KEYS.has(k)) {
-        out[k] = "[REDACTED]";
-      } else if (typeof v === "string") {
-        out[k] = sanitizeUrl(v);
-      } else if (typeof v === "object" && v !== null) {
-        out[k] = redactSensitiveStrings(v);
-      } else {
-        out[k] = v;
-      }
-    }
-    return out;
-  }
-  return obj;
-}
-
 function throwIfSensitive(entry: GitLogEntry): void {
   // Walk all values in the entry looking for tokens / keys / passphrases.
   for (const [k, v] of Object.entries(entry)) {
-    if (SENSITIVE_KEYS.has(k) && v != null && v !== "") {
+    if (isSecretKey(k) && v != null && v !== "") {
       throw new Error(
         `GitLogger: refusing to log sensitive field "${k}". Sensitive credentials must never appear in log entries.`,
       );
@@ -130,12 +94,14 @@ async function ensureDir(dir: string): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
 }
 
+const isAbsent = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
+
 async function fileSize(filePath: string): Promise<number> {
   try {
-    const st = await fs.stat(filePath);
-    return st.size;
-  } catch {
-    return 0;
+    return (await fs.stat(filePath)).size;
+  } catch (err) {
+    if (isAbsent(err)) return 0; // no log yet
+    throw err;
   }
 }
 
@@ -148,34 +114,30 @@ async function rotateIfNeeded(filePath: string): Promise<void> {
   const dir = path.dirname(filePath);
   const archivePath = path.join(dir, archiveName);
 
+  // Simple rotation: rename current file, start a new one. Compression would
+  // require zlib streaming; the .gz suffix marks it for manual or cron-based
+  // compression. A concurrent writer may have rotated it first (absent): the
+  // append below starts the new file either way.
   try {
-    // Simple rotation: rename current file, start a new one.
-    // Compression would require zlib streaming; we rename with .gz suffix
-    // as a marker for manual or cron-based compression.
     await fs.rename(filePath, archivePath);
-  } catch {
-    // If rename fails (file locked), just continue — we'll append.
+  } catch (err) {
+    if (!isAbsent(err)) throw err;
   }
 }
 
 async function pruneOldArchives(dir: string): Promise<void> {
-  try {
-    const files = await fs.readdir(dir);
-    const now = Date.now();
-    for (const f of files) {
-      if (!f.startsWith("git-ops.") || !f.endsWith(".log.gz")) continue;
-      const fp = path.join(dir, f);
-      try {
-        const st = await fs.stat(fp);
-        if (now - st.mtimeMs > RETENTION_MS) {
-          await fs.rm(fp, { force: true });
-        }
-      } catch {
-        // ignore
-      }
+  const now = Date.now();
+  for (const f of await fs.readdir(dir)) {
+    if (!f.startsWith("git-ops.") || !f.endsWith(".log.gz")) continue;
+    const fp = path.join(dir, f);
+    let mtimeMs: number;
+    try {
+      mtimeMs = (await fs.stat(fp)).mtimeMs;
+    } catch (err) {
+      if (isAbsent(err)) continue; // pruned by a concurrent writer
+      throw err;
     }
-  } catch {
-    // ignore
+    if (now - mtimeMs > RETENTION_MS) await fs.rm(fp, { force: true });
   }
 }
 
@@ -184,7 +146,6 @@ const CONSOLE_LEVELS_SET = new Set(CONSOLE_LEVELS);
 export class GitLogger {
   private stream: WriteStream | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
-  private initialized = false;
   /** Count of log lines that failed to persist to disk — there's no caller
    *  waiting on a log write to surface this to, so it can't throw/reject
    *  anywhere meaningful; exposed instead so a persistently-broken log sink
@@ -205,17 +166,16 @@ export class GitLogger {
     return levelRank(level) >= levelRank(this.consoleLevel);
   }
 
-  private async init(): Promise<void> {
-    if (this.initialized) return;
-    const dir = gitLogsDir();
-    await ensureDir(dir);
-    this.initialized = true;
-  }
-
   private async writeRecord(record: FullLogRecord): Promise<void> {
-    await this.init();
+    // Per write, not once per process: the data dir is not a constant (a
+    // preview's clone, a test's sandbox), and a directory made once for the
+    // first one left every later write failing with ENOENT.
+    await ensureDir(gitLogsDir());
 
-    const line = JSON.stringify(record) + "\n";
+    // Every secret BOS holds, by value, under any key — the same values the
+    // central log's sinks replace (004 FR-005a). When they cannot be had, the
+    // line is not written: a dropped write, counted and reported below.
+    const line = JSON.stringify(await redactHeldSecrets(record)) + "\n";
     const filePath = gitLogFile();
 
     await rotateIfNeeded(filePath);
@@ -245,9 +205,10 @@ export class GitLogger {
       });
     });
 
-    // Prune old archives periodically (every ~100 writes).
+    // Prune old archives periodically (every ~100 writes). The record is
+    // written by now: a failed prune is reported, never counted as a lost line.
     if (Math.random() < 0.01) {
-      await pruneOldArchives(gitLogsDir());
+      await pruneOldArchives(gitLogsDir()).catch((err) => logger().error("gitops", "could not prune old git-ops.log archives", err));
     }
   }
 
@@ -255,7 +216,11 @@ export class GitLogger {
     // Validate: never log sensitive data.
     throwIfSensitive(entry);
 
-    const record: FullLogRecord = {
+    // Redacted before it is written — the FILE record too, not only the copy
+    // forwarded below: by the one log redaction (004 FR-005), so a URL's
+    // userinfo (`https://<token>@host`) or a secret-named value never
+    // reaches git-ops.log.
+    const record: FullLogRecord = redactSecrets({
       ts: new Date().toISOString(),
       level,
       op: entry.op,
@@ -266,12 +231,13 @@ export class GitLogger {
       ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
       ...(entry.success !== undefined ? { success: entry.success } : {}),
       ...(entry.error ? { error: entry.error } : {}),
-    };
+    });
 
     // Fire-and-forget file write — intentional (callers must never block on
     // logging) — but a persistent failure is now counted, not just dropped.
-    this.writeQueue = this.writeQueue.then(() => this.writeRecord(record)).catch(() => {
+    this.writeQueue = this.writeQueue.then(() => this.writeRecord(record)).catch((err) => {
       this.droppedWrites += 1;
+      logger().error("gitops", `a git-ops.log line could not be written (${this.droppedWrites} so far)`, err, { op: record.op });
     });
     // Don't block caller.
     void this.writeQueue;
@@ -279,7 +245,7 @@ export class GitLogger {
     // Forward warn+ to central BOS logger.
     if (this.shouldLogToConsole(level)) {
       const centralLevel = level === "critical" ? "error" : level;
-      const data = redactSensitiveStrings({
+      const data = redactSecrets({
         op: entry.op,
         repoPath: entry.repoPath,
         remote: entry.remote,
@@ -327,4 +293,4 @@ export function gitLogger(): GitLogger {
 }
 
 // Export helpers for testing.
-export { sanitizeUrl as _sanitizeUrl, redactSensitiveStrings as _redactSensitiveStrings, throwIfSensitive as _throwIfSensitive, CONSOLE_LEVELS_SET as _CONSOLE_LEVELS_SET, LEVEL_ORDER as _LEVEL_ORDER };
+export { throwIfSensitive as _throwIfSensitive, CONSOLE_LEVELS_SET as _CONSOLE_LEVELS_SET, LEVEL_ORDER as _LEVEL_ORDER };

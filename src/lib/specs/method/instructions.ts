@@ -16,6 +16,8 @@ import { promises as fs } from "fs";
 import path from "path";
 import { getMethod, methodPackRoot } from "./registry";
 import { packOverlayDir, ensureOverlay } from "./overlay";
+import { declaredPath } from "./pack-path";
+import { writeFileAtomic } from "@/os/atomic-write";
 import { logger } from "@/lib/logging/server-logger";
 
 const COMPONENT = "specs.method.instructions";
@@ -46,9 +48,14 @@ function phaseOf(workflowId: string, phaseId: string) {
 
 /** A user's copy of a phase's instructions, at the SAME relative path inside the
  *  overlay. Mirroring the pack's layout is what lets one precedence rule walk
- *  both trees (048's own reasoning, applied here). */
-function overlayPathFor(workflowId: string, rel: string): string {
-  return path.join(packOverlayDir(workflowId), rel);
+ *  both trees (048's own reasoning, applied here).
+ *
+ *  Through the jail (pack-path.ts): `rel` is the pack's text, and
+ *  `"../../agents/default_agent/AGENT.md"` here once wrote, and reverted by
+ *  DELETING, an agent's own file. `entry` for a removal, which acts on the
+ *  file itself and never follows it. */
+function overlayPathFor(workflowId: string, phaseId: string, rel: string, opts: { entry?: boolean } = {}): Promise<string> {
+  return declaredPath(packOverlayDir(workflowId), rel, `phases[${phaseId}].instructions`, opts);
 }
 
 /** Where a phase's instructions live, for a pack that declares none.
@@ -80,7 +87,7 @@ export async function readPhaseInstructions(workflowId: string, phaseId: string)
   const undeclared = !phase.instructions;
   const rel = phase.instructions ?? defaultInstructionsRel(phaseId);
 
-  const mine = await readIfPresent(overlayPathFor(workflowId, rel));
+  const mine = await readIfPresent(await overlayPathFor(workflowId, phaseId, rel));
   if (mine !== null) return { rel, text: mine, source: "overlay", edited: true, undeclared };
 
   // The pack's own copy — only when the pack actually declared a path. A pack
@@ -89,7 +96,7 @@ export async function readPhaseInstructions(workflowId: string, phaseId: string)
   if (!undeclared) {
     const root = methodPackRoot(workflowId);
     if (root) {
-      const theirs = await readIfPresent(path.join(root, rel));
+      const theirs = await readIfPresent(await declaredPath(root, rel, `phases[${phaseId}].instructions`));
       if (theirs !== null) return { rel, text: theirs, source: "pack", edited: false, undeclared };
     }
   }
@@ -107,9 +114,8 @@ export async function writePhaseInstructions(workflowId: string, phaseId: string
   const phase = phaseOf(workflowId, phaseId);
   const rel = phase.instructions ?? defaultInstructionsRel(phaseId);
   await ensureOverlay(workflowId);
-  const abs = overlayPathFor(workflowId, rel);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
-  await fs.writeFile(abs, text, "utf8");
+  // Atomic, like every write under data/ (it makes its own directory).
+  await writeFileAtomic(await overlayPathFor(workflowId, phaseId, rel), text);
   logger().info(COMPONENT, "phase instructions written to the overlay", { workflowId, phaseId, rel });
   return readPhaseInstructions(workflowId, phaseId);
 }
@@ -124,7 +130,7 @@ export async function writePhaseInstructions(workflowId: string, phaseId: string
 export async function revertPhaseInstructions(workflowId: string, phaseId: string): Promise<PhaseInstructions> {
   const phase = phaseOf(workflowId, phaseId);
   const rel = phase.instructions ?? defaultInstructionsRel(phaseId);
-  await fs.rm(overlayPathFor(workflowId, rel), { force: true });
+  await fs.rm(await overlayPathFor(workflowId, phaseId, rel, { entry: true }), { force: true });
   logger().info(COMPONENT, "phase instructions reverted to the pack's", { workflowId, phaseId, rel });
   return readPhaseInstructions(workflowId, phaseId);
 }

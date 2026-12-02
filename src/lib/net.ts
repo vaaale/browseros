@@ -1,14 +1,6 @@
 import "server-only";
-
-// Basic SSRF guard shared by the browser proxy and the agent's web_fetch tool.
-export function isBlockedHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".home") || h.endsWith(".internal")) return true;
-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-  if (h === "0.0.0.0" || h === "::1") return true;
-  return false;
-}
+import { parseUrlOrNull } from "@/lib/safe-parse";
+import { fetchPublic } from "@/lib/ssrf/fetch-public";
 
 // ── HTML → Markdown ──────────────────────────────────────────────────────────
 // Used ONLY on the fallback path: when the configured provider has no native
@@ -38,13 +30,8 @@ function decodeEntities(s: string): string {
       if (num) {
         const code = Number(num[1]);
         // Guard against invalid code points; leave the raw entity if unusable.
-        if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
-          try {
-            return String.fromCodePoint(code);
-          } catch {
-            return m;
-          }
-        }
+        // (In this range fromCodePoint cannot throw: `code` is a whole number.)
+        if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) return String.fromCodePoint(code);
       }
       return m;
     });
@@ -53,11 +40,7 @@ function decodeEntities(s: string): string {
 /** Resolve a possibly-relative href against the page URL; leave it as-is if unparseable. */
 function absolutize(href: string, base: string | undefined): string {
   if (!base) return href;
-  try {
-    return new URL(href, base).toString();
-  } catch {
-    return href;
-  }
+  return parseUrlOrNull(href, base)?.toString() ?? href;
 }
 
 /** A `<pre>` block as a fenced one, contents verbatim. Highlighters wrap every
@@ -194,12 +177,17 @@ export type FetchedResource =
 export async function fetchResource(url: string, maxChars = DEFAULT_MAX_CHARS): Promise<FetchedResource> {
   const target = new URL(url);
   if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error("Only http/https is supported");
-  if (isBlockedHost(target.hostname)) throw new Error(`Host ${target.hostname} is blocked`);
-  const res = await fetch(target, {
+  // The Browser app proxy's guard, not a copy of it: every redirect hop's name
+  // and resolved addresses are checked, and the connection goes to the checked
+  // address (src/lib/ssrf/fetch-public.ts).
+  // A refusal arrives as RefusedTargetError ("<url> is blocked: <why>").
+  const { response: res, url: finalUrl } = await fetchPublic(target, {
     headers: { "User-Agent": "Mozilla/5.0 (compatible; BrowserOS/0.1)" },
-    redirect: "follow",
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`.trim());
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`HTTP ${res.status} ${res.statusText}`.trim());
+  }
 
   const contentType = res.headers.get("content-type") ?? "";
   const kind = classifyContentType(contentType);
@@ -215,7 +203,7 @@ export async function fetchResource(url: string, maxChars = DEFAULT_MAX_CHARS): 
     raw = await res.text();
   }
 
-  const out = contentType.includes("html") ? htmlToMarkdown(raw, res.url || target.toString()) : raw;
+  const out = contentType.includes("html") ? htmlToMarkdown(raw, finalUrl) : raw;
 
   if (out.length <= maxChars) return { kind: "text", contentType, text: out };
   // Never silently truncate: a caller that isn't told will summarize half a

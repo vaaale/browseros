@@ -48,7 +48,7 @@ test("git() throws a contextual error when the command fails", async () => {
     mkdirSync(root, { recursive: true });
     await expect(git(root, ["symbolic-ref", "--short", "HEAD"])).rejects.toThrow(/git symbolic-ref failed in/);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -63,7 +63,7 @@ test("defaultBranch() returns the checked-out branch, or 'main' when there is no
     mkdirSync(notARepo, { recursive: true });
     expect(await defaultBranch(notARepo)).toBe("main");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -83,7 +83,7 @@ test("ensureWorktree() reuses an already-provisioned worktree instead of re-addi
     const second = await ensureWorktree(repo, worktreePath, "bos/testfixture-feature");
     expect(second).toBe(worktreePath);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -99,7 +99,7 @@ test("ensureWorktree() checks out an EXISTING local branch rather than creating 
 
     expect(sysGit(worktreePath, ["symbolic-ref", "--short", "HEAD"])).toBe("bos/testfixture-already-exists");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -112,7 +112,7 @@ test("pruneWorktree() tolerates a worktree that's already gone — logs and stil
     // internally without pruneWorktree() itself throwing.
     await expect(pruneWorktree(repo, join(dir, "never-existed"))).resolves.toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -128,6 +128,6 @@ test("workingDiff() reports staged+unstaged changes and is empty on a clean tree
     expect(diff).toContain("README.md");
     expect(diff).toContain("changed");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

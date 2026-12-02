@@ -15,19 +15,31 @@ function git(cwd: string, args: string[]): string {
 }
 
 /** Each test gets its own data dir, so the session store's warm index and its
- *  files never leak between tests. `dataDir()` reads the env at call time. */
+ *  files never leak between tests. `dataDir()` reads the env at call time.
+ *
+ *  The CANONICAL data dir too: a conversation's run lease lives there
+ *  (`canonicalDataDir()`, src/lib/locks), and every test here relaunches a run
+ *  on conversation "c-test". Left to the ambient root, the tests' workers —
+ *  separate processes — shared one "c-test" lease, and a relaunch failed as
+ *  "Conversation already has an active run (a run in pid … )" whenever another
+ *  worker's run held it at that moment. */
 function useTempDataDir(): { data: string; cleanup: () => void } {
   const data = mkdtempSync(join(tmpdir(), "conflict-data-"));
-  // RESTORE the previous value on cleanup. Playwright runs several test FILES
-  // in one worker process, so leaving BOS_DATA_DIR pointing at a directory
-  // this test then deletes would break every later test in that worker.
-  const previous = process.env.BOS_DATA_DIR;
+  // RESTORE the previous values on cleanup. Playwright runs several test FILES
+  // in one worker process, so leaving them pointing at a directory this test
+  // then deletes would break every later test in that worker.
+  const previous = { data: process.env.BOS_DATA_DIR, canonical: process.env.BOS_CANONICAL_DATA };
   process.env.BOS_DATA_DIR = data;
+  process.env.BOS_CANONICAL_DATA = data;
+  const restore = (name: "BOS_DATA_DIR" | "BOS_CANONICAL_DATA", value: string | undefined) => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
   return {
     data,
     cleanup: () => {
-      if (previous === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previous;
+      restore("BOS_DATA_DIR", previous.data);
+      restore("BOS_CANONICAL_DATA", previous.canonical);
       rmSync(data, { recursive: true, force: true });
     },
   };
@@ -49,6 +61,25 @@ function makeRepo(): { dir: string; cleanup: () => void } {
   git(dir, ["commit", "-q", "-m", "feature adds notes"]);
   git(dir, ["checkout", "-q", "main"]);
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/** `answerDecision` starts a REAL run on the session's conversation
+ *  (`relaunchAgent` → `startAssistantRun`) and does not wait for it — the
+ *  route answers the pane at once. Work a test starts must end inside it
+ *  (docs/dev/testing.md, "Work a test starts and does not await outlives
+ *  it"): left running, that run went on composing its instructions — seeding
+ *  library skills into `dataDir()` — after this test had restored the
+ *  worker's data dir, so the seeds landed in whatever test ran NEXT, and the
+ *  teardown's scratch check failed the whole suite on that innocent test's
+ *  directory (`filesystems-item-store-excluded-real-repo`, holding only
+ *  `skills/intent`). Stop it and wait for it, here, before cleanup. */
+async function settleRelaunchedRun(session: { runId?: string | null }): Promise<void> {
+  expect(session.runId, "answerDecision records the run it relaunched").toBeTruthy();
+  const { runManager } = await import("../../src/lib/assistant/run-manager");
+  const run = runManager().get(session.runId!);
+  expect(run, `run ${session.runId} is known to this process`).toBeDefined();
+  runManager().cancel(run!.id);
+  await run!.done;
 }
 
 async function store() {
@@ -92,6 +123,35 @@ test("captureSnapshot records the three refs and the conflicting file list", asy
     expect(snapshot.base).toBe(git(repo.dir, ["merge-base", "main", "feature"]));
     expect(snapshot.files).toContain("notes.md");
     expect(snapshot.types?.["notes.md"]).toBe("add/add");
+  } finally {
+    repo.cleanup();
+    data.cleanup();
+  }
+});
+
+test("remote agent resolutions stay staged until a clean checkout can land them", async () => {
+  const data = useTempDataDir();
+  const repo = makeRepo();
+  try {
+    const s = await store();
+    const ours = git(repo.dir, ["rev-parse", "main"]);
+    const theirs = git(repo.dir, ["rev-parse", "feature"]);
+    const { snapshot } = await s.captureSnapshot(repo.dir, ours, theirs);
+    const input = { snapshot, completion: { kind: "merge", strategy: "merge", stagedOnly: true } };
+    const session = await newSession(repo.dir, input);
+    await s.recordResolution(session.id, "notes.md", "reviewed\n", "agent");
+    expect(readFileSync(join(repo.dir, "notes.md"), "utf8")).toBe("main side\n");
+    writeFileSync(join(repo.dir, "unsaved.md"), "unrelated local work\n");
+    expect((await s.completeSession(session.id)).status).toBe("failed");
+    expect(readFileSync(join(repo.dir, "unsaved.md"), "utf8")).toBe("unrelated local work\n");
+    expect(git(repo.dir, ["rev-parse", "HEAD"])).toBe(ours);
+    await expect(s.recordResolution(session.id, "notes.md", "late\n", "agent")).rejects.toThrow(/not an open conflict/);
+    rmSync(join(repo.dir, "unsaved.md"));
+    const retry = await newSession(repo.dir, input);
+    await s.recordResolution(retry.id, "notes.md", "reviewed\n", "agent");
+    expect((await s.completeSession(retry.id)).status).toBe("resolved");
+    expect(readFileSync(join(repo.dir, "notes.md"), "utf8")).toBe("reviewed\n");
+    expect(git(repo.dir, ["rev-parse", "HEAD^2"])).toBe(theirs);
   } finally {
     repo.cleanup();
     data.cleanup();
@@ -151,6 +211,7 @@ test("a decision parks the session in `awaiting-user` and is answerable exactly 
     // The pane can't answer a session that isn't parked, and can't answer the
     // same decision twice.
     const answered = await s.answerDecision(session.id, { decisionId: decision.id, optionId: "theirs" });
+    await settleRelaunchedRun(answered);
     expect(answered.status).toBe("working");
     expect(answered.pendingDecision).toBeNull();
     expect(answered.decisions[0].answer?.optionId).toBe("theirs");
@@ -173,11 +234,13 @@ test("answering `keep-both` and `manual` produce the expected merged content", a
     const a = await newSession(repo.dir);
     await s.askDecision(a.id, { question: "?", path: "notes.md" });
     const both = await s.answerDecision(a.id, { optionId: "keep-both" });
+    await settleRelaunchedRun(both);
     expect(both.files[0].resolvedContent).toBe("main side\nfeature side\n");
 
     const b = await newSession(repo.dir);
     await s.askDecision(b.id, { question: "?", path: "notes.md" });
     const manual = await s.answerDecision(b.id, { optionId: "manual", manualText: "hand merged\n" });
+    await settleRelaunchedRun(manual);
     expect(manual.files[0].resolvedContent).toBe("hand merged\n");
   } finally {
     repo.cleanup();

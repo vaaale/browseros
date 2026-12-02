@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations"; // side-effect: register manifests
 import { verifyUserCode } from "@/lib/integrations/services/telegram/auth";
 import {
@@ -24,15 +25,14 @@ interface Body {
 // account requires 2FA and no password was supplied, we return HTTP 401 with
 // `code: "two_factor_required"` so the UI can prompt for it.
 export async function POST(req: NextRequest) {
-  let body: Body;
-  try {
-    body = (await req.json()) as Body;
-  } catch {
+  const bodyResult = await readJsonBody<Body>(req);
+  if (!bodyResult.ok) {
     return NextResponse.json(
-      { error: { code: "bad_request", message: "invalid JSON body" } },
+      { error: { code: "bad_request", message: bodyResult.error } },
       { status: 400 },
     );
   }
+  const body: Body = bodyResult.body;
   const phone = String(body.phone ?? "").trim();
   const code = String(body.code ?? "").trim();
   const password = body.password ? String(body.password) : undefined;

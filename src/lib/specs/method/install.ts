@@ -13,9 +13,12 @@ import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { unregisterMount } from "@/os/vfs";
 import { logger } from "@/lib/logging/server-logger";
-import { registerMethod, unregisterMethod, getMethod } from "./registry";
+import { registerMethod, unregisterMethod, getMethod, listMethods, methodOrigin, methodPackRoot, MethodSchemaError } from "./registry";
+import { parseJson } from "@/os/json-file";
 import { registerPackAgentRoot, unregisterPackAgentRoot, unregisterAllPackAgentRoots } from "@/lib/agent/subagents/roots";
-import type { MethodDescriptor } from "./types";
+import { normalizeModules, type MethodDescriptor } from "./types";
+import { pathExists } from "@/os/path-exists";
+import { declaredPath } from "./pack-path";
 
 const COMPONENT = "specs.method.install";
 
@@ -28,80 +31,102 @@ export interface MethodManifest extends MethodDescriptor {
 }
 
 /** Read a pack's descriptor from its installed item. */
+/** Where an installed item's method pack lives: its `method/` facet, beside
+ *  the item's other facets — never the item root (see installMethodPack). The
+ *  one place this rule is stated. */
+export function packRootFor(itemPath: string): string {
+  return path.join(itemPath, "method");
+}
+
 export async function readMethodManifest(itemPath: string): Promise<MethodManifest> {
-  const raw = await fs.readFile(path.join(itemPath, "method", "method.json"), "utf8");
-  return JSON.parse(raw) as MethodManifest;
+  const file = path.join(packRootFor(itemPath), "method.json");
+  return parseJson(await fs.readFile(file, "utf8"), `method pack manifest ${file}`) as MethodManifest;
 }
 
-/** Whether a pack from `origin` may be installed without an explicit per-pack
- *  opt-in (FR-013a).
- *
- *  A method pack can carry a `plugin/` facet, which is arbitrary server-side
- *  code. From `user-apps` that is the user's OWN work and needs no ceremony.
- *  From any other marketplace it is third-party code, and the opt-in is
- *  recorded PER PACK — not a global "allow plugin packs" setting (which would
- *  silently cover every future pack) and not a dismissible warning (which is
- *  not a decision, just an obstacle). */
-export function requiresOriginOptIn(facets: { plugin: boolean }, origin: "local" | "marketplace"): boolean {
-  return facets.plugin && origin !== "local";
-}
-
-export class MethodOriginRefusedError extends Error {
-  constructor(readonly packId: string) {
-    super(
-      `Method pack "${packId}" ships a plugin facet (server-side code) and came from a marketplace rather than your own user-apps. ` +
-        `Installing it requires an explicit opt-in for this specific pack.`,
-    );
-  }
-}
-
-/** Per-pack opt-ins, persisted so a restart does not re-prompt. */
-function optInFile(): string {
-  return path.join(dataDir(), "system", ".method-pack-opt-ins.json");
-}
-
-async function readOptIns(): Promise<string[]> {
-  try {
-    return JSON.parse(await fs.readFile(optInFile(), "utf8")) as string[];
-  } catch {
-    return [];
-  }
-}
-
-export async function hasOriginOptIn(packId: string): Promise<boolean> {
-  return (await readOptIns()).includes(packId);
-}
-
-export async function recordOriginOptIn(packId: string): Promise<void> {
-  const current = await readOptIns();
-  if (current.includes(packId)) return;
-  await fs.mkdir(path.dirname(optInFile()), { recursive: true });
-  await fs.writeFile(optInFile(), JSON.stringify([...current, packId], null, 2));
-}
-
-export async function revokeOriginOptIn(packId: string): Promise<void> {
-  const current = await readOptIns();
-  await fs.writeFile(optInFile(), JSON.stringify(current.filter((id) => id !== packId), null, 2));
+/** The id of the method pack registered FROM this item, or undefined when none
+ *  is (e.g. its manifest could not be read when BOS started). Asked of the
+ *  registry, not the manifest: the manifest may have changed or become
+ *  unreadable since the pack registered, and a guess unregisters the wrong pack. */
+export function registeredPackIdForItem(itemPath: string): string | undefined {
+  const root = packRootFor(itemPath);
+  return listMethods().find((m) => methodPackRoot(m.id) === root)?.id;
 }
 
 export interface InstallMethodInput {
   itemId: string;
   itemPath: string;
-  facets: { plugin: boolean };
+  facets: { plugin: boolean; service?: boolean };
   origin: "local" | "marketplace";
+  marketplaceId?: string;
+}
+
+/** The pack's agent roots, reconciled with its module selection (048 FR-006,
+ *  075 FR-004): every root the pack registered is dropped first, then one per
+ *  SELECTED module that declares an agents directory (or the flat pack's one
+ *  root) is registered — so deselecting a module removes its agents at once,
+ *  not at the next restart. */
+export async function registerModuleAgentRoots(manifest: MethodManifest, packRoot: string): Promise<void> {
+  unregisterAllPackAgentRoots(manifest.id);
+  const { activeModules, moduleAgentsDir } = await import("./modules");
+  const modules = await activeModules(manifest);
+  const modulesWithNoAgents: string[] = [];
+  if (normalizeModules(manifest.modules).length > 0) {
+    for (const mod of modules) {
+      const rel = moduleAgentsDir(mod);
+      if (!rel) continue; // a module of skills only (075) — nothing to register
+      // Checked through the jail, registered as the pack names it: an agent
+      // root is read for as long as the pack is installed, under its own path.
+      await declaredPath(packRoot, rel, `modules[${mod.id}].agentsDir`);
+      const dir = path.join(packRoot, rel);
+      // Skipped, but NOT silently — see the report below. A module whose agents
+      // directory is absent contributes nothing, and `continue` alone made that
+      // indistinguishable from a module that contributed successfully.
+      if (!(await pathExists(dir))) {
+        modulesWithNoAgents.push(`${mod.id} -> ${rel}`);
+        continue;
+      }
+      registerPackAgentRoot({
+        packId: `${manifest.id}:${mod.id}`,
+        path: dir,
+        label: `${manifest.label} — ${mod.label ?? mod.id}`,
+        visibility: mod.visibility ?? manifest.agentVisibility ?? "picker",
+      });
+    }
+  } else {
+    await declaredPath(packRoot, manifest.agentsDir ?? "agents", "agentsDir");
+    const agentsDir = path.join(packRoot, manifest.agentsDir ?? "agents");
+    if (await pathExists(agentsDir)) {
+      registerPackAgentRoot({ packId: manifest.id, path: agentsDir, label: manifest.label, visibility: manifest.agentVisibility ?? "picker" });
+    }
+  }
+  // Reported, not refused: a module whose declared agents directory is absent
+  // is one the user can select and that then contributes no agents — the
+  // class that once hid BMAD declaring `bmb` and `cis` while shipping neither.
+  if (modulesWithNoAgents.length) {
+    logger().warn(COMPONENT, "selected modules declare an agents directory the pack does not ship", { packId: manifest.id, modules: modulesWithNoAgents });
+  }
 }
 
 /** Register a pack's descriptor, agent root and template mount.
  *
- *  Throws MethodOriginRefusedError when the origin gate applies and no opt-in
- *  is recorded — REFUSING rather than installing-and-warning, because a
- *  warning beside an already-completed install is not a gate. */
+ *  Throws ItemOriginRefusedError when the pack's item ships code — a plugin, a
+ *  service, or the descriptor's executable `tools` — from a marketplace and no
+ *  consent is recorded for it — the one item consent policy
+ *  (057 FR-005a, src/system/items/origin-opt-in.ts) — REFUSING rather than
+ *  installing-and-warning, because a warning beside an already-completed install
+ *  is not a gate. */
 export async function installMethodPack(input: InstallMethodInput): Promise<MethodDescriptor> {
   const manifest = await readMethodManifest(input.itemPath);
 
-  if (requiresOriginOptIn(input.facets, input.origin) && !(await hasOriginOptIn(manifest.id))) {
-    throw new MethodOriginRefusedError(manifest.id);
-  }
+  const { assertMayRunItemCode, declaresMethodTools } = await import("@/system/items/origin-opt-in");
+  await assertMayRunItemCode({
+    id: input.itemId,
+    // Its `tools` are read from the manifest being registered — the one this
+    // registration would put on run_command's PATH.
+    facets: { plugin: input.facets.plugin, service: input.facets.service ?? false, tools: declaresMethodTools(manifest) },
+    origin: input.origin,
+    marketplaceId: input.marketplaceId,
+  });
 
   // THE PACK ROOT is `<item>/method`, not the item root.
   //
@@ -112,7 +137,7 @@ export async function installMethodPack(input: InstallMethodInput): Promise<Meth
   // against the ITEM root instead puts every one of them one directory too
   // high — and because the built-in pack is the only one exercised in-tree,
   // nothing noticed until a real item layout existed to install.
-  const packRoot = path.join(input.itemPath, "method");
+  const packRoot = packRootFor(input.itemPath);
 
   // Registration validates schemaVersion and refuses an unsupported one,
   // naming both versions (SC-015). Do it FIRST: a pack that cannot register
@@ -120,47 +145,42 @@ export async function installMethodPack(input: InstallMethodInput): Promise<Meth
   // what lets remountMethodTemplates resolve `templates` correctly — without
   // it, spec-mount falls back to the item root and mounts a path that does not
   // exist.
-  registerMethod(manifest, packRoot);
-
-  // Agent roots. A MODULAR pack (048 FR-006) contributes one root per SELECTED
-  // module, each with its own visibility — not one root per pack. A flat pack
-  // keeps the single root it always had.
-  const { activeModules, moduleAgentsDir } = await import("./modules");
-  const modules = await activeModules(manifest);
-  const modulesWithNoAgents: string[] = [];
-  if (modules.length > 0) {
-    for (const mod of modules) {
-      const dir = path.join(packRoot, moduleAgentsDir(mod));
-      // Skipped, but NOT silently — see the report below. A module whose agents
-      // directory is absent contributes nothing, and `continue` alone made that
-      // indistinguishable from a module that contributed successfully.
-      if (!(await exists(dir))) {
-        modulesWithNoAgents.push(`${mod.id} -> ${moduleAgentsDir(mod)}`);
-        continue;
-      }
-      registerPackAgentRoot({
-        // Namespaced per module so deselecting one removes exactly its agents
-        // (SC-002), and so two modules of the same pack never collide on the
-        // single per-pack key.
-        packId: `${manifest.id}:${mod.id}`,
-        path: dir,
-        label: `${manifest.label} — ${mod.label ?? mod.id}`,
-        // FR-007: per MODULE. BMM's cast is chain-dependent and belongs behind
-        // agent_delegate; CIS and BMB are things a user talks to directly.
-        visibility: mod.visibility ?? manifest.agentVisibility ?? "picker",
-      });
-    }
-  } else {
-    const agentsDir = path.join(packRoot, manifest.agentsDir ?? "agents");
-    if (await exists(agentsDir)) {
-      registerPackAgentRoot({
-        packId: manifest.id,
-        path: agentsDir,
-        label: manifest.label,
-        visibility: manifest.agentVisibility ?? "picker",
-      });
+  // The descriptor's STRUCTURE is checked here too, where it enters BOS (081
+  // D7): the validator ran only behind the workflow editor, and a pack whose
+  // `requires` named a missing phase installed cleanly and then threw for every
+  // unit it evaluated.
+  const { validateDescriptor } = await import("./validate");
+  const problems = validateDescriptor(manifest);
+  if (problems.length) {
+    throw new MethodSchemaError(`Method "${manifest.id}" does not validate: ${problems.map((p) => p.message).join(" ")}`);
+  }
+  // Where its pack-relative paths REALLY lead, before anything registers: the
+  // validator judged their text, and a pack's `templates` (or `runtime`, or
+  // `agents`) may be a symbolic link out of the pack (pack-path.ts).
+  await assertPackPathsInside(manifest, packRoot);
+  // The built-in pack first, in THIS module instance: its ids (spec-kit and its
+  // flavors) are then held by BOS, and the registry refuses them to an item,
+  // naming them (S2). Registered as this ITEM's, so another item cannot take
+  // the id either, and `builtin` comes from that — never from the manifest.
+  const { ensureBuiltinMethod } = await import("./resolve");
+  ensureBuiltinMethod();
+  // A method id names the method's config folder, `system/config/<id>/` (its
+  // Setup answers, its module selection) — the folder `itemConfigDir` gives
+  // the ITEM of that id. So a pack may take its own item's id (bmad, openspec)
+  // and never another installed item's (the mirror of
+  // `assertItemIdIsNoOtherMethod`, which guards the other direction).
+  if (manifest.id !== input.itemId) {
+    const { isItemInstalled } = await import("@/system/items/installed");
+    if (await isItemInstalled(manifest.id)) {
+      throw new MethodSchemaError(
+        `The method pack in item "${input.itemId}" declares the method id "${manifest.id}", which is the id of another installed item, "${manifest.id}": ` +
+          `the two would share one config folder. Give the method an id of its own (its item's id, "${input.itemId}", is always free to it).`,
+      );
     }
   }
+  registerMethod(manifest, packRoot, undefined, `item:${input.itemId}`);
+
+  await registerModuleAgentRoots(manifest, packRoot);
 
   const { remountMethodTemplates } = await import("@/lib/specs/spec-mount");
   await remountMethodTemplates();
@@ -172,19 +192,10 @@ export async function installMethodPack(input: InstallMethodInput): Promise<Meth
   // ONE prefix per pack: /Methods/<id>/templates (045) and /Methods/<id>/overlay
   // (here). An earlier draft used /MethodPacks/<id>, giving one pack two
   // unrelated VFS prefixes.
-  // Seed the pack's bundled skills NOW, not on the next boot.
-  //
-  // seedMethodPackSkills runs inside ensureSeed(), which is memoized per data
-  // root and has already run by the time anyone installs anything. So without
-  // this, a pack installed into a RUNNING BOS registers its descriptor, agents
-  // and templates — and its skills simply are not there. A persona declaring
-  // `skills: [bmad-bos-architecture]` then has that entry dropped by
-  // filterAllowed SILENTLY: no error, no log, the agent just quietly loses the
-  // skill that carries its method. Found by installing the real pack.
-  const { seedPackBundledSkills } = await import("@/system/marketplace/install/bundledAssets");
-  await seedPackBundledSkills(packRoot, manifest.id, manifest.version).catch((err) => {
-    logger().warn(COMPONENT, "pack skill seeding failed", { packId: manifest.id, error: (err as Error).message });
-  });
+  // The pack's skills are NOT seeded anywhere (073): they are read in place
+  // from `<packRoot>/skills` by `skills/method-skills.ts`, and reach a run
+  // through `selectRunSkills` — the run's work context, or the agent's own
+  // `methods:` (a pack's own agent always has its pack).
 
   const { ensureOverlay, overlayAgentsDir } = await import("./overlay");
   await ensureOverlay(manifest.id);
@@ -224,18 +235,6 @@ export async function installMethodPack(input: InstallMethodInput): Promise<Meth
   // Reported, not refused, exactly like `roles`: a pack is perfectly usable
   // without templates, and refusing to install over it would be worse than
   // saying so.
-  // Third instance of the same class, and the one that hid BMAD declaring `bmb`
-  // and `cis` while shipping neither. A module with no agents directory is a
-  // module the user can SELECT and that then contributes nothing at all — the
-  // picker offers it, the install succeeds, and the absence surfaces only as
-  // "why are there no CIS agents?" much later.
-  if (modulesWithNoAgents.length) {
-    logger().warn(COMPONENT, "method pack declares modules with no agents directory", {
-      packId: manifest.id,
-      modules: modulesWithNoAgents,
-    });
-  }
-
   const missingTemplates = await missingTemplatesDir(manifest, packRoot);
   if (missingTemplates) {
     logger().warn(COMPONENT, "method pack declares a templates directory it does not ship", {
@@ -249,6 +248,54 @@ export async function installMethodPack(input: InstallMethodInput): Promise<Meth
   return manifest;
 }
 
+/** Register the built-in pack, every installed pack and the user's workflows in
+ *  THIS module instance — the one path every method route takes before it asks
+ *  the registry about an id it was given. A route's module instance starts with
+ *  an empty registry (`ensureInstalledMethodPacks`), so asking first answered
+ *  "No installed method" for a pack that is installed. */
+export async function ensureMethodsRegistered(): Promise<void> {
+  const { ensureBuiltinMethod } = await import("./resolve");
+  ensureBuiltinMethod();
+  await ensureInstalledMethodPacks();
+}
+
+/** The method registered under `id`, after `ensureMethodsRegistered`. */
+export async function registeredMethod(id: string): Promise<MethodDescriptor | undefined> {
+  await ensureMethodsRegistered();
+  return getMethod(id);
+}
+
+/** Refuse an item id that is a method id ANOTHER source registered — another
+ *  item's pack, BOS's built-in pack, a workflow of the user's — naming both:
+ *  the item would share `system/config/<id>/` with that method (the mirror of
+ *  the check in `installMethodPack`). An item whose own pack registered the id
+ *  is the normal case and passes. Called where an item's link is made
+ *  (`installItemLink`) and, before anything is written, by `installItem`. */
+export async function assertItemIdIsNoOtherMethod(itemId: string): Promise<void> {
+  await ensureMethodsRegistered();
+  const origin = methodOrigin(itemId);
+  if (origin === undefined || origin === `item:${itemId}`) return;
+  const holder =
+    origin === "builtin" ? "BOS's built-in method pack" : origin === "user" ? "one of your own workflows" : origin.startsWith("item:") ? `the method pack in item "${origin.slice(5)}"` : "another registration";
+  throw new MethodSchemaError(
+    `Cannot install item "${itemId}": "${itemId}" is the id of a method registered by ${holder}, and the two would share one config folder. Give the item another id.`,
+  );
+}
+
+/** Every path the pack declares relative to ITS OWN root, through the jail —
+ *  throws, naming the field, for one whose real location is outside the pack. */
+async function assertPackPathsInside(manifest: MethodManifest, packRoot: string): Promise<void> {
+  const fields: Array<[string, string | undefined]> = [
+    ["templates", manifest.templates],
+    ["agentsDir", manifest.agentsDir],
+    ["tools.dir", manifest.tools?.dir],
+    ["projectRuntime.from", manifest.projectRuntime?.from],
+    ...manifest.phases.map((p): [string, string | undefined] => [`phases[${p.id}].instructions`, p.instructions]),
+    ...normalizeModules(manifest.modules).map((m): [string, string | undefined] => [`modules[${m.id}].agentsDir`, m.agentsDir]),
+  ];
+  for (const [field, rel] of fields) if (rel !== undefined) await declaredPath(packRoot, rel, field);
+}
+
 /** The resolved path of a declared-but-absent templates directory, or undefined
  *  when the pack declares none or ships what it declared.
  *
@@ -260,8 +307,11 @@ export async function missingTemplatesDir(
 ): Promise<string | undefined> {
   if (!descriptor.templates) return undefined;
   const abs = path.join(packRoot, descriptor.templates);
+  // Through the jail: a `templates` that is a link out of the pack is refused
+  // here, at install, rather than mounted at /Methods/<id>/templates.
+  const real = await declaredPath(packRoot, descriptor.templates, "templates");
   try {
-    return (await fs.stat(abs)).isDirectory() ? undefined : abs;
+    return (await fs.stat(real)).isDirectory() ? undefined : abs;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return abs;
     // Unreadable is NOT absent. Reporting it as missing would send someone
@@ -297,7 +347,9 @@ export async function uninstallMethodPack(packId: string): Promise<void> {
   // This refusal is itself a builtin special case, and is required: there is
   // no Marketplace row to click, but the registry API is reachable from any op
   // that enumerates packs.
-  if (getMethod(packId)?.builtin) throw new BuiltinMethodUninstallError(packId);
+  // The REGISTRY's word for who registered it (S2) — a pack's own
+  // `"builtin": true` is never read, so it cannot make itself unremovable.
+  if (methodOrigin(packId) === "builtin") throw new BuiltinMethodUninstallError(packId);
   unregisterMethod(packId);
   unregisterPackAgentRoot(packId);
   unregisterMount(`/Methods/${packId}/templates`);
@@ -345,15 +397,6 @@ export async function danglingRoles(descriptor: MethodDescriptor): Promise<Array
 
 export function isMethodInstalled(id: string): boolean {
   return getMethod(id) !== undefined;
-}
-
-async function exists(p: string): Promise<boolean> {
-  try {
-    await fs.stat(p);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** The pack that WOULD provide `agentId`, if a store still references a method
@@ -411,6 +454,10 @@ export async function ensureInstalledMethodPacks(): Promise<string[]> {
   const root = dataDir();
   let pass = installedPacksReady.get(root);
   if (!pass) {
+    // The built-in pack before anything else registers, so its ids are BOS's
+    // in this module instance whatever ran first (S2).
+    const { ensureBuiltinMethod } = await import("./resolve");
+    ensureBuiltinMethod();
     pass = registerInstalledMethodPacks()
       .then(async (packs) => {
         // 051 T009 — the user's own workflows, AFTER the packs. After, because a
@@ -467,13 +514,14 @@ export async function registerInstalledMethodPacks(): Promise<string[]> {
       const descriptor = await installMethodPack({
         itemId: item.id,
         itemPath: item.itemPath,
-        facets: { plugin: item.facets.plugin },
+        facets: { plugin: item.facets.plugin, service: item.facets.service },
         origin: item.origin,
+        marketplaceId: item.marketplaceId,
       });
       registered.push(descriptor.id);
     } catch (err) {
-      // Includes MethodOriginRefusedError: a pack that needs an opt-in it no
-      // longer has must NOT silently re-register at boot.
+      // Includes ItemOriginRefusedError: a pack that needs a consent it does
+      // not have must NOT silently re-register at boot.
       logger().warn(COMPONENT, "installed method pack failed to register at boot", {
         itemId: item.id,
         error: (err as Error).message,

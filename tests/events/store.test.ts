@@ -75,7 +75,7 @@ test.describe("event store", () => {
     }
   });
 
-  test("handler registry and preferences persist across a re-init", async () => {
+  test("the handler registry persists across a re-init", async () => {
     const { dir, cleanup } = useEventTestRoot("store-handlers");
     try {
       await store.initStore();
@@ -89,13 +89,36 @@ test.describe("event store", () => {
         timeoutMs: 30_000,
         declaredBy: "service",
       });
-      await store.setPreference("com.bos.test.alpha", "pref-1");
 
       store.setStoreRoot(dir);
       await store.initStore();
 
       expect(store.getHandler("h1")?.displayName).toBe("H1");
-      expect(store.getPreference("com.bos.test.alpha")?.preferredHandlerId).toBe("pref-1");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  // 086: data from before it may still hold the UI handlers 034 persisted (the
+  // Supervisor's migration removes them; this is the store read before it ran). They
+  // are not registrations any more, so they are not loaded — and it is said.
+  test("a UI handler row left in handlers.json by 034 is not loaded as a handler", async () => {
+    const { dir, cleanup } = useEventTestRoot("store-legacy-ui-row");
+    try {
+      const { mkdirSync, writeFileSync } = await import("fs");
+      const { join } = await import("path");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "handlers.json"),
+        JSON.stringify([
+          { handlerId: "app:open", eventType: "com.bos.x.y", mode: "ui", ownerId: "app", displayName: "Open", enabled: true, timeoutMs: 30000, declaredBy: "manifest" },
+          { handlerId: "core:h", eventType: "com.bos.x.*", mode: "headless", ownerId: "core", displayName: "H", enabled: true, timeoutMs: 30000, declaredBy: "core" },
+        ]),
+      );
+      store.setStoreRoot(dir);
+      await store.initStore();
+      expect(store.getHandler("app:open")).toBeUndefined();
+      expect(store.listHandlers().map((h) => h.handlerId)).toEqual(["core:h"]);
     } finally {
       await cleanup();
     }

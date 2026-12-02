@@ -16,13 +16,19 @@ import type { BundledAssetConflict, BundledAssetKind } from "@/system/marketplac
 export function BundledAssetConflicts({ kind, onResolved }: { kind: BundledAssetKind; onResolved?: () => void }) {
   const [conflicts, setConflicts] = useState<BundledAssetConflict[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  /** A failed load or resolve, with the server's reason — a failed load must
+   *  not read as "no conflicts". */
+  const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      const res = await fetch("/api/bundled-assets").then((r) => r.json());
-      setConflicts((res.conflicts ?? []).filter((c: BundledAssetConflict) => c.kind === kind));
-    } catch {
-      setConflicts([]);
+      const r = await fetch("/api/bundled-assets");
+      const res = (await r.json()) as { conflicts?: BundledAssetConflict[]; error?: string };
+      if (!r.ok) throw new Error(res.error ?? `HTTP ${r.status}`);
+      setConflicts((res.conflicts ?? []).filter((c) => c.kind === kind));
+      setError(null);
+    } catch (e) {
+      setError(`Could not check for updated ${kind}s: ${(e as Error).message}`);
     }
   }, [kind]);
 
@@ -35,11 +41,16 @@ export function BundledAssetConflicts({ kind, onResolved }: { kind: BundledAsset
     async (conflict: BundledAssetConflict, resolution: "keep" | "replace") => {
       setBusy(conflict.id);
       try {
-        await fetch("/api/bundled-assets", {
+        const r = await fetch("/api/bundled-assets", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ kind: conflict.kind, id: conflict.id, resolution }),
         });
+        if (!r.ok) {
+          const body = (await r.json().catch((err: unknown) => ({ error: `HTTP ${r.status} (${(err as Error).message})` }))) as { error?: string };
+          setError(`Could not resolve "${conflict.id}": ${body.error ?? `HTTP ${r.status}`}`);
+          return;
+        }
         await load();
         onResolved?.();
       } finally {
@@ -49,6 +60,13 @@ export function BundledAssetConflicts({ kind, onResolved }: { kind: BundledAsset
     [load, onResolved],
   );
 
+  if (error) {
+    return (
+      <p data-testid="bundled-asset-conflicts-error" className="rounded bg-red-500/10 px-3 py-2 text-xs text-red-400">
+        {error}
+      </p>
+    );
+  }
   if (conflicts.length === 0) return null;
 
   const noun = kind === "agent" ? "agent" : "skill";

@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import type { Agent, AgentRunResult, SubAgentEvent } from "@/lib/agent/subagents/types";
 import type { EventRecord } from "@/lib/events/types";
 import type { IntegrationState } from "../../../types";
+import { APPROVED_RUN_TOOLS, TRIAGE_RUN_TOOLS } from "../triage/run-tools";
 import {
   dispatchToAgent,
   buildTriageTask,
@@ -118,7 +119,7 @@ interface Harness {
   emitted: { type: string; payload: Record<string, unknown> }[];
   /** R8: the run OPTIONS are part of the contract now — which conversation the
    *  run is bound to, and whether `contentOnly` was passed at all. */
-  runs: { agentId: string; task: string; conversationId?: string; optKeys: string[] }[];
+  runs: { agentId: string; task: string; conversationId?: string; optKeys: string[]; allowed: string[] }[];
   seeded: { conversationId: string; agentId: string; task: string }[];
 }
 
@@ -150,6 +151,7 @@ function harness(input: {
         // Recorded as KEYS, because "omitted" and "present but undefined" are
         // different facts here and only the key list tells them apart.
         optKeys: Object.keys(opts ?? {}),
+        allowed: [...(opts?.toolPolicy?.allow ?? [])].sort(),
       });
       for (const tr of input.toolResults ?? []) {
         const event: SubAgentEvent = {
@@ -552,6 +554,32 @@ test.describe("gitlab triage dispatcher — post-run, outcome-based failure dete
     expect(h.runs[0].optKeys, "contentOnly is OMITTED on the noted path").not.toContain("contentOnly");
   });
 
+  // 071 FR-050 — which repository an approval's branch belongs to is decided
+  // server-side from the ISSUE's project, never taken from the agent. The
+  // dispatcher is the one party that has it (the webhook's
+  // `project.path_with_namespace` and the issue URL's host), so it writes them
+  // onto the conversation `gitlab_start_feature` will read. Driven through the
+  // REAL seeding, into a real conversation file.
+  test("a noted run records the issue's host and project on the conversation it seeds", async () => {
+    const { useTestDataDir } = await import("../../../../../../tests/services/_test-env");
+    const env = useTestDataDir("gitlab-dispatch-origin");
+    try {
+      const { seedPipelineConversation } = await import("../triage/pipeline");
+      const h = harness({ agent: AGENT, toolResults: [{ name: "mcp_tool_call", ok: true, result: "{}" }] });
+      _setTriageLayerForTests({ ...h.layer, seedConversation: seedPipelineConversation });
+
+      await dispatchToAgent(NOTE_RECORD);
+
+      const { getConversationMeta } = await import("@/lib/assistant/conversation-store");
+      expect((await getConversationMeta("c-gitlab-issue-42-17"))?.gitlabIssue).toEqual({
+        host: "gitlab.example.com",
+        projectPath: "acme/analytical-engine",
+      });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   test("the ghost conversation is the SAME across every note on one issue", async () => {
     const h = harness({ agent: AGENT, toolResults: [{ name: "mcp_tool_call", ok: true, result: "{}" }] });
     _setTriageLayerForTests(h.layer);
@@ -598,10 +626,10 @@ test.describe("gitlab triage dispatcher — post-run, outcome-based failure dete
     expect(task).toMatch(/never promote or merge/i);
     expect(task).toMatch(/never close the issue or open a merge request/i);
 
-    // THE assertion that keeps the dispatcher out of the agent's job. A branch
-    // name here would mean the dispatcher had decided the comment was an
-    // approval — which it cannot do (FR-027), and doing it per note would burn
-    // a feature number for every piece of feedback.
+    // The dispatcher decides WHETHER a comment approves (approval.ts — the
+    // author and the `/approve` command), but never which BRANCH: a name here
+    // would bypass `gitlab_start_feature`, the one place that numbers and
+    // binds an issue's branch.
     expect(task, "the dispatcher never pre-computes a branch").not.toMatch(/bos\/\d{3}-/);
     expect(task).not.toMatch(/\bbos\/[a-z0-9-]+/);
 
@@ -649,5 +677,23 @@ test.describe("gitlab triage dispatcher — post-run, outcome-based failure dete
     // file; a burnt feature number costs a name nobody can reuse.
     expect(h.seeded).toHaveLength(1);
     expect(h.runs[0].task).not.toMatch(/\bbos\/[a-z0-9-]+/);
+  });
+
+  // Every run is bounded by the tool ceiling the dispatcher computes, and only
+  // an Approver's `/approve` widens it (tests/integrations/
+  // gitlab-triage-approval.test.ts drives the same through the real runner).
+  test("every run gets a tool ceiling; only an Approver's /approve widens it", async () => {
+    const approvers = stateWith({ approvers: ["ada"] });
+    const runOf = async (record: EventRecord) => {
+      const h = harness({ agent: AGENT, state: approvers, toolResults: [{ name: "mcp_tool_call", ok: true }] });
+      _setTriageLayerForTests(h.layer);
+      await dispatchToAgent(record);
+      return h.runs[0].allowed;
+    };
+    const triage = [...TRIAGE_RUN_TOOLS].sort();
+    expect(await runOf(ISSUE_RECORD)).toEqual(triage);
+    expect(await runOf(NOTE_RECORD), "a comment that is not the command").toEqual(triage);
+    expect(await runOf({ ...NOTE_RECORD, payload: { ...NOTE_RECORD.payload, note: "/approve", author: { name: "Eve", username: "eve" } } }), "a stranger's command").toEqual(triage);
+    expect(await runOf({ ...NOTE_RECORD, payload: { ...NOTE_RECORD.payload, note: "/approve" } }), "the Approver's command").toEqual([...APPROVED_RUN_TOOLS].sort());
   });
 });

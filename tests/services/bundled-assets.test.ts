@@ -18,12 +18,13 @@ import {
   reconcileInstalledItemAssets,
   listPendingBundledAssetConflicts,
   resolvePendingBundledAssetConflict,
+  itemAgentCopies,
 } from "../../src/system/marketplace/install/bundledAssets";
 // The REAL agent store, not a stand-in for what it does. The defect this guards
 // lived exactly in the gap between these two modules: each was self-consistent,
 // and only their interaction was wrong.
 import { listSubAgents } from "../../src/lib/agent/subagents/store";
-import { ASSET_BOOKKEEPING_FILES } from "../../src/os/asset-bookkeeping";
+import { AGENT_PERMISSIONS_FILE, ASSET_BOOKKEEPING_FILES, isAssetBookkeeping } from "../../src/os/asset-bookkeeping";
 
 const ITEM_ID = "test-item";
 
@@ -69,7 +70,7 @@ test.describe("bundled assets — reconciliation", () => {
       expect(await readIfPresent(path.join(env.dir, "agents", "helper", "AGENT.md"))).toContain("body v1");
       expect(await readIfPresent(path.join(env.dir, "skills", "proc", "SKILL.md"))).toContain("steps");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -109,7 +110,7 @@ test.describe("bundled assets — reconciliation", () => {
       expect(await readIfPresent(path.join(env.dir, "agents", "edited", "AGENT.md"))).toBe("v2");
       expect(await listPendingBundledAssetConflicts()).toEqual([]);
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -136,7 +137,7 @@ test.describe("bundled assets — reconciliation", () => {
       expect(result.conflicts.map((c) => c.id)).toEqual(["multi"]);
       expect(await readIfPresent(path.join(env.dir, "agents", "multi", "prompts", "extra.md"))).toBe("print(2)");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -187,7 +188,7 @@ test.describe("bundled assets — reconciliation", () => {
       expect(result.conflicts).toEqual([]);
       expect(await listPendingBundledAssetConflicts()).toEqual([]);
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -217,7 +218,7 @@ test.describe("bundled assets — reconciliation", () => {
       await fs.writeFile(path.join(itemPath, "agents", "mine", "AGENT.md"), "v3", "utf8");
       expect((await seedItemBundledAssets(itemPath, ITEM_ID)).conflicts.map((c) => c.id)).toEqual(["mine"]);
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -242,9 +243,67 @@ test.describe("bundled assets — reconciliation", () => {
       expect(again.conflicts).toEqual([]);
       expect(await readIfPresent(path.join(dest, "SKILL.md"))).toBe("mine, from before");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
+});
+
+// 068 FR-001, FR-002, ADR-5 (tasks T015): the user's permission overlay sits
+// beside the item's copy and is the USER's, not content — so it is excluded from
+// the content hash like BOS's own bookkeeping. Counted as content, allowing an
+// item agent one MCP server turned every later update into "keep yours or
+// replace".
+test("068: a .permissions.json beside an untouched AGENT.md is not an edit, and an update of that copy is no conflict", async () => {
+  const env = useTestDataDir("bundled-permissions");
+  try {
+    await makeInstalledItem(env.dir, [{ kind: "agents", id: "designer", files: { "AGENT.md": "---\nname: Designer\n---\nv1" } }]);
+    const itemPath = path.join(env.dir, "user-apps", "items", ITEM_ID);
+    await seedItemBundledAssets(itemPath, ITEM_ID);
+    await fs.writeFile(path.join(env.dir, "agents", "designer", ".permissions.json"), JSON.stringify({ mcp: { add: ["srv"], remove: [] } }));
+
+    expect((await itemAgentCopies(ITEM_ID)).map((c) => [c.id, c.edited])).toEqual([["designer", false]]);
+
+    await fs.writeFile(path.join(itemPath, "agents", "designer", "AGENT.md"), "---\nname: Designer\n---\nv2", "utf8");
+    const result = await seedItemBundledAssets(itemPath, ITEM_ID);
+    expect(result.conflicts).toEqual([]);
+    expect(result.replaced.map((r) => r.id)).toEqual(["designer"]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+// Found by 068's old-reader test (tests/agent/permissions-old-reader.test.ts):
+// a conflict stays queued after a later seed has applied the update anyway — an
+// older BOS queued it over the overlay it counted as content, or the user undid
+// their own edit — so Settings → Agents kept asking a question that no longer
+// existed, and "replace" then re-copied over the current version.
+test("a queued conflict the next seed settles by itself leaves the queue", async () => {
+  const env = useTestDataDir("bundled-stale-conflict");
+  try {
+    await makeInstalledItem(env.dir, [{ kind: "agents", id: "designer", files: { "AGENT.md": "v1" } }]);
+    const itemPath = path.join(env.dir, "user-apps", "items", ITEM_ID);
+    await seedItemBundledAssets(itemPath, ITEM_ID);
+    const copy = path.join(env.dir, "agents", "designer", "AGENT.md");
+    await fs.writeFile(copy, "MY EDIT", "utf8");
+    await fs.writeFile(path.join(itemPath, "agents", "designer", "AGENT.md"), "v2", "utf8");
+    await seedItemBundledAssets(itemPath, ITEM_ID);
+    expect((await listPendingBundledAssetConflicts()).map((c) => c.id)).toEqual(["designer"]);
+
+    // The user undoes their edit: the copy is BOS's again, and the next seed updates it.
+    await fs.writeFile(copy, "v1", "utf8");
+    const result = await seedItemBundledAssets(itemPath, ITEM_ID);
+
+    expect(result.replaced.map((r) => r.id)).toEqual(["designer"]);
+    expect(await readIfPresent(copy)).toBe("v2");
+    expect(await listPendingBundledAssetConflicts(), "a settled conflict was still asked").toEqual([]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("068: .permissions.json is asset bookkeeping — the user's, kept apart from the item's content", () => {
+  expect(isAssetBookkeeping(".permissions.json")).toBe(true);
+  expect(isAssetBookkeeping(AGENT_PERMISSIONS_FILE)).toBe(true);
 });
 
 test("an unreadable directory is an ERROR, never a hash of nothing", async () => {
@@ -275,15 +334,23 @@ test("an unreadable directory is an ERROR, never a hash of nothing", async () =>
       expect(result.failures.length, "the failure reaches the CALLER, not just the log").toBeGreaterThan(0);
       expect(result.installed).toEqual([]);
       expect(result.replaced).toEqual([]);
+      // Unreadable is never "ships none": nothing is pruned on it (068 A-2).
+      expect(result.removed).toEqual([]);
+      expect(await fs.readFile(path.join(env.dir, "agents", "a", "AGENT.md"), "utf8")).toBe("v1");
     } finally {
       await fs.chmod(src, 0o755);
     }
 
-    // And the ABSENT case stays silent, because that is the normal one.
+    // ABSENT is "ships none": the agent the item used to ship goes, said so
+    // (068 A-2)…
     await fs.rm(src, { recursive: true, force: true });
+    const dropped = await seedItemBundledAssets(itemPath, ITEM_ID);
+    expect(dropped.removed).toEqual([{ kind: "agent", id: "a" }]);
+    expect(dropped.failures).toEqual([]);
+    // …and from then on absent is silent, because that is the normal case.
     const quiet = await seedItemBundledAssets(itemPath, ITEM_ID);
-    expect(quiet, "absent is silent — it is the normal case").toEqual({ installed: [], replaced: [], conflicts: [], failures: [] });
+    expect(quiet, "absent is silent — it is the normal case").toEqual({ installed: [], replaced: [], conflicts: [], removed: [], kept: [], failures: [] });
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });

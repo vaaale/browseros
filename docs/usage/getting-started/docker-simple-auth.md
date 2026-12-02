@@ -106,9 +106,22 @@ The bastion will be available at `http://localhost` (or your `PUBLIC_URL`) withi
 
 ## 5. First-run — set the admin password
 
-On first visit the bastion detects no admin user and shows a **Set admin password** page instead of the normal login.
+While no users file exists yet, the bastion prints a one-time setup link to its log:
 
-Enter and confirm a password (minimum 8 characters). The admin account is created with username `admin` (override with `ADMIN_USER=myname` in `.env`). You are immediately logged in as admin and redirected to the admin portal.
+```bash
+docker compose logs bastion | grep "First-run setup"
+# [bastion] First-run setup is open. Set the admin password at http://localhost/app/setup?token=…
+```
+
+Open that link (on Dokploy, copy it from the bastion service's log). The **Set admin password** page needs the token
+the link carries — anyone without it is refused, so a stranger who reaches a fresh deployment first cannot make
+themselves its admin. Enter and confirm a password (minimum 8 characters). The admin account is created with username
+`admin` (override with `ADMIN_USER=myname` in `.env`). You are immediately logged in as admin and redirected to the
+admin portal.
+
+The setup page exists only on first run: once `users.yml` exists it is closed for good. The last admin cannot be
+deleted or demoted — make another user an admin first — so a running deployment never falls back into setup. A
+restart before setup is done prints a new link; the old one stops working.
 
 > **Race safety:** if two operators submit the form simultaneously, only one admin is created; the second request gets a clear "already configured" error.
 
@@ -160,7 +173,8 @@ Each user can manage their own instance at `/app/account`:
 
 - **Start / Stop / Restart** their container
 - **Upload a profile image** (shown in the BOS toolbar)
-- **Change password**
+- **Change password** — signs out every other device; this browser stays signed in
+- **Sign out** (this browser) or **Sign out everywhere** (every device)
 - **View provisioning log** (if something went wrong)
 - **Wipe my data** — destroys VFS files and conversation history (confirmation required)
 
@@ -190,7 +204,9 @@ The bastion reconciles running containers on startup. Containers that were runni
 
 ### Add or remove users
 
-Use the **Users** tab in the admin portal. Removing a user:
+Use the **Users** tab in the admin portal. Changes to a user take effect on their very next request: removing
+their admin flag closes the admin portal to them at once, and a new password signs them out everywhere. Removing a
+user signs them out everywhere and:
 1. Stops and removes their container
 2. Wipes `user-data/<username>/` (src, data, and node_modules volume)
 3. Deletes their provisioning log and avatar

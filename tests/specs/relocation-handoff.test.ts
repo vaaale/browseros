@@ -12,8 +12,10 @@
 //            suppressing it would pin the stale copy forever, because
 //            applySeedAgent never runs for an id absent from `seed/`.
 //
-//   skills — COPIED, through the bundled-asset provenance contract, by a
-//            dedicated step. Not `.seed-rev`.
+//   skills — were COPIED by a dedicated step until 073, which made a method's
+//            skills read in place and took them out of the library entirely
+//            (tests/agent/method-skills-out-of-library.test.ts). What remains
+//            here is the agents' half.
 //
 // This lands BEFORE any relocation: once assets move, the pre-relocation `data/`
 // state cannot be reproduced from the tree to copy from.
@@ -24,19 +26,8 @@
 //   npm run test:unit -- tests/specs/relocation-handoff.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
-import { join } from "path";
-import { mkdirSync, writeFileSync, existsSync, readFileSync } from "fs";
-import { useTestDataDir } from "../services/_test-env";
 import { decideSeedAction, seedRev } from "../../src/lib/agent/seed-sync";
-import { seedPackBundledSkills } from "../../src/system/marketplace/install/bundledAssets";
-import { listPendingBundledAssetConflicts } from "../../src/system/marketplace/install/bundledAssets";
 
-function writeSkill(root: string, id: string, body: string): string {
-  const dir = join(root, id);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "SKILL.md"), body);
-  return dir;
-}
 
 // ---------------------------------------------------------------------------
 // The three decideSeedAction branches, stated as the contract 046 relies on
@@ -69,108 +60,3 @@ test("EDITED ⇒ `local` — the same terminal state as unstamped", () => {
 // ---------------------------------------------------------------------------
 // The skill half: what the dedicated seeding step does in each state
 // ---------------------------------------------------------------------------
-
-test("archived (absent) destination ⇒ the pack's skill is COPIED in, with provenance", async () => {
-  const { dir, cleanup } = useTestDataDir("handoff-skill-absent");
-  try {
-    const packPath = join(dir, "pack");
-    writeSkill(join(packPath, "skills"), "build-studio", "# Pack driver skill\n");
-
-    const r = await seedPackBundledSkills(packPath, "spec-kit", "1.0.0");
-
-    expect(r.installed.map((a) => a.id), "an absent destination is a clean install").toEqual(["build-studio"]);
-    expect(r.conflicts).toEqual([]);
-    const dest = join(dir, "skills", "build-studio");
-    expect(readFileSync(join(dest, "SKILL.md"), "utf8")).toBe("# Pack driver skill\n");
-    // Provenance, not `.seed-rev` — a pack skill reconciles by the bundled-asset
-    // contract. Recording the running tree's rev is FR-018.
-    const prov = JSON.parse(readFileSync(join(dest, ".installed-from.json"), "utf8"));
-    expect(prov.itemId).toBe("spec-kit");
-    expect(prov.version).toBe("1.0.0");
-  } finally {
-    cleanup();
-  }
-});
-
-test("a present, UNTRACKED destination ⇒ CONFLICT, not a clobber", async () => {
-  // The unstamped/edited terminal state. There is a data/skills/build-studio
-  // with no `.installed-from.json`, so its provenance is unknown — it may be
-  // the deployment's own work, or skill_improve's rewrite. Overwriting it would
-  // destroy that silently, which is exactly what bare copyAsset (rm -rf + cp,
-  // no existence or provenance check) would do.
-  const { dir, cleanup } = useTestDataDir("handoff-skill-untracked");
-  try {
-    const packPath = join(dir, "pack");
-    writeSkill(join(packPath, "skills"), "build-studio", "# Pack driver skill\n");
-    writeSkill(join(dir, "skills"), "build-studio", "# The deployment's own copy\n");
-
-    const r = await seedPackBundledSkills(packPath, "spec-kit", "1.0.0");
-
-    expect(r.installed, "nothing may be installed over an untracked copy").toEqual([]);
-    expect(r.conflicts.map((c) => c.id)).toEqual(["build-studio"]);
-    expect(readFileSync(join(dir, "skills", "build-studio", "SKILL.md"), "utf8"), "the local copy must survive untouched")
-      .toBe("# The deployment's own copy\n");
-    // …and the conflict is QUEUED for a keep-vs-replace decision rather than
-    // logged and forgotten.
-    expect((await listPendingBundledAssetConflicts()).map((c) => c.id)).toContain("build-studio");
-  } finally {
-    cleanup();
-  }
-});
-
-test("a present, TRACKED, unmodified destination ⇒ replaced by the pack's newer copy", async () => {
-  const { dir, cleanup } = useTestDataDir("handoff-skill-tracked");
-  try {
-    const packPath = join(dir, "pack");
-    writeSkill(join(packPath, "skills"), "build-studio", "# v1\n");
-    await seedPackBundledSkills(packPath, "spec-kit", "1.0.0");
-
-    // The pack ships a new version; nobody touched the installed copy.
-    writeFileSync(join(packPath, "skills", "build-studio", "SKILL.md"), "# v2\n");
-    const r = await seedPackBundledSkills(packPath, "spec-kit", "2.0.0");
-
-    expect(r.replaced.map((a) => a.id)).toEqual(["build-studio"]);
-    expect(r.conflicts).toEqual([]);
-    expect(readFileSync(join(dir, "skills", "build-studio", "SKILL.md"), "utf8")).toBe("# v2\n");
-  } finally {
-    cleanup();
-  }
-});
-
-test("the pack's AGENTS are never copied into data/agents/ by the skill step", async () => {
-  // 045 FR-001b: seed writes belong to data/agents/ and pack agents are
-  // DISCOVERED in place. Reusing seedItemBundledAssets here would seed both
-  // kinds and resurrect exactly the four copies T007 archives — the specific
-  // reason this export is kind-scoped.
-  const { dir, cleanup } = useTestDataDir("handoff-no-agents");
-  try {
-    const packPath = join(dir, "pack");
-    writeSkill(join(packPath, "skills"), "build-studio", "# skill\n");
-    mkdirSync(join(packPath, "agents", "architect"), { recursive: true });
-    writeFileSync(join(packPath, "agents", "architect", "AGENT.md"), "---\nname: Architect\n---\nbody\n");
-
-    await seedPackBundledSkills(packPath, "spec-kit", "1.0.0");
-
-    expect(existsSync(join(dir, "agents", "architect")), "a pack agent must NOT be copied into data/agents/").toBe(false);
-  } finally {
-    cleanup();
-  }
-});
-
-test("a pack with a SINGULAR `skill/` directory seeds nothing — the silent no-op guarded", async () => {
-  // sourceRootFor pluralises the kind, and the readdir catches to [], so a
-  // mis-named directory produces no error, no log and no skill. Pinned so the
-  // pack layout cannot drift to the singular form unnoticed.
-  const { dir, cleanup } = useTestDataDir("handoff-singular");
-  try {
-    const packPath = join(dir, "pack");
-    writeSkill(join(packPath, "skill"), "build-studio", "# wrong directory name\n");
-
-    const r = await seedPackBundledSkills(packPath, "spec-kit", "1.0.0");
-
-    expect(r.installed, "singular `skill/` is not the source root").toEqual([]);
-    expect(existsSync(join(dir, "skills", "build-studio"))).toBe(false);
-  } finally {
-    cleanup();
-  }
-});

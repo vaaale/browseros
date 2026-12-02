@@ -18,6 +18,7 @@ export const SELF_HEAL_CONFIG_KEYS = [
   "triggers.hardError",
   "triggers.repeatedFailure",
   "triggers.workflowTimeout",
+  "triggers.workflowLoopLimit",
   "triggers.logEvents",
   "diagnostician.scheduled",
   "diagnostician.idleThresholdSec",
@@ -45,6 +46,7 @@ const TRIGGER_KEYS: Record<TriggerType, string> = {
   "hard-error": "triggers.hardError",
   "repeated-failure": "triggers.repeatedFailure",
   "workflow-timeout": "triggers.workflowTimeout",
+  "workflow-loop-limit": "triggers.workflowLoopLimit",
   "log-events": "triggers.logEvents",
 };
 
@@ -112,6 +114,7 @@ export function flattenSelfHealConfig(cfg: SelfHealConfig): Record<string, unkno
     "triggers.hardError": cfg.triggers["hard-error"],
     "triggers.repeatedFailure": cfg.triggers["repeated-failure"],
     "triggers.workflowTimeout": cfg.triggers["workflow-timeout"],
+    "triggers.workflowLoopLimit": cfg.triggers["workflow-loop-limit"],
     "triggers.logEvents": cfg.triggers["log-events"],
     "diagnostician.scheduled": cfg.diagnostician.scheduled,
     "diagnostician.idleThresholdSec": cfg.diagnostician.idleThresholdSec,

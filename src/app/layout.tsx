@@ -30,7 +30,7 @@ export default function RootLayout({
       <head>
         {/* Material Symbols icon font — backs the `material-symbols-outlined`
             class used by the UI Preview A2UI catalog's Icon component
-            (src/apps/ui-preview/catalog.tsx). Without it, Icon ligatures like
+            (src/components/a2ui/catalog.tsx). Without it, Icon ligatures like
             "check" render as raw text instead of a glyph. `display=block` hides
             the text until the glyph font loads, avoiding a flash of the raw
             ligature name. This is the App Router root layout (the global head),

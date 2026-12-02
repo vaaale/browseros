@@ -165,7 +165,7 @@ async function migrateLegacyExecutionHistory(): Promise<void> {
       const arr = JSON.parse(raw);
       if (!Array.isArray(arr)) continue;
       const targetVfsPath = `/Documents/System/scheduler-history/${jobId}.jsonl`;
-      const targetHost = hostPath(targetVfsPath);
+      const targetHost = await hostPath(targetVfsPath);
       await fs.mkdir(path.dirname(targetHost), { recursive: true });
       // If the JSONL already has content (double migration edge case), skip so
       // we never double-append the same executions.

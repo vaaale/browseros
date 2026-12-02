@@ -10,10 +10,13 @@ import {
   deleteConversation,
   renameConversation,
   setConversationArchived,
+  useConversationStoreError,
+  dismissConversationStoreError,
   type Conversation,
 } from "@/lib/agent/conversations";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
 import { useActiveRunConversations } from "@/lib/assistant/client/active-runs";
+import { readLocal, writeLocal } from "@/lib/browser-storage";
 
 interface AgentMeta {
   id: string;
@@ -32,13 +35,10 @@ function ResizablePanel({ children }: { children: ReactNode }) {
   const [width, setWidth] = useState(PANEL_DEFAULT_W);
 
   useEffect(() => {
-    try {
-      const saved = Number(localStorage.getItem(PANEL_WIDTH_KEY));
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      if (Number.isFinite(saved) && saved >= PANEL_MIN_W && saved <= PANEL_MAX_W) setWidth(saved);
-    } catch {
-      /* ignore */
-    }
+    // Storage the browser refuses just means the default width.
+    const saved = Number(readLocal(PANEL_WIDTH_KEY));
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (Number.isFinite(saved) && saved >= PANEL_MIN_W && saved <= PANEL_MAX_W) setWidth(saved);
   }, []);
 
   const startDrag = (e: React.MouseEvent) => {
@@ -55,11 +55,7 @@ function ResizablePanel({ children }: { children: ReactNode }) {
       window.removeEventListener("mouseup", onUp);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
-      try {
-        localStorage.setItem(PANEL_WIDTH_KEY, String(lastWidth));
-      } catch {
-        /* ignore */
-      }
+      writeLocal(PANEL_WIDTH_KEY, String(lastWidth));
     };
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
@@ -277,6 +273,21 @@ function ArchivedSection({
 // `currentAgentId` is the agent currently selected in the host (all-agents view
 // only): conversations outside this agent are not highlighted even if they are
 // each active within their own agent's list.
+/** A conversation load or save that failed. Every change in the panel is
+ *  shown before it is saved, so this is the only sign one did not stick. */
+function StoreErrorBanner() {
+  const error = useConversationStoreError();
+  if (!error) return null;
+  return (
+    <div data-testid="conversation-store-error" className="mx-1.5 mb-2 flex items-start gap-1 rounded bg-red-500/10 px-2 py-1.5 text-[11px] text-red-300">
+      <span className="min-w-0 flex-1 break-words">{error}</span>
+      <button onClick={dismissConversationStoreError} title="Dismiss" className="shrink-0 rounded px-1 text-red-300/70 hover:bg-white/10 hover:text-red-200">
+        ×
+      </button>
+    </div>
+  );
+}
+
 export function ConversationPanel({
   agentId,
   currentAgentId,
@@ -302,7 +313,8 @@ export function ConversationPanel({
         if (!alive) return;
         setAgents(d.agents ?? []);
       })
-      .catch(() => {});
+      // Sections then fall back to humanised agent ids — still usable.
+      .catch((err) => console.error("[BOS] could not list agents for the chat panel", err));
     return () => {
       alive = false;
     };
@@ -321,6 +333,7 @@ export function ConversationPanel({
             <Plus size={14} />
           </button>
         </div>
+        <StoreErrorBanner />
         <div className="min-h-0 flex-1 overflow-auto px-1.5 pb-2">
           <div className="space-y-0.5">
             {single.conversations
@@ -357,6 +370,7 @@ export function ConversationPanel({
   return (
     <ResizablePanel>
       <div className="px-2 py-2 text-xs font-semibold uppercase tracking-wide text-white/40">Chats</div>
+      <StoreErrorBanner />
       <div className="min-h-0 flex-1 space-y-2 overflow-auto px-1.5 pb-2">
         {ordered.map((aid) => (
           <div key={aid}>

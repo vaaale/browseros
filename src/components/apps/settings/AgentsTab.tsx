@@ -4,14 +4,21 @@ import { useState } from "react";
 import { AssistantTab } from "./AssistantTab";
 import { DefaultAgentTab } from "./DefaultAgentTab";
 import { BundledAssetConflicts } from "./BundledAssetConflicts";
+import type { SettingsLinkRequest } from "@/os/settings-link";
 
 type Tab = "agents" | "default";
 
 // Settings → Agents shell: two top-level tabs. "Agents" hosts the master-detail
 // agent list (existing AssistantTab). "Default Agent" edits the shared prompt
 // (seed/default_agent/AGENT.md) that opt-in agents inherit.
-export function AgentsTab() {
+export function AgentsTab({ link }: { link?: SettingsLinkRequest } = {}) {
   const [tab, setTab] = useState<Tab>("agents");
+  // A link to an agent opens the Agents sub-tab (068 ADR-10), once per open.
+  const [linkSeq, setLinkSeq] = useState(link?.item ? link.seq : undefined);
+  if (link?.item && link.seq !== linkSeq) {
+    setLinkSeq(link.seq);
+    setTab("agents");
+  }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1 border-b border-white/10 px-2">
@@ -24,7 +31,7 @@ export function AgentsTab() {
         </div>
       ) : null}
       <div className="min-h-0 flex-1">
-        {tab === "agents" ? <AssistantTab /> : <DefaultAgentTab />}
+        {tab === "agents" ? <AssistantTab link={link} /> : <DefaultAgentTab />}
       </div>
     </div>
   );

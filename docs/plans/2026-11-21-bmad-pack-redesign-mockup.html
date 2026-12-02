@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8" />
+<title>BMAD pack redesign + one allow-list rule — UI mockup (2026-11-21)</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/lucide@latest"></script>
+<!--
+  Mockup for docs/plans/2026-11-21-bmad-pack-redesign.md (§5, §6, §7, §11.5, §12).
+  Classes are copied verbatim from the surfaces each screen extends (style guide §8a):
+
+  Install form ........ src/components/ui/Overlay.tsx (scrim, MODAL_PANEL), src/components/apps/PluginConsentDialog.tsx
+                        (title row, body text, buttons), module cards = src/components/apps/settings/assistant/SkillsGrid.tsx
+                        (checkbox card), label/field rows = style guide §4 grid-cols-[140px_1fr], radios = src/apps/scheduler/index.tsx:991
+  Marketplace frame ... src/apps/marketplace/index.tsx:408-614 (sources aside, marketplace section, item card, chips, buttons)
+  Build Studio frame .. src/apps/build-studio/index.tsx:1796-1872 (left nav, Workflows list), :2047 (centre pane)
+  Canvas / inspector .. src/apps/build-studio/workflow/WorkflowCanvas.tsx (header row :245-335, legend :337-341,
+                        canvas bg-[#0f1117] + SVG node rect/text/colours :372-440, EDGE_STYLE :110, inspector :460-835)
+  Settings → Agents ... src/apps/settings/index.tsx:102-134, src/components/apps/settings/assistant/AgentList.tsx:25-89,
+                        AgentDetails.tsx:128-245 (TabButton), ToolAccordions.tsx + settings/tools/ToolGroupList.tsx (groups),
+                        McpGrid.tsx, chip.ts (CHIP)
+-->
+<style>
+  :root { color-scheme: dark; }
+  body { background: #0f1117; }
+  .panel { background: #15171e; }
+</style>
+</head>
+<body class="text-xs text-white/90">
+
+<div class="sticky top-0 z-50 flex flex-wrap items-center gap-1 border-b border-white/10 bg-black/60 px-3 py-2 backdrop-blur">
+  <span class="mr-2 text-[10px] uppercase tracking-wide text-white/30">States</span>
+  <button data-view="install"  class="vbtn rounded bg-white/15 px-2 py-1 text-xs">1 · Install: modules &amp; settings</button>
+  <button data-view="modules"  class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">2 · Method: modules &amp; updates</button>
+  <button data-view="update"   class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">3 · Update preview</button>
+  <button data-view="map"      class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">4 · Map</button>
+  <button data-view="inside"   class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">5 · Inside a workflow</button>
+  <button data-view="people"   class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">6 · People</button>
+  <button data-view="skills"   class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">7 · Agent skills (groups, none)</button>
+  <button data-view="methods"  class="vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10">8 · Agent methods</button>
+</div>
+
+<!-- ═══════════════════════════════ 1 · INSTALL ═══════════════════════════════ -->
+<section data-view-panel="install" class="flex flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Marketplace → BMAD Method → <b class="text-white/70">Install</b>. Replaces the <span class="font-mono">window.prompt</span>
+    at <span class="font-mono">marketplace/index.tsx:226</span>. Shown before the consent dialog, as today. Modules and their
+    questions come from the catalog entry, which is generated from the pack's bundled release (§5.1).
+  </p>
+  <div class="relative w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <!-- marketplace behind the scrim -->
+    <div class="flex h-[820px] bg-neutral-950 text-neutral-100">
+      <aside class="flex w-56 shrink-0 flex-col border-r border-white/10">
+        <div class="px-3 py-2 text-[10px] font-semibold uppercase tracking-wide text-white/40">Sources</div>
+        <nav class="flex-1 overflow-auto px-1.5 pb-2">
+          <button class="mb-0.5 flex w-full items-center gap-2 rounded bg-white/15 px-2 py-1.5 text-left text-xs"><span class="min-w-0 flex-1 truncate">user-apps <span class="ml-1 text-[10px] text-white/30">(yours)</span></span><span class="shrink-0 text-[10px] text-white/35">14</span></button>
+          <button class="mb-0.5 flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-white/70"><span class="min-w-0 flex-1 truncate">private-marketplace <span class="ml-1 text-[10px] text-white/30">(yours)</span></span><span class="shrink-0 text-[10px] text-white/35">0</span></button>
+        </nav>
+      </aside>
+      <div class="flex min-w-0 flex-1 flex-col">
+        <div class="flex-1 overflow-auto p-3">
+          <section class="mb-5 rounded-lg border border-white/10">
+            <header class="flex items-center justify-between gap-2 px-3 py-2"><span class="block truncate text-sm font-semibold">user-apps</span></header>
+            <div class="grid grid-cols-1 gap-2 p-3 sm:grid-cols-2">
+              <div class="rounded-md border border-white/10 bg-white/5 p-3">
+                <div class="flex items-start justify-between gap-2"><div class="text-sm font-medium leading-snug">BMAD Method</div>
+                  <div class="flex shrink-0 flex-wrap justify-end gap-1"><span class="rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] text-purple-300">spec</span><span class="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">plugin</span></div></div>
+                <div class="mt-1 line-clamp-2 text-xs text-white/50">BMAD's agile method as a BOS method pack.</div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Overlay scrim (Overlay.tsx:55) + panel. Deviation: wider than MODAL_PANEL's w-[460px] — passed as panelClassName. -->
+    <div class="absolute inset-0 z-10 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+      <div role="dialog" class="flex max-h-[780px] w-[640px] max-w-[92vw] flex-col rounded-2xl border border-white/10 bg-[#15171e] p-6 text-sm shadow-2xl">
+        <div class="mb-2 flex items-center gap-2">
+          <i data-lucide="package" class="h-4 w-4 text-white/60"></i>
+          <h3 class="text-sm font-semibold">Install BMAD Method</h3>
+          <span class="ml-auto rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white/50">release 6.12.4</span>
+        </div>
+        <div class="mb-3 text-xs leading-relaxed text-white/60">
+          Choose the modules you want. You can change this, and update BMAD, later in
+          <b class="text-white/80">Build Studio → Workflows → BMAD Method</b>.
+        </div>
+
+        <div class="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-white/50">Modules</h3>
+          <!-- module cards = SkillsGrid's checkbox card, verbatim -->
+          <div class="grid gap-1.5" style="grid-template-columns: repeat(auto-fill, minmax(260px, 1fr))">
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10">
+              <div class="mb-1 flex w-full items-center">
+                <input type="checkbox" checked disabled class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" />
+                <span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMad Method</span>
+                <span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-white/10 text-white/50">Required</span>
+              </div>
+              <span class="block text-[10px] leading-snug text-white/50">Agile AI-driven development. 5 personas · 17 workflows.</span>
+            </label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10">
+              <div class="mb-1 flex w-full items-center">
+                <input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" />
+                <span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMad Builder</span>
+              </div>
+              <span class="block text-[10px] leading-snug text-white/50">Skill, workflow, and agent builder.</span>
+            </label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10">
+              <div class="mb-1 flex w-full items-center">
+                <input type="checkbox" checked class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" />
+                <span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">Creative Intelligence Suite</span>
+              </div>
+              <span class="block text-[10px] leading-snug text-white/50">Creative thinking partners. 5 facilitators · 5 workflows.</span>
+            </label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10">
+              <div class="mb-1 flex w-full items-center">
+                <input type="checkbox" checked class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" />
+                <span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">Test Architect</span>
+              </div>
+              <span class="block text-[10px] leading-snug text-white/50">Quality strategy, test automation and release gates.</span>
+            </label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10">
+              <div class="mb-1 flex w-full items-center">
+                <input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" />
+                <span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">Game Dev Studio</span>
+              </div>
+              <span class="block text-[10px] leading-snug text-white/50">Ideate, design, and build games.</span>
+            </label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10">
+              <div class="mb-1 flex w-full items-center">
+                <input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" />
+                <span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMad Loop</span>
+                <span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-amber-400/15 text-amber-200">Needs tmux</span>
+              </div>
+              <span class="block text-[10px] leading-snug text-white/50">Builds, verifies, and retros a whole epic unattended. Its engine drives an external coding CLI in tmux — it does not run inside BOS.</span>
+            </label>
+          </div>
+
+          <!-- per-module questions: label/field grid (style guide §4) -->
+          <h3 class="pt-1 text-xs font-semibold uppercase tracking-wide text-white/50">Settings — everyone</h3>
+          <div class="grid grid-cols-[160px_1fr] items-center gap-2">
+            <label class="text-xs text-white/60">What should agents call you?</label>
+            <input value="Alex" class="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none focus:border-white/30" />
+            <label class="text-xs text-white/60">Chat language <span class="text-[10px] text-white/35">· just you</span></label>
+            <input value="English" class="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none focus:border-white/30" />
+            <label class="text-xs text-white/60">Document language</label>
+            <input value="English" class="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none focus:border-white/30" />
+            <label class="text-xs text-white/60">Output folder</label>
+            <input value="_bmad-output" class="rounded border border-white/10 bg-black/30 px-2 py-1.5 font-mono text-xs outline-none focus:border-white/30" />
+          </div>
+
+          <h3 class="pt-1 text-xs font-semibold uppercase tracking-wide text-white/50">Settings — BMad Method</h3>
+          <div class="grid grid-cols-[160px_1fr] items-start gap-2">
+            <label class="pt-0.5 text-xs text-white/60">Experience level <span class="text-[10px] text-white/35">· just you</span></label>
+            <div class="flex flex-col gap-1 text-xs text-white/80">
+              <label class="flex items-center gap-1.5"><input type="radio" name="lvl" class="accent-violet-400" /> Beginner — explain things clearly</label>
+              <label class="flex items-center gap-1.5"><input type="radio" name="lvl" checked class="accent-violet-400" /> Intermediate — balance detail with speed</label>
+              <label class="flex items-center gap-1.5"><input type="radio" name="lvl" class="accent-violet-400" /> Expert — be direct and technical</label>
+            </div>
+            <label class="pt-1.5 text-xs text-white/60">Planning documents</label>
+            <input value="_bmad-output/planning-artifacts" class="rounded border border-white/10 bg-black/30 px-2 py-1.5 font-mono text-xs outline-none focus:border-white/30" />
+            <label class="pt-1.5 text-xs text-white/60">Implementation documents</label>
+            <input value="_bmad-output/implementation-artifacts" class="rounded border border-white/10 bg-black/30 px-2 py-1.5 font-mono text-xs outline-none focus:border-white/30" />
+          </div>
+
+          <h3 class="pt-1 text-xs font-semibold uppercase tracking-wide text-white/50">Settings — Creative Intelligence Suite</h3>
+          <div class="grid grid-cols-[160px_1fr] items-start gap-2">
+            <label class="pt-0.5 text-xs text-white/60">Image generation</label>
+            <div class="flex flex-col gap-1 text-xs text-white/80">
+              <label class="flex items-center gap-1.5"><input type="checkbox" class="h-3.5 w-3.5 accent-violet-500" /> Mermaid</label>
+              <label class="flex items-center gap-1.5"><input type="checkbox" class="h-3.5 w-3.5 accent-violet-500" /> Excalidraw</label>
+              <label class="flex items-center gap-1.5"><input type="checkbox" class="h-3.5 w-3.5 accent-violet-500" /> Nano Banana</label>
+              <label class="flex items-center gap-1.5"><input type="checkbox" class="h-3.5 w-3.5 accent-violet-500" /> None / other</label>
+              <!-- the upstream default "intermediate" is not one of these options: said, not guessed -->
+              <span class="text-[10px] leading-snug text-white/40">The module's default (<span class="font-mono">intermediate</span>) is not one of its options, so nothing is preselected.</span>
+            </div>
+          </div>
+
+          <h3 class="pt-1 text-xs font-semibold uppercase tracking-wide text-white/50">Settings — Test Architect <span class="normal-case tracking-normal text-white/30">· 14 questions</span></h3>
+          <div class="grid grid-cols-[160px_1fr] items-center gap-2">
+            <label class="text-xs text-white/60">Browser during test generation</label>
+            <select class="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none focus:border-white/30">
+              <option>Auto — smart selection (recommended)</option><option>CLI only</option><option>MCP only</option><option>None</option>
+            </select>
+            <label class="text-xs text-white/60">Risk level that requires tests</label>
+            <select class="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none focus:border-white/30"><option>P1</option></select>
+            <span></span><button class="justify-self-start text-[11px] text-white/40 hover:text-white/70">Show all 14 ▾</button>
+          </div>
+        </div>
+
+        <div class="mt-4 flex items-center justify-end gap-2 border-t border-white/10 pt-3">
+          <span class="mr-auto text-[10px] text-white/35">Defaults are BMAD's own. Nothing is written until you install.</span>
+          <button class="rounded bg-white/10 px-3 py-1.5 text-xs hover:bg-white/20 disabled:opacity-40">Cancel</button>
+          <button class="rounded bg-purple-600 px-3 py-1.5 text-xs font-medium hover:bg-purple-500 disabled:opacity-40">Install</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- shared Build Studio left nav, used by states 2–6 -->
+<template id="bs-nav">
+  <nav style="width:224px" class="flex shrink-0 flex-col border-r border-white/10 bg-white/[0.02]">
+    <div class="min-h-0 flex-1 overflow-auto px-1 py-2">
+      <div class="mb-2">
+        <div class="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-white/40"><i data-lucide="workflow" class="h-[11px] w-[11px]"></i> Workflows</div>
+        <button class="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs text-white/60 hover:bg-white/10"><span class="truncate">spec-kit</span><span class="ml-auto shrink-0 text-[9px] text-white/30">12</span></button>
+        <button class="flex w-full items-center gap-1.5 rounded bg-white/15 px-2 py-1 text-left text-xs text-white"><span class="truncate">BMAD Method</span><span class="ml-auto shrink-0 rounded bg-sky-400/15 px-1 text-[9px] text-sky-200">update</span></button>
+        <button class="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs text-white/60 hover:bg-white/10"><span class="truncate">OpenSpec</span><span class="ml-auto shrink-0 text-[9px] text-white/30">5</span></button>
+      </div>
+      <div class="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-white/40"><i data-lucide="folder-git-2" class="h-[11px] w-[11px]"></i> user-specs</div>
+      <div class="px-2 py-1 text-xs text-white/60">my-product <span class="text-[9px] text-white/30">· BMAD</span></div>
+    </div>
+  </nav>
+</template>
+
+<!-- shared canvas header: WorkflowCanvas.tsx:245-335, plus the view tabs (AgentDetails' TabButton) -->
+<template id="bs-header">
+  <div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/10 px-4 py-2.5">
+    <i data-lucide="package" class="h-[14px] w-[14px] text-white/40"></i>
+    <span class="text-[13px] font-medium">BMAD Method</span>
+    <span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white/50">release 6.12.4</span>
+    <span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white/50">BMad Method · CIS · Test Architect</span>
+    <span class="inline-flex items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-200">bound to my-product</span>
+    <div class="ml-auto flex shrink-0 items-center gap-1.5">
+      <button class="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-white/60 hover:bg-white/10"><i data-lucide="git-fork" class="h-3 w-3"></i> Fork</button>
+      <button class="rounded px-2 py-1 text-[11px] text-white/50 hover:bg-white/10">Close</button>
+    </div>
+  </div>
+  <div class="flex shrink-0 items-center gap-1 border-b border-white/10 px-2">
+    <button data-tab="map" class="relative px-3 py-2 text-xs font-medium text-white/60">Map<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-tab="inside" class="relative px-3 py-2 text-xs font-medium text-white/60">Workflow<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-tab="people" class="relative px-3 py-2 text-xs font-medium text-white/60">People<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-tab="modules" class="relative px-3 py-2 text-xs font-medium text-white/60">Modules &amp; updates<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+  </div>
+</template>
+
+<!-- ═══════════════════════════════ 2 · MODULES & UPDATES ═══════════════════════════════ -->
+<section data-view-panel="modules" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Build Studio → Workflows → BMAD Method → <b class="text-white/70">Modules &amp; updates</b>. The same form as the install
+    dialog, pre-filled with the stored selection (fixes M4), read from the <i>active</i> release's registry. An update check
+    has found 6.12.4.
+  </p>
+  <div class="mx-auto mb-6 w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <div class="flex h-[760px]">
+      <div data-slot="nav"></div>
+      <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div data-slot="header" data-active="modules"></div>
+        <div class="min-h-0 flex-1 space-y-4 overflow-auto p-4">
+          <!-- release card -->
+          <div class="rounded-md border border-white/10 bg-white/[0.03]">
+            <div class="flex items-center gap-2 px-2.5 py-2">
+              <span class="text-[11px] font-semibold uppercase tracking-wide text-violet-300">BMAD release</span>
+              <span class="text-[10px] text-white/40">active 6.12.0 · previous none</span>
+              <div class="ml-auto flex items-center gap-1.5">
+                <span class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-200">6.12.4 available</span>
+                <button class="rounded bg-violet-500/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-violet-500">Review update…</button>
+              </div>
+            </div>
+            <div class="border-t border-white/10 px-2.5 py-2 text-[11px] leading-relaxed text-white/50">
+              BMAD is fetched from its own releases — <span class="font-mono text-white/60">bmad-method</span> on npm, each module
+              from the GitHub tag BMAD's registry pins. The pack is never changed. Last checked 2 minutes ago.
+              <button class="ml-1 text-white/40 hover:text-white/70">Check again</button>
+            </div>
+          </div>
+
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-white/50">Modules</h3>
+          <div class="grid gap-1.5" style="grid-template-columns: repeat(auto-fill, minmax(260px, 1fr))">
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2"><div class="mb-1 flex w-full items-center"><input type="checkbox" checked disabled class="mr-1.5 h-3.5 w-3.5 shrink-0 accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMad Method</span><span class="text-[10px] text-white/35">6.12.0</span></div><span class="block text-[10px] leading-snug text-white/50">Agile AI-driven development.</span></label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMad Builder</span><span class="text-[10px] text-white/35">v2.2.2</span></div><span class="block text-[10px] leading-snug text-white/50">Skill, workflow, and agent builder.</span></label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2"><div class="mb-1 flex w-full items-center"><input type="checkbox" checked class="mr-1.5 h-3.5 w-3.5 shrink-0 accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">Creative Intelligence Suite</span><span class="text-[10px] text-white/35">v0.3.2 · pinned</span></div><span class="block text-[10px] leading-snug text-white/50">Creative thinking partners.</span></label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2"><div class="mb-1 flex w-full items-center"><input type="checkbox" checked class="mr-1.5 h-3.5 w-3.5 shrink-0 accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">Test Architect</span><span class="text-[10px] text-white/35">v1.27.2 · pinned</span></div><span class="block text-[10px] leading-snug text-white/50">Quality strategy, test automation and release gates.</span></label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">Game Dev Studio</span><span class="text-[10px] text-white/35">v0.7.2</span></div><span class="block text-[10px] leading-snug text-white/50">Ideate, design, and build games.</span></label>
+            <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMad Loop</span><span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-amber-400/15 text-amber-200">Needs tmux</span></div><span class="block text-[10px] leading-snug text-white/50">Its engine drives an external coding CLI in tmux.</span></label>
+          </div>
+          <p class="text-[11px] text-white/40">Settings for the checked modules follow, exactly as in the install form (state 1). Saving re-renders BMAD's
+            <span class="font-mono">_bmad/config.toml</span> and <span class="font-mono">config.user.toml</span> for each bound project; <span class="font-mono">_bmad/custom/</span> is never touched.</p>
+          <div class="flex items-center gap-2">
+            <button class="rounded bg-white/10 px-3 py-1.5 text-xs hover:bg-white/20">Save</button>
+            <span class="text-[10px] text-white/35">Unchecking a module removes its personas and workflows at once — no restart.</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ 3 · UPDATE PREVIEW ═══════════════════════════════ -->
+<section data-view-panel="update" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    "Review update…" stages 6.12.4 next to the active release and reports before anything changes (§4.2 step 3).
+    Script changes are the trust decision, so they are the amber block. Illustrative numbers.
+  </p>
+  <div class="relative w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel" style="height:760px">
+    <div class="absolute inset-0 z-10 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+      <div role="dialog" class="flex max-h-[720px] w-[640px] max-w-[92vw] flex-col rounded-2xl border border-white/10 bg-[#15171e] p-6 text-sm shadow-2xl">
+        <div class="mb-2 flex items-center gap-2">
+          <i data-lucide="download" class="h-4 w-4 text-white/60"></i>
+          <h3 class="text-sm font-semibold">Update BMAD 6.12.0 → 6.12.4</h3>
+        </div>
+        <div class="mb-3 text-xs leading-relaxed text-white/60">Staged and checked. Nothing is active yet — <b class="text-white/80">Cancel</b> keeps 6.12.0.</div>
+        <div class="min-h-0 flex-1 space-y-2 overflow-y-auto">
+          <div class="flex items-start gap-2 rounded border border-white/10 bg-black/20 px-2.5 py-2 text-[11px] text-white/60"><i data-lucide="circle-check" class="mt-0.5 h-3 w-3 shrink-0 text-emerald-300"></i><span>Validates clean: every phase's workflows exist, every adapter reference resolves.</span></div>
+          <div class="rounded border border-white/10 bg-black/20 px-2.5 py-2 text-[11px] text-white/60">
+            <div class="mb-1 text-[10px] uppercase tracking-wide text-white/40">Workflows</div>
+            no workflows added, removed or renamed · 23 changed files
+          </div>
+          <div class="rounded border border-white/10 bg-black/20 px-2.5 py-2 text-[11px] text-white/60">
+            <div class="mb-1 text-[10px] uppercase tracking-wide text-white/40">Your customisations</div>
+            <div>my-product: 2 overrides — both still apply.</div>
+            <div class="mt-1 flex items-start gap-1.5 text-amber-100"><i data-lucide="alert-triangle" class="mt-0.5 h-[10px] w-[10px] shrink-0"></i><span><span class="font-mono">bmad-prd.toml</span> sets <span class="font-mono">workflow.preferences</span>, which this release no longer reads.</span></div>
+          </div>
+          <div class="rounded border border-white/10 bg-black/20 px-2.5 py-2 text-[11px] text-white/60">
+            <div class="mb-1 text-[10px] uppercase tracking-wide text-white/40">Workflow diagrams</div>
+            1 hand-drawn diagram is out of date: <b class="text-white/80">Build</b> names a step this release renamed. It will show a "diagram out of date" banner until it is redrawn.
+          </div>
+          <div class="flex items-start gap-2 rounded border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
+            <i data-lucide="triangle-alert" class="mt-0.5 h-3.5 w-3.5 shrink-0"></i>
+            <div>
+              <b>3 scripts changed.</b> BMAD's agents run these with <span class="font-mono">uv</span> in your projects.
+              <div class="mt-1 font-mono text-[10px] text-amber-100/80">resolve_config.py (+41 −12) · sprint_plan.py (+8 −3) · resolve_party.py (+22 −0)</div>
+              <button class="mt-1 text-[11px] text-amber-100/80 underline hover:text-amber-100">Show the diff</button>
+            </div>
+          </div>
+        </div>
+        <div class="mt-4 flex justify-end gap-2">
+          <button class="rounded bg-white/10 px-3 py-1.5 text-xs hover:bg-white/20">Cancel</button>
+          <button class="rounded bg-amber-400/20 px-3 py-1.5 text-xs font-medium hover:bg-amber-400/30">Trust and activate 6.12.4</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ 4 · MAP ═══════════════════════════════ -->
+<section data-view-panel="map" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Level 1 (§6.1). Lanes from BMAD's catalog <span class="font-mono">phase</span>; solid violet = <span class="font-mono">required</span>
+    (the only hard gate), dashed = BMAD's suggested next step. Persona icon from each persona's menu. ✓ = the artifact exists in the
+    bound project. Path "One epic" highlights Sprint planning → Build → Code review → Retrospective; the rest dims.
+  </p>
+  <div class="mx-auto mb-6 w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <div class="flex h-[780px]">
+      <div data-slot="nav"></div>
+      <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div data-slot="header" data-active="map"></div>
+        <!-- path selector + module filter, in the legend strip (WorkflowCanvas.tsx:337) -->
+        <div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[10px] text-white/45">
+          <span class="text-white/30">Path</span>
+          <button class="rounded px-1.5 py-0.5 text-white/50 hover:bg-white/10">Small change</button>
+          <button class="rounded px-1.5 py-0.5 text-white/50 hover:bg-white/10">One feature</button>
+          <button class="rounded bg-white/15 px-1.5 py-0.5 text-white">One epic</button>
+          <button class="rounded px-1.5 py-0.5 text-white/50 hover:bg-white/10">Whole product</button>
+          <span class="mx-2 h-3 w-px bg-white/10"></span>
+          <span class="text-white/30">Modules</span>
+          <button class="rounded bg-white/15 px-1.5 py-0.5 text-white">BMad Method</button>
+          <button class="rounded px-1.5 py-0.5 text-white/50 hover:bg-white/10">CIS</button>
+          <button class="rounded px-1.5 py-0.5 text-white/50 hover:bg-white/10">Test Architect</button>
+          <span class="ml-auto inline-flex items-center gap-1.5"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="#a78bfa"/></svg> required before</span>
+          <span class="inline-flex items-center gap-1.5"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="#ffffff40" stroke-dasharray="3 2"/></svg> usually next</span>
+        </div>
+        <div class="min-h-0 flex-1 overflow-auto bg-[#0f1117] p-4">
+          <svg width="900" height="380" class="max-w-none">
+            <defs>
+              <marker id="m-gate" markerWidth="7" markerHeight="7" refX="6" refY="2.5" orient="auto"><path d="M0,0 L0,5 L6,2.5 z" fill="#a78bfa"/></marker>
+              <marker id="m-dash" markerWidth="7" markerHeight="7" refX="6" refY="2.5" orient="auto"><path d="M0,0 L0,5 L6,2.5 z" fill="#ffffff40"/></marker>
+            </defs>
+            <!-- lanes -->
+            <g font-size="10" fill="rgba(255,255,255,0.35)">
+              <text x="10" y="16" letter-spacing="1">ANALYSIS</text><text x="230" y="16" letter-spacing="1">PLANNING</text>
+              <text x="450" y="16" letter-spacing="1">SOLUTIONING</text><text x="670" y="16" letter-spacing="1">IMPLEMENTATION</text>
+            </g>
+            <g stroke="rgba(255,255,255,0.06)"><line x1="215" y1="4" x2="215" y2="290"/><line x1="435" y1="4" x2="435" y2="290"/><line x1="655" y1="4" x2="655" y2="290"/></g>
+            <!-- edges -->
+            <path d="M150,56 C190,56 190,56 230,56" stroke="#ffffff40" stroke-dasharray="3 2" fill="none" marker-end="url(#m-dash)"/>
+            <path d="M370,56 C410,56 410,56 450,56" stroke="#a78bfa" fill="none" marker-end="url(#m-gate)"/>
+            <path d="M520,82 L520,126" stroke="#ffffff40" stroke-dasharray="3 2" fill="none" marker-end="url(#m-dash)"/>
+            <path d="M520,178 L520,222" stroke="#ffffff40" stroke-dasharray="3 2" fill="none" marker-end="url(#m-dash)"/>
+            <path d="M590,248 C630,248 630,56 670,56" stroke="#a78bfa" fill="none" marker-end="url(#m-gate)"/>
+            <path d="M740,82 L740,126" stroke="#ffffff40" stroke-dasharray="3 2" fill="none" marker-end="url(#m-dash)"/>
+            <path d="M740,178 L740,222" stroke="#ffffff40" stroke-dasharray="3 2" fill="none" marker-end="url(#m-dash)"/>
+            <path d="M300,82 L300,126" stroke="#ffffff40" stroke-dasharray="3 2" fill="none" marker-end="url(#m-dash)"/>
+            <!-- node helper: rect rx8 fill #1b1d23 stroke white/15 — selected fill #1a1830 stroke #a78bfa (WorkflowCanvas) -->
+            <!-- dimmed (not on path): opacity .35 -->
+            <g opacity="0.35"><rect x="10" y="30" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="24" y="52" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">📊 Brief</text><text x="24" y="68" fill="rgba(255,255,255,0.35)" font-size="10">✓ brief.md</text></g>
+            <g opacity="0.35"><rect x="10" y="126" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="24" y="148" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">📊 PRFAQ</text><text x="24" y="164" fill="rgba(255,255,255,0.35)" font-size="10">⇉2 sub-agents</text></g>
+            <g opacity="0.35"><rect x="10" y="222" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="24" y="244" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">📊 Deep recon</text><text x="24" y="260" fill="rgba(255,255,255,0.35)" font-size="10">⇉2–10 researchers</text></g>
+            <g opacity="0.35"><rect x="230" y="30" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="244" y="52" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">📋 PRD ★</text><text x="244" y="68" fill="rgba(255,255,255,0.35)" font-size="10">✓ prd.md · ⇉ reviewers</text></g>
+            <g opacity="0.35"><rect x="230" y="126" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="244" y="148" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">🎨 UX</text><text x="244" y="164" fill="rgba(255,255,255,0.35)" font-size="10">DESIGN.md · EXPERIENCE.md</text></g>
+            <g opacity="0.35"><rect x="450" y="30" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="464" y="52" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">🏗️ Architecture</text><text x="464" y="68" fill="rgba(255,255,255,0.35)" font-size="10">✓ ARCHITECTURE-SPINE.md</text></g>
+            <g opacity="0.35"><rect x="450" y="126" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="464" y="148" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">📋 Epics &amp; stories</text><text x="464" y="164" fill="rgba(255,255,255,0.35)" font-size="10">✓ epics.md</text></g>
+            <g><rect x="450" y="222" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="464" y="244" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">💻 Sprint planning ★</text><text x="464" y="260" fill="rgba(255,255,255,0.35)" font-size="10">✓ sprint-status.yaml</text></g>
+            <g><rect x="670" y="30" width="140" height="52" rx="8" fill="#1a1830" stroke="#a78bfa" stroke-width="1.5"/><text x="684" y="52" fill="#ddd6fe" font-size="12" font-weight="500">💻 Build ★</text><text x="684" y="68" fill="rgba(255,255,255,0.35)" font-size="10">⇉3 ↺5 ✋ · story 2 of 6</text><circle cx="798" cy="42" r="3" fill="#a78bfa" opacity="0.75"/></g>
+            <g><rect x="670" y="126" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="684" y="148" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">💻 Code review</text><text x="684" y="164" fill="rgba(255,255,255,0.35)" font-size="10">⇉3–4 reviewers</text></g>
+            <g><rect x="670" y="222" width="140" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="684" y="244" fill="rgba(255,255,255,0.85)" font-size="12" font-weight="500">💻 Retrospective</text><text x="684" y="260" fill="rgba(255,255,255,0.35)" font-size="10">→ Party mode</text></g>
+            <!-- anytime row -->
+            <text x="10" y="316" font-size="10" fill="rgba(255,255,255,0.35)" letter-spacing="1">ANYTIME</text>
+            <g font-size="11" fill="rgba(255,255,255,0.6)">
+              <rect x="10" y="326" width="880" height="34" rx="8" fill="#16181e" stroke="rgba(255,255,255,0.08)"/>
+              <text x="24" y="347">Help · Spec · Party mode · Review (⇉ lenses) · Advanced elicitation · Brainstorming · Forge idea · Project context · Customize · Correct course</text>
+            </g>
+          </svg>
+        </div>
+        <!-- inspector strip (WorkflowCanvas.tsx:460) -->
+        <div class="h-[150px] shrink-0 overflow-auto border-t border-white/10 p-3">
+          <div class="mb-2 flex items-center gap-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-white/50">Build</h3>
+            <span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white/40">required · run by Amelia 💻</span>
+            <button class="ml-auto rounded bg-violet-500/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-violet-500">Open the workflow →</button>
+          </div>
+          <p class="text-[11px] leading-relaxed text-white/50">The standard implementation flow: clarify intent, plan, implement, review, and present. Usually after
+            <b class="text-white/70">Sprint planning</b>, usually followed by <b class="text-white/70">Code review</b>. Writes to
+            <span class="font-mono text-white/60">_bmad-output/implementation-artifacts</span>.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ 5 · INSIDE A WORKFLOW ═══════════════════════════════ -->
+<section data-view-panel="inside" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Level 2 (§6.2), Build. Steps from BMAD's step files; the three reviewers from <span class="font-mono">workflow.review_layers</span>
+    <i>after</i> this project's overrides (so this is what BMAD will actually run); routes, gates and the cap from the adapter's
+    annotation. The selected reviewer is a customisation point (§7.1).
+  </p>
+  <div class="mx-auto mb-6 w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <div class="flex h-[820px]">
+      <div data-slot="nav"></div>
+      <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div data-slot="header" data-active="inside"></div>
+        <div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[10px] text-white/45">
+          <span class="text-white/30">Workflow</span>
+          <select class="rounded border border-white/10 bg-black/30 px-2 py-1 text-[11px] outline-none focus:border-white/30"><option>Build — bmad-build</option></select>
+          <span class="rounded bg-white/10 px-1.5 py-0.5 text-white/50">run by Amelia 💻</span>
+          <span class="rounded bg-white/10 px-1.5 py-0.5 text-white/50">route chosen at step 2: oneshot · dispatch</span>
+          <span class="ml-auto inline-flex items-center gap-1"><i data-lucide="split" class="h-3 w-3"></i> parallel sub-agents</span>
+          <span class="inline-flex items-center gap-1"><i data-lucide="hand" class="h-3 w-3"></i> waits for you</span>
+          <span class="inline-flex items-center gap-1"><i data-lucide="sliders-horizontal" class="h-3 w-3 text-sky-300"></i> customisable</span>
+        </div>
+        <div class="min-h-0 flex-1 overflow-auto bg-[#0f1117] p-4">
+          <svg width="900" height="380" class="max-w-none">
+            <defs>
+              <marker id="i-a" markerWidth="7" markerHeight="7" refX="6" refY="2.5" orient="auto"><path d="M0,0 L0,5 L6,2.5 z" fill="#ffffff66"/></marker>
+              <marker id="i-r" markerWidth="7" markerHeight="7" refX="6" refY="2.5" orient="auto"><path d="M0,0 L0,5 L6,2.5 z" fill="#fbbf24"/></marker>
+            </defs>
+            <!-- steps -->
+            <g font-size="12" font-weight="500">
+              <rect x="10" y="20" width="130" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="22" y="42" fill="rgba(255,255,255,0.85)">① Clarify</text>
+              <rect x="180" y="20" width="130" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="192" y="42" fill="rgba(255,255,255,0.85)">② Plan</text>
+              <rect x="340" y="28" width="54" height="36" rx="18" fill="#2a2414" stroke="#fbbf2466"/><text x="351" y="51" fill="#fde68a" font-size="11">✋ OK</text>
+              <rect x="420" y="20" width="130" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="432" y="42" fill="rgba(255,255,255,0.85)">③ Implement</text>
+              <rect x="590" y="20" width="130" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="602" y="42" fill="rgba(255,255,255,0.85)">④ Review</text>
+              <rect x="760" y="20" width="130" height="52" rx="8" fill="#1b1d23" stroke="rgba(255,255,255,0.15)"/><text x="772" y="42" fill="rgba(255,255,255,0.85)">⑤ Present</text>
+            </g>
+            <g font-size="10" fill="rgba(255,255,255,0.35)">
+              <text x="22" y="60">context sub-agent</text><text x="192" y="60">writes the spec</text>
+              <text x="432" y="60">step-03-implement.md</text><text x="602" y="60">step-04-review.md</text><text x="772" y="60">step-05-present.md</text>
+            </g>
+            <g stroke="#ffffff66" fill="none">
+              <path d="M140,46 L180,46" marker-end="url(#i-a)"/><path d="M310,46 L340,46" marker-end="url(#i-a)"/><path d="M394,46 L420,46" marker-end="url(#i-a)"/>
+              <path d="M550,46 L590,46" marker-end="url(#i-a)"/><path d="M720,46 L760,46" marker-end="url(#i-a)"/>
+            </g>
+            <!-- spawns -->
+            <g font-size="10">
+              <path d="M265,72 L265,100" stroke="#ffffff40" stroke-dasharray="3 2"/><rect x="215" y="100" width="100" height="26" rx="6" fill="#17191f" stroke="rgba(255,255,255,0.12)"/><text x="225" y="117" fill="rgba(255,255,255,0.6)">⇉ research × N</text>
+              <path d="M485,72 L485,100" stroke="#ffffff40" stroke-dasharray="3 2"/><rect x="420" y="100" width="130" height="26" rx="6" fill="#17191f" stroke="rgba(255,255,255,0.12)"/><text x="430" y="117" fill="rgba(255,255,255,0.6)">implementer (fresh)</text>
+              <path d="M655,72 L655,100" stroke="#ffffff40" stroke-dasharray="3 2"/>
+              <rect x="590" y="100" width="130" height="26" rx="6" fill="#17191f" stroke="rgba(255,255,255,0.12)"/><text x="600" y="117" fill="rgba(255,255,255,0.6)">⇉ Blind hunter</text>
+              <rect x="590" y="132" width="130" height="26" rx="6" fill="#1a1830" stroke="#a78bfa" stroke-width="1.5"/><text x="600" y="149" fill="#ddd6fe">⇉ Edge-case hunter</text><circle cx="710" cy="145" r="3" fill="#7dd3fc"/>
+              <rect x="590" y="164" width="130" height="26" rx="6" fill="#17191f" stroke="rgba(255,255,255,0.12)"/><text x="600" y="181" fill="rgba(255,255,255,0.6)">⇉ Verification gap</text>
+              <circle cx="710" cy="113" r="3" fill="#7dd3fc"/><circle cx="710" cy="177" r="3" fill="#7dd3fc"/>
+              <path d="M655,190 L655,212" stroke="#ffffff40" stroke-dasharray="3 2"/>
+              <polygon points="655,212 690,232 655,252 620,232" fill="#1b1d23" stroke="rgba(255,255,255,0.25)"/><text x="638" y="236" fill="rgba(255,255,255,0.7)">triage</text>
+            </g>
+            <!-- loop-backs (amber), routed orthogonally below the row -->
+            <g font-size="10" fill="#fcd34d" stroke-linejoin="round">
+              <path d="M620,232 H605 V345 H195 V76" stroke="#fbbf24" stroke-opacity="0.6" fill="none" marker-end="url(#i-r)"/>
+              <text x="205" y="338">intent gap → revert, back to ② with you</text>
+              <path d="M655,252 V300 H440 V130" stroke="#fbbf24" stroke-opacity="0.6" fill="none" marker-end="url(#i-r)"/>
+              <text x="450" y="293">bad spec → revert, amend, re-implement</text>
+              <path d="M690,232 H740 V88 H535 V96" stroke="#fbbf24" stroke-opacity="0.6" fill="none" stroke-dasharray="4 3" marker-end="url(#i-r)"/>
+              <text x="748" y="160">patch → same</text>
+              <text x="748" y="173">implementer*</text>
+              <text x="748" y="232" fill="rgba(255,255,255,0.4)">↺ at most 5</text>
+              <text x="748" y="245" fill="rgba(255,255,255,0.4)">rounds, then ✋</text>
+            </g>
+          </svg>
+          <p class="mt-1 text-[10px] text-white/35">* BOS cannot re-engage a delegate yet (plan §8.3): this route runs in the main agent, and is drawn dashed until it can.</p>
+        </div>
+        <!-- inspector: customisation point (generic; values come from the pack) -->
+        <div class="h-[230px] shrink-0 overflow-auto border-t border-white/10 p-3">
+          <div class="mb-2 flex items-center gap-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-white/50">Edge-case hunter</h3>
+            <span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-white/40">parallel reviewer · step ④</span>
+            <span class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-200">customisable</span>
+            <span class="ml-auto font-mono text-[10px] text-white/30">workflow.review_layers["edge-case-hunter"]</span>
+          </div>
+          <div class="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+            <div class="min-w-0 space-y-2">
+              <div class="grid grid-cols-[110px_1fr] items-center gap-2 text-[11px]">
+                <label class="text-[10px] uppercase tracking-wide text-white/40">Runs when</label>
+                <input value='review_mode = "full"' class="rounded border border-white/10 bg-black/30 px-2 py-1 font-mono text-[11px] outline-none focus:border-white/30" />
+                <label class="text-[10px] uppercase tracking-wide text-white/40">Prompt</label>
+                <div class="flex items-center gap-2"><span class="truncate font-mono text-white/60">review-prompts/edge-case-hunter.md</span><button class="rounded px-1.5 py-0.5 text-[10px] text-white/40 hover:bg-white/10">View</button><button class="rounded px-1.5 py-0.5 text-[10px] text-white/40 hover:bg-white/10">Use my own…</button></div>
+              </div>
+              <div class="flex items-center gap-2 pt-1">
+                <button class="rounded bg-white/10 px-2.5 py-1 text-[11px] hover:bg-white/20">Disable this reviewer</button>
+                <button class="rounded bg-white/10 px-2.5 py-1 text-[11px] hover:bg-white/20">+ Add a reviewer</button>
+              </div>
+            </div>
+            <div class="min-w-0 space-y-2">
+              <div class="text-[10px] uppercase tracking-wide text-white/40">Applies to</div>
+              <label class="flex items-center gap-1.5 text-[11px] text-white/80"><input type="radio" name="sc" checked class="accent-violet-400" /> This project <span class="text-white/35">(team, committed)</span></label>
+              <label class="flex items-center gap-1.5 text-[11px] text-white/80"><input type="radio" name="sc" class="accent-violet-400" /> Just me</label>
+              <div class="rounded border border-white/10 bg-black/40 px-2 py-1.5 font-mono text-[9px] leading-relaxed text-white/70">_bmad/custom/bmad-build.toml<br/>[[workflow.review_layers]]<br/>id = "edge-case-hunter"<br/>instruction = ""</div>
+              <p class="text-[9px] leading-snug text-white/30">Preview of the sparse override BMAD will merge. Nothing is written until you confirm.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ 6 · PEOPLE ═══════════════════════════════ -->
+<section data-view-panel="people" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Level 3 (§6.4): the personas of the selected modules, from each persona skill's <span class="font-mono">[agent]</span> table after
+    overrides. Master–detail like Settings → Agents (260px list, selected <span class="font-mono">border-violet-500/70 bg-white/10</span>).
+  </p>
+  <div class="mx-auto mb-6 w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <div class="flex h-[700px]">
+      <div data-slot="nav"></div>
+      <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div data-slot="header" data-active="people"></div>
+        <div class="flex min-h-0 flex-1">
+          <div class="flex w-[260px] shrink-0 flex-col border-r border-white/10 bg-white/[0.02]">
+            <div class="min-h-0 flex-1 overflow-y-auto p-2">
+              <button class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">📊 Mary</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">Business Analyst · 7 menu items</p></button>
+              <button class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">📋 John</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">Product Manager · 4 menu items</p></button>
+              <button class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">🎨 Sally</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">UX Designer · 1 menu item</p></button>
+              <button class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">🏗️ Winston</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">Architect · 2 menu items</p></button>
+              <button class="mb-1 block w-full rounded-md border border-violet-500/70 bg-white/10 px-2.5 py-2 text-left"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">💻 Amelia</span><span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-sky-400/15 text-sky-200">Customised</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">Developer · 5 menu items</p></button>
+              <div class="px-2 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-wide text-white/40">Creative Intelligence Suite</div>
+              <button class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">Brainstorming coach</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">…and 4 more</p></button>
+            </div>
+          </div>
+          <div class="min-h-0 flex-1 overflow-y-auto p-4">
+            <div class="mb-3 flex items-center gap-2"><span class="text-base">💻</span><h3 class="text-sm font-semibold">Amelia</h3><span class="text-xs text-white/50">Developer</span></div>
+            <div class="mb-4 grid grid-cols-[140px_1fr] items-start gap-2 text-xs">
+              <span class="text-white/60">Communication style</span><span class="text-white/80">Ultra-succinct. Speaks in file paths and acceptance-criteria ids.</span>
+              <span class="text-white/60">Principles</span><span class="text-white/80">3 from BMAD · <span class="text-sky-200">+1 yours</span> <button class="ml-1 text-[11px] text-white/40 hover:text-white/70">edit</button></span>
+            </div>
+            <h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-white/50">Menu</h3>
+            <div class="flex flex-col gap-1">
+              <div class="flex items-center gap-2 rounded border border-white/10 bg-white/[0.02] px-2 py-1.5"><span class="w-8 font-mono text-[11px] text-violet-300">BD</span><span class="flex-1 text-[11px] text-white">Build</span><button class="text-[10px] text-white/40 hover:text-white/70">open workflow →</button></div>
+              <div class="flex items-center gap-2 rounded border border-white/10 bg-white/[0.02] px-2 py-1.5"><span class="w-8 font-mono text-[11px] text-violet-300">QA</span><span class="flex-1 text-[11px] text-white">QA — generate E2E tests</span><button class="text-[10px] text-white/40 hover:text-white/70">open workflow →</button></div>
+              <div class="flex items-center gap-2 rounded border border-white/10 bg-white/[0.02] px-2 py-1.5"><span class="w-8 font-mono text-[11px] text-violet-300">CR</span><span class="flex-1 text-[11px] text-white">Code review</span><button class="text-[10px] text-white/40 hover:text-white/70">open workflow →</button></div>
+              <div class="flex items-center gap-2 rounded border border-white/10 bg-white/[0.02] px-2 py-1.5"><span class="w-8 font-mono text-[11px] text-violet-300">SP</span><span class="flex-1 text-[11px] text-white">Sprint planning</span><button class="text-[10px] text-white/40 hover:text-white/70">open workflow →</button></div>
+              <div class="flex items-center gap-2 rounded border border-white/10 bg-white/[0.02] px-2 py-1.5"><span class="w-8 font-mono text-[11px] text-violet-300">ER</span><span class="flex-1 text-[11px] text-white">Retrospective</span><button class="text-[10px] text-white/40 hover:text-white/70">open workflow →</button></div>
+              <div class="flex items-center gap-2 rounded border border-sky-400/20 bg-sky-400/5 px-2 py-1.5"><span class="w-8 font-mono text-[11px] text-sky-300">SR</span><span class="flex-1 text-[11px] text-white">Security review <span class="text-white/40">→ skill:my-security-review</span></span><span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-sky-400/15 text-sky-200">Yours</span></div>
+              <button class="mt-1 self-start rounded bg-white/10 px-2.5 py-1 text-[11px] hover:bg-white/20">+ Add a menu item</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- shared Settings shell for 7–8 -->
+<template id="settings-shell-left">
+  <nav class="w-44 shrink-0 overflow-auto border-r border-white/10 bg-white/[0.02] p-2">
+    <h2 class="px-2 py-1 text-xs font-semibold uppercase tracking-wide text-white/40">Settings</h2>
+    <button class="mt-0.5 block w-full truncate rounded px-2 py-1.5 text-left text-xs text-white/70 hover:bg-white/10">AI Provider</button>
+    <button class="mt-0.5 block w-full truncate rounded bg-white/15 px-2 py-1.5 text-left text-xs text-white">Agents</button>
+    <button class="mt-0.5 block w-full truncate rounded px-2 py-1.5 text-left text-xs text-white/70 hover:bg-white/10">Skills</button>
+    <button class="mt-0.5 block w-full truncate rounded px-2 py-1.5 text-left text-xs text-white/70 hover:bg-white/10">Tools</button>
+  </nav>
+</template>
+<template id="agent-list">
+  <div class="flex w-[260px] shrink-0 flex-col border-r border-white/10 bg-white/[0.02]">
+    <div class="shrink-0 border-b border-white/10 bg-white/5 px-3 py-2.5"><h2 class="mb-2 text-[11px] font-semibold uppercase tracking-wide text-white/40">Agents</h2>
+      <button class="flex w-full items-center justify-center gap-1 rounded bg-white/10 px-2.5 py-1.5 text-xs font-medium hover:bg-white/15"><i data-lucide="plus" class="h-3 w-3"></i> New agent</button></div>
+    <div class="min-h-0 flex-1 overflow-y-auto p-2">
+      <button class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">Assistant</span><span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-violet-500/25 text-violet-200">Active</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">The main chat agent.</p></button>
+      <button data-agent="researcher" class="mb-1 block w-full rounded-md border border-violet-500/70 bg-white/10 px-2.5 py-2 text-left"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">Researcher</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">Investigates a question and reports with sources.</p></button>
+      <button data-agent="gitlab" class="mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5"><div class="mb-0.5 flex items-center gap-2"><span class="min-w-0 flex-1 truncate text-xs font-medium text-white">GitLab issue agent</span></div><p class="line-clamp-2 text-[11px] leading-snug text-white/50">Triages GitLab issues into specs.</p></button>
+    </div>
+  </div>
+</template>
+<template id="agent-tabs">
+  <div class="flex shrink-0 items-center gap-1 border-b border-white/10 px-2">
+    <button data-atab="instructions" class="relative px-3 py-2 text-xs font-medium text-white/60">Instructions<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-atab="skills" class="relative px-3 py-2 text-xs font-medium text-white/60">Skills<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-atab="tools" class="relative px-3 py-2 text-xs font-medium text-white/60">Tools<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-atab="mcp" class="relative px-3 py-2 text-xs font-medium text-white/60">MCP<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <button data-atab="methods" class="relative px-3 py-2 text-xs font-medium text-white/60">Methods<span class="absolute inset-x-2 -bottom-px h-px bg-transparent"></span></button>
+    <div class="ml-auto pr-2 text-[10px] text-white/35">Saved</div>
+  </div>
+</template>
+
+<!-- ═══════════════════════════════ 7 · AGENT SKILLS ═══════════════════════════════ -->
+<section data-view-panel="skills" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Settings → Agents → Researcher → Skills, under the one rule (§11.5, §12). Researcher had no <span class="font-mono">skills:</span>
+    list, so it now has <b>none</b> — and the grid says so instead of showing everything checked. Item skills are one group each
+    (ToolAccordions' pattern; the group's checkbox writes <span class="font-mono">item:&lt;id&gt;</span>). Method-pack skills are not here at all.
+  </p>
+  <div class="mx-auto mb-6 w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <div class="flex h-[720px] text-sm">
+      <div data-slot="settings-left"></div>
+      <div class="flex flex-1 flex-col overflow-hidden p-5">
+        <h3 class="mb-3 shrink-0 text-base font-semibold">Agents</h3>
+        <div class="flex min-h-0 flex-1 overflow-hidden rounded border border-white/10">
+          <div data-slot="agent-list"></div>
+          <div class="flex min-h-0 flex-1 flex-col">
+            <div data-slot="agent-tabs" data-active="skills"></div>
+            <div class="min-h-0 flex-1 overflow-y-auto p-4">
+              <p class="mb-3 rounded border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-white/40">
+                No skills allowed. An agent has only the skills checked here — none are given by default.
+              </p>
+              <div class="flex flex-col gap-2">
+                <!-- item group, collapsed, OFF -->
+                <div class="rounded-md border border-white/10 bg-white/[0.03]">
+                  <div class="flex items-center justify-between gap-2 px-2.5 py-2">
+                    <label class="flex items-center"><input type="checkbox" class="h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" title="Allow every skill of this item, including ones it adds later" /></label>
+                    <button class="flex min-w-0 flex-1 items-center gap-1.5 text-left"><span class="inline-block shrink-0 text-[10px] text-white/40">&#9654;&#xFE0E;</span><span class="text-[11px] font-semibold uppercase tracking-wide text-violet-300">OKF Knowledge Base</span><span class="text-[10px] text-white/40">3</span></button>
+                  </div>
+                </div>
+                <!-- item group, expanded, ON — members read-only -->
+                <div class="rounded-md border border-white/10 bg-white/[0.03]">
+                  <div class="flex items-center justify-between gap-2 px-2.5 py-2">
+                    <label class="flex items-center"><input type="checkbox" checked class="h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /></label>
+                    <button class="flex min-w-0 flex-1 items-center gap-1.5 text-left"><span class="inline-block shrink-0 rotate-90 text-[10px] text-white/40">&#9654;&#xFE0E;</span><span class="text-[11px] font-semibold uppercase tracking-wide text-violet-300">Workflows</span><span class="text-[10px] text-white/40">1</span></button>
+                    <span class="shrink-0 rounded px-1.5 py-[1px] text-[9px] font-semibold uppercase tracking-wide bg-white/10 text-white/50">Whole item</span>
+                  </div>
+                  <div class="border-t border-white/10 px-2.5 py-2">
+                    <div class="grid gap-1.5" style="grid-template-columns: repeat(auto-fill, minmax(180px, 1fr))">
+                      <div class="flex flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 opacity-80"><div class="mb-1 flex w-full items-center"><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">workflow-manager</span></div><span class="block text-[10px] leading-snug text-white/50">Create, run and inspect workflows.</span></div>
+                    </div>
+                  </div>
+                </div>
+                <!-- item group, partial -->
+                <div class="rounded-md border border-white/10 bg-white/[0.03]">
+                  <div class="flex items-center justify-between gap-2 px-2.5 py-2">
+                    <label class="flex items-center"><input type="checkbox" class="partial h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /></label>
+                    <button class="flex min-w-0 flex-1 items-center gap-1.5 text-left"><span class="inline-block shrink-0 text-[10px] text-white/40">&#9654;&#xFE0E;</span><span class="text-[11px] font-semibold uppercase tracking-wide text-violet-300">Agentic Text Editor</span><span class="text-[10px] text-white/40">1 of 2</span></button>
+                    <button class="rounded px-1.5 py-0.5 text-[10px] text-white/50 transition-colors hover:bg-white/10 hover:text-white/80">Use the whole item</button>
+                  </div>
+                </div>
+                <!-- BOS/user library skills: ungrouped grid, as today -->
+                <h3 class="pt-2 text-xs font-semibold uppercase tracking-wide text-white/50">Your skills</h3>
+                <div class="grid gap-1.5" style="grid-template-columns: repeat(auto-fill, minmax(180px, 1fr))">
+                  <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">deep-research</span></div><span class="block text-[10px] leading-snug text-white/50">Multi-step web research with sources.</span></label>
+                  <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">summarize-a-web-page</span></div><span class="block text-[10px] leading-snug text-white/50">Fetch a page and summarise it.</span></label>
+                  <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">recall-long-term-memory</span></div><span class="block text-[10px] leading-snug text-white/50">Search the agent's memory.</span></label>
+                  <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">senior-solution-architect</span></div><span class="block text-[10px] leading-snug text-white/50">C4, ADRs, architecture reviews.</span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ 8 · AGENT METHODS ═══════════════════════════════ -->
+<section data-view-panel="methods" class="hidden flex-col items-center">
+  <p class="my-3 w-[1180px] max-w-[98vw] text-[11px] text-white/45">
+    Settings → Agents → GitLab issue agent → <b class="text-white/70">Methods</b> (§11.2 point 5). One switch per installed method,
+    for an agent that uses a method <i>outside</i> a project bound to it. Replaces listing <span class="font-mono">spec-kit-driver</span>
+    as a skill. A run inside a bound project gets that project's method anyway.
+  </p>
+  <div class="mx-auto mb-6 w-[1180px] max-w-[98vw] overflow-hidden rounded-lg border border-white/10 panel">
+    <div class="flex h-[560px] text-sm">
+      <div data-slot="settings-left"></div>
+      <div class="flex flex-1 flex-col overflow-hidden p-5">
+        <h3 class="mb-3 shrink-0 text-base font-semibold">Agents</h3>
+        <div class="flex min-h-0 flex-1 overflow-hidden rounded border border-white/10">
+          <div data-slot="agent-list" data-selected="gitlab"></div>
+          <div class="flex min-h-0 flex-1 flex-col">
+            <div data-slot="agent-tabs" data-active="methods"></div>
+            <div class="min-h-0 flex-1 overflow-y-auto p-4">
+              <div class="grid gap-1.5" style="grid-template-columns: repeat(auto-fill, minmax(240px, 1fr))">
+                <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" checked class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">spec-kit</span><span class="text-[10px] text-white/35">built-in</span></div><span class="block text-[10px] leading-snug text-white/50">Specify → clarify → plan → tasks → implement.</span></label>
+                <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">BMAD Method</span><span class="text-[10px] text-white/35">6.12.4</span></div><span class="block text-[10px] leading-snug text-white/50">BMad Method · CIS · Test Architect.</span></label>
+                <label class="flex cursor-pointer flex-col items-start rounded-md border border-white/10 bg-white/5 p-2 transition-colors hover:border-white/20 hover:bg-white/10"><div class="mb-1 flex w-full items-center"><input type="checkbox" class="mr-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-violet-500" /><span class="min-w-0 flex-1 truncate text-[11px] font-medium text-white">OpenSpec</span></div><span class="block text-[10px] leading-snug text-white/50">Proposal → specs → design → tasks.</span></label>
+              </div>
+              <p class="mt-3 text-[11px] leading-relaxed text-white/40">The agent gets the method's entry point and catalog, not its individual skills. Which modules
+                and release apply is the method's own setting (Build Studio → Workflows).</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  // stamp the shared fragments
+  const fill = (slot, tplId) => document.querySelectorAll(`[data-slot="${slot}"]`).forEach((el) => {
+    el.replaceWith(document.getElementById(tplId).content.cloneNode(true));
+  });
+  document.querySelectorAll('[data-slot="header"]').forEach((el) => {
+    const frag = document.getElementById("bs-header").content.cloneNode(true);
+    const active = el.dataset.active;
+    frag.querySelectorAll("[data-tab]").forEach((b) => {
+      if (b.dataset.tab === active) { b.className = "relative px-3 py-2 text-xs font-medium text-white"; b.querySelector("span").className = "absolute inset-x-2 -bottom-px h-px bg-white"; }
+    });
+    el.replaceWith(frag);
+  });
+  document.querySelectorAll('[data-slot="agent-tabs"]').forEach((el) => {
+    const frag = document.getElementById("agent-tabs").content.cloneNode(true);
+    const active = el.dataset.active;
+    frag.querySelectorAll("[data-atab]").forEach((b) => {
+      if (b.dataset.atab === active) { b.className = "relative px-3 py-2 text-xs font-medium text-white"; b.querySelector("span").className = "absolute inset-x-2 -bottom-px h-px bg-white"; }
+    });
+    el.replaceWith(frag);
+  });
+  fill("nav", "bs-nav");
+  fill("settings-left", "settings-shell-left");
+  document.querySelectorAll('[data-slot="agent-list"]').forEach((el) => {
+    const frag = document.getElementById("agent-list").content.cloneNode(true);
+    const sel = el.dataset.selected;
+    if (sel) frag.querySelectorAll("[data-agent]").forEach((b) => {
+      b.className = b.dataset.agent === sel
+        ? "mb-1 block w-full rounded-md border border-violet-500/70 bg-white/10 px-2.5 py-2 text-left"
+        : "mb-1 block w-full rounded-md border border-transparent px-2.5 py-2 text-left hover:border-white/20 hover:bg-white/5";
+    });
+    el.replaceWith(frag);
+  });
+  document.querySelectorAll("input.partial").forEach((i) => { i.indeterminate = true; });
+  lucide.createIcons();
+
+  const btns = document.querySelectorAll(".vbtn");
+  btns.forEach((b) => b.addEventListener("click", () => {
+    btns.forEach((x) => { x.className = "vbtn rounded px-2 py-1 text-xs text-white/70 hover:bg-white/10"; });
+    b.className = "vbtn rounded bg-white/15 px-2 py-1 text-xs";
+    const v = b.dataset.view;
+    document.querySelectorAll("[data-view-panel]").forEach((p) => {
+      const on = p.dataset.viewPanel === v;
+      p.classList.toggle("hidden", !on);
+      p.classList.toggle("flex", on);
+    });
+  }));
+</script>
+</body>
+</html>

@@ -20,8 +20,11 @@ export function crossDeviceRoot(from: string): string | null {
       let root: string;
       try {
         root = mkdtempSync(join(candidate, "bos-xdev-"));
-      } catch {
-        continue; // candidate absent or not writable on this machine
+      } catch (err) {
+        // Candidate absent, read-only or not writable on this machine: try the next.
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "EACCES" || code === "EROFS" || code === "EPERM") continue;
+        throw err;
       }
       const link = join(root, "probe.lnk");
       try {

@@ -2,7 +2,8 @@ import "server-only";
 import type { AssistantTool, ToolExecuteResult } from "../../tools";
 import { serverTool, parallel, schema, p } from "./util";
 import * as vfs from "@/os/vfs";
-import { mimeForPath } from "@/lib/mime";
+import { getMimeDatabase } from "@/lib/mime/database";
+import { mimeForName } from "@/lib/mime/resolve";
 
 // Lets an agent actually SEE an image (real visual understanding), rather
 // than only reading file bytes as text — the multimodal counterpart to
@@ -51,7 +52,7 @@ export function viewImageTools(): Record<string, AssistantTool> {
       async (input): Promise<string | ToolExecuteResult> => {
         const path = String(input.path ?? "").trim();
         if (!path) return "Error: view_image: path is required.";
-        const mimeType = mimeForPath(path);
+        const mimeType = mimeForName(await getMimeDatabase(), path) ?? "application/octet-stream";
         if (!SUPPORTED_IMAGE_MIME.has(mimeType)) {
           return `Error: view_image: unsupported or non-image file type (${mimeType}) — supported: ${[...SUPPORTED_IMAGE_MIME].join(", ")}.`;
         }

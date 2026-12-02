@@ -11,6 +11,12 @@ import selfHealPlugin, {
 import { listCases } from "../../src/lib/self-heal/store";
 import * as intake from "../../src/lib/self-heal/intake";
 import { useSelfHealTestRoot } from "./_test-env";
+import { selfHealDir } from "../../src/lib/self-heal/store";
+import { composeHooks, type HookFailure } from "../../src/lib/assistant/hooks";
+import { pluginHookSets } from "../../src/lib/plugins/registry";
+import { logger } from "../../src/lib/logging/server-logger";
+import { mkdirSync, rmSync, writeFileSync } from "fs";
+import path from "path";
 
 // 031-self-healing FR-002/FR-003 — the trigger-capture plugin.
 //
@@ -213,14 +219,50 @@ test.describe("afterToolCall → intake", () => {
     }
   });
 
-  test("a hook failure never propagates into the run", async () => {
+  test("a hook failure never propagates into the run — the shared guard reports it with its cause", async () => {
+    // The containment is the hook guard's (055 D-5): the hook used to wrap its
+    // body in a bare `catch {}`, so a broken trigger capture left no trace.
     const root = useSelfHealTestRoot("plugin-safe");
     try {
       root.writeConfig({ enabled: true, "triggers.hardError": true });
-      // A malformed call object would throw inside the handler; the hook must
-      // swallow it — a broken trigger capture is not worth failing a turn over.
-      await hook(undefined as unknown as typeof call, "Error: x", ctx);
+      const reports: Array<{ msg: string; failure: HookFailure }> = [];
+      const composed = composeHooks(pluginHookSets([selfHealPlugin]), (msg, failure) => reports.push({ msg, failure }));
+      // A malformed call object throws inside the handler.
+      await composed.afterToolCall!(undefined as unknown as typeof call, "Error: x", ctx);
+      expect(reports).toHaveLength(1);
+      expect(reports[0].msg).toMatch(/^hook afterToolCall of bos-self-heal failed: /);
+      expect(reports[0].failure).toMatchObject({ kind: "failed", set: "bos-self-heal", cause: expect.any(Error) });
     } finally {
+      await root.cleanup();
+    }
+  });
+
+  test("a failed intake is logged with its cause, and the run is not affected", async () => {
+    const root = useSelfHealTestRoot("plugin-intake-fails");
+    const dir = selfHealDir();
+    try {
+      root.writeConfig({ enabled: true, "triggers.hardError": true });
+      intake._setSpineAgentHooksForTests({ diagnose: async () => ({ ok: false }) });
+      // Occupy the case store's directory with a regular file, so creating the
+      // case fails.
+      rmSync(dir, { recursive: true, force: true });
+      mkdirSync(path.dirname(dir), { recursive: true });
+      writeFileSync(dir, "not a directory");
+      const records: Array<{ level: string; component: string; msg: string; err?: unknown }> = [];
+      const svc = logger();
+      const originalLog = svc.log.bind(svc);
+      svc.log = (input) => void records.push({ level: input.level, component: input.component, msg: input.msg, err: input.err });
+      try {
+        await hook(call, "Error: file_read: permission denied reading /Documents/x.md", ctx);
+        await drainPendingIntakes();
+      } finally {
+        svc.log = originalLog;
+      }
+      const report = records.find((r) => r.level === "error" && r.component === "self-heal");
+      expect(report?.msg).toMatch(/intake failed/);
+      expect(report?.err).toBeTruthy();
+    } finally {
+      rmSync(dir, { force: true });
       await root.cleanup();
     }
   });

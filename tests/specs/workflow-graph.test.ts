@@ -12,67 +12,52 @@
 //   npm run test:unit -- tests/specs/workflow-graph.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
 import { workflowGraph } from "../../src/lib/specs/method/graph";
-import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
+import { loadSpeckitBos } from "./_speckit-bos";
 import type { MethodDescriptor } from "../../src/lib/specs/method/types";
 
-const SPEC_KIT = loadBuiltinDescriptor() as MethodDescriptor;
+// BOS's spec-kit pipeline: the flavor since 090.
+const SPEC_KIT = loadSpeckitBos() as MethodDescriptor;
 
-/** BMAD and OpenSpec ship in the marketplace repo, not this one. Absent is a
- *  real state on a fresh checkout — but it must SKIP LOUDLY, never pass
- *  vacuously. A green tick over an unread file is worse than a red one. */
-function marketplacePack(id: string): MethodDescriptor | null {
-  for (const base of [
-    join(process.cwd(), "data", "user-apps", "items", id, "method", "method.json"),
-    join(process.cwd(), "..", "bos-marketplace", "items", id, "method", "method.json"),
-  ]) {
-    if (existsSync(base)) return JSON.parse(readFileSync(base, "utf8")) as MethodDescriptor;
-  }
-  return null;
-}
 
 test("spec-kit: the DEFAULT method declares no gates at all", () => {
   const g = workflowGraph(SPEC_KIT);
-  expect(SPEC_KIT.phases, "12 phases since 051 added ui-design, design and review").toHaveLength(12);
+  expect(SPEC_KIT.phases, "upstream's nine and BOS's four (091)").toHaveLength(13);
   expect(g.edges.filter((e) => e.kind === "gate"), "and ZERO gates — the fact the first design missed").toEqual([]);
 
-  // 8 edge records over 6 distinct pairs: `specify->plan` and `plan->tasks` are
-  // each declared twice, once as an artifact dependency and once as data flow.
-  // Both are kept — collapsing them would hide an enforced edge behind a derived
+  // `specify->plan`, `plan->tasks`, `design->review` and `tasks->test` are each
+  // declared twice, once as an artifact dependency and once as data flow. Both
+  // are kept — collapsing them would hide an enforced edge behind a derived
   // one, which matters for OpenSpec.
-  expect(g.edges).toHaveLength(8);
-  expect(new Set(g.edges.map((e) => `${e.from}->${e.to}`)).size, "6 links, which is what the UI counts").toBe(6);
   expect(g.edges.map((e) => `${e.from}->${e.to}:${e.kind}`).sort()).toEqual([
+    "design->review:artifact",
+    "design->review:flow",
     "plan->tasks:artifact",
     "plan->tasks:flow",
     "specify->clarify:flow",
-    "specify->design:flow",
+    "specify->design:artifact",
     "specify->plan:artifact",
     "specify->plan:flow",
-    "specify->review:flow",
+    "specify->ui-design:artifact",
     "tasks->implement:flow",
+    "tasks->test:artifact",
+    "tasks->test:flow",
   ]);
+  expect(new Set(g.edges.map((e) => `${e.from}->${e.to}`)).size, "8 links, which is what the UI counts").toBe(8);
   expect(g.unreadable, "every file reference in spec-kit is understood").toEqual([]);
 });
 
-test("spec-kit: 5 of 12 phases are isolated, each with a reason", () => {
+test("spec-kit: 4 of 13 phases are isolated, each with a reason", () => {
   // Reporting this honestly is the point. It answers a question nothing else in
   // BOS does: which steps can BOS actually observe?
   const g = workflowGraph(SPEC_KIT);
   const byId = Object.fromEntries(g.isolated.map((i) => [i.id, i.reason]));
-  expect(Object.keys(byId).sort()).toEqual(["analyze", "constitution", "converge", "test", "ui-design"]);
+  expect(Object.keys(byId).sort()).toEqual(["analyze", "checklist", "constitution", "converge"]);
 
   expect(byId.analyze, "declares rules: [] — it never reports automatically").toBe("no-rules");
+  expect(byId.converge, "upstream's: it appends tasks, which nothing can tell from tasks.md (091 D3)").toBe("no-rules");
   expect(byId.constitution, "reads a store-scoped file no phase here produces").toBe("reads-outside");
-  expect(byId.converge, "writes discrepancies.md; nothing consumes it").toBe("output-unused");
-  expect(byId.test, "writes test-results.md; nothing consumes it").toBe("output-unused");
-  // ui-design writes a mockup nothing reads, and — being optional — has no
-  // `pending` clause tying it to spec.md. So it is genuinely unlinked: the
-  // pipeline's ORDER puts it third, but no DEPENDENCY connects it. That gap
-  // between declared sequence and declared dependency is real and visible here.
-  expect(byId["ui-design"], "writes mockup.html; nothing consumes it").toBe("output-unused");
+  expect(byId.checklist, "its checklists feed no other phase").toBe("unconnected");
 });
 
 test("a store-scoped read never matches a unit-scoped write of the same name", () => {
@@ -111,66 +96,24 @@ test("an artifact with no producer is normal, not malformed", () => {
   expect(() => workflowGraph(SPEC_KIT)).not.toThrow();
 });
 
-test("BMAD: no gates either, and MOST of it is optional", () => {
-  const bmad = marketplacePack("bmad");
-  test.skip(!bmad, "BMAD is not installed — install the pack to cover it");
-  const g = workflowGraph(bmad!);
-
-  // 10 since 048 T024 added `spec` and `retrospective`. `bmad-spec` is the
-  // centre of v6's epic path and the pack had no phase for it at all.
-  expect(bmad!.phases).toHaveLength(10);
-
-  // The correction that matters. Upstream: "These are independent tools, not
-  // stages. Pick the ones the gap calls for, in any order" and "Size Follows the
-  // Intent". The pack used to present 8 unconditional steps; 9 of 10 are now
-  // declared skippable, which is what the method actually says.
-  expect(bmad!.phases.filter((p) => p.optional).map((p) => p.id).sort()).toEqual([
-    "architecture", "brief", "epics", "prd", "principles", "retrospective", "review", "spec", "ux",
-  ]);
-  expect(bmad!.phases.filter((p) => !p.optional).map((p) => p.id), "only the work itself is not").toEqual(["stories"]);
-
-  expect(g.edges.filter((e) => e.kind === "gate")).toEqual([]);
-  expect(g.edges).toHaveLength(6);
-  expect(new Set(g.edges.map((e) => `${e.from}->${e.to}`)).size, "4 links").toBe(4);
-  expect(g.isolated.map((i) => i.id).sort()).toEqual([
-    "principles", "retrospective", "review", "spec", "stories", "ux",
-  ]);
-});
-
-test("OpenSpec: the one pack that uses enforced gates", () => {
-  const os = marketplacePack("openspec");
-  test.skip(!os, "OpenSpec is not installed — install the pack to cover it");
-  const g = workflowGraph(os!);
-  expect(os!.phases).toHaveLength(7);
-  expect(g.edges.filter((e) => e.kind === "gate"), "6 gates — the only pack that declares any").toHaveLength(6);
-  expect(new Set(g.edges.map((e) => `${e.from}->${e.to}`)).size, "6 links").toBe(6);
-  expect(g.isolated.map((i) => i.id)).toEqual(["context"]);
-
-  // 12 RECORDS, not 6. Pinned because the distinct-pair count above is blind to
-  // the thing that was wrong here: this pack's `artifacts[].requires` named PHASE
-  // ids where the schema says artifact ids (`"proposal"` for `"proposal.md"`), so
-  // `graph.ts` looked each one up in a map keyed by artifact id, found nothing,
-  // and dropped it. Four of its five artifact dependencies were silently missing
-  // and every assertion in this test still passed, because each dropped edge
-  // duplicated a gate pair that was already counted.
-  //
-  // 051 T023's validator caught it. The record count is what would have.
-  expect(g.edges).toHaveLength(12);
-  expect(g.edges.filter((e) => e.kind === "artifact").map((e) => `${e.from}->${e.to}`).sort()).toEqual([
-    "design->tasks",
-    "proposal->design",
-    "proposal->specs",
-    "proposal->ui",
-    "specs->tasks",
-  ]);
-});
+// The shipped packs' own structure (BMAD's optional steps, OpenSpec's gates)
+// is pinned in each item's tests (081 D7) — it used to be read here from
+// ../bos-marketplace, and skipped wherever that checkout was absent.
 
 test("the same pair can be BOTH a gate and a data flow, and both survive", () => {
-  // OpenSpec declares tasks->apply as a gate AND apply reads tasks.md. Collapsing
-  // them would hide the ENFORCED edge behind the derived one.
-  const os = marketplacePack("openspec");
-  test.skip(!os, "OpenSpec is not installed");
-  const g = workflowGraph(os!);
+  // A phase that requires another AND reads the file it produces: collapsing
+  // the two would hide the ENFORCED edge behind the derived one.
+  const d: MethodDescriptor = {
+    ...SPEC_KIT,
+    id: "gate-and-flow",
+    artifacts: [{ id: "tasks.md", generates: "tasks", requires: [] }],
+    artifactOrder: ["tasks.md"],
+    phases: [
+      { id: "tasks", label: "Tasks", requires: [], rules: [{ when: { kind: "nonEmpty", file: { rel: "tasks.md" } }, then: "done" }] },
+      { id: "apply", label: "Apply", requires: ["tasks"], rules: [{ when: { kind: "checklist", file: { rel: "tasks.md" }, quantifier: "all" }, then: "done" }] },
+    ],
+  };
+  const g = workflowGraph(d);
   const kinds = g.edges.filter((e) => e.from === "tasks" && e.to === "apply").map((e) => e.kind).sort();
   expect(kinds).toEqual(["flow", "gate"]);
 });

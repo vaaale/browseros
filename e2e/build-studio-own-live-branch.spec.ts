@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "./fixtures";
+import { freshConversation } from "./_chat";
 
 // Regression test for a real production report: content the agent wrote via
 // file_write on an active `bos/*` feature branch only shows up in Build
@@ -19,7 +20,10 @@ import { test, expect, type Page } from "./fixtures";
 const OWN_BRANCH = "bos/testfixture-e2e-own-work";
 const FOREIGN_BRANCH = "bos/testfixture-e2e-someone-branch";
 
-function tree() {
+/** The tree as the server answers it for `branch`: a store that rides the
+ *  branch says so itself (`liveBranch`, computed per store by specTree), and the
+ *  badge reads that, not the dropdown. */
+function tree(branch: string | null) {
   return {
     tree: [
       {
@@ -29,6 +33,7 @@ function tree() {
         path: "user-specs",
         owner: "user",
         writable: true,
+        ...(branch === OWN_BRANCH ? { liveBranch: OWN_BRANCH } : {}),
         children: [
           {
             type: "feature",
@@ -62,7 +67,7 @@ async function stubBackend(page: Page): Promise<void> {
     const url = new URL(req.url());
     if (req.method() !== "GET") return route.continue();
     if (!url.searchParams.has("path")) {
-      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(tree()) });
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(tree(url.searchParams.get("branch"))) });
     }
     const branch = url.searchParams.get("branch");
     const liveBranch = url.searchParams.get("liveBranch");
@@ -79,6 +84,11 @@ async function openBuildStudio(page: Page) {
   // collapsed, so this mock's spec.md files (one level below each feature)
   // never render without expanding their feature first.
   await expect(win.getByTestId("build-studio-tree").getByText("User specs")).toBeVisible({ timeout: 20000 });
+  // The branch this test picks belongs to the conversation it is picked in.
+  // On the build-studio agent's shared, most recent one it outlived a failed
+  // run of this test and put every later Build Studio test on a branch that
+  // does not exist (build-studio.spec's item rendered no files).
+  await freshConversation(page, win, "build-studio");
   return win;
 }
 

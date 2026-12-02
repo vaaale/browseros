@@ -153,6 +153,9 @@ test("no module is DECLARED that the pack cannot back with agents", () => {
   // The bug this pack shipped twice: declaring bmb/cis with agentsDir paths that
   // never existed. BMB contributes SKILLS and no agents, so it needs no module
   // declaration at all — `modules[]` gates AGENT roots.
+  // Guarded like every other test here: without it this one alone failed in
+  // any checkout that has not cloned the BMAD item (a fresh clone, a worktree).
+  test.skip(upstream() === null, "BMAD is not installed");
   const d = JSON.parse(readFileSync(join(PACK, "method.json"), "utf8")) as {
     modules?: Array<{ id: string; agentsDir?: string }>;
   };

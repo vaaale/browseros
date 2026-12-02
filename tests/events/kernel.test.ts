@@ -65,31 +65,23 @@ test.describe("event kernel", () => {
     }
   });
 
-  test("register / unregister a UI handler and set/clear a preference", async () => {
-    const { cleanup } = useEventTestRoot("kernel-ui-handlers");
+  test("register / unregister a headless handler", async () => {
+    const { cleanup } = useEventTestRoot("kernel-headless-handlers");
     try {
       await kernel.startEventKernel();
       await kernel.register({
-        handlerId: "ui-1",
+        handlerId: "h-1",
         eventType: "com.bos.test.three",
-        mode: "ui",
+        mode: "headless",
         ownerId: "test",
-        displayName: "UI One",
+        displayName: "One",
         enabled: true,
         timeoutMs: 30_000,
-        declaredBy: "manifest",
-        launch: { appId: "test" },
+        declaredBy: "service",
       });
-
-      const pref = await kernel.setPreference("com.bos.test.three", "ui-1");
-      expect(pref?.preferredHandlerId).toBe("ui-1");
-      expect(kernel.getPreference("com.bos.test.three")?.preferredHandlerId).toBe("ui-1");
-
-      await kernel.setPreference("com.bos.test.three", null);
-      expect(kernel.getPreference("com.bos.test.three")).toBeUndefined();
-
-      await kernel.unregister("ui-1", "test");
-      expect(store.getHandler("ui-1")).toBeUndefined();
+      expect(store.getHandler("h-1")?.eventType).toBe("com.bos.test.three");
+      await kernel.unregister("h-1", "test");
+      expect(store.getHandler("h-1")).toBeUndefined();
     } finally {
       await cleanup();
     }
@@ -100,16 +92,16 @@ test.describe("event kernel", () => {
     try {
       await kernel.startEventKernel();
       await kernel.register({
-        handlerId: "ui-2",
+        handlerId: "h-2",
         eventType: "com.bos.test.four",
-        mode: "ui",
+        mode: "headless",
         ownerId: "owner-a",
-        displayName: "UI Two",
+        displayName: "Two",
         enabled: true,
         timeoutMs: 30_000,
-        declaredBy: "manifest",
+        declaredBy: "service",
       });
-      await expect(kernel.unregister("ui-2", "owner-b")).rejects.toThrow();
+      await expect(kernel.unregister("h-2", "owner-b")).rejects.toThrow();
     } finally {
       await cleanup();
     }

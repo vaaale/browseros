@@ -33,25 +33,29 @@ Developer.
     (`FeatureBranchSelector`, `src/components/apps/assistant/AgentSelector.tsx`); no separate
     Build Studio branch picker exists. The whole store's write-availability is shown as one
     badge next to its group header (`data-testid="user-specs-branch-badge"`), not per-Project.
-- **Item-owned stores are branch-coupled too** — an `owner: "item"` store (an installed
-  marketplace item's own `spec/` folder, `item-stores.ts`) has no Project of its own, and
-  no activation state of its own either. Its content lives in `data/user-apps`, which the
-  Supervisor mounts as a worktree on the active `bos/*` feature branch (`coupled-repos.mjs`'s
-  `coupledReposFor`), so an item's spec travels with its app/service code AND with BOS's
+- **Item-owned stores are branch-coupled too** — an `owner: "item"` store (the `spec/`
+  folder of an item in one of the user's own marketplaces, `item-stores.ts`) has no Project
+  of its own, and no activation state of its own either. Its content lives in its
+  marketplace, `data/user-marketplaces/<m>`, which the Supervisor mounts as a worktree on a
+  `bos/*` feature branch **scoped to that marketplace** (`coupled-repos.mjs`'s
+  `coupledReposFor`, 071), so an item's spec travels with its app/service code AND with BOS's
   own source, and promotes or discards as ONE operation. Writes therefore require the same
-  active feature branch every other writable store does (`spec-fs.ts`'s `prepareWrite`,
-  unconditional — only branch ROUTING is Supervisor-conditional), and the elicitation the
-  agent hits is the same `dev_branch_request` one. Because `user-apps` is a different repo
+  active feature branch every other writable store does (`branch-route.ts`'s
+  `prepareStoreWrite`, unconditional), and the elicitation the
+  agent hits is the same `dev_branch_request` one. Because a marketplace is a different repo
   from the `<codeWorktree>/specs/<storeId>` mounts, item stores get their own resolver
-  (`branchItemStoreRoot` → `<previewDataDir>/user-apps/items/<id>/spec`) — a path difference,
-  not a policy difference. History and `git show <ref>:<path>` go through `store.repoRoot`
-  (the `user-apps` repo) + `storeRepoRelative()`, never the store root, which has no `.git`
+  (`branchItemStoreRoot` → `<previewDataDir>/user-marketplaces/<m>/items/<id>/spec`, or the
+  item's own spec folder on the branch, 087) — a path
+  difference, not a policy difference; it refuses a branch that couples another marketplace
+  (or none), since the item is not on it. History and `git show <ref>:<path>` go through
+  `store.repoRoot` (the marketplace's repo) + `storeRepoRelative()`, never the store root, which has no `.git`
   of its own. The Supervisor's global **app-candidate** branch — a second, in-place branch
   scheme over the same repo, with its own per-item Activate/Promote/Discard row in this app
   and "Promote app"/"Discard app" buttons in `VersionControls.tsx` — is **retired**.
 - **An app CREATED on a branch is discovered through that branch.** `listItemStores(branch)`
-  scans `data/user-apps/items` **and** the branch's own clone
-  (`<previewDataDir>/user-apps/items`), unioned by id with base winning a collision;
+  scans every one of the user's marketplaces (`data/user-marketplaces/*/items`) **and** the
+  branch's own marketplace mount (`<previewDataDir>/user-marketplaces/<m>/items`), unioned by
+  id with base winning a collision; each store carries its `marketplaceId`;
   `listStores`/`getStore`/`resolveOpStore` thread the branch through to it. Without this the
   SET of items came from base while their CONTENT was read through the branch — so a new app,
   which by construction exists only on the branch (every `app_spec_*` write is refused without
@@ -68,20 +72,47 @@ Developer.
 - **Spec jail** — `src/lib/dev/spec-fs.ts`: MULTI-ROOT `list/read/write/edit/search` over
   the stores, still used by the Build Studio **app**'s own `/api/specs` route (the
   three-pane UI's tree/viewer, plus `DELETE`/`PATCH` for file remove/rename). Paths are
-  STORE-PREFIXED `<storeId>/<rel>`; reads span all stores. `prepareWrite()` refuses a
-  non-writable store outright (`bos-system-specs`, unconditionally — branch or not), then
-  requires an explicit `ctx.branch` (the real `bos/*` feature branch) for every other
-  directory-scanned store, plus a path inside a Project (creating a Project's own
-  `project.json` is exempt — bootstrapping a folder shouldn't need a branch selected
-  first). Item-owned stores are exempt from both checks — writes go straight through
-  (`commitScoped`), riding whatever branch `data/user-apps` currently has checked out.
-  `ctx.branch` resolves to a LIVE, writable worktree via `branchSpecsRoot`/`supervisorBegin`
+  STORE-PREFIXED `<storeId>/<rel>`; reads span all stores.
+- **One route, two doors** — `src/lib/specs/branch-route.ts`. A spec store is reached
+  through this module (Build Studio, `app_spec_*`) and through the VFS's `/Specs/<store>`
+  and `/Projects/<id>` (`src/os/fs/spec-fs.ts`). Both call the ONE router, so which branch
+  copy an operation resolves to, the write gate and the path rules are stated once —
+  they used to be two copies that had drifted three ways (`tests/specs/spec-doors-contract.test.ts`
+  runs the same cases through both doors and requires the same outcome):
+  - **The gate** (`storeWriteRefusal`): a read-only store (`bos-system-specs`) is refused
+    branch or not; every other write needs a branch (`BranchRequiredError`, code
+    `branch_required`); the branch must be a feature branch (`bos/<name>`, `prj/<name>`) —
+    checked before it reaches git or the Supervisor, on reads too.
+  - **Coupling** — the Supervisor's own rule (`coupledReposFor`): a BrowserOS branch
+    (`bos-core` or unscoped) couples `user-specs`; a `repository` branch that repository;
+    a marketplace-item branch no directory store. A store the branch does not couple is
+    READ from base (its content is not on the branch) and never WRITTEN
+    (`StoreNotOnBranchError`).
+  - **Where the branch copy is.** Under the Supervisor, its mount (`<worktree>/specs/<id>`,
+    or a `prj/*` branch's workspace); a missing mount or a failed `begin` FAILS the read
+    as well as the write, naming the branch and the cause (`BranchNotMountedError`) — base
+    is never read in its place (038 FR-015). Without a Supervisor, a worktree of the store
+    on the branch under `<specs root>/.worktrees/` — a write creates it; a read before any
+    write finds the branch not yet cut in this store, whose content is therefore base's.
+    A write never lands on the store's default branch.
+  - **Paths** (`assertWritablePath`): never inside `.git`; never the store root itself; and
+    in a store whose root holds Projects (`user-specs`, a marketplace store), no loose file
+    at the root except what the store keeps there (`STORE_ROOT_KEEP`: `spec-store.json`
+    and `overview.md`). Record gaps and open decisions in the spec that owns them.
+    A registered repository and an item have no such
+    root rule — the repository and the item are each one project.
+  - Then a method's frozen sections (`assertEditablePath`). `prepareStoreWrite` runs all of
+    it, in that order, for every write through either door.
+  An item-owned store's writes commit with `commitScoped` in its marketplace's mount on the
+  branch.
+  `ctx.branch` resolves to a LIVE, writable worktree
   — distinct from `readFileAt(path, branch)`, which reads a READ-ONLY draft branch (020,
-  `git show`, no checkout); `/api/specs`'s GET route exposes the live path as a separate
-  `liveBranch` query param so the two are never confused. `readFileAtRef`/`resolveStoreRoot`
+  `git show`, no checkout); `/api/specs`'s GET route reads the live path through the
+  conversation (`conversationId`) and a draft only through `branch`, so the two are never
+  confused. `readFileAtRef`/`resolveStoreRoot`
   (037) support cross-branch history browsing independent of either. Each installed
-  method's engine (templates/commands) is mounted per pack at `/Methods/<id>/templates`
-  (045); `readTemplate`/`listTemplates` are GONE — they hardcoded BOS's own
+  method's templates are mounted per pack at `/Methods/<id>/templates` (045; layered
+  over its active release and, for a flavor, its method's runtime since 091); `readTemplate`/`listTemplates` are GONE — they hardcoded BOS's own
   `.specify/templates` as THE template root, which is what made spec-kit unswappable.
   The `/Templates` alias is retired (046) — every reference resolves through `/Methods/<id>/templates`.
   It cannot reach BOS source or secrets. **Agent tool calls no longer go through this file**
@@ -107,7 +138,10 @@ Developer.
   path (`gitfs/store.ts`'s `history({all: true})`, spans every branch) and read/restore any
   version by ref (`readFileAtRef` + a normal `writeFile`, so restoring is a new commit, not
   a hard reset). The GET side has no writability/branch gate of its own (read-only,
-  needs neither); restore (`POST`) is gated the same as any other write. Surfaced in Build
+  needs neither); restore (`POST { path, ref, conversationId }`) is gated the same as any
+  other write and lands on the conversation's active branch, which the route resolves
+  (it once took a `branch` from the body — and the dialog never sent one, so every
+  restore was refused). Surfaced in Build
   Studio's `HistoryDialog.tsx` via a file's right-click menu — which, per the store-level
   `writable` gate, never renders at all for a `bos-system-specs` file (right-clicking a
   system spec does nothing, not even a disabled "View history").
@@ -134,15 +168,22 @@ Developer.
   add references or companion skills. An external integration (e.g. a future GitLab
   integration) needs BOTH a skill (instructions) and a tool/MCP (the capability).
 - **API** — `src/app/api/specs/route.ts`: `GET` groups(stores)+status / artifact
-  (store-prefixed `path`, optional `branch` for a read-only draft read or `liveBranch` for
-  a real, writable branch's mount), `PUT`/`DELETE`/`PATCH` all accept an optional `branch`
-  for the same live-branch write path. No POST: spec promotion is branch-coupled to the
-  code promote (020). Server-only; the app talks to it over `fetch`.
+  (store-prefixed `path`, optional `branch` for a read-only draft read), `PUT`/`DELETE`/
+  `PATCH` write. Every live read and every write carries the window's **conversation id**,
+  and the route resolves that conversation's active branch itself (005 FR-012) — a request
+  cannot name the branch it writes on; a write whose conversation has none is refused
+  (`branch_required`). Spec promotion is branch-coupled to the code promote (020).
+  Server-only; the app talks to it over `fetch`.
 - **App** — `src/apps/build-studio/` (`manifest.ts` + `index.tsx`): a three-pane layout —
   spec tree (left) + pipeline strip & artifact view/edit (centre) + the embedded
   **agent chat** (right, `<AssistantChat agentId={buildStudioAgent}>`, per `012`/`013`).
   The agent is user-configurable in **Settings → Build Studio** (defaults to the
-  `"build-studio"` agent); the app reads it from `GET /api/config/build-studio` on mount.
+  `"build-studio"` agent); the app reads it on mount with `readConfigNamespace("build-studio")`
+  (`src/lib/config/client.ts`). It used to fetch `/api/config/build-studio`, a route that never
+  existed, so the setting never applied (`e2e/build-studio-configured-agent.spec.ts`); a setting it
+  cannot read is said on the app's banner, and the chat then runs `"build-studio"`.
+  The chat mounts only once that read has settled ("Loading the chat…" until then): a
+  message sent while it was in flight used to run as `"build-studio"` whatever was chosen.
   The two side panes are resizable via `src/components/apps/ResizeHandle.tsx`
   (widths persisted in `localStorage`). `ResizeHandle` is a **system-level**
   component (any app can use it, not just Build Studio) with a drag-session
@@ -150,8 +191,11 @@ Developer.
   captured on press (so the drag survives the pointer crossing an embedded
   iframe, e.g. an HTML mockup in the centre viewer), the session ends exactly
   once on either pointerup or pointercancel with identical cleanup, events
-  from any other pointer are ignored, and width updates are coalesced to one
-  per animation frame — see the component's own header comment and
+  from any other pointer are ignored, and size updates are coalesced to one
+  per animation frame (the last pending one applied on release, not dropped).
+  It sizes on either axis — `axis="y"` is the Assistant's message box grip
+  (`ChatInputV2`) — with `getSize`/`setSize`, and `className`/`children`/`label`
+  for its look — see the component's own header comment and
   `resize-handle-session.ts` (the pure, unit-tested state machine backing it)
   for the full contract (033-fix-pane-resize). The right (chat) pane's
   maximum width is viewport-aware, not a fixed constant: it's computed from
@@ -246,7 +290,7 @@ questions — collapsing them produced two wrong designs before it was noticed.
 
 | Repository kind | A project is | Bind at | Lifecycle |
 |---|---|---|---|
-| Marketplace store (`user-apps`) | an **item** | each item | create only |
+| One of the user's marketplaces (`user-marketplaces/<m>`) | an **item** | each item | create only |
 | BOS user specs (`user-specs`) | a **folder / module** | the **store** | create / rename / delete |
 | BOS system specs | — | nowhere (read-only) | none |
 | Arbitrary repo (`050`) | a **folder / module** | the **store** | create / rename / delete |
@@ -270,6 +314,18 @@ Three tools, and the tree's context menus, share one implementation
 Right-click a store row for **New project**; right-click a project row for
 **Rename** / **Delete**.
 
+**The user's marketplaces are one heading each** (071). The sidebar lists every
+one of the user's marketplaces from `GET /api/marketplace/writable` — empty ones
+included, since the heading is the only place a new app can be started — each
+holding the item stores whose `marketplaceId` is that marketplace. A heading's
+context menu reads **New app in <label>…**; it starts the branch with
+`{ scope: "marketplace-item", marketplaceId: <that marketplace> }` (declared, never
+asked) and `create_project` addressed by the marketplace's id, which
+`lifecycle.ts` resolves to a store standing for that marketplace — refused if the
+active branch is tied to another one. Adopting a spec from the Marketplace has no
+heading to decide it, so when the user has more than one marketplace the branch
+dialog's choice list becomes **Create it in** with one row per marketplace.
+
 ### Deleting a folder
 
 A Project is not the only deletable container. Every **writable container** row —
@@ -285,7 +341,7 @@ project and has no id:
 - `POST /api/specs { op: "describe-dir-deletion", path }` →
   `{ deletion: { label, path, units, files } }` — a read; fills the confirmation's
   count.
-- `POST /api/specs { op: "delete-dir", path, confirm, branch? }` — refused with
+- `POST /api/specs { op: "delete-dir", path, confirm, conversationId }` — refused with
   **409** plus that count unless `confirm: true`, **including when the count is
   zero** (there is no fast-path for an "obviously empty" folder). It then applies
   the frozen-section gate (`assertEditablePath`) and removes the directory
@@ -336,9 +392,12 @@ refused with that reason rather than approximated.
   markers, artifact order and state labels are all data, and BOS ships spec-kit as one
   descriptor in exactly the shape a marketplace pack uses — there is no `builtin` branch
   in the pipeline. See [`method-packs.md`](method-packs.md) for the authoring reference.
-  spec-kit's own engine lives in its pack at `seed/method-packs/spec-kit/templates`,
-  mounted at `/Methods/spec-kit/templates` — `.specify/` was deleted from the source
-  tree by 046; another pack's engine lives inside its installed item.
+  BOS's spec-kit pipeline, spec-kit · BOS (`spec-kit-bos`, 091), is upstream's own
+  commands as skills plus BOS's preset and extension (UI design, design, review, test);
+  its `.specify/` is the layered mount `/Methods/spec-kit-bos/templates`, and upstream's
+  scripts are the `speckit_script` tool ([method packs](method-packs.md) → "spec-kit ·
+  BOS"). Vanilla spec-kit's are upstream's own, installed into a repository's
+  `.specify/`. Another pack's engine lives inside its installed item.
   The **constitution** is spec CONTENT and lives where the active descriptor says — for
   spec-kit, in the system store at `bos-system-specs/.specify/memory/constitution.md`,
   read cross-store for every store (`constitutionRoot: "system"`).

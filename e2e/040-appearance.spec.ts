@@ -82,6 +82,11 @@ async function knobGaps(toggle: ReturnType<Page["getByTestId"]>) {
 }
 
 test.describe("Settings → Appearance (040)", () => {
+  // One at a time: every test here writes the ONE appearance setting (each
+  // resets it to the defaults first), and run side by side one test's reset
+  // replaced another's freshly uploaded wallpaper with "aurora" mid-test.
+  test.describe.configure({ mode: "serial" });
+
   test("at default settings the window chrome is exactly the pre-feature chrome (SC-005)", async ({ page }) => {
     const before = await readAppearance(page.request);
     try {
@@ -261,6 +266,9 @@ test.describe("Settings → Appearance (040)", () => {
       await toggle.click();
       await toggled;
       await expect(toggle).toHaveAttribute("aria-checked", "true");
+      // The knob slides (transition-transform): its resting place is the
+      // contract, not wherever it is the instant the state flips.
+      await expect.poll(async () => (await knobGaps(toggle)).right).toBe(off.left);
       const on = await knobGaps(toggle);
       expect(on.right).toBeGreaterThan(0);
       expect(on.top).toBe(on.bottom);

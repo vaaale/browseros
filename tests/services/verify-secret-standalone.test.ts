@@ -21,9 +21,9 @@ function setupTest(label: string) {
   _resetKeyCache();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       _resetKeyCache();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -36,7 +36,7 @@ test.describe("standalone authentication (no Bastion, encrypted store only)", ()
       const verified = await verifySecret(SERVICE, created.rawSecret);
       expect(verified.secretId).toBe(created.secretId);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -46,7 +46,7 @@ test.describe("standalone authentication (no Bastion, encrypted store only)", ()
       await createSecret(SERVICE);
       await expect(verifySecret(SERVICE, "definitely-not-the-secret")).rejects.toThrow();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });

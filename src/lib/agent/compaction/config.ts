@@ -107,10 +107,16 @@ export async function readCompactionConfig(): Promise<CompactionConfig> {
   const now = Date.now();
   if (cached && now - cached.at < CACHE_TTL_MS) return cached.value;
 
-  const stored = ((await readPluginsConfig()).config[PLUGIN_ID] ?? {}) as Record<string, unknown>;
+  const plugins = await readPluginsConfig();
+  const stored = (plugins.config[PLUGIN_ID] ?? {}) as Record<string, unknown>;
+  // Compaction is not a hook — model-turn.ts calls it directly — so the
+  // Active toggle Settings → Hooks shows for it reached nothing until this:
+  // switched off there (recorded in `disabled`), it is off. A plugin not
+  // listed yet (a fresh install, before Settings first loads) stays on.
+  const switchedOff = (plugins.disabled ?? []).includes(PLUGIN_ID);
 
   const merged: CompactionConfig = {
-    enabled: coerceBool(stored.enabled, COMPACTION_DEFAULTS.enabled),
+    enabled: !switchedOff && coerceBool(stored.enabled, COMPACTION_DEFAULTS.enabled),
     assumedContextTokens: Math.max(1024, coerceNumber(stored.assumedContextTokens, COMPACTION_DEFAULTS.assumedContextTokens)),
     clearThreshold: coerceFraction(stored.clearThreshold, COMPACTION_DEFAULTS.clearThreshold),
     summarizeThreshold: coerceFraction(stored.summarizeThreshold, COMPACTION_DEFAULTS.summarizeThreshold),

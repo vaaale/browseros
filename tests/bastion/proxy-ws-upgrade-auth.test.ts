@@ -41,6 +41,7 @@ import { randomBytes, createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { createBosProxy } from "../../bastion/src/proxy";
 import type { Config } from "../../bastion/src/config";
+import { useSessions } from "./_sessions";
 
 // `http-proxy-middleware` lives in bastion/'s own node_modules, which this
 // root-level test file cannot resolve by directory-walk (bastion/src/proxy.ts
@@ -58,10 +59,9 @@ const createProxyMiddleware = (
   }
 ).createProxyMiddleware;
 
-// bastion/ is a standalone sub-project with its own node_modules (including
-// `jsonwebtoken`), not reachable from this root-level test file — hand-roll a
-// minimal HS256 signer good enough for sessions.ts's real jwt.verify(), the
-// same way proxy-headless-auth.test.ts does.
+// A minimal HS256 signer, for the FORGED cookie only: a valid session is minted
+// through the real sessions module (./_sessions), because one is valid only
+// while the Bastion holds it and its user exists.
 function base64url(input: Buffer | string): string {
   return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
@@ -225,23 +225,29 @@ test.describe("createBosProxy — WebSocket upgrade authentication", () => {
 
   test("a garbage / wrongly-signed session cookie is refused with 401", async () => {
     const cfg = makeConfig({});
-    const proxy = createBosProxy(cfg);
-    const captured = makeSocket();
-    const forged = signHS256Jwt({ username: "alice", isAdmin: true }, "not-the-real-secret");
-    const req = makeUpgradeReq({ cookie: `${SESSION_COOKIE_NAME}=${forged}` });
+    const sessions = await useSessions(cfg, { alice: true });
+    try {
+      const proxy = createBosProxy(cfg);
+      const captured = makeSocket();
+      const forged = signHS256Jwt({ username: "alice", isAdmin: true }, "not-the-real-secret");
+      const req = makeUpgradeReq({ cookie: `${SESSION_COOKIE_NAME}=${forged}` });
 
-    emitUpgrade(proxy, req, captured);
-    await captured.done;
+      emitUpgrade(proxy, req, captured);
+      await captured.done;
 
-    expect(statusLine(captured.written())).toContain("401");
-    expect(req.headers["x-bos-auth-scope"]).toBeUndefined();
+      expect(statusLine(captured.written())).toContain("401");
+      expect(req.headers["x-bos-auth-scope"]).toBeUndefined();
+    } finally {
+      await sessions.cleanup();
+    }
   });
 
   test("a valid session cookie authenticates from the RAW Cookie header and reaches dispatch", async () => {
     const cfg = makeConfig({});
+    const sessions = await useSessions(cfg, { alice: false });
     const proxy = createBosProxy(cfg);
     const captured = makeSocket();
-    const token = signHS256Jwt({ username: "alice", isAdmin: false }, cfg.jwtSecret);
+    const token = sessions.tokenFor("alice");
     // Deliberately alongside other cookies, and with no cookie-parser in front
     // — server.on("upgrade") fires outside the Express middleware chain.
     const req = makeUpgradeReq({ cookie: `other=1; ${SESSION_COOKIE_NAME}=${token}; theme=dark` });
@@ -254,13 +260,15 @@ test.describe("createBosProxy — WebSocket upgrade authentication", () => {
     expect(statusLine(captured.written())).toContain("503");
     expect(req.headers["x-bos-auth-scope"]).toBe("session");
     expect(req.headers["x-bos-auth-role"]).toBeUndefined();
+    await sessions.cleanup();
   });
 
   test("an admin session propagates the admin role claim on the upgrade path too", async () => {
     const cfg = makeConfig({});
+    const sessions = await useSessions(cfg, { root: true });
     const proxy = createBosProxy(cfg);
     const captured = makeSocket();
-    const token = signHS256Jwt({ username: "root", isAdmin: true }, cfg.jwtSecret);
+    const token = sessions.tokenFor("root");
     const req = makeUpgradeReq({ cookie: `${SESSION_COOKIE_NAME}=${token}` });
 
     emitUpgrade(proxy, req, captured);
@@ -269,6 +277,7 @@ test.describe("createBosProxy — WebSocket upgrade authentication", () => {
     expect(statusLine(captured.written())).toContain("503");
     expect(req.headers["x-bos-auth-scope"]).toBe("session");
     expect(req.headers["x-bos-auth-role"]).toBe("admin");
+    await sessions.cleanup();
   });
 
   test("a headless per-service secret routes the upgrade to the minting user", async () => {
@@ -280,7 +289,8 @@ test.describe("createBosProxy — WebSocket upgrade authentication", () => {
       });
       const proxy = createBosProxy(makeConfig({ volumeBase: root }));
       const captured = makeSocket();
-      const req = makeUpgradeReq({ authorization: basicAuthHeader(secret) });
+      // To its own service's socket — the only kind a service secret may open.
+      const req = makeUpgradeReq({ authorization: basicAuthHeader(secret) }, "/__supervisor/services/test-example-protocol-a/ws");
 
       emitUpgrade(proxy, req, captured);
       await captured.done;
@@ -311,6 +321,28 @@ test.describe("createBosProxy — WebSocket upgrade authentication", () => {
       expect(statusLine(captured.written())).toContain("401");
       expect(req.headers["x-bos-auth-scope"]).toBeUndefined();
     } finally {
+      await cleanup();
+    }
+  });
+
+  test("a users root that cannot be listed refuses the upgrade with 503 and logs why — never a 401", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    const originalError = console.error;
+    const logged: string[] = [];
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+    try {
+      const notADir = path.join(root, "users-root-is-a-file");
+      await fs.writeFile(notADir, "");
+      const proxy = createBosProxy(makeConfig({ volumeBase: notADir }));
+      const captured = makeSocket();
+      emitUpgrade(proxy, makeUpgradeReq({ authorization: basicAuthHeader("some-secret") }), captured);
+      await captured.done;
+
+      expect(statusLine(captured.written())).toContain("503");
+      expect(captured.written()).not.toContain("WWW-Authenticate");
+      expect(logged.join("\n")).toContain(notADir);
+    } finally {
+      console.error = originalError;
       await cleanup();
     }
   });

@@ -15,7 +15,8 @@ import {
   writeMethodPack, installPack, uninstallPack, upgradePack, methodPackDescriptor,
   writeOverlay, writeOrphanOverlay, overlayPath, clearOverlay,
 } from "../../e2e/_fixtures/method-pack";
-import { installMethodPack, uninstallMethodPack, MethodOriginRefusedError, recordOriginOptIn } from "../../src/lib/specs/method/install";
+import { installMethodPack, uninstallMethodPack } from "../../src/lib/specs/method/install";
+import { ItemOriginRefusedError, recordOriginOptIn } from "../../src/system/items/origin-opt-in";
 import { getMethod, __resetMethodsForTest } from "../../src/lib/specs/method/registry";
 import { __resetPackAgentRootsForTest, agentRoots } from "../../src/lib/agent/subagents/roots";
 import { listSubAgents } from "../../src/lib/agent/subagents/store";
@@ -48,7 +49,7 @@ test("a fixture pack installs and uninstalls within a single test run", async ()
     expect(existsSync(pack.itemPath), "the item itself survives — uninstall removes the link, not the content").toBe(true);
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -79,7 +80,7 @@ test("an installed pack's templates mount from <item>/method, not the item root"
     await expect(vfs.readText("/Methods/fx-tpl/templates/spec-template.md")).rejects.toThrow();
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -98,15 +99,15 @@ test("T024/SC-016 — the origin gate refuses a plugin-bearing pack from a marke
     await expect(installMethodPack({ ...input, origin: "local" })).resolves.toBeDefined();
     __resetMethodsForTest();
 
-    // From any other marketplace: refused until an explicit per-pack opt-in.
-    await expect(installMethodPack({ ...input, origin: "marketplace" })).rejects.toThrow(MethodOriginRefusedError);
+    // From any other marketplace: refused until an explicit opt-in for the item.
+    await expect(installMethodPack({ ...input, origin: "marketplace" })).rejects.toThrow(ItemOriginRefusedError);
     expect(getMethod("fx-plugin"), "a refused pack must not be half-registered").toBeUndefined();
 
     await recordOriginOptIn("fx-plugin");
     await expect(installMethodPack({ ...input, origin: "marketplace" })).resolves.toBeDefined();
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -137,7 +138,7 @@ test("T018/SC-010 — a pack UPGRADE that changes leafMarker is caught by prefli
     expect(report.wouldOrphan, "the upgrade hides content and must be caught").toBe(true);
     expect(report.orphaned).toContain("p/001-a");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -152,7 +153,7 @@ test("an unsupported schemaVersion is refused at install, naming both versions",
     ).rejects.toThrow(/99.*supports 1|supports 1.*99/s);
     expect(getMethod("fx-future")).toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -173,11 +174,11 @@ test("a pack that does not declare storeRoot is refused at install, naming the p
     ).rejects.toThrow(/"fx-noroot".*storeRoot/s);
     expect(getMethod("fx-noroot"), "a refused pack must not be half-registered").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("048's BMAD-shaped layout: modules each contributing their own agents", () => {
+test("048's BMAD-shaped layout: modules each contributing their own agents", async () => {
   // 048 FR-006/FR-007 — modules with per-module visibility. Pinned here so the
   // harness is known to support that shape BEFORE 048 is designed against it.
   const { dir, cleanup } = useTestDataDir("fixture-pack-modules");
@@ -199,7 +200,7 @@ test("048's BMAD-shaped layout: modules each contributing their own agents", () 
       { id: "cis", default: false, visibility: "picker", agentsDir: "modules/cis/agents" },
     ]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -212,7 +213,7 @@ test("048's BMAD-shaped layout: modules each contributing their own agents", () 
 // agent simply not being found at all).
 // ---------------------------------------------------------------------------
 
-test("T001 — the overlay fixture writes where the product will read", () => {
+test("T001 — the overlay fixture writes where the product will read", async () => {
   const { dir, cleanup } = useTestDataDir("overlay-fixture-layout");
   try {
     const root = writeOverlay(dir, "fx", { agents: ["custom"], modules: { bmm: ["analyst"] } });
@@ -233,11 +234,11 @@ test("T001 — the overlay fixture writes where the product will read", () => {
     expect(existsSync(root), "clearing reverts customisations without touching the pack").toBe(false);
     expect(existsSync(join(pack.itemPath, "method", "method.json")), "the pack is untouched").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("T001 — an orphan overlay creates NOTHING else (FR-004a's precondition)", () => {
+test("T001 — an orphan overlay creates NOTHING else (FR-004a's precondition)", async () => {
   // The inertness RULE is T006's. This pins the fixture's half: writing an
   // orphan overlay must not quietly produce an item, a manifest entry or an
   // install link, or T006's test would pass because the pack was installed
@@ -251,7 +252,7 @@ test("T001 — an orphan overlay creates NOTHING else (FR-004a's precondition)",
     expect(existsSync(join(dir, "system", "never-installed")), "no install link").toBe(false);
     expect(existsSync(join(dir, "user-apps", "marketplace.json")), "no manifest entry").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -287,7 +288,7 @@ test("an INSTALLED pack re-registers at boot, not only at install", async () => 
     expect((await listSubAgents()).map((a) => a.id), "and its agents resolve again").toContain("fx-agent");
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -334,7 +335,7 @@ test("a templates directory a pack DECLARES but does not ship is reported", asyn
       "a FILE where a directory was declared is just as wrong",
     ).toBe(join(root, "package.json"));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -350,6 +351,6 @@ test("BMAD's own descriptor no longer declares templates it does not have", asyn
     const d = JSON.parse(readFileSync(join(bmad, "method.json"), "utf8")) as MethodDescriptor;
     expect(await missingTemplatesDir(d, bmad), "declares none, or ships what it declares").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

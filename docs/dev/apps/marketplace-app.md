@@ -8,9 +8,11 @@ layout changes (items moving under `items/`, install becoming a single symlink)
 required no functional change to it at all.
 
 Specs: `028-marketplace-sandbox` (item semantics, sandboxing, and the UI
-requirements UI-001…UI-006), `034-user-apps-marketplace-parity` (the local
-`user-apps` slot as one source among equals), `035-install-by-symlink` (what
-installing does).
+requirements UI-001…UI-006), `034-user-apps-marketplace-parity` (a local
+marketplace as one source among equals), `035-install-by-symlink` (what
+installing does), `057-item-plugin-platform` (consent for server code, the one
+uninstall), `071-multiple-user-marketplaces` (any number of the user's own
+marketplaces, and moving an item between them).
 
 ---
 
@@ -21,7 +23,7 @@ installing does).
 │ SOURCES      │  Add marketplace by git URL         [Add]    │
 │              │  Filter items…                               │
 │ All      12  │ ┌──────────────────────────────────────────┐ │
-│ ─────────    │ │ ▼ My Apps            (local) …      3  ⋯ │ │
+│ ─────────    │ │ ▼ My Apps            (yours) …      3  ⋯ │ │
 │ My Apps   3  │ │   [item] [item] [item]                   │ │
 │ BOS Mkt   8  │ ├──────────────────────────────────────────┤ │
 │ Skills !  1  │ │ ▶ BrowserOS Marketplace  https://…  8  ⋯ │ │
@@ -30,9 +32,10 @@ installing does).
 ```
 
 **Master (`<aside>`)** — an **All** entry followed by one entry per source, in the
-order the API returns them (the local slot comes first). Each row shows the number
-of items currently matching, marks a source whose manifest failed to parse with a
-`!`, and tags the user's own slot as `(yours)`. Rendered by the `SidebarEntry`
+order the API returns them: the user's own marketplaces first (sorted by id), then
+the registered ones. Each row shows the number of items currently matching, marks a
+source whose manifest failed to parse — or one of the user's that is not a git
+repository — with a `!`, and tags each of the user's own as `(yours)`. Rendered by the `SidebarEntry`
 component at the bottom of the file.
 
 **Detail** — the "add a marketplace" field, the text filter, error/notice banners,
@@ -84,15 +87,23 @@ Almost nothing, deliberately:
   facets (the Terminal item ships both an app and a service), so `installItem()`
   installs every facet the item offers in one operation. Adopting a spec stays
   separate — it forks a copy for editing rather than installing the original.
-  The fork is a **new item of the user's own**, in `user-apps/items/<id>/spec/`
-  (`adoptSpec()` → `createItemSpec({ specFiles })` → `installItem()` — the one
+  The fork is a **new item of the user's own**, in `<marketplace>/items/<id>/specs/001-<id>/`
+  — its first feature (092; or the source's own spec folder and method, e.g. OpenSpec's
+  `openspec/`, 087)
+  of one of their marketplaces (`adoptSpec()` → `createItemSpec({ specFiles })` → `installItem()` — the one
   item-creation path), written on a feature branch like any spec write. Its id
   comes from the item's name and is de-duplicated, so a fork of an installed
-  original gets `<id>-2`: one id, one install link. Only text files can be
-  adopted; a binary one is refused by name. The Marketplace has no feature
+  original gets `<id>-2`: one id, one install link. Every file is carried,
+  binary ones byte for byte (055 FR-014); a **symbolic link** — the spec folder
+  itself, or anything in it — is refused by name, as a build refuses one
+  (055 FR-015), and so is a folder whose real path leaves the marketplace's
+  repository: following one copied host files into the user's own marketplace,
+  and skipping one silently adopted a spec with a hole in it. The Marketplace has no feature
   branch of its own, so **Adopt spec** hands off to Build Studio
   (`launch("build-studio", { adopt })`), which asks for one exactly as "New app"
-  does and opens the adopted spec under USER APPS. (Adopting used to copy the
+  does — and, since no heading decided it, which of the user's marketplaces the
+  fork goes in when they have more than one — and opens the adopted spec under that
+  marketplace's heading. (Adopting used to copy the
   folder to the root of `user-specs` and commit onto its master — off-branch,
   and invisible, since a store's top level holds only Projects.) That fork is
   distinct from an installed item's `spec/` facet showing up **in place** as its
@@ -105,7 +116,9 @@ Almost nothing, deliberately:
   existence — symlinked, git-committed — before any app/service/plugin code
   exists at all.
 - **Every facet is installable, including the ones with no UI.** `voiceEngine`,
-  `integration` and `serverPlugin` count via `hasPluginFacet()`. Leaving them out
+  `integration` and `serverPlugin` count via `hasPluginFacet()`, and all three
+  go through the same `install-item` op — the server installs the item's
+  `plugin/` facet whichever key the catalog uses, so a plugin-only item installs. Leaving them out
   is what made Live Avatar unable to be installed at all once it stopped shipping
   an `app` facet: the item was real, active and invisible to the one screen that
   could install it.
@@ -116,17 +129,65 @@ Almost nothing, deliberately:
   rides *alongside* the catalog rather than as a field on `MarketplaceItem`,
   because that type is the manifest's own schema and gets written back to disk.
   App ids *are* item ids, so every comparison is a plain id match.
-- **Uninstall is one op too.** `uninstall-item` removes whatever the item
-  installed, dispatching on the facets that are actually INSTALLED (from the scan)
-  rather than on what the manifest currently claims — so it still works after the
-  marketplace it came from was removed, or after a facet stopped being declared
-  while remaining installed here.
-- **`LOCAL_MARKETPLACE_ID = "user-apps"`** is duplicated as a client-side constant
-  (the client cannot import `server-only` code). It keys the local **slot by
-  location**, not the repo's identity — the section title and the sidebar label
-  come from that repo's own `marketplace.json`, so a `user-apps` pointed at a
-  published marketplace shows that marketplace's name. The only behavioural
-  branches on it are the button label ("Rescan" vs "Sync") and hiding "Remove".
+- **Consent is the server's question, not the app's.** An item from a
+  marketplace other than the user's own that ships server code — a plugin or a
+  service — installs only with the user's consent for that item (057 FR-005a).
+  The app holds no copy of that policy: `install-item` answers **409**
+  `{ code: "plugin-consent-required", itemId, itemName, marketplaceId, ships, uses, capabilities, commit }`,
+  `rawOp` keeps the response body on the error it throws (`OpError`), and on
+  that `code` the app shows
+  `PluginConsentDialog` (`src/components/apps/PluginConsentDialog.tsx`).
+  **Trust and install** repeats the same op with `trust: true` and the
+  full commit ID from the question. **Cancel**
+  installs nothing. The same question asks for the **capabilities** a
+  third-party app declares, which `trust` grants (035) — also for an item that
+  ships no server code (`ships: []`, titled "<item> asks for access to BOS"); the
+  dialog lists them in the words Settings → Apps uses
+  (`src/components/apps/capability-labels.ts`). A method pack's module prompt is asked before the consent, so
+  a user who declines the modules never sees a trust prompt, and the trusted
+  repeat reuses the answer. The `window.confirm` the app used for method packs
+  alone is gone. **Sync** asks the same way: a sync that would change the code of
+  an installed item that needs consent answers 409 with `items` and `commit`.
+  The repeat can advance only to that commit, while it is still a fast-forward
+  from the clone and reachable from upstream. Install and sync serialize on
+  the clone. If the approved commit is no longer eligible, the current update
+  must be reviewed. A trusted request without a full commit ID returns 400;
+  a plugin that fails to reload is named, with its cause, in the notice line
+  (`reloadFailures`). See [Item plugins §9](../plugins/item-plugins.md#9-consent-for-server-code).
+- **Uninstall is one op too.** `uninstall-item` (`{ itemId, deleteData? }`) is
+  `uninstallItem` (`src/system/items/uninstall.ts`) — the one uninstall behind
+  Settings → Apps and the agent's `app_uninstall` as well. It removes whatever
+  the item installed, dispatching on the facets that are actually INSTALLED
+  (from the scan) rather than on what the manifest currently claims — so it
+  still works after the marketplace it came from was removed, or after a facet
+  stopped being declared while remaining installed here. It unloads the plugin
+  and its hook sets, stops the service, revokes the consent, removes the agents
+  the item brought unless the user edited them, and deletes the item's data only
+  when asked. The Uninstall button opens `UninstallItemDialog`
+  (`src/components/apps/UninstallItemDialog.tsx`), which says what goes and
+  offers **Also delete <name>'s data** (off by default, shown only when the item
+  has data); the edited agents it kept go into the notice, and its warnings into
+  the error line ("Uninstalled …, but: …").
+- **"Is it the user's own?" is the server's `writable` flag**, never an id the
+  client knows. `listCatalog()` (`src/lib/marketplace/client.ts`) adds one entry
+  per marketplace under `user-marketplaces/` with `writable: true`, keyed by its
+  folder id; the section title and the sidebar label come from that repo's own
+  `marketplace.json`, so one of the user's that is a published marketplace shows
+  that marketplace's name. The behavioural branches on `writable` are the button
+  label ("Rescan" vs "Sync"), hiding "Remove" (the user's own are removed in
+  Settings → Repositories, which deletes them), the `(yours)` tag, and **Move to…**.
+- **Move to… (071).** Shown on each item of a `writable` marketplace when the user
+  has more than one usable marketplace of their own. It opens `MoveItemDialog`
+  (`src/components/apps/MoveItemDialog.tsx`): pick the target, and the dialog asks
+  `GET /api/items/move?itemId=&to=` what the move would do — or why it would be
+  refused (an open feature branch on the item, the target already holding that
+  folder) — and whether the target pushes automatically; **Move** posts to
+  `POST /api/items/move`, the one `moveItem`. A move that stopped part-way is
+  reported in the app's message line with the step it stopped at and where the
+  item is now (which repository has it, whether it is installed — nothing was
+  rolled back). The
+  move commits directly to both live repositories — see
+  [Installed apps](./installed-apps.md#moving-an-item-to-another-of-your-marketplaces-071).
 
 ---
 

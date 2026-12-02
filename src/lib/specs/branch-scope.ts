@@ -42,14 +42,23 @@ const scopesPath = (root?: string) => path.join(root ?? dataDir(), "system", FIL
 export type BranchScope =
   /** BrowserOS itself — its source, and the specs that describe it. */
   | { kind: "bos-core" }
-  /** A marketplace item: its code and its spec both live in the marketplace
-   *  repo, and a change to BOS's own source may accompany it.
+  /** A marketplace item: its code and its spec both live in one of the user's
+   *  marketplaces, and a change to BOS's own source may accompany it.
    *
-   *  `itemId` is INFORMATIONAL and optional — the repositories branched are the
-   *  same for ANY item (BOS's source + user-apps), so requiring it would make
-   *  the picker demand a choice that changes nothing. Recorded when known,
-   *  because "which item was this for" is worth having later. */
-  | { kind: "marketplace-item"; itemId?: string }
+   *  `marketplaceId` is REQUIRED (071): it decides which repository the branch
+   *  couples, and every item write on the branch lands there. It is chosen
+   *  once, when the branch is created (start-feature-branch.ts) — derived for
+   *  an existing item, asked for a new one when it is ambiguous.
+   *
+   *  `itemId` is informational: the repositories branched are the same for any
+   *  item in that marketplace. Recorded when known, because "which item was
+   *  this for" is worth having later.
+   *
+   *  `featureId` (092): in an app that is a project of features, the feature
+   *  folder this branch was started for (`NNN-slug`), recorded when it was
+   *  numbered so a re-entry finds the same folder rather than numbering again
+   *  against a base that may have moved. */
+  | { kind: "marketplace-item"; marketplaceId: string; itemId?: string; featureId?: string }
   /** A registered repository (050) that is nobody's business but its own. */
   | { kind: "repository"; repoId: string };
 
@@ -80,6 +89,11 @@ export async function setBranchScope(branch: string, scope: BranchScope, root?: 
   logger().info(COMPONENT, "branch scope recorded", { branch, scope });
 }
 
+/** Every recorded scope, by branch. */
+export async function listBranchScopes(root?: string): Promise<Record<string, BranchScope>> {
+  return readAll(root);
+}
+
 /** What a branch is for, or undefined when nothing recorded it. */
 export async function getBranchScope(branch: string, root?: string): Promise<BranchScope | undefined> {
   return (await readAll(root))[branch];
@@ -100,7 +114,8 @@ export async function clearBranchScope(branch: string, root?: string): Promise<v
  *  THE BUG THIS EXISTS FOR. `itemId` is optional because the branch must exist
  *  BEFORE the app does — every `app_spec_*` write is refused without one — so a
  *  branch for a NEW app is routinely created with no id to give. A live session
- *  recorded exactly `{ "kind": "marketplace-item" }`, and the tree then had
+ *  recorded a scope with no `itemId` (then `{ "kind": "marketplace-item" }`;
+ *  since 071 it also names its `marketplaceId`), and the tree then had
  *  nothing to attribute: no row could say it was the one being worked on, and
  *  the branch badge vanished from Build Studio entirely. That degraded state was
  *  written down as a known cost. It should never have been a lasting one — the
@@ -111,7 +126,7 @@ export async function clearBranchScope(branch: string, root?: string): Promise<v
  *  id that names a different item — a branch that was already attributed stays
  *  attributed, and a second item created on it is reported rather than allowed
  *  to steal the badge. Nothing here changes which repositories are coupled:
- *  every marketplace item couples the same two. */
+ *  the scope's marketplace is kept as recorded. */
 export async function attributeBranchToItem(branch: string, itemId: string, root?: string): Promise<void> {
   if (!branch || !itemId) return;
   const scope = (await readAll(root))[branch];
@@ -140,35 +155,7 @@ export async function attributeBranchToItem(branch: string, itemId: string, root
     });
     return;
   }
-  await setBranchScope(branch, { kind: "marketplace-item", itemId }, root);
-}
-
-/** Resolve whatever a caller called the item into THE item id, or report what
- *  the valid ones are.
- *
- *  `itemId` had two shapes in the field, from two callers, and no one noticed
- *  because neither shape was ever checked. Build Studio sends none at all; the
- *  agent sent `item-agentic-text-editor` (the store id it can see in the spec
- *  tree) where the tool declaration says "the item id". The consumer expected
- *  the bare form, prefixed it again, matched nothing, and rendered nothing —
- *  the whole failure was one silent non-match.
- *
- *  So: accept both shapes and report ONE. `ok: false` means "no INSTALLED item
- *  by that name" and carries the real ids — it is not itself a verdict. The
- *  caller decides: for a branch being created for an app that does not exist
- *  yet, an unknown id is correct and gets recorded with a warning; the ids are
- *  there so a typo still surfaces. (This did refuse outright, which made
- *  starting a new app impossible — see the route.) */
-export async function resolveMarketplaceItemId(
-  given: string,
-): Promise<{ ok: true; itemId: string } | { ok: false; known: string[] }> {
-  const { listStores } = await import("@/lib/specs/stores");
-  const { ITEM_STORE_PREFIX } = await import("@/lib/specs/item-stores");
-  const known = (await listStores())
-    .filter((s) => s.owner === "item")
-    .map((s) => s.id.slice(ITEM_STORE_PREFIX.length));
-  const bare = normalizeItemId(given);
-  return known.includes(bare) ? { ok: true, itemId: bare } : { ok: false, known: known.sort() };
+  await setBranchScope(branch, { ...scope, itemId }, root);
 }
 
 /** The bare item id, whichever shape came in (`agentic-text-editor` or the
@@ -195,8 +182,8 @@ export function describeBranchScope(scope: BranchScope): string {
       return "BrowserOS itself — branches BOS's source and user-specs";
     case "marketplace-item":
       return scope.itemId
-        ? `the marketplace item "${scope.itemId}" — branches BOS's source and user-apps`
-        : "a marketplace item — branches BOS's source and user-apps";
+        ? `the marketplace item "${scope.itemId}" — branches BOS's source and ${scope.marketplaceId}`
+        : `an item in ${scope.marketplaceId} — branches BOS's source and ${scope.marketplaceId}`;
     case "repository":
       return `the repository "${scope.repoId}" — branches that repository only`;
   }

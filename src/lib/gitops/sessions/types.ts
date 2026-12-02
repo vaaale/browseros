@@ -4,7 +4,7 @@
 // render the serialized session it fetches from /api/gitops/sessions.
 //
 // The ONE per-repo variable in the whole feature is `WorkContext` (FR-003 /
-// FR-004): every repo kind — BOS source, a spec store, user-apps, a
+// FR-004): every repo kind — BOS source, a spec store, a marketplace, a
 // VFS-mounted repo — is reached through the SAME `conflict_*` tools acting on
 // `repoPath`. There is no per-repo special-casing of the access mechanism.
 
@@ -28,7 +28,7 @@ export function isTerminalStatus(s: SessionStatus): boolean {
 
 /** Which managed repo the conflict is in. Used ONLY for labelling and for the
  *  source-repo `dev_delegate` note — never to branch the access mechanism. */
-export type RepoKind = "source" | "user-specs" | "user-apps" | "vfs-mount" | "generic";
+export type RepoKind = "source" | "user-specs" | "marketplace" | "vfs-mount" | "generic";
 
 /** How the agent's resolutions are landed. `working-tree` = there is a live
  *  checkout to write into; `plumbing` = there is none (the Supervisor's
@@ -143,6 +143,8 @@ export interface SessionCompletion {
   kind: "merge" | "plumbing-merge" | "none";
   /** git strategy the pipeline was configured with, replayed on completion. */
   strategy: "merge" | "merge-squash" | "commit";
+  /** Keep the agent's resolutions off disk until a reviewed remote merge. */
+  stagedOnly?: true;
   /** For `plumbing-merge`: the branch ref to advance in `repoRoot`. */
   plumbingBaseBranch?: string;
   /** After a successful merge, fast-forward `baseBranch` in `repoRoot` to

@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { assertRunCallerOwns, callerFromRequest, ConversationNotYoursError } from "@/lib/assistant/conversation-access";
 import { runManager } from "@/lib/assistant/run-manager";
 import type { RunEvent } from "@/lib/assistant/run-events";
 
@@ -14,6 +15,14 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ runId: stri
   const run = runManager().get(runId);
   if (!run) {
     return new Response(JSON.stringify({ error: "unknown run" }), { status: 404 });
+  }
+  try {
+    assertRunCallerOwns(run, callerFromRequest(req));
+  } catch (err) {
+    if (!(err instanceof ConversationNotYoursError)) throw err;
+    // Refused before the stream opens, so the caller gets a real 403 rather
+    // than a 200 followed by nothing.
+    return new Response(JSON.stringify({ error: err.message }), { status: 403 });
   }
   const since = Number(new URL(req.url).searchParams.get("since") ?? "0") || 0;
 

@@ -1,5 +1,5 @@
 import "server-only";
-import { promises as fs } from "fs";
+import { pathExists } from "@/os/path-exists";
 import * as vfs from "@/os/vfs";
 import { hostPath } from "@/os/vfs";
 import { logger } from "@/lib/logging";
@@ -202,12 +202,7 @@ async function ensureDir(vfsDir: string): Promise<void> {
 }
 
 async function exists(vfsPath: string): Promise<boolean> {
-  try {
-    await fs.stat(hostPath(vfsPath));
-    return true;
-  } catch {
-    return false;
-  }
+  return pathExists(await hostPath(vfsPath));
 }
 
 const fileLocks = new Map<string, Promise<unknown>>();

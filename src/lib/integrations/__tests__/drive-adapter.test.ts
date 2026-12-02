@@ -9,7 +9,8 @@
 // The scope + state layer is stubbed with an override on `getEffectiveScopes`.
 
 import { DriveAdapter } from "../services/gsuite/adapters/drive";
-import { DRIVE_SCOPES } from "../services/gsuite/manifest";
+import { DRIVE_SCOPES, GSUITE_MANIFEST } from "../services/gsuite/manifest";
+import { getIntegration, registerIntegration, unregisterIntegration } from "../registry";
 import { IntegrationScopeError } from "../errors";
 import {
   install,
@@ -157,8 +158,18 @@ export async function testScopeDisabledThrows(): Promise<void> {
 // --- Entry ---------------------------------------------------------------
 
 export async function runAll(): Promise<void> {
-  await testListFilesBuildsQuery();
-  await testDownloadFileBase64();
-  await testExportFilePassesMimeType();
-  await testScopeDisabledThrows();
+  // The adapter resolves its service from the integration registry, which the
+  // gsuite module populates as an import side effect this file never triggers.
+  // Register the manifest for the run — and remove it only if WE added it, so a
+  // test sharing this worker that registered it first is not disturbed.
+  const addedHere = !getIntegration("gsuite");
+  if (addedHere) registerIntegration(GSUITE_MANIFEST);
+  try {
+    await testListFilesBuildsQuery();
+    await testDownloadFileBase64();
+    await testExportFilePassesMimeType();
+    await testScopeDisabledThrows();
+  } finally {
+    if (addedHere) unregisterIntegration("gsuite");
+  }
 }

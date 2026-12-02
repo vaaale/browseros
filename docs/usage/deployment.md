@@ -25,13 +25,15 @@ docker build -t browseros:latest .
 docker compose build bastion
 ```
 
-### 3. Create the network (once only)
+### 3. Networks — nothing to create
 
-`bos-net` is declared `external` in compose so it is never recreated on `compose up`. Create it once before first start — and once only, ever:
-
-```bash
-docker network create bos-net
-```
+Compose creates `bos-net` on first `up`; only the bastion (and Keycloak or the
+voice services, if you run them) are on it. Each user's container gets a
+network of its **own**, created by the bastion, whose only other member is the
+bastion — users' containers can reach the bastion and the internet, never each
+other. See [the developer guide](../dev/deployment.md#user-networks) for the
+details, including the Docker setting to raise if you host more than about 30
+users.
 
 ### 4. Configure
 ```bash
@@ -40,26 +42,15 @@ cp .env.example .env
 echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
 ```
 
-### 4. Create an admin user (Simple auth)
+### 4. Set the admin password (Simple auth)
 ```bash
-# Start the bastion first, then create a user via the API:
 docker compose up -d bastion
-
-curl -s -X POST http://localhost/admin/users \
-  -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"changeme","isAdmin":true}'
-# Note: this requires a session cookie — seed users.yml directly for bootstrap:
+docker compose logs bastion | grep "First-run setup"
 ```
 
-Or bootstrap by writing `bastion-data:/data/users.yml` directly:
-```bash
-docker compose exec bastion sh -c "cat > /data/users.yml" << 'EOF'
-users:
-  admin:
-    passwordHash: $(docker compose exec bastion node -e "const b=require('bcryptjs');console.log(b.hashSync('changeme',12))")
-    admin: true
-EOF
-```
+Open the `…/app/setup?token=…` link it prints and choose the admin password. The setup page refuses anyone without
+that one-time token, and closes for good once the users file exists — see
+[Docker — simple auth](getting-started/docker-simple-auth.md#5-first-run--set-the-admin-password).
 
 ### 5. Log in
 Visit `http://localhost` — you will be redirected to the login page.
@@ -135,19 +126,37 @@ Users can self-service from `/app/account`. Admins can use `/app/admin`.
 | Operation | What it does |
 |---|---|
 | `restart` | Stop + start the container |
-| `pull-and-update-src` | Fetch and **merge** — keeps commits you made in your checkout |
-| `update-src` | Fetch and **reset** — makes the checkout match the remote exactly, discarding your commits |
-
-> **If "Pull / Update Source" reports that there is no merge base**, the
-> deployment's source checkout is a shallow clone (many platforms, Dokploy
-> included, clone with `--depth 1`). The bastion repairs this automatically on
-> startup, so redeploying the bastion usually clears it. Until it has history,
-> use **Update source** — it works against a shallow source, but replaces your
-> checkout with the remote's state. See
-> [the dev deployment guide](../dev/deployment.md) for the mechanics.
-| `rebuild-nm` | Wipe `node_modules` volume, restart (npm install on startup) |
+| **Update source** | Fetch and merge without discarding local commits, then start the container |
+| `rebuild-nm` | Recreate the container on an empty `node_modules` volume and start it (npm install on startup); `src/` and `data/` are kept |
 | `reset-data` | Wipe `data/`, restart |
 | `full` | Full deprovision + reprovision (destroys everything, requires confirm) |
+
+### Where an update pulls from
+
+**Source configuration** on `/app/account` says where **Update source** fetches from:
+
+- **Automatic** (the default) — the remote you registered for the BrowserOS
+  source in Settings → Repositories (`origin` if present, otherwise the first
+  registered source remote). If you registered none, it uses this server's
+  deployed source.
+- **A remote you pick** — kept until you choose Automatic again. Leave **Branch
+  override** blank to use its configured default branch, or the local checked-out
+  branch if no default is configured. This matches **Pull** on that remote in
+  Settings → Repositories.
+
+`bos-default` is **this server's deployed source** — the checkout the server was
+deployed from. It only moves when the server itself is redeployed, so an update
+pinned to it can be behind your own remote: Settings → Repositories → Pull then
+finds commits the update did not bring. Choose Automatic (or your own remote) to
+update from your remote directly.
+
+Account shows the remote, branch and fetched commit even if the source was
+already current. Starting the container does not rebuild the Docker image.
+BrowserOS may still be building inside the container.
+
+If the update cannot obtain Git history from a shallow deployment checkout,
+select a registered remote with full history. See
+[the dev deployment guide](../dev/deployment.md) for the mechanics.
 
 ---
 

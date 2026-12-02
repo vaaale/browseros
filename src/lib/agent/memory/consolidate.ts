@@ -1,13 +1,15 @@
 import "server-only";
 import { promises as fs } from "fs";
+import { orAbsent } from "@/os/path-exists";
 import { randomUUID } from "crypto";
 import * as vfs from "@/os/vfs";
 import { hostPath } from "@/os/vfs";
 import { logger } from "@/lib/logging";
 import { runToolLoop, type LlmTool } from "@/lib/agent/llm";
 import { hasCredentials } from "@/lib/agent/provider";
-import { listSkills, saveSkill, patchSkill } from "@/lib/agent/skills/store";
+import { listSkills, saveSkill, patchSkill, newSkillConflict } from "@/lib/agent/skills/store";
 import { touchSkill } from "@/lib/agent/skills/usage";
+import { skillInScope } from "@/lib/agent/skills/skills-used";
 import { ensureSystemJob, type HandlerRunResult } from "@/lib/scheduler/engine";
 import type { JobDefinition } from "@/lib/scheduler/types";
 import { registerInternalRef } from "./internal-handler";
@@ -185,6 +187,20 @@ export async function evaluateSkillCreationGate(
   if (occurrences < 2) return `first occurrence of task class "${taskClass}" — tag as skill-candidate and wait for recurrence`;
 
   return null;
+}
+
+/** The episode an episode tool acts on — the one being consolidated — or the
+ *  refusal to hand back to the model. A path the model names that is not that
+ *  episode is refused by name, never acted on (S1). */
+function currentEpisodeFor(tool: string, input: Record<string, unknown>, state: SlowLoopState): Episode | string {
+  const ep = state.currentEpisode;
+  const named = typeof input.episodePath === "string" ? input.episodePath.trim() : "";
+  if (named && named !== ep?.path) {
+    logger().warn(LOG, `${tool} refused: not the episode being consolidated`, { named, current: ep?.path });
+    return `Refused: ${tool} acts only on the episode being consolidated${ep ? ` (${ep.path})` : ""} — "${named}" is not it.`;
+  }
+  if (!ep) return `Refused: ${tool} acts only on the episode being consolidated, and this pass has none.`;
+  return ep;
 }
 
 function buildSlowLoopTools(agentId: string, state: SlowLoopState): Record<string, LlmTool> {
@@ -414,14 +430,22 @@ function buildSlowLoopTools(agentId: string, state: SlowLoopState): Record<strin
         ),
     },
     skill_patch: {
-      description: "Improve an existing skill: replace a unique snippet of its instructions with new text. Prefer over skill_create.",
+      description:
+        "Improve an existing skill the current episode used (its skillsUsed): replace a unique snippet of its instructions with new text. Prefer over skill_create. Any other skill is refused.",
       parameters: {
         type: "object",
         properties: { id: { type: "string" }, find: { type: "string" }, replace: { type: "string" } },
         required: ["id", "find", "replace"],
       },
       execute: async (input) => {
-        const r = await patchSkill(String(input.id), String(input.find), String(input.replace));
+        // Enforced here, not asked for in the prompt (S2): the library is shared
+        // by every agent, and the episode is text from a transcript.
+        const scoped = await skillInScope("skill_patch", String(input.id ?? ""), state.currentEpisode?.meta.skillsUsed ?? [], "the episode being consolidated used");
+        if (typeof scoped === "string") {
+          logger().warn(LOG, "skill_patch refused", { agentId, id: input.id, reason: scoped });
+          return scoped;
+        }
+        const r = await patchSkill(scoped.id, String(input.find), String(input.replace));
         if ("error" in r) {
           logger().error(LOG, "skill_patch failed", undefined, { id: input.id, error: r.error });
           return `Error: ${r.error}`;
@@ -451,6 +475,13 @@ function buildSlowLoopTools(agentId: string, state: SlowLoopState): Record<strin
         const name = String(input.name ?? "").trim();
         const content = String(input.content ?? "").trim();
         if (!taskClass || !name || !content) return "Error: name, content, and taskClass are required.";
+        // Creates a NEW skill only (S2b): saveSkill replaces whatever skill
+        // already has the id it slugs from `name`.
+        const conflict = await newSkillConflict(name);
+        if (conflict) {
+          logger().warn(LOG, "skill_create refused: not a new skill", { agentId, name, conflict });
+          return `Refused: skill_create creates a new skill only — ${conflict}. Use skill_patch on a skill the episode used, or another name.`;
+        }
         const gate = await evaluateSkillCreationGate(agentId, {
           taskClass,
           name,
@@ -460,9 +491,9 @@ function buildSlowLoopTools(agentId: string, state: SlowLoopState): Record<strin
         if (gate) {
           state.refusedSkillCreates.push({ taskClass, reason: gate });
           logger().info(LOG, "skill_create refused", { agentId, taskClass, reason: gate });
-          if (state.currentEpisode) {
-            await tagSkillCandidate(state.currentEpisode.path, taskClass).catch(() => undefined);
-          }
+          // A failure here is the tool's error, in-band — the result below
+          // would otherwise claim a tag that was never written.
+          if (state.currentEpisode) await tagSkillCandidate(state.currentEpisode.path, taskClass);
           return `Refused (gate): ${gate}. Recorded skill-candidate tag "${taskClass}" on current episode.`;
         }
         const skill = await saveSkill({
@@ -479,33 +510,37 @@ function buildSlowLoopTools(agentId: string, state: SlowLoopState): Record<strin
         return `Created skill "${skill.name}".`;
       },
     },
+    // The episode tools act on the episode being consolidated and nothing else
+    // (S1). They took a path from the model, and the episode writer reads any
+    // VFS text file and writes it back as an episode: a path named by text
+    // from a transcript rewrote a conversation file, or another agent's memory.
     episode_tag_candidate: {
-      description: "Record a skill-candidate tag on the current episode for the recurrence gate.",
+      description: "Record a skill-candidate tag on the current episode (the one being consolidated) for the recurrence gate.",
       parameters: {
         type: "object",
-        properties: { taskClass: { type: "string" }, episodePath: { type: "string" } },
+        properties: { taskClass: { type: "string" } },
         required: ["taskClass"],
       },
       execute: async (input) => {
         const taskClass = String(input.taskClass ?? "").trim();
         if (!taskClass) return "Error: taskClass is required.";
-        const path = String(input.episodePath ?? state.currentEpisode?.path ?? "").trim();
-        if (!path) return "Error: no episode path.";
-        await tagSkillCandidate(path, taskClass);
-        logger().info(LOG, "op: episode_tag_candidate", { agentId, taskClass, path });
+        const ep = currentEpisodeFor("episode_tag_candidate", input, state);
+        if (typeof ep === "string") return ep;
+        await tagSkillCandidate(ep.path, taskClass);
+        logger().info(LOG, "op: episode_tag_candidate", { agentId, taskClass, path: ep.path });
         return `Tagged "${taskClass}".`;
       },
     },
     episode_mark_consolidated: {
-      description: "Finalize the current episode after its operations have applied.",
-      parameters: { type: "object", properties: { episodePath: { type: "string" } } },
+      description: "Finalize the current episode (the one being consolidated) after its operations have applied.",
+      parameters: { type: "object", properties: {} },
       execute: async (input) => {
-        const path = String(input.episodePath ?? state.currentEpisode?.path ?? "").trim();
-        if (!path) return "Error: no episode path.";
-        await markEpisodePathConsolidated(path);
-        state.markedConsolidated.push(path);
-        logger().info(LOG, "op: episode_mark_consolidated", { agentId, path });
-        return `Marked ${path} as consolidated.`;
+        const ep = currentEpisodeFor("episode_mark_consolidated", input, state);
+        if (typeof ep === "string") return ep;
+        await markEpisodePathConsolidated(ep.path);
+        state.markedConsolidated.push(ep.path);
+        logger().info(LOG, "op: episode_mark_consolidated", { agentId, path: ep.path });
+        return `Marked ${ep.path} as consolidated.`;
       },
     },
   };
@@ -679,6 +714,9 @@ async function consolidateAgent(
     // just flagged a topic (a topic_add_entry that overflowed the budget), and
     // this is the same pass that should reorganize it, not next hour's.
     const flaggedTopics = await listFlaggedTopicSlugs(agentId);
+    // A flagged-topic pass is about the topic, not an episode: the last
+    // episode above is not one its tools may act on.
+    state.currentEpisode = null;
     for (const slug of flaggedTopics) {
       logger().info(LOG, "consolidating flagged topic", { agentId, slug });
       try {
@@ -805,10 +843,7 @@ async function runAsHandler(): Promise<HandlerRunResult> {
 
 /** Host-side existence probe on an agent's lock file (for observability). */
 export async function isLockStale(agentId: string): Promise<boolean> {
-  try {
-    const st = await fs.stat(hostPath(agentLockFile(agentId)));
-    return Date.now() - st.mtimeMs >= LOCK_STALE_MS;
-  } catch {
-    return true;
-  }
+  const st = await orAbsent(fs.stat(await hostPath(agentLockFile(agentId))));
+  // No lock file at all reads as stale: nothing holds it.
+  return st === undefined || Date.now() - st.mtimeMs >= LOCK_STALE_MS;
 }

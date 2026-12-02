@@ -6,6 +6,9 @@ import { useLogContextMenu } from "@/components/logging/useLogContextMenu";
 import { LogRecordCard, LogRowChevron, STREAM_COLOR } from "@/components/logging/LogRecordCard";
 import { logRowId } from "@/components/logging/logRowId";
 import type { LogRecord } from "@/lib/logging/models/log-models";
+import { responseError } from "@/lib/http/response-error";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
+import { SettingsLoadFailure } from "./SettingsLoadFailure";
 
 // Logs viewer (specs/017-central-logging). Reads the central timeline via /api/logs
 // (which, under the Supervisor, proxies to the single sink). The complete picture is
@@ -166,6 +169,12 @@ export function LogsTab() {
   const [auto, setAuto] = useState(true);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [savedAt, setSavedAt] = useState(false);
+  // Why the settings, the log, or a save failed — each said in its own place
+  // (a vanished form, "No records." and "Saved" were what they said before).
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [logError, setLogError] = useState<string | null>(null);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const { openMenu, menuNode } = useLogContextMenu();
 
   // Accumulated sets of known values — grow as records load, never shrink.
@@ -175,10 +184,14 @@ export function LogsTab() {
 
   const loadSessions = useCallback(async () => {
     try {
-      const r = await fetch("/api/logs?sessions=1").then((res) => res.json());
+      const res = await fetch("/api/logs?sessions=1");
+      if (!res.ok) throw new Error(await responseError(res));
+      const r = (await res.json()) as { sessions?: SessionSummary[] };
       setSessions(Array.isArray(r.sessions) ? r.sessions : []);
-    } catch {
-      /* ignore */
+      setSessionsError(null);
+    } catch (err) {
+      // The session picker keeps what it had; the log itself still loads.
+      setSessionsError((err as Error).message);
     }
   }, []);
 
@@ -191,10 +204,14 @@ export function LogsTab() {
       if (level) qs.set("level", level);
       // component + conversation are filtered client-side for instant response
       qs.set("limit", "500");
-      const r = await fetch(`/api/logs?${qs.toString()}`).then((res) => res.json());
+      const res = await fetch(`/api/logs?${qs.toString()}`);
+      if (!res.ok) throw new Error(await responseError(res));
+      const r = (await res.json()) as { records?: LogRecord[] };
       setAllRecords(Array.isArray(r.records) ? r.records : []);
-    } catch {
+      setLogError(null);
+    } catch (err) {
       setAllRecords([]);
+      setLogError((err as Error).message);
     } finally {
       setLoading(false);
     }
@@ -232,11 +249,9 @@ export function LogsTab() {
   }, [allRecords]);
 
   useEffect(() => {
-    fetch("/api/config")
-      .then((r) => r.json())
-      .then((d) => {
-        const s = (d.schemas ?? []).find((x: { namespace: string }) => x.namespace === "logging");
-        const v = (s?.values ?? {}) as Partial<Settings>;
+    readConfigNamespace("logging")
+      .then(({ values }) => {
+        const v = values as Partial<Settings>;
         setSettings({
           level: v.level || "info",
           retentionDays: typeof v.retentionDays === "number" ? v.retentionDays : 7,
@@ -245,7 +260,7 @@ export function LogsTab() {
           logPayload: v.logPayload === true,
         });
       })
-      .catch(() => {});
+      .catch((err: Error) => setSettingsError(err.message));
   }, []);
 
   useEffect(() => {
@@ -267,11 +282,13 @@ export function LogsTab() {
 
   const saveSettings = async () => {
     if (!settings) return;
-    await fetch("/api/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ namespace: "logging", values: settings }),
-    });
+    setSaveError(null);
+    try {
+      await writeConfigNamespace("logging", { ...settings });
+    } catch (err) {
+      setSaveError((err as Error).message);
+      return;
+    }
     setSavedAt(true);
     setTimeout(() => setSavedAt(false), 1500);
   };
@@ -337,10 +354,13 @@ export function LogsTab() {
             : `${records.length} record(s)`}
         </span>
       </div>
+      {sessionsError && <p className="text-amber-300/80">Could not list the sessions: {sessionsError}</p>}
 
       {/* Timeline */}
       <div className="min-h-0 flex-1 overflow-auto rounded border border-white/10 bg-black/30 font-mono">
-        {records.length === 0 ? (
+        {logError ? (
+          <p role="alert" className="p-3 text-red-400">Could not read the log: {logError}</p>
+        ) : records.length === 0 ? (
           <p className="p-3 text-white/40">No records.</p>
         ) : (
           records.map((r) => (
@@ -372,6 +392,7 @@ export function LogsTab() {
       </div>
 
       {/* Settings */}
+      {settingsError && <SettingsLoadFailure title="Logs" error={settingsError} />}
       {settings && (
         <div className="flex flex-wrap items-center gap-2 rounded border border-white/10 bg-white/[0.02] p-2">
           <span className="text-white/40">Settings:</span>
@@ -400,6 +421,7 @@ export function LogsTab() {
           <button onClick={saveSettings} className="flex items-center gap-1 rounded bg-white/10 px-2 py-1 hover:bg-white/20">
             <Save size={12} /> {savedAt ? "Saved" : "Save"}
           </button>
+          {saveError && <span className="text-amber-300/80">Not saved: {saveError}</span>}
         </div>
       )}
       {menuNode}

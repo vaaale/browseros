@@ -56,6 +56,12 @@ export const GITLAB_WEBHOOKS_SERVICE: ServiceDefinition = {
         description:
           "Which agent the built-in gitlab-issue-triage handler hands each new issue to. Any agent from Settings → Agents; the seeded Gitlab Issue Agent is the default.",
       },
+      approvers: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "GitLab usernames whose `/approve` comment approves an issue's pipeline at a gate (starts its feature branch, delegates its implementation). Nobody else's comment approves, whatever it says. Set to the GitLab account you connect under Git providers when you have set none; empty means no comment approves.",
+      },
     },
   },
 };

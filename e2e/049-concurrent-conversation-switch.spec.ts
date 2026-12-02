@@ -40,7 +40,7 @@ async function openAssistant(page: Page): Promise<void> {
   if (await skip.isVisible().catch(() => false)) await skip.click().catch(() => {});
   await page.getByTestId("dock-chat").click();
   await expect(page.getByTestId("window-chat")).toBeVisible({ timeout: 20000 });
-  await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+  await expect(page.getByTestId("window-chat").getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
 }
 
 async function newConversation(page: Page): Promise<void> {
@@ -81,8 +81,8 @@ async function persisted(page: Page, convId: string): Promise<{ role?: string }[
  *  persisted its tool result — i.e. the transcript now ends mid-run while the
  *  run is still live, which is the state that used to be misread as stale. */
 async function startLongRunAndParkMidRun(page: Page, marker: string): Promise<string> {
-  await page.getByTestId("chat-textarea").fill(longRun(marker));
-  await page.getByTestId("chat-send-button").click();
+  await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(longRun(marker));
+  await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
   const convId = await activeConversationId(page);
   expect(convId).toBeTruthy();
 

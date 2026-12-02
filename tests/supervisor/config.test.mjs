@@ -22,7 +22,7 @@ test("config: un-overridden defaults", () => {
   assert.equal(config.WORKTREES, path.join(config.REPO, "bos-worktrees"));
   assert.equal(config.CANONICAL_DATA, path.join(config.REPO, "data"));
   assert.equal(config.CLONES, path.join(config.REPO, "bos-data-clones"));
-  assert.equal(config.APPS_REPO, path.join(config.CANONICAL_DATA, "user-apps"));
+  assert.equal(config.APPS_REPO, undefined, "071: no fixed apps repository — the user's marketplaces are discovered (marketplaces.mjs)");
   assert.equal(config.SPECS_ROOT, path.join(config.CANONICAL_DATA, "specs"));
 });
 

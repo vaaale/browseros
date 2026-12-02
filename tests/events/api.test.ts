@@ -106,20 +106,30 @@ test.describe("event API facade (validation)", () => {
     }
   });
 
-  test("setPreference rejects a handler that is not a UI handler for the type (invalid-preference)", async () => {
-    const { cleanup } = useEventTestRoot("api-invalid-preference");
+  // 086: a manifest-declared handler is DERIVED from the installed apps on every
+  // request (src/lib/associations), never registered — registering one was how a
+  // handler outlived its app and stayed stale until a restart.
+  test("register refuses a UI handler, saying where an app declares one now", async () => {
+    const { cleanup } = useEventTestRoot("api-ui-refused");
     try {
       await kernel.startEventKernel();
-      await api.register({
-        handlerId: "h-headless",
-        eventType: "com.bos.me.event",
-        mode: "headless",
-        ownerId: "me",
-        displayName: "H",
-      });
-      await expect(api.setPreference("com.bos.me.event", "h-headless")).rejects.toMatchObject({
-        code: "invalid-preference",
-      });
+      await expect(
+        api.register({ handlerId: "app:h", eventType: "com.bos.me.event", mode: "ui" as never, ownerId: "app", displayName: "H" }),
+      ).rejects.toMatchObject({ code: "invalid-type", message: expect.stringMatching(/eventHandlers.*manifest|manifest.*eventHandlers/) });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("the handlers listing is the headless handlers, by the type they process — no UI half", async () => {
+    const { cleanup } = useEventTestRoot("api-handlers-grouped");
+    try {
+      await kernel.startEventKernel();
+      await api.register({ handlerId: "h1", eventType: "com.bos.me.*", mode: "headless", ownerId: "me", displayName: "H1" });
+      const grouped = api.listHandlersGrouped();
+      expect(Object.keys(grouped)).toEqual(["com.bos.me.*"]);
+      expect(Object.keys(grouped["com.bos.me.*"])).toEqual(["headless"]);
+      expect(grouped["com.bos.me.*"].headless.map((h) => h.handlerId)).toEqual(["h1"]);
     } finally {
       await cleanup();
     }

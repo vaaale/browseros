@@ -17,7 +17,7 @@ import http from "node:http";
 import net from "node:net";
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { makeSupervisorEnv, git } from "./_data-helpers.mjs";
+import { makeSupervisorEnv, git, ensureMarketplace, specReviewFixture } from "./_data-helpers.mjs";
 import { installFakeNpx, writeFakeServerScript } from "./_server-helpers.mjs";
 
 process.env.BOS_HEALTH_TIMEOUT_MS = "5000";
@@ -38,6 +38,7 @@ process.env.BOS_PORT_BASE = String(reservedBasePort);
 let reconcileHandler = () => ({ status: 200, json: { phase: "done", outcome: { status: "success", method: "ff" } } });
 const fakeBase = http.createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/api/specs/reconcile") return specReviewFixture(req, res, env);
   if (url.pathname === "/api/gitfs/reconcile") {
     res.writeHead(200, { "Content-Type": "application/json" });
     if (req.method === "POST") return res.end(JSON.stringify({ jobId: "job" }));
@@ -55,7 +56,7 @@ mkdirSync(join(env.repo, "node_modules"), { recursive: true });
 writeFileSync(join(env.repo, "node_modules", ".keep"), "");
 
 const { addWorktreeForBranch, provisionClone } = await import("../../tools/supervisor/lib/worktree.mjs");
-const { mountCoupled, ensureAppsRepo } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
+const { mountCoupled } = await import("../../tools/supervisor/lib/coupled-repos.mjs");
 const { promote } = await import("../../tools/supervisor/lib/promote.mjs");
 const { state, previews } = await import("../../tools/supervisor/lib/state.mjs");
 const { stopProc } = await import("../../tools/supervisor/lib/proc.mjs");
@@ -73,9 +74,9 @@ async function makeCandidate(branch, { editFile = `${branch.replace(/\//g, "-")}
 
   const dataDir = join(env.clones, branch);
   await provisionClone(dataDir);
-  await ensureAppsRepo();
-  const userAppsDst = join(dataDir, "user-apps");
-  await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-apps"), kind: "user-apps" }, userAppsDst, branch);
+  ensureMarketplace(env.dataDir);
+  const userAppsDst = join(dataDir, "user-marketplaces", "user-apps");
+  await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-marketplaces", "user-apps"), kind: "marketplace" }, userAppsDst, branch);
 
   const commit = git(worktree, ["rev-parse", "HEAD"]);
   const cand = { role: "preview", branch, worktree, dataDir, port: 0, state: "ready", proc: null, commit };
@@ -175,8 +176,8 @@ test("promote: a stopped/not-built candidate is built automatically before promo
     git(worktree, ["commit", "-q", "-m", "buildable"]);
     const dataDir = join(env.clones, branch);
     await provisionClone(dataDir);
-    await ensureAppsRepo();
-    await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-apps"), kind: "user-apps" }, join(dataDir, "user-apps"), branch);
+    ensureMarketplace(env.dataDir);
+    await mountCoupled({ id: "user-apps", root: join(env.dataDir, "user-marketplaces", "user-apps"), kind: "marketplace" }, join(dataDir, "user-marketplaces", "user-apps"), branch);
     const cand = { role: "preview", branch, worktree, dataDir, port: await freePort(), state: "not-built", proc: null, commit: git(worktree, ["rev-parse", "HEAD"]) };
     previews.set(branch, cand);
     state.base = { role: "base", branch: state.baseBranch, reused: true, port: reservedBasePort, state: "ready", proc: null, commit: git(env.repo, ["rev-parse", "HEAD"]) };

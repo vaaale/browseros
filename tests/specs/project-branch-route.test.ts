@@ -102,7 +102,7 @@ test("a repository-scoped branch is named prj/, and records that exact name as i
     // the Supervisor included — would look up a branch that does not exist.
     expect(await getBranchScope("prj/testfixture-core")).toEqual({ kind: "repository", repoId: "fpsoffice" });
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -113,7 +113,7 @@ test("a bos-core branch is unchanged", async () => {
     expect(created.branch).toBe("bos/testfixture-change");
     expect(await getBranchScope("bos/testfixture-change")).toEqual({ kind: "bos-core" });
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -126,7 +126,7 @@ test("the SCOPE decides the prefix, not the name the caller typed", async () => 
     expect((await post({ name: "prj/testfixture-sneaky", scope: "bos-core" })).branch).toBe("bos/testfixture-sneaky");
     expect((await post({ name: "bos/testfixture-sneaky", scope: "repository", scopeId: "fpsoffice" })).branch).toBe("prj/testfixture-sneaky");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -143,7 +143,7 @@ test("PATCH records a project branch byte for byte instead of mangling it", asyn
     // The field the whole delegation path reads to decide where a write lands.
     expect(await getConversationActiveFeatureBranch(id)).toBe("prj/testfixture-core");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -156,7 +156,7 @@ test("PATCH still normalises a bos branch and still refuses nonsense", async () 
     expect((await patch({ conversationId: id, branch: "Testfixture Change" })).branch).toBe("bos/testfixture-change");
     expect((await patch({ conversationId: id, branch: "!!!" })).ok).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -171,6 +171,6 @@ test("a repository scope naming no registered project is refused", async () => {
     expect(res.ok).toBe(false);
     expect(res.error).toContain("not-a-project");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

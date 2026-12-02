@@ -29,19 +29,27 @@ import * as vfs from "../../src/os/vfs";
 import { LocalFS } from "../../src/os/fs/local-fs";
 
 type Stat = typeof fsp.stat;
+type StatFamily = { stat: Stat; lstat: Stat };
 
-/** Patch fs.promises.stat for the duration of `fn`: `onStat(path)` runs just
- *  before the real stat. Restores the original whatever happens. */
+/** Patch fs.promises.stat AND lstat for the duration of `fn`: `onStat(path)`
+ *  runs just before the real call. Both, because the listing stats an entry
+ *  with `lstat` first (a symbolic link is described by its target only when
+ *  the jail allows it, src/os/fs/dir-entries.ts) — the race is the same
+ *  whichever of the two it lands in. Restores the originals whatever happens. */
 async function withStatHook<T>(onStat: (p: string) => Promise<void>, fn: () => Promise<T>): Promise<T> {
-  const original: Stat = fsp.stat;
-  (fsp as { stat: Stat }).stat = (async (p: Parameters<Stat>[0], opts?: Parameters<Stat>[1]) => {
-    await onStat(String(p));
-    return original(p, opts as never);
-  }) as Stat;
+  const family = fsp as unknown as StatFamily;
+  const original = { stat: family.stat, lstat: family.lstat };
+  for (const name of ["stat", "lstat"] as const) {
+    family[name] = (async (p: Parameters<Stat>[0], opts?: Parameters<Stat>[1]) => {
+      await onStat(String(p));
+      return original[name](p, opts as never);
+    }) as Stat;
+  }
   try {
     return await fn();
   } finally {
-    (fsp as { stat: Stat }).stat = original;
+    family.stat = original.stat;
+    family.lstat = original.lstat;
   }
 }
 
@@ -65,6 +73,18 @@ test.describe("listing a directory while an entry vanishes", () => {
     );
 
     expect(entries.map((e) => e.name)).toEqual(["a.md"]);
+  });
+
+  test("an atomic write's temp file still in the directory is not listed either", async () => {
+    // The race's other half: the temp file read AND stat'ed before its rename
+    // is listed as if it were content — an agent's file_list, or an item's
+    // sdk.data.list (role-play N-10), saw `.b.md.<pid>.<hex>.tmp`. It is
+    // BOS's own, named by tempPathFor.
+    const { tempPathFor } = await import("../../src/os/atomic-write");
+    await vfs.writeText("/kb/concepts/a.md", "a");
+    await fsp.writeFile(tempPathFor(join(env.dir, "vfs", "kb", "concepts", "b.md")), "in flight");
+
+    expect((await vfs.list("/kb/concepts")).map((e) => e.name)).toEqual(["a.md"]);
   });
 
   test("a mounted local directory (LocalFS) behaves the same", async () => {

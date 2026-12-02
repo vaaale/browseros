@@ -39,7 +39,7 @@ test("collects the distinct activeFeatureBranch from every conversation file", a
     const branches = await listDeclaredFeatureBranches();
     expect(branches).toEqual(expect.arrayContaining([branchA, branchB]));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -55,7 +55,7 @@ test("de-dupes when multiple conversations declared the SAME branch", async () =
     const branches = await listDeclaredFeatureBranches();
     expect(branches.filter((b) => b === shared)).toEqual([shared]); // present exactly once, not twice
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -71,7 +71,7 @@ test("skips a corrupt conversation file instead of failing the whole listing", a
     const branches = await listDeclaredFeatureBranches();
     expect(branches).toContain(good);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -84,6 +84,6 @@ test("ignores an invalid (non bos/*) activeFeatureBranch value rather than surfa
 
     expect(await listDeclaredFeatureBranches()).not.toContain(bogus);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

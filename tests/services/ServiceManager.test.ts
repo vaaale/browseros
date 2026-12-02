@@ -12,12 +12,16 @@ import type { Worker } from "node:worker_threads";
 import { ServiceManager, serviceManager } from "../../src/core/service/ServiceManager";
 import { serviceRegistry } from "../../src/core/service/ServiceRegistry";
 import { cancelPendingRestart } from "../../src/core/service/CrashRecovery";
-import { serviceToolBridge } from "../../src/lib/agent/service-tool-bridge";
-import { uninstallService } from "../../src/system/marketplace/install/serviceInstaller";
+import { toolBridge } from "../../src/lib/agent/tool-bridge";
+import { removeServiceFacet } from "../../src/system/marketplace/install/serviceInstaller";
 import type { ServiceManifest } from "../../src/core/service/types";
 import { useTestDataDir, resetServiceSingletons } from "./_test-env";
 import { RESPONSIVE_WORKER, UNRESPONSIVE_WORKER, installFixtureService, installBrokenFixtureService } from "./_worker-fixtures";
 import { installToolFixtureService, ECHO_TOOL_NAME } from "./_tool-service-fixtures";
+
+const SVC = { kind: "service" as const, id: "svc" };
+const hasTool = (name: string) => toolBridge().toolsOf(SVC).some((t) => t.declaration.name === name);
+
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
   const start = Date.now();
@@ -112,31 +116,31 @@ function setupTest(label: string) {
     dir,
     registry,
     manager,
-    dispose: () => {
+    dispose: async () => {
       resetServiceSingletons();
-      cleanup();
+      await cleanup();
     },
   };
 }
 
 test.describe("getStatus", () => {
-  test("returns the registry's current state for an installed service", () => {
+  test("returns the registry's current state for an installed service", async () => {
     const { registry, manager, dispose } = setupTest("manager-get-status");
     try {
       registry.registerInstalled("svc", manifest("svc"), "/items/svc");
       registry.setState("svc", "running");
       expect(manager.getStatus("svc")).toBe("running");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
-  test("returns 'stopped' for an unknown service id", () => {
+  test("returns 'stopped' for an unknown service id", async () => {
     const { manager, dispose } = setupTest("manager-get-status-unknown");
     try {
       expect(manager.getStatus("does-not-exist")).toBe("stopped");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
@@ -154,7 +158,7 @@ test.describe("start", () => {
       expect(registry.getService("svc")?.worker).toBeNull();
       expect(registry.getService("svc")?.state).toBe("stopped");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -174,7 +178,7 @@ test.describe("start", () => {
 
       await manager.stop("svc");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -193,7 +197,7 @@ test.describe("start", () => {
 
       await manager.stop("svc");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -208,7 +212,7 @@ test.describe("start", () => {
       expect(registry.getService("svc")?.state).toBe("stopped");
       expect(registry.getService("svc")?.worker).toBeNull();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -236,7 +240,7 @@ test.describe("start", () => {
       expect(registry.getService("svc")?.state).toBe("stopped");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      dispose();
+      await dispose();
     }
   });
 
@@ -252,7 +256,7 @@ test.describe("start", () => {
       expect(registry.getService("svc")?.worker).toBeNull();
       expect(registry.getService("svc")?.state).toBe("corrupted");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -271,7 +275,7 @@ test.describe("start", () => {
       expect(registry.getService("svc")?.worker).toBe(fakeWorker);
       expect(registry.getService("svc")?.state).toBe("running");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
@@ -291,7 +295,7 @@ test.describe("stop", () => {
       expect(registry.getService("svc")?.worker).toBeNull();
       expect(registry.getService("svc")?.restartCount).toBe(0);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -302,7 +306,7 @@ test.describe("stop", () => {
       await expect(manager.stop("svc")).resolves.toBeUndefined();
       expect(registry.getService("svc")?.state).toBe("stopped");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -311,7 +315,7 @@ test.describe("stop", () => {
     try {
       await expect(manager.stop("does-not-exist")).resolves.toBeUndefined();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
@@ -332,7 +336,7 @@ test.describe("restart", () => {
 
       await manager.stop("svc");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
@@ -354,7 +358,7 @@ test.describe("startAll", () => {
       await manager.stop("base");
       await manager.stop("dependent");
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -376,7 +380,7 @@ test.describe("startAll", () => {
       expect(registry.getService("dependent")?.state).toBe("stopped");
       expect(registry.getService("dependent")?.worker).toBeNull();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
@@ -391,15 +395,15 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       installToolFixtureService(dir, "svc");
       registry.registerInstalled("svc", manifest("svc", { deploymentMode: "tools" }), "/items/svc");
       await manager.start("svc", { startupTimeout: 5_000 });
-      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(1);
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(1);
 
       await manager.stop("svc", { shutdownTimeout: 5_000 });
 
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(0);
-      expect(serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`)).toBe(false);
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(0);
+      expect(hasTool(ECHO_TOOL_NAME)).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -411,9 +415,9 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       await manager.start("svc", { startupTimeout: 5_000 });
 
       await expect(manager.stop("svc", { shutdownTimeout: 5_000 })).resolves.toBeUndefined();
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(0);
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(0);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -428,7 +432,7 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       registry.registerInstalled("svc", manifest("svc", { deploymentMode: "tools" }), "/items/svc");
 
       await manager.start("svc", { startupTimeout: 30_000 });
-      await waitFor(() => serviceToolBridge().registry.has("svc:echo_tool"), 30_000);
+      await waitFor(() => hasTool("echo_tool"), 30_000);
 
       // Now that the declaration has been observed, tell the fixture to exit.
       // Its crash is signal-driven rather than timer-driven precisely so this
@@ -438,7 +442,7 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       // An unexpected exit that CH-001/handleCrash must treat as a crash,
       // unregistering its tools (FR-006) rather than leaving a stale entry
       // pointing at a dead worker.
-      await waitFor(() => !serviceToolBridge().registry.has("svc:echo_tool"), 30_000);
+      await waitFor(() => !hasTool("echo_tool"), 30_000);
       expect(registry.getService("svc")?.restartCount).toBeGreaterThan(0);
 
       // Take over crash recovery's pending restart with an explicit start():
@@ -448,37 +452,37 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       // Second run sees the crash marker and behaves like a normal
       // tool-declaring, dispose-handling worker — proving the tool
       // re-registers once the restarted worker re-declares it.
-      await waitFor(() => serviceToolBridge().registry.has("svc:echo_tool"), 30_000);
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(1);
+      await waitFor(() => hasTool("echo_tool"), 30_000);
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(1);
 
       await manager.stop("svc", { shutdownTimeout: 30_000 });
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
-  test("service:uninstalled (via serviceInstaller.uninstallService) unregisters tools", async () => {
+  test("service:uninstalled (via serviceInstaller.removeServiceFacet) unregisters tools", async () => {
     const { dir, dispose } = setupTest("manager-uninstall-unregisters-tools");
     try {
       installToolFixtureService(dir, "svc");
       const registry = serviceRegistry();
       registry.registerInstalled("svc", manifest("svc", { deploymentMode: "tools" }), "/items/svc");
-      // Use the module singleton, not `new ServiceManager()` — uninstallService
+      // Use the module singleton, not `new ServiceManager()` — removeServiceFacet
       // reaches ServiceManager through `serviceManager()` internally, and a
       // worker's lifecycle listeners are bound to whichever instance started
       // it, so starting through the same singleton keeps the stop path (called
-      // by uninstallService) from misreading the exit as an unexpected crash.
+      // by removeServiceFacet) from misreading the exit as an unexpected crash.
       const manager = serviceManager();
       await manager.start("svc", { startupTimeout: 5_000 });
-      await waitFor(() => serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`));
+      await waitFor(() => hasTool(ECHO_TOOL_NAME));
 
-      await uninstallService("svc");
+      await removeServiceFacet("svc");
 
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(0);
-      expect(serviceToolBridge().registry.has(`svc:${ECHO_TOOL_NAME}`)).toBe(false);
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(0);
+      expect(hasTool(ECHO_TOOL_NAME)).toBe(false);
       expect(registry.getService("svc")).toBeUndefined();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -492,18 +496,18 @@ test.describe("service-tool lifecycle cleanup (039-service-tool-exposure)", () =
       // simulating a stale entry that survived from a previous run — belt-
       // and-suspenders coverage for serviceInstaller's own defensive cleanup
       // call (independent of ServiceManager.stop()).
-      serviceToolBridge().registerTool(
-        "svc",
+      await toolBridge().register(
+        SVC,
         { name: "stale_tool", description: "a stale tool entry", inputSchema: { type: "object" } },
         FIXTURE_TOOL_GROUPS,
       );
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(1);
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(1);
 
-      await uninstallService("svc");
+      await removeServiceFacet("svc");
 
-      expect(serviceToolBridge().serviceToolsFor("svc")).toHaveLength(0);
+      expect(toolBridge().toolsOf(SVC)).toHaveLength(0);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
@@ -594,7 +598,7 @@ test.describe("crash recovery (real workers)", () => {
       } finally {
         off();
         cancelPendingRestart("svc");
-        dispose();
+        await dispose();
       }
     });
   }

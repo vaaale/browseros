@@ -70,7 +70,7 @@ test("credentials are resolved from the remote's URL, not its name", async () =>
     expect(auth, "a credential recorded for this HOST must be found").not.toBeNull();
     expect(auth?.type).toBe("token");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -80,7 +80,7 @@ test("a repo whose remote is on an unknown host resolves to null, not to someone
     const repo = repoWithRemote(join(dir, "repositories", "elsewhere"), "https://unknown.example.org/a/b.git");
     expect(await resolveAuthForRepo(repo, "origin")).toBeNull();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -90,7 +90,7 @@ test("a repo with no such remote resolves to null rather than throwing", async (
     const repo = repoWithRemote(join(dir, "repositories", "noremote"), "https://gitlab.example.com/a/b.git");
     expect(await resolveAuthForRepo(repo, "upstream")).toBeNull();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 

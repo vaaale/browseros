@@ -162,7 +162,7 @@ function Banner({
     return (
       <Box tone="emerald" icon={<Check size={15} />} title="All conflicts resolved">
         The <b>{session.operationLabel}</b> completed. Rollback tag{" "}
-        <code className="rounded bg-black/30 px-1">{session.rollbackTag}</code> is retained until you&rsquo;re sure.
+        <code className="rounded bg-black/30 px-1">{session.rollbackTag}</code>{" "}is retained until you&rsquo;re sure.
       </Box>
     );
   }

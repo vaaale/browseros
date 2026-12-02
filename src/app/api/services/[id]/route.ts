@@ -3,6 +3,7 @@ import { serviceManager } from "@/core/service/ServiceManager";
 import { serviceRegistry } from "@/core/service/ServiceRegistry";
 import { toServiceStatusView } from "@/core/service/types";
 import { logger } from "@/lib/logging";
+import { readJsonBody } from "@/lib/http/json-body";
 
 export const dynamic = "force-dynamic";
 
@@ -26,8 +27,9 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
 export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   try {
-    const body = await req.json().catch(() => ({}));
-    const { action, reason, startupTimeout, shutdownTimeout } = body as {
+    const parsed = await readJsonBody(req);
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    const { action, reason, startupTimeout, shutdownTimeout } = (parsed.body ?? {}) as {
       action?: string;
       reason?: string;
       startupTimeout?: number;
@@ -36,9 +38,23 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     const manager = serviceManager();
 
     switch (action) {
-      case "start":
+      case "start": {
         await manager.start(id, { startupTimeout });
+        // A start can be REFUSED without throwing — no consent for a
+        // marketplace item's code, a corrupted manifest, a reserved port: the
+        // manager records the reason on the service and leaves it stopped, as
+        // Settings → Services shows it. The request says so too, rather than
+        // answering ok for a service that is not running.
+        const def = serviceRegistry().getService(id);
+        if (!def) return NextResponse.json({ ok: false, error: `no service "${id}" is installed` }, { status: 404 });
+        if (def.state !== "running") {
+          return NextResponse.json(
+            { ok: false, state: def.state, error: def.lastError ?? `"${id}" did not start (it is ${def.state})` },
+            { status: 409 },
+          );
+        }
         break;
+      }
       case "stop":
         await manager.stop(id, { shutdownTimeout });
         break;

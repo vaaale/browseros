@@ -10,8 +10,11 @@ export async function POST(req: NextRequest) {
   let formData: FormData;
   try {
     formData = await req.formData();
-  } catch {
-    return NextResponse.json({ error: "Expected multipart/form-data" }, { status: 400 });
+  } catch (err) {
+    // A body that is not multipart form data is a TypeError — the client's
+    // error. Anything else reading the body is not, and propagates.
+    if (!(err instanceof TypeError)) throw err;
+    return NextResponse.json({ error: `Expected multipart/form-data: ${err.message}` }, { status: 400 });
   }
 
   const file = formData.get("file");

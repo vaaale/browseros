@@ -160,7 +160,7 @@ function stubActiveBranch(): { set: (b: string | undefined) => void; restore: ()
  *    FILES, so a mount left pointing at a deleted temp dir would surface as an
  *    inexplicable failure in an unrelated file that runs next.
  */
-export async function setupScenario(label: string): Promise<ScenarioEnv & { cleanup: () => void }> {
+export async function setupScenario(label: string): Promise<ScenarioEnv & { cleanup: () => Promise<void> }> {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- a test fixture, not a hook
   const { dir, cleanup: cleanupDir } = useTestDataDir(`file-tools-${label}`);
   const branchStub = stubActiveBranch();
@@ -190,11 +190,11 @@ export async function setupScenario(label: string): Promise<ScenarioEnv & { clea
     systemStoreRoot,
     userStoreBranchRoot: join(worktrees, encodeBranchDir(BRANCH)),
     setActiveBranch: branchStub.set,
-    cleanup: () => {
+    cleanup: async () => {
       vfs.unregisterMount("/Specs/user-specs");
       vfs.unregisterMount("/Specs/bos-system-specs");
       branchStub.restore();
-      cleanupDir();
+      await cleanupDir();
     },
   };
 }
@@ -344,6 +344,32 @@ export const FILE_TOOL_SCENARIOS: Scenario[] = [
     },
   },
 
+  // ---- a failure speaks the VFS's namespace, never the host's -------------
+  {
+    name: "a failure names the VFS path, never the host path behind it",
+    run: async (d, env) => {
+      // A workflow step's agent read a skill reference with file_read, got
+      // `ENOENT: no such file or directory, open '/home/…/data/vfs/references/x.md'`
+      // back — Node's error, carrying the HOST path vfs.readText resolved to —
+      // and went on calling file_read with that host path, which the VFS can
+      // never resolve. The error told it the file lives where no file tool can
+      // reach. Every op, plain and mounted, one and two paths.
+      env.setActiveBranch(undefined);
+      expectOk(await d.write(CONVERSATION, "/Documents/a-file.txt", "x"), "write");
+      for (const [what, call, vfsPath] of [
+        ["read", () => d.read(CONVERSATION, "/references/missing.md"), "/references/missing.md"],
+        ["list", () => d.list(CONVERSATION, "/Documents/no-dir"), "/Documents/no-dir"],
+        ["mkdir under a file", () => d.mkdir(CONVERSATION, "/Documents/a-file.txt/sub"), "/Documents/a-file.txt/sub"],
+        ["rename", () => d.rename(CONVERSATION, "/Documents/gone.txt", "/Documents/to.txt"), "/Documents/gone.txt"],
+        ["read on a mount", () => d.read(CONVERSATION, "/Specs/user-specs/missing.md"), "/Specs/user-specs/missing.md"],
+      ] as const) {
+        const msg = expectErr(await call(), what);
+        expect(msg, what).not.toContain(env.dataDir);
+        expect(msg, what).toContain(vfsPath);
+      }
+    },
+  },
+
   // ---- the path jail ------------------------------------------------------
   {
     name: "a traversal path cannot escape the VFS root on read",
@@ -389,7 +415,7 @@ export const FILE_TOOL_SCENARIOS: Scenario[] = [
         await d.write(CONVERSATION, "/Specs/user-specs/my-project/001-thing/spec.md", "# Thing\n"),
         "write with no branch",
       );
-      expect(msg).toContain("No active feature context");
+      expect(msg).toContain("needs an active feature branch");
       // Nothing leaked onto the base checkout.
       expect(existsSync(join(env.userStoreRoot, "my-project"))).toBe(false);
     },
@@ -405,7 +431,8 @@ export const FILE_TOOL_SCENARIOS: Scenario[] = [
     name: "reading /Specs with an active branch sees that branch's pending writes",
     run: async (d, env) => {
       env.setActiveBranch(BRANCH);
-      const path = "/Specs/user-specs/pending.md";
+      // Inside a Project: a loose file at the store root is refused.
+      const path = "/Specs/user-specs/my-project/pending.md";
       expectOk(await d.write(CONVERSATION, path, "only on the branch\n"), "write");
       expect(expectOk(await d.read(CONVERSATION, path), "read on branch")).toBe("only on the branch\n");
 
@@ -424,7 +451,7 @@ export const FILE_TOOL_SCENARIOS: Scenario[] = [
         ["delete", () => d.remove(CONVERSATION, "/Specs/user-specs/base-note.md")],
         ["rename", () => d.rename(CONVERSATION, "/Specs/user-specs/base-note.md", "/Specs/user-specs/renamed.md")],
       ] as const) {
-        expect(expectErr(await call(), `${what} with no branch`)).toContain("No active feature context");
+        expect(expectErr(await call(), `${what} with no branch`)).toContain("needs an active feature branch");
       }
       // The base checkout is untouched by any of the three.
       expect(existsSync(join(env.userStoreRoot, "base-note.md"))).toBe(true);
@@ -507,14 +534,14 @@ export const FILE_TOOL_SCENARIOS: Scenario[] = [
     name: "feature scope is read from the CALLING conversation, not a process global",
     run: async (d, env) => {
       env.setActiveBranch(BRANCH); // only for CONVERSATION
-      const path = "/Specs/user-specs/scoped.md";
+      const path = "/Specs/user-specs/my-project/scoped.md";
       expectOk(await d.write(CONVERSATION, path, "scoped\n"), "write as scoped conversation");
 
       // A different conversation has no active branch, so the same write is
       // refused. A tool that bound a global (or no) scope would pass the call
       // above and then wrongly succeed here too.
       const other = expectErr(await d.write("conv-other", path, "leaked\n"), "write as other conversation");
-      expect(other).toContain("No active feature context");
+      expect(other).toContain("needs an active feature branch");
     },
   },
 ];

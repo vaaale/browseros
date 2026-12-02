@@ -25,7 +25,7 @@ test("fresh boot seeds user-specs with the correct owner/writable identity", asy
     const store = await getStore("user-specs");
     expect(store).toMatchObject({ owner: "user", writable: true, requiresPromote: false, label: "User specs" });
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -48,7 +48,7 @@ test("a user-specs manifest copied wholesale from bos-system-specs is corrected 
     expect(store?.writable).toBe(true);
     expect(store?.requiresPromote).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -69,7 +69,7 @@ test("a legitimately customized user-specs label survives, even though owner/wri
     expect(store?.label).toBe("My Customizations");
     expect(store?.owner).toBe("user");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -109,7 +109,7 @@ test("a store's METHOD and WORKFLOW bindings survive a reseed", async () => {
     expect(store?.owner, "identity is still enforced").toBe("user");
     expect(store?.writable).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -131,6 +131,6 @@ test("bos-system-specs' manifest is always enforced too, even if something wrote
     const raw = JSON.parse(await readFile(join(systemDir, "spec-store.json"), "utf8"));
     expect(raw.writable).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

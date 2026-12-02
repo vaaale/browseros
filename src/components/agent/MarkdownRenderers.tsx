@@ -1,9 +1,9 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-// react-syntax-highlighter ships no types (transitive dep of @copilotkit); the
-// project's tsconfig `include` doesn't cover a standalone .d.ts, so suppress the
-// untyped-import errors here. The runtime module resolves fine.
+// react-syntax-highlighter ships no types; the project's tsconfig `include`
+// doesn't cover a standalone .d.ts, so suppress the untyped-import errors here.
+// The runtime module resolves fine.
 // @ts-expect-error - no bundled type declarations
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 // @ts-expect-error - no bundled type declarations

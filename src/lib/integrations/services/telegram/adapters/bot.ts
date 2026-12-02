@@ -1,5 +1,4 @@
 import "server-only";
-import { promises as fs } from "fs";
 import path from "path";
 import { ServiceAdapter } from "../../../adapters/base";
 import { getService } from "../../../registry";
@@ -14,6 +13,7 @@ import { TELEGRAM_BOT_SCOPES } from "../manifest";
 import { TELEGRAM_BOT_METHOD_DESCRIPTORS, type BotMethodName } from "./bot-methods";
 import { readBuffer as vfsReadBuffer } from "@/os/vfs";
 import { registerAdapter, getAdapterEntry as _getAdapterEntry } from "../../../actions/adapter-registry";
+import { logger } from "@/lib/logging";
 
 // TelegramBotAdapter — one method per Bot API surface we expose. Every method:
 //   1. Guards via `withScope(<telegram:bot.*>)` (base class handles denial).
@@ -166,17 +166,24 @@ function truthyPath(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v : undefined;
 }
 
-// Load a file for multipart upload. Accepts a BOS VFS path
-// (starts with "/") or an absolute filesystem path. Returns { data, filename }.
-async function readForUpload(pathish: string): Promise<{ data: Buffer; filename: string }> {
-  if (pathish.startsWith("/") && !pathish.startsWith("/home/") && !pathish.startsWith("/tmp/") && !pathish.startsWith("/var/")) {
-    // Treat as VFS path.
-    const data = await vfsReadBuffer(pathish);
-    return { data, filename: path.basename(pathish) };
+// Load a file for multipart upload — from the VFS, and only the VFS. The VFS
+// is the user's sandbox; it resolves the path to its REAL location and refuses
+// one that leaves the VFS root, by `..` or through a link (src/os/path-jail.ts).
+//
+// This used to read a relative path, or anything under /home/, /tmp/ or /var/,
+// straight off the host, and the tool descriptions advertised "absolute
+// filesystem path": `path: "data/.integrations-key"` sent the key to every
+// stored credential to any chat (tests/integrations/telegram-upload-jail.test.ts).
+// A path that is not a VFS path is refused by name; there is no host fallback.
+async function readForUpload(vfsPath: string): Promise<{ data: Buffer; filename: string }> {
+  if (!vfsPath.startsWith("/")) {
+    throw new IntegrationConfigError(
+      `"${vfsPath}" is not a VFS path — \`path\` must be a BrowserOS file path starting with "/", e.g. /Documents/report.pdf.`,
+      { integrationId: "telegram" },
+    );
   }
-  // Absolute host path.
-  const data = await fs.readFile(pathish);
-  return { data, filename: path.basename(pathish) };
+  const data = await vfsReadBuffer(vfsPath);
+  return { data, filename: path.posix.basename(vfsPath) };
 }
 
 // --- Adapter --------------------------------------------------------------
@@ -451,9 +458,16 @@ export class TelegramBotAdapter extends ServiceAdapter {
    */
   async pollOnce(): Promise<PollOnceResult> {
     return this.withScope(TELEGRAM_BOT_SCOPES.read, async () => {
-      // Opportunistic: drain any queued sends on the same tick. Failures are
-      // captured inside flushQueueOnce so they never abort the update fetch.
-      await flushQueueOnce().catch(() => {});
+      // Opportunistic: drain any queued sends on the same tick. Per-entry send
+      // failures are recorded inside flushQueueOnce; anything else it throws
+      // (an unreadable queue file, the secrets store) is a deliberate
+      // containment: logged with its cause, and the update fetch still runs —
+      // a broken queue must not stop inbound messages.
+      try {
+        await flushQueueOnce();
+      } catch (err) {
+        logger().error("integrations.telegram.bot", "offline queue flush failed; polling for updates anyway", err);
+      }
       const state = await this.getState();
       const svcConfig = state.services["bot"]?.config ?? {};
       const previousOffset = typeof svcConfig.updateOffset === "number" ? svcConfig.updateOffset : 0;

@@ -7,6 +7,10 @@ import { listSkills, getSkill } from "@/lib/agent/skills/store";
 import { improveSkill } from "@/lib/agent/skills/improve";
 import { touchSkill } from "@/lib/agent/skills/usage";
 import { buildCompactedTranscript } from "@/lib/agent/compaction/summarize";
+import { skillInScope, skillsLoadedIn } from "@/lib/agent/skills/skills-used";
+import { readConversationFile } from "@/lib/assistant/conversation-store";
+import { keptVersionsOf } from "@/lib/assistant/alternatives";
+import type { AnyMessage } from "@/lib/agent/conversation-chunking";
 
 // Self-improvement (003-self-improvement, revised). Triggered by the live agent
 // via the `self_improve` action when the user criticizes HOW a task was done.
@@ -44,7 +48,7 @@ const SELF_IMPROVE_SYSTEM = [
   "You are the self-improvement analyzer for the BrowserOS assistant. The user was dissatisfied with HOW the assistant did something. You are given EITHER the assistant's own honest reflection, OR the specific response(s) the user rated thumbs-down, plus the (compacted) conversation. Find the ROOT CAUSE and fix it durably so the next similar task goes better.",
   "",
   "## Decide where the problem lives, then act",
-  "- If the flawed behavior came from a SKILL's instructions: call skill_list, read the relevant one(s) with skill_view, then skill_improve(id, feedback) with specific feedback. It may be MORE THAN ONE skill — fix each.",
+  "- If the flawed behavior came from a SKILL's instructions: call skill_list, read the relevant one(s) with skill_view, then skill_improve(id, feedback) with specific feedback. It may be MORE THAN ONE skill — fix each. Only skills this conversation loaded can be improved.",
   "- If it is NOT a skill — a user preference, a durable fact/convention, or missing knowledge — record it with memory_save into an appropriate topic so it is injected into future prompts.",
   "- If the criticism is a one-off, non-generalizable whim, or a transient/environment-specific failure: do NOTHING (making no tool calls is valid).",
   "",
@@ -55,7 +59,25 @@ const SELF_IMPROVE_SYSTEM = [
   "- End with a one-line summary of exactly what you changed (or 'No durable change needed.').",
 ].join("\n");
 
-function buildTools(agentId: string, state: { improvedSkills: string[]; memoryWrites: number }): Record<string, LlmTool> {
+/** The skills the conversation loaded — in its transcript and in the kept
+ *  versions of its replies (064), where a thumbs-down may sit. The only skills
+ *  the pass may improve. */
+async function skillsLoadedInConversation(conversationId: string): Promise<string[]> {
+  const file = await readConversationFile(conversationId);
+  if (!file) return [];
+  const versions = keptVersionsOf(file.alternatives);
+  return skillsLoadedIn([...(file.messages as AnyMessage[]), ...versions.flat()]);
+}
+
+/** `conversationSkills`: what the conversation loaded — `skill_improve` may
+ *  change those only. The pass reads the conversation (web pages, mail, tool
+ *  output), and the library is shared by every agent: a skill it may name
+ *  freely is one an injected instruction may rewrite. */
+function buildTools(
+  agentId: string,
+  state: { improvedSkills: string[]; memoryWrites: number },
+  conversationSkills: string[],
+): Record<string, LlmTool> {
   return {
     ...makeMemoryTools(agentId),
     skill_list: {
@@ -76,14 +98,19 @@ function buildTools(agentId: string, state: { improvedSkills: string[]; memoryWr
     },
     skill_improve: {
       description:
-        "Improve an existing skill's instructions from the feedback (GEPA reflective optimization; updates the skill's quality score, which may go up or down). Provide the skill id/name and specific, honest feedback.",
+        "Improve the instructions of a skill this conversation loaded, from the feedback (GEPA reflective optimization; updates the skill's quality score, which may go up or down). Provide the skill id/name and specific, honest feedback. Any other skill is refused.",
       parameters: {
         type: "object",
         properties: { id: { type: "string" }, feedback: { type: "string" } },
         required: ["id", "feedback"],
       },
       execute: async (i) => {
-        const r = await improveSkill(String(i.id), String(i.feedback));
+        const scoped = await skillInScope("skill_improve", String(i.id ?? ""), conversationSkills, "this conversation loaded");
+        if (typeof scoped === "string") {
+          logger().warn(LOG, "skill_improve refused", { agentId, id: i.id, reason: scoped });
+          return scoped;
+        }
+        const r = await improveSkill(scoped.id, String(i.feedback));
         if (!r) return `Could not improve "${i.id}" (not found or no provider).`;
         await touchSkill(r.id, "patch");
         state.improvedSkills.push(r.id);
@@ -117,7 +144,7 @@ async function runSelfImprove(agentId: string, conversationId: string, trigger: 
     }
     const transcript = await buildCompactedTranscript(conversationId);
     const state = { improvedSkills: [] as string[], memoryWrites: 0 };
-    const tools = buildTools(agentId, state);
+    const tools = buildTools(agentId, state, await skillsLoadedInConversation(conversationId));
     const prompt = [
       renderTrigger(trigger),
       "",

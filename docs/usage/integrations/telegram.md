@@ -112,9 +112,12 @@ this — `setWebhook` disables `getUpdates`, and vice-versa.
   plain HTTP or private IPs).
 - Toggle from **Bot → Webhook → Enable**. BOS calls `setWebhook` with:
   - `url = ${NEXT_PUBLIC_APP_ORIGIN}/api/integrations/webhooks/telegram/bot`
-  - `secret_token` from `Bot service config → webhook → secretToken` (optional
-    but strongly recommended — it goes in the `X-Telegram-Bot-Api-Secret-Token`
-    header and the receiver rejects mismatches).
+  - `secret_token` — your own `secretToken` from the webhook config if you set
+    one, otherwise a secret BOS generates. Telegram sends it back in the
+    `X-Telegram-Bot-Api-Secret-Token` header and the receiver refuses any
+    delivery without a match. A webhook with no secret at all (one enabled by
+    an old version) refuses **every** delivery until you **Rotate secret** or
+    disable and re-enable it.
   - `allowed_updates` (optional): comma-separated list from the
     [Update spec](https://core.telegram.org/bots/api#update). Empty means
     default (skips `channel_post`, `edited_channel_post`, and a few others).
@@ -122,6 +125,11 @@ this — `setWebhook` disables `getUpdates`, and vice-versa.
   URL, bad certificate, …), enabling fails with the provider's own error
   description (fetched via `getWebhookInfo`) instead of silently pretending
   the webhook is live.
+- **Rotate secret** gives the webhook a new secret: BOS registers it with
+  Telegram straight away (`setWebhook` again), so deliveries keep arriving.
+  Deliveries still carrying the previous secret are accepted for one hour after
+  the rotation, then refused. If you typed your own `secretToken`, that stays
+  the one Telegram uses.
 - Disable to switch back to polling — BOS calls `deleteWebhook` and the
   scheduler picks up updates again on the next tick.
 
@@ -136,7 +144,7 @@ with exponential backoff (6 s → 25 min, up to 8 attempts).
 
 - **Permanent** errors (Telegram 4xx: invalid chat id, banned by user,
   malformed markdown) are surfaced immediately and **not** queued.
-- Multipart uploads (`sendPhoto` / `sendDocument` with a local `path`) are
+- Multipart uploads (`sendPhoto` / `sendDocument` with a `path`) are
   never queued — the file might not exist by retry time.
 - The **Offline queue** section on the Bot service page shows every pending
   entry with its method, attempts, next retry, and last error. Buttons:
@@ -192,6 +200,12 @@ Behind the scenes each request maps to one of the `bot_get_me` /
 `messages_send*` / `chats_*` adapter methods; scope + rate-limit + queue
 handling is invisible to the LLM.
 
+**Sending files.** A photo or document is sent by a public `url`, a Telegram
+`fileId`, or a `path` in **your BrowserOS files** (the paths the Files app
+shows, such as `/Documents/report.pdf`). Nothing outside them can be sent: a
+path that does not start with `/` is refused, and a link inside your files
+that points elsewhere on the server is not followed.
+
 ---
 
 ## Agent auto-reply
@@ -201,15 +215,51 @@ Telegram message, the bot can hand each new chat off to a BOS **sub-agent**
 and post the agent's reply back to the same chat automatically.
 
 Once the bot is connected, an **Agent auto-reply** card appears in
-**Settings → Integrations → Telegram** with five controls:
+**Settings → Integrations → Telegram** with these controls:
 
 | Control              | What it does                                                                                              |
 |----------------------|-----------------------------------------------------------------------------------------------------------|
 | **Enable agent routing** | Master switch. Off by default — incoming messages only flow into Notifications.                       |
-| **Sub-agent**            | Which sub-agent answers. The dropdown lists everything from Settings → Agents.                        |
+| **Sub-agent**            | Which sub-agent answers. The dropdown lists your local agents from Settings → Agents; Claude Code agents are not offered (see below). |
 | **Mode**                 | *Auto-reply* posts the response automatically. *Manual* keeps the switch on but suppresses replies.   |
 | **Context depth**        | How many prior turns to include when the agent formulates a reply (1–50; default 10).                 |
 | **Fallback message**     | Optional. Sent verbatim if the agent errors. Leave blank to stay silent on errors.                    |
+| **Telegram user ids**    | Who may use the agent. Only messages from these people are answered.                                  |
+| **Chat ids**             | Groups or channels in which **everyone** who can post is answered.                                    |
+
+### Who the agent answers
+
+Anyone who finds your bot's @username can message it, so the agent answers
+**only the people you list**. With both lists empty, it answers **nobody** —
+that is the starting point, not an error.
+
+To add yourself:
+
+1. Turn on **Enable agent routing**, pick an agent, and **Save**.
+2. Send your bot any message from Telegram. It is not answered.
+3. Back in the card, your name, @username and **user id** now appear under
+   **Recently refused**. Click **Allow** next to it, then **Save**.
+
+You can also type ids directly (comma-separated). Ids are numbers — a
+@username is not accepted, because it can be renamed and later claimed by
+someone else. Group and channel ids are negative (e.g. `-1001234567890`).
+
+A message from anyone else:
+
+- runs no agent and gets **no reply** — not even the fallback message;
+- still appears in **Notifications**, like every other update;
+- adds its sender (id, name and @username — never the message) to the
+  **Recently refused** list, which keeps the last ten, and to the server log.
+
+> **Upgrading from an earlier version?** Auto-reply used to answer everyone.
+> It now answers nobody until you list your own id — so if your bot was
+> replying before, it stops until you follow the three steps above.
+
+**Claude Code agents are never run from Telegram.** They edit BrowserOS's own
+source, and a chat message is not a development request anyone reviewed. They
+are left out of the dropdown; one configured before this rule is shown as not
+allowed, and messages are not routed to it (the fallback message, if set, is
+sent instead). The same applies to `agent_route_message`.
 
 Behaviour notes:
 

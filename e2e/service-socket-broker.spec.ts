@@ -1,6 +1,6 @@
 import path from "path";
 import { createRequire } from "module";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { test, expect } from "@playwright/test";
 import { rigOrigins, suiteDataDir } from "./rig/env.mjs";
 
@@ -89,7 +89,9 @@ const APP_HTML = String.raw`<!doctype html>
   var scheme = location.protocol === "https:" ? "wss:" : "ws:";
 
   // Opened in its own tab (Settings → Services → Open App): no BOS page around
-  // it, so no broker — but it is same-origin, so it connects itself.
+  // it, so no broker. An app of the user's own is same-origin there and could
+  // connect itself; this one is a MARKETPLACE app, which the page's own sandbox
+  // CSP keeps opaque-origin in a tab too, so this fetch must fail.
   if (!window.__bos) {
     fetch("/api/services/" + ID + "/config").then(function (r) { return r.json(); }).then(function (cfg) {
       var tab = new WebSocket(scheme + "//" + location.host + cfg.wsPath);
@@ -147,12 +149,26 @@ function installFixture(): void {
   mkdirSync(path.dirname(link), { recursive: true });
   rmSync(link, { force: true, recursive: true });
   symlinkSync(itemDir, link, "dir");
+  // 057 FR-005a: a marketplace item's service runs only with the user's
+  // consent for the item, which the Marketplace's install dialog records. This
+  // fixture installs by hand, so it records it the same way — without it the
+  // service is refused ("…runs only with your consent for this item").
+  setConsent(true);
+}
+
+const OPT_INS = path.join(DATA_DIR, "system", ".method-pack-opt-ins.json");
+function setConsent(given: boolean): void {
+  const current: string[] = existsSync(OPT_INS) ? JSON.parse(readFileSync(OPT_INS, "utf8")) : [];
+  const next = given ? [...new Set([...current, ID])] : current.filter((id) => id !== ID);
+  writeFileSync(OPT_INS, JSON.stringify(next, null, 2), "utf8");
 }
 
 function removeFixture(): void {
   rmSync(path.join(DATA_DIR, "system", ID), { force: true, recursive: true });
-  // BOS-owned grant + runtime state survive uninstall by design; a re-run must
-  // not inherit them.
+  setConsent(false);
+  // This fixture unlinks by hand, not through the one uninstall (which removes
+  // the grants), and its runtime state survives an uninstall by design; a
+  // re-run must not inherit either.
   rmSync(path.join(DATA_DIR, "system", "config", ID), { force: true, recursive: true });
   rmSync(path.join(DATA_DIR, "marketplace", MARKETPLACE_ID), { force: true, recursive: true });
 }
@@ -162,6 +178,10 @@ test.describe.configure({ mode: "serial" });
 test.describe("Service sockets through the broker", () => {
   test.beforeAll(async ({ request }) => {
     installFixture();
+    // The grant is the user's, given as Settings → Apps gives it: the app's
+    // declaration alone grants nothing (tests/apps/install-grants.test.ts).
+    const granted = await request.put(`/api/apps/${ID}/capabilities`, { data: { capabilities: ["services:read"] } });
+    expect(granted.ok(), await granted.text()).toBe(true);
     await expect
       .poll(async () => {
         const { services } = await request.get("/api/services").then((r) => r.json());
@@ -223,13 +243,17 @@ test.describe("Service sockets through the broker", () => {
   // posted to the page itself, never answered, and hung: Terminal opened this
   // way sat at "Looking up service…" forever, because it took the broker path
   // whenever `window.__bos` existed.
-  test("an app opened in its own tab has no broker, and reaches its service same-origin", async ({ page, context }) => {
+  //
+  // And a MARKETPLACE app's page opened that way ran at BOS's origin — no
+  // iframe, so no sandbox attribute — with every /api route and the user's
+  // session. The route now sends the opaque-origin sandbox as the page's own
+  // CSP (tests/apps/app-page-sandbox.test.ts): in a tab it is still not BOS.
+  test("a marketplace app opened in its own tab has no broker, and no way into BOS", async ({ page, context }) => {
     test.setTimeout(60_000);
     await context.addCookies([{ ...PROBE_COOKIE, domain: "localhost", path: "/", sameSite: "Lax" }]);
     await page.goto(`${SUPERVISOR}/apps/${ID}/`);
     expect(await page.evaluate(() => "__bos" in window)).toBe(false);
-    await expect(page.getByTestId("tab-hello")).toContainText(`${PROBE_COOKIE.name}=${PROBE_COOKIE.value}`, {
-      timeout: 30_000,
-    });
+    expect(await page.evaluate(() => window.origin)).toBe("null");
+    await expect(page.getByTestId("tab-hello")).toHaveText(/^config-failed:/, { timeout: 30_000 });
   });
 });

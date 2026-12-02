@@ -1,11 +1,12 @@
 import "server-only";
-import { execFile } from "node:child_process";
-import fs from "node:fs/promises";
+import { execFile, type ExecFileError } from "@/lib/process";
 import path from "node:path";
 import * as specfs from "@/lib/dev/spec-fs";
 import { listStores } from "@/lib/specs/stores";
 import { resolveTestTarget, ITEM_PLAYWRIGHT_CONFIG } from "@/lib/specs/test-target";
 import { supervisorEnabled, supervisorOrigin, supervisorState, supervisorBeginOrThrow } from "@/lib/devharness/supervisor";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { pathExists } from "@/os/path-exists";
 
 // Running one unit's Playwright e2e (the `buildstudio_run_tests` tool, via
 // POST /api/specs/run-tests) and writing the results artifact into its spec.
@@ -57,9 +58,9 @@ function clip(s: string): string {
   return t.length > MAX_DIAGNOSTIC ? t.slice(0, MAX_DIAGNOSTIC) + "\n…[truncated]" : t;
 }
 
-const realPlaywright: PlaywrightRun = (specFileRel, opts) =>
-  new Promise((resolve) => {
-    execFile(
+const realPlaywright: PlaywrightRun = async (specFileRel, opts) => {
+  try {
+    const { stdout, stderr } = await execFile(
       "npx",
       // An item runs under ITS OWN config, from ITS OWN directory — anything
       // else executes BOS's suite and reports it as the item's result.
@@ -70,12 +71,15 @@ const realPlaywright: PlaywrightRun = (specFileRel, opts) =>
         maxBuffer: 32 * 1024 * 1024,
         env: { ...process.env, ...(opts?.env ?? {}) },
       },
-      (err, stdout, stderr) => {
-        const exitCode = err && typeof (err as { code?: number }).code === "number" ? (err as { code: number }).code : err ? 1 : 0;
-        resolve({ stdout, stderr, exitCode });
-      },
     );
-  });
+    return { stdout, stderr, exitCode: 0 };
+  } catch (err) {
+    // A failing run is an answer, not an error: its JSON report is on stdout
+    // and its exit code says how it ended (1 when it could not run at all).
+    const e = err as ExecFileError;
+    return { stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? e.message), exitCode: typeof e.code === "number" ? e.code : 1 };
+  }
+};
 
 /** The seam: tests drive the whole decision without spawning Playwright. */
 let runPlaywright: PlaywrightRun = realPlaywright;
@@ -87,7 +91,7 @@ export function _setPlaywrightForTests(fn: PlaywrightRun | null): void {
  * The gate: an item's e2e runs on a feature branch, against that branch's
  * preview, or it does not run.
  *
- * `prepareWrite` has required a branch for a spec WRITE since
+ * `prepareStoreWrite` (branch-route.ts) has required a branch for a spec WRITE since
  * `BranchRequiredError`; the RUN was never gated, so a real session executed
  * the whole suite against base and was then refused the artifact — the gate
  * firing one step too late. Running the tests is the same operation on the same
@@ -194,16 +198,12 @@ export async function runFeatureTests(featurePath: string, branch?: string): Pro
     // Both must exist IN THE ITEM. A missing config is an instruction to the
     // item's author (AGENTS.md §3 already specifies the layout), never a cue to
     // generate one into BOS's checkout — that is the exact move being retired.
-    try {
-      await fs.access(path.join(target.itemDir, target.specRel));
-    } catch {
+    if (!(await pathExists(path.join(target.itemDir, target.specRel)))) {
       return {
         error: `No test file found at ${target.specRel} inside the item (${target.itemDir}). Write the Playwright e2e tests there first, then call buildstudio_run_tests again.`,
       };
     }
-    try {
-      await fs.access(target.configPath);
-    } catch {
+    if (!(await pathExists(target.configPath))) {
       return {
         error:
           `The item has e2e tests at ${target.specRel} but no ${ITEM_PLAYWRIGHT_CONFIG} beside them. ` +
@@ -249,9 +249,7 @@ export async function runFeatureTests(featurePath: string, branch?: string): Pro
         };
       }
     }
-    try {
-      await fs.access(path.join(cwd, specFileRel));
-    } catch {
+    if (!(await pathExists(path.join(cwd, specFileRel)))) {
       return {
         error: `No test file found at ${specFileRel} in ${cwd}. Write the Playwright e2e tests there first, then call buildstudio_run_tests again.`,
       };
@@ -271,13 +269,7 @@ export async function runFeatureTests(featurePath: string, branch?: string): Pro
   // either success or a generic crash.
   let report: PlaywrightJsonReport | undefined;
   const trimmed = stdout.trim();
-  if (trimmed) {
-    try {
-      report = JSON.parse(trimmed);
-    } catch {
-      report = undefined;
-    }
-  }
+  if (trimmed) report = parseJsonOrUndefined(trimmed) as PlaywrightJsonReport | undefined;
 
   if (!report) {
     const diagnostic = clip(stderr || stdout) || "(no output)";

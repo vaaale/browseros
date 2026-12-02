@@ -280,7 +280,7 @@ test.describe("Git Conflict Resolution System (035)", () => {
     // and checking nothing but the context varies.
     for (const [repoKind, label, operationLabel] of [
       ["user-specs", "user-specs store", "pull"],
-      ["user-apps", "user-apps", "app promote"],
+      ["marketplace", "team-apps", "promote"],
       ["vfs-mount", "mounted repo", "mount sync"],
       ["generic", "some repo", "push (non-fast-forward recovery)"],
     ] as const) {
@@ -511,17 +511,22 @@ test.describe("Git Conflict Resolution System (035)", () => {
     expect(await dropdown.locator("option").count()).toBeGreaterThan(1);
   });
 
-  test("FR-007: Build Studio declares the UI handler for the escalation event", async ({ page }) => {
-    const res = await page.request.get("/api/events/handlers");
-    expect(res.ok()).toBeTruthy();
-    // The endpoint returns a map: eventType -> { headless: [...], ui: [...] }.
-    const byType = (await res.json()) as Record<string, { ui?: { handlerId: string; ownerId?: string }[] }>;
-    const entry = byType["com.bos.gitops.conflict.escalated"];
-    expect(entry, "no handler registered for the escalation event").toBeTruthy();
-    const ui = entry.ui ?? [];
-    expect(ui.some((h) => h.handlerId === "build-studio:conflict-escalated")).toBe(true);
-    // UI-only by design: no headless handler, which is exactly why the boot
-    // sweep re-emits explicitly instead of relying on redispatchPendingOnBoot.
-    expect(((await res.json()) as Record<string, { headless?: unknown[] }>)["com.bos.gitops.conflict.escalated"].headless ?? []).toEqual([]);
+  test("FR-007: Build Studio declares the handler for the escalation event", async ({ page }) => {
+    // 086: opening an event is derived from the apps' own `eventHandlers`
+    // declarations, not registered in the kernel.
+    const TYPE = "com.bos.gitops.conflict.escalated";
+    const listing = await page.request.get("/api/associations/events");
+    expect(listing.ok()).toBeTruthy();
+    const { types } = (await listing.json()) as { types: { type: string; capable: { appId: string; handlerId: string }[] }[] };
+    const row = types.find((t) => t.type === TYPE);
+    expect(row, "the escalation event is not in the event types listing").toBeTruthy();
+    expect(row!.capable.some((h) => h.appId === "build-studio" && h.handlerId === "conflict-escalated")).toBe(true);
+
+    // Declared only for opening: no headless handler, which is exactly why the
+    // boot sweep re-emits explicitly instead of relying on redispatchPendingOnBoot.
+    const handlers = await page.request.get("/api/events/handlers");
+    expect(handlers.ok()).toBeTruthy();
+    const byType = (await handlers.json()) as Record<string, { headless?: unknown[] }>;
+    expect(byType[TYPE]?.headless ?? []).toEqual([]);
   });
 });

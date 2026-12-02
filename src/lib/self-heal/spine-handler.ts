@@ -6,7 +6,7 @@ import type { EventRecord } from "@/lib/events/types";
 import { selfHealIntake, resumeCase } from "./intake";
 import { isBosOwnedLogComponent } from "./allowlist";
 import { SELF_HEAL_LOG } from "./events";
-import { SELF_HEAL_EVENTS, SELF_HEAL_EVENT_NAMESPACE, type TriggerContext } from "./types";
+import { SELF_HEAL_EVENTS, SELF_HEAL_EVENT_NAMESPACE, TRIGGER_TYPES, type TriggerContext, type TriggerType } from "./types";
 
 // The 034 core headless handler that fronts the spine (031-self-healing,
 // design ADR-1).
@@ -37,17 +37,47 @@ function numOf(payload: Record<string, unknown>, key: string): number | undefine
 /**
  * Map a trigger event's payload onto a TriggerContext.
  *
- * Deliberately tolerant of shape: the workflow-timeout trigger (FR-004) rides
- * an event the 002 Workflow Manager service emits, which does not exist yet
- * (design R7 — a cross-spec dependency). Reading only the three fields FR-004
- * names means the trigger works the moment 002 starts emitting, and stays inert
- * (it is off by default) until then, rather than failing on an unexpected body.
+ * The payload's DECLARED trigger decides whenever it names a known one (FR-039);
+ * only a payload that declares none is classified by its shape. Before, any
+ * payload naming a workflow was read as a timeout, so the Workflow Manager's
+ * loop-limit failure would have reached the Diagnostician as a TimeoutError.
+ *
+ * Tolerant of shape otherwise: the workflow triggers (FR-004, FR-004a) ride
+ * events the 002 Workflow Manager emits, and only the fields those FRs name are
+ * read, so an unexpected body never fails the handler.
  */
 export function triggerContextFromEvent(record: EventRecord): TriggerContext | undefined {
   const p = record.payload ?? {};
-  const declared = str(p, "trigger");
+  const raw = str(p, "trigger");
+  const declared = raw !== undefined && (TRIGGER_TYPES as readonly string[]).includes(raw) ? (raw as TriggerType) : undefined;
 
-  if (declared === "workflow-timeout" || p.workflowId !== undefined || p.workflow !== undefined) {
+  if (declared === "workflow-loop-limit") {
+    const id = str(p, "workflowId");
+    if (!id) return undefined;
+    const node = str(p, "node");
+    const maxRuns = numOf(p, "maxRuns");
+    const returnedBy = str(p, "returnedBy");
+    return {
+      trigger: "workflow-loop-limit",
+      toolName: `workflow:${id}`,
+      errorCode: "LoopLimit",
+      errorMessage:
+        `workflow ${id}: ${node ?? "a step"} reached its limit of ${maxRuns ?? "?"} runs` + (returnedBy ? ` (returned by ${returnedBy})` : ""),
+      workflow: {
+        id,
+        ...(node ? { node } : {}),
+        ...(str(p, "runId") ? { runId: str(p, "runId") } : {}),
+        ...(maxRuns !== undefined ? { maxRuns } : {}),
+        ...(returnedBy ? { returnedBy } : {}),
+        ...(str(p, "reason") ? { reason: str(p, "reason") } : {}),
+        ...(str(p, "runLog") ? { runLog: str(p, "runLog") } : {}),
+      },
+      eventId: record.id,
+      extra: p,
+    };
+  }
+
+  if (declared === "workflow-timeout" || (!declared && (p.workflowId !== undefined || p.workflow !== undefined))) {
     const workflowSource = (p.workflow && typeof p.workflow === "object" ? (p.workflow as Record<string, unknown>) : p) as Record<string, unknown>;
     const id = str(workflowSource, "id") ?? str(p, "workflowId");
     if (!id) return undefined;
@@ -67,7 +97,7 @@ export function triggerContextFromEvent(record: EventRecord): TriggerContext | u
     };
   }
 
-  if (declared === "log-events" || (p.component !== undefined && (p.level === "error" || declared === undefined))) {
+  if (declared === "log-events" || (!declared && p.component !== undefined)) {
     const component = str(p, "component");
     if (!component) return undefined;
     return {

@@ -1,16 +1,20 @@
 import "server-only";
 import type { ConfigField, ConfigSchema } from "./types";
-import { readNamespace, patchNamespace, writeNamespace } from "./store";
-import { listSettingsPanels } from "@/lib/bos-plugins/settings-registry";
+import { AGENT_SECTIONS } from "@/os/settings-link";
+import { readNamespace, patchNamespace, updateNamespace, writeNamespace } from "./store";
+import { listSettingsPanels, pluginNamespace } from "@/lib/bos-plugins/settings-registry";
 import type { SettingsPanelRegistration } from "@/lib/bos-plugins/types";
-import { getProviderConfig, updateProviderConfig, type ProviderConfig } from "@/lib/agent/provider";
+import { getProviderConfig, updateProviderConfig, type ProviderConfig, type ProviderConfigPatch } from "@/lib/agent/provider";
+import { REASONING_EFFORTS, REASONING_EFFORT_LABELS } from "@/lib/agent/reasoning";
 import { PROVIDER_LIST } from "@/lib/agent/provider-meta";
 import { getSettings, updateSettings } from "@/os/settings";
 import { loadVoiceConfig, saveVoiceConfig, redactVoiceConfig } from "@/lib/voice/config";
+import { voiceDrawsPanel } from "@/lib/voice/engine-settings";
 import type { VoiceConfig } from "@/lib/voice/types";
 import { regenerateHarnessConfigFiles } from "@/lib/devharness/generate-config";
 import { normalizeClaudeProvider, normalizeOpenCodeProvider, resolveHarnessSelection } from "@/lib/devharness/provider";
 import { flattenSelfHealConfig, readSelfHealConfig, patchSelfHealConfig } from "@/lib/self-heal/config";
+import { associationsRegistration } from "@/lib/associations/config";
 
 export interface ConfigRegistration {
   schema: ConfigSchema;
@@ -61,6 +65,8 @@ const REGISTRATIONS: ConfigRegistration[] = [
       order: 5,
       customComponent: "agents",
       fields: [],
+      // An app may open it at an agent, and at one of its sub-tabs (068 ADR-9).
+      link: { sections: AGENT_SECTIONS, item: "agent" },
     },
     load: async () => ({}),
     save: async () => {},
@@ -138,6 +144,16 @@ const REGISTRATIONS: ConfigRegistration[] = [
       };
     },
     save: async (patch) => {
+      // The default reaches every store that binds nothing (083): a method
+      // that runs only in some kinds of store cannot be it.
+      if (typeof patch.defaultMethod === "string" && patch.defaultMethod.trim()) {
+        const { getMethod } = await import("@/lib/specs/method/registry");
+        const method = getMethod(patch.defaultMethod.trim());
+        if (method) {
+          const { assertDefaultable } = await import("@/lib/specs/method/binding");
+          assertDefaultable(method);
+        }
+      }
       await patchNamespace("build-studio", patch);
     },
   },
@@ -225,6 +241,7 @@ const REGISTRATIONS: ConfigRegistration[] = [
     load: async () => ({}),
     save: async () => {},
   },
+  associationsRegistration(),
   {
     schema: {
       namespace: "integrations",
@@ -301,6 +318,12 @@ const REGISTRATIONS: ConfigRegistration[] = [
         { key: "apiKey", label: "API key", type: "password", secret: true },
         { key: "maxTokens", label: "Max output tokens", type: "number", description: "Leave blank to use the provider's default." },
         { key: "maxInputTokens", label: "Context window", type: "number" },
+        {
+          key: "maxContinuations",
+          label: "Continue a cut-off reply up to N times",
+          type: "number",
+          description: "A reply cut at the output budget is continued from where it stopped. 0 = never. Blank = the default for this endpoint (0 for OpenAI's own API, 3 otherwise).",
+        },
         // Embeddings (028-memory-curation-retrieval, T3/FR-009). Declared here
         // as the config-registry redaction path (R8/S5) — distinct from the
         // provider-view's `hasEmbeddingKey` boolean; `secret: true` is what
@@ -312,6 +335,24 @@ const REGISTRATIONS: ConfigRegistration[] = [
         { key: "embeddings.baseUrl", label: "Embedding base URL", type: "text", description: "Leave blank to use the LLM provider's base URL." },
         { key: "embeddings.apiKey", label: "Embedding API key", type: "password", secret: true, description: "Leave blank to use the LLM provider's API key." },
         { key: "embeddings.model", label: "Embedding model", type: "text", description: "Blank disables embeddings (search degrades to keyword + recency + importance)." },
+        // Sampling (060-scoped-model-turn). Declared here for the same reason
+        // the embedding keys are: config_list/config_set and the generic
+        // /api/config read this schema even though the custom "ai-provider"
+        // component is what draws the tab. Only what the provider accepts is
+        // sent; the rest is dropped by name and listed on the run.
+        { key: "sampling.temperature", label: "Temperature", type: "number", description: "Blank uses the provider's own default. Sent only to providers that accept it." },
+        { key: "sampling.topP", label: "Top P", type: "number", description: "Blank uses the provider's own default. Sent only to providers that accept it." },
+        // Reasoning effort (065). Its own field, not a sampling one: it turns
+        // a model capability on rather than dialling how tokens are picked,
+        // and on Anthropic the two are mutually exclusive on the wire.
+        {
+          key: "reasoningEffort",
+          label: "Reasoning effort",
+          type: "select",
+          description:
+            "How hard the model thinks before answering. Applies to all new conversations; each conversation can override it. Blank or \"none\" asks for no extended reasoning.",
+          options: REASONING_EFFORTS.map((e) => ({ value: e, label: REASONING_EFFORT_LABELS[e] })),
+        },
       ],
     },
     load: async () => {
@@ -321,6 +362,9 @@ const REGISTRATIONS: ConfigRegistration[] = [
         "embeddings.baseUrl": c.embeddings?.baseUrl ?? "",
         "embeddings.apiKey": c.embeddings?.apiKey ?? "",
         "embeddings.model": c.embeddings?.model ?? "",
+        "sampling.temperature": c.sampling?.temperature ?? "",
+        "sampling.topP": c.sampling?.topP ?? "",
+        reasoningEffort: c.reasoningEffort ?? "",
       };
     },
     save: async (patch) => {
@@ -337,6 +381,27 @@ const REGISTRATIONS: ConfigRegistration[] = [
         }
       }
       if (hasEmbeddingsPatch) p.embeddings = embeddings;
+      // Sampling flattens the same way, and merges onto what is stored: these
+      // two keys are a SUBSET of the object (the declared `extended` entries
+      // live beside them), so replacing it would delete them.
+      const sampling: Record<string, unknown> = { ...(await getProviderConfig()).sampling };
+      let hasSamplingPatch = false;
+      for (const field of ["temperature", "topP"] as const) {
+        const dotted = `sampling.${field}`;
+        if (dotted in flat) {
+          const raw = flat[dotted];
+          if (raw === "" || raw === null) delete sampling[field];
+          else sampling[field] = Number(raw);
+          hasSamplingPatch = true;
+          delete (p as Record<string, unknown>)[dotted];
+        }
+      }
+      if (hasSamplingPatch) p.sampling = sampling as ProviderConfig["sampling"];
+      // "" is how the generic form says "unset"; `updateProviderConfig` clears
+      // on null and refuses anything that is not a level.
+      if ("reasoningEffort" in flat) {
+        (p as ProviderConfigPatch).reasoningEffort = flat.reasoningEffort === "" ? null : flat.reasoningEffort;
+      }
       await updateProviderConfig(p);
     },
   },
@@ -664,7 +729,7 @@ const REGISTRATIONS: ConfigRegistration[] = [
           label: "Committer name",
           type: "text",
           placeholder: "BrowserOS",
-          description: "Name used for git commits BOS makes on your behalf (pulls, pushes, rebases, merges) across System Specs, User Specs, User Apps, and BOS Source. Blank falls back to \"BrowserOS\".",
+          description: "Name used for git commits BOS makes on your behalf (pulls, pushes, rebases, merges) across System Specs, User Specs, your marketplaces, and BOS Source. Blank falls back to \"BrowserOS\".",
         },
         {
           key: "gitEmail",
@@ -673,6 +738,15 @@ const REGISTRATIONS: ConfigRegistration[] = [
           placeholder: "bos@localhost",
           description: "Email paired with the committer name above. Blank falls back to \"bos@localhost\".",
         },
+        {
+          // integrations/001 FR-011: http is allowed only by the user's opt-in.
+          // Read by src/lib/gitops/remote-policy.ts at every add, edit, clone
+          // and listing of a remote URL.
+          key: "allowHttpRemotes",
+          label: "Allow http:// remotes",
+          type: "boolean",
+          description: "Let a git remote, a repository clone or a marketplace of yours use an unencrypted http:// URL — for a self-hosted server that does not speak https. Code and credentials then cross the network in the clear. Off: only https://, ssh:// and git@host:path.",
+        },
       ],
     },
     load: async () => {
@@ -680,6 +754,7 @@ const REGISTRATIONS: ConfigRegistration[] = [
       return {
         gitName: (s.gitName as string) || "",
         gitEmail: (s.gitEmail as string) || "",
+        allowHttpRemotes: s.allowHttpRemotes === true,
       };
     },
     save: async (patch) => {
@@ -707,6 +782,7 @@ const REGISTRATIONS: ConfigRegistration[] = [
         { key: "triggers.hardError", label: "Trigger: hard error", type: "boolean", description: "One non-environmental tool error. Network/DNS/401/429/OOM/upstream-timeout failures are always filtered out." },
         { key: "triggers.repeatedFailure", label: "Trigger: repeated failure", type: "boolean", description: "N consecutive failures of the same tool with the same error signature inside the window below." },
         { key: "triggers.workflowTimeout", label: "Trigger: workflow timeout", type: "boolean", description: "A workflow run or long operation exceeds its configured timeout." },
+        { key: "triggers.workflowLoopLimit", label: "Trigger: workflow loop limit", type: "boolean", description: "A workflow run failed because a step reached its maximum number of runs — a loop that never converged. On by default." },
         { key: "triggers.logEvents", label: "Trigger: log events", type: "boolean", description: "An error-level log event from a BrowserOS-owned component (third-party components never trigger)." },
         { key: "diagnostician.scheduled", label: "Run the Diagnostician on a schedule", type: "boolean", description: "Proactively review idle conversations for behavioral problems and diagnose any case still waiting." },
         { key: "diagnostician.idleThresholdSec", label: "Idle threshold (seconds)", type: "number", description: "How long a conversation must be untouched before the scheduled review considers it. Also the tick interval." },
@@ -866,13 +942,29 @@ const REGISTRATIONS: ConfigRegistration[] = [
     },
   },
   {
+    // The assistant's run pipeline. Its state lives in data/config/plugins.json
+    // (src/lib/plugins/registry.ts), not under this namespace: this entry only
+    // gives the page a place in Settings.
     schema: {
-      namespace: "plugins",
-      title: "Plugins",
+      namespace: "hooks",
+      title: "Hooks",
       description:
-        "Manage server-side plugins that extend the assistant pipeline. Plugins can provide compaction, memory, telemetry, and other subsystems. Install from Marketplace, reorder the pipeline, and configure individual plugins.",
+        "The assistant's run pipeline — compaction, memory, self-healing triggers and any hooks an installed item adds. Switch each on or off, drag to set the order they run in, and configure them.",
       order: 17,
-      customComponent: "plugins",
+      customComponent: "hooks",
+      fields: [],
+    },
+    load: async () => ({}),
+    save: async () => {},
+  },
+  {
+    schema: {
+      namespace: "services",
+      title: "Services",
+      description:
+        "Long-running background services that installed items bring with them. Start, stop and restart them, edit their configuration, and read their logs.",
+      order: 18,
+      customComponent: "services",
       fields: [],
     },
     load: async () => ({}),
@@ -904,7 +996,43 @@ type PluginPropertySchema = {
   title?: string;
   description?: string;
   optionsEndpoint?: string;
+  /** A fixed list of choices: rendered as a select of exactly these. */
+  enum?: unknown[];
+  /** The value the plugin uses when the field is blank: shown as its placeholder. */
+  default?: unknown;
+  /** Fields cleared, in the same save, when a save changes this one (070
+   *  FR-020): higgs-tts's Server API clears its Voice. */
+  resets?: string[];
 };
+
+/** A panel save, with every `resets` applied (070 FR-020, design D-14): when
+ *  the patch changes a resetting field's STORED value, the fields it names are
+ *  removed (back to "not set"), unless the patch changes them too. Blank and
+ *  not stored are the same value, "not set" — and not set is never read as the
+ *  property's declared `default`: a default moves between versions (higgs-tts
+ *  0.3.0 moved its Server API's from the wrapper to sglang-omni), so a config
+ *  written before the move would read as already on the new value and keep a
+ *  voice chosen on the old one. An item whose default moved records the move
+ *  itself, on activation (higgs-tts 0.3.1). A field the patch merely carries —
+ *  a client that saves the whole panel sends every stored value back — is no
+ *  pick of the user's, and is cleared. Decided from the stored values, so it
+ *  runs inside the namespace's write turn. */
+export function withResets(panel: SettingsPanelRegistration, stored: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
+  const properties = ((panel.configSchema as { properties?: Record<string, PluginPropertySchema> }).properties) ?? {};
+  const next = { ...stored, ...patch };
+  const changes = (key: string) => key in patch && settingValue(stored[key]) !== settingValue(patch[key]);
+  for (const [key, def] of Object.entries(properties)) {
+    if (!def.resets?.length || !changes(key)) continue;
+    for (const cleared of def.resets) if (!changes(cleared)) delete next[cleared];
+  }
+  return next;
+}
+
+/** A stored setting as compared by `withResets`: blank, null and absent are
+ *  one value, "not set". */
+function settingValue(v: unknown): string {
+  return v === undefined || v === null ? "" : String(v);
+}
 
 // Build the ConfigField list for a plugin settings panel from its JSON-schema
 // `configSchema.properties`. Shared by listConfigSchemas (schema view returned
@@ -914,9 +1042,10 @@ function buildPluginFields(panel: SettingsPanelRegistration): ConfigField[] {
   const properties = ((panel.configSchema as { properties?: Record<string, PluginPropertySchema> }).properties) ?? {};
   return Object.entries(properties).map(([key, def]) => {
     const baseType = def.type === "boolean" ? "boolean" : def.type === "number" ? "number" : "text";
-    // A property with an optionsEndpoint is always rendered as a select —
-    // its options are fetched at render time (see ConfigForm).
-    const fieldType: ConfigField["type"] = def.optionsEndpoint ? "select" : baseType;
+    const choices = Array.isArray(def.enum) ? def.enum.map(String) : undefined;
+    // A property with an optionsEndpoint (fetched at render time, see
+    // ConfigForm) or an enum is always rendered as a select.
+    const fieldType: ConfigField["type"] = def.optionsEndpoint || choices ? "select" : baseType;
     return {
       key,
       label: def.title || humanizeKey(key),
@@ -924,17 +1053,22 @@ function buildPluginFields(panel: SettingsPanelRegistration): ConfigField[] {
       description: def.description,
       secret: panel.secretFields.includes(key),
       optionsEndpoint: def.optionsEndpoint,
+      ...(choices ? { options: choices.map((c) => ({ value: c, label: c })) } : {}),
+      ...(def.default !== undefined && def.default !== null ? { placeholder: String(def.default) } : {}),
     };
   });
 }
 
 function pluginSchemaFor(panel: SettingsPanelRegistration): ConfigSchema {
   return {
-    namespace: `plugin:${panel.pluginId}`,
+    namespace: pluginNamespace(panel.pluginId),
     title: panel.label,
     icon: panel.icon,
     order: panel.order,
     fields: buildPluginFields(panel),
+    // A voice engine's panel is drawn under Settings → Voice's engine picker;
+    // when that is its only engine kind, it has no tab of its own (066 FR-020).
+    ...(voiceDrawsPanel(panel.pluginId) ? { drawnIn: "voice" } : {}),
   } as ConfigSchema;
 }
 
@@ -958,13 +1092,13 @@ export function getRegistration(namespace: string): ConfigRegistration | undefin
   // usual data/config/<namespace>.json (namespace already carries the
   // "plugin:" prefix, matching the plugin SDK's readConfig/patchConfig).
   if (namespace.startsWith("plugin:")) {
-    const panel = listSettingsPanels().find((p) => `plugin:${p.pluginId}` === namespace);
+    const panel = listSettingsPanels().find((p) => pluginNamespace(p.pluginId) === namespace);
     if (!panel) return undefined;
     return {
       schema: pluginSchemaFor(panel),
       load: async () => readNamespace(namespace),
       save: async (patch) => {
-        await patchNamespace(namespace, patch);
+        await updateNamespace(namespace, (stored) => withResets(panel, stored, patch));
       },
     };
   }

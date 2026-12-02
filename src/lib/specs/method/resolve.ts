@@ -12,11 +12,12 @@
 // has never heard of this feature. That fallback is what makes SC-001 parity a
 // property of real deployments and not just of the test corpus.
 
-import { getMethod, methodPackRoot, registerMethod } from "./registry";
+import { getMethod, listMethods } from "./registry";
 // Not circular: workflows.ts reads the registry, never this module.
-import { resolveWorkflow } from "./workflows";
-import { builtinPackRoot, loadBuiltinDescriptor, registerBuiltinPackAgents } from "./builtin-pack";
+import { resolveWorkflow, WorkflowNotFoundError, WorkflowAmbiguousError } from "./workflows";
+import { registerBuiltinPackParts } from "./builtin-pack";
 import type { MethodDescriptor } from "./types";
+import type { StoreKind } from "../store-kind";
 
 export const DEFAULT_METHOD_ID = "spec-kit";
 
@@ -28,27 +29,13 @@ export const DEFAULT_METHOD_ID = "spec-kit";
  *  that renders empty rather than as "you forgot to boot", which is precisely
  *  the diagnosis-hostile failure SC-015 is about. */
 export function ensureBuiltinMethod(): void {
-  // Present AND usable. Short-circuiting on the descriptor alone was not enough:
-  // a descriptor with no PACK ROOT cannot resolve `templates`, `agentsDir` or a
-  // phase's instructions, so "registered" would be true while every path that
-  // reaches into the pack silently found nothing.
-  //
-  // Anything may register spec-kit — a test, a fixture, a future caller — and
-  // only this function knows where the built-in pack lives. Repairing a rootless
-  // registration is therefore its job, and it is idempotent either way.
-  if (!(getMethod(DEFAULT_METHOD_ID) && methodPackRoot(DEFAULT_METHOD_ID))) {
-    // Registered with its pack root, so `templates`/`agentsDir` resolve against
-    // the pack rather than against BOS's source tree — the same way an installed
-    // pack's do. There is no separate built-in path any more (SC-005).
-    registerMethod(loadBuiltinDescriptor(), builtinPackRoot());
-  }
-  // OUTSIDE the guard, and not optional. This function existed to repair a
-  // module instance that never ran instrumentation, and it repaired half of it:
-  // the method resolved while the pack's AGENTS — architect, architect-reviewer,
-  // ui-designer, devil-s-advocate — stayed unregistered, so Settings → Agents
-  // listed none of them. Whatever registers the built-in pack registers all of
-  // it; the early return above covers only the half that is already done.
-  registerBuiltinPackAgents();
+  // Present AND usable, every part: the method with its pack root (without it
+  // `templates` and a phase's instructions resolve nowhere, so "registered"
+  // would be true while every path into the pack found nothing), its flavors,
+  // its upstream source and its agents. Anything may register spec-kit — a
+  // test, a fixture — and only the built-in pack knows where it lives, so
+  // repairing a partial registration is its job. Idempotent.
+  registerBuiltinPackParts();
 }
 
 /** Thrown when a store names a method that is not installed. NEVER silently
@@ -93,16 +80,21 @@ export interface MethodBinding {
 function resolveWorkflowMethod(id: string): MethodDescriptor | undefined {
   try {
     return resolveWorkflow(id).method;
-  } catch {
+  } catch (err) {
     // Unknown or ambiguous — the caller's MethodNotInstalledError says so with
     // the binding source attached, which is more use than either of ours.
-    return undefined;
+    // Anything else is a real failure.
+    if (err instanceof WorkflowNotFoundError || err instanceof WorkflowAmbiguousError) return undefined;
+    throw err;
   }
 }
 
-export function resolveMethod(binding: MethodBinding, storeId: string): MethodDescriptor {
+export function resolveMethod(binding: MethodBinding, storeId: string, kind?: StoreKind): MethodDescriptor {
   ensureBuiltinMethod();
-  const id = binding.project ?? binding.store ?? binding.globalDefault ?? DEFAULT_METHOD_ID;
+  // The system store binds nowhere (StoreKind): BOS's own specs are spec-kit's
+  // whatever a project, the store or the user's default says (D7) — making BMAD
+  // the default used to turn them into BMAD.
+  const id = kind === "system" ? DEFAULT_METHOD_ID : (binding.project ?? binding.store ?? binding.globalDefault ?? DEFAULT_METHOD_ID);
   const source: BindingSource =
     binding.project ? "project" : binding.store ? "store" : "global default";
   // A binding may name a METHOD (`bmad`) or a WORKFLOW — bare (`enterprise`) or
@@ -112,7 +104,35 @@ export function resolveMethod(binding: MethodBinding, storeId: string): MethodDe
   //
   // resolveWorkflow handles all three forms, and tries a bare method id first,
   // so this stays exact for every binding that already worked.
-  const descriptor = getMethod(id) ?? resolveWorkflowMethod(id);
+  const named = getMethod(id);
+  if (named) return flavorFor(named, kind) ?? named;
+  const descriptor = resolveWorkflowMethod(id);
   if (!descriptor) throw new MethodNotInstalledError(id, storeId, source);
   return descriptor;
+}
+
+/** A binding NAME, resolved for a home that does not exist yet — a repository
+ *  being registered, an app being created — as `resolveMethod` resolves one
+ *  that does: built-in pack registered, a bare method id meaning its flavor for
+ *  that kind of home. `binding` is what to record: a bare method id stays
+ *  bare, so the home keeps resolving by where it is; a workflow stays
+ *  qualified. `resolveWorkflow` alone is the pure registry lookup, and three
+ *  callers used it on a module instance where nothing was registered yet. */
+export function resolveBinding(name: string, kind?: StoreKind): { method: MethodDescriptor; binding: string } {
+  ensureBuiltinMethod();
+  const named = getMethod(name.trim());
+  if (named) return { method: flavorFor(named, kind) ?? named, binding: named.id };
+  const wf = resolveWorkflow(name);
+  return { method: wf.method, binding: wf.qualified };
+}
+
+/** The flavor a bare method id means in this kind of home (090): the
+ *  descriptor that is `flavor.of` the method with the kind in its `defaultFor`
+ *  — spec-kit's BOS flavor in BOS's stores and apps, vanilla in a registered
+ *  repository. Only for a BARE METHOD id: a workflow named in full
+ *  (`spec-kit:spec-kit`) or a flavor's own id is taken as written, which is
+ *  how a project chooses the other one. */
+export function flavorFor(method: MethodDescriptor, kind: StoreKind | undefined): MethodDescriptor | undefined {
+  if (!kind) return undefined;
+  return listMethods().find((m) => m.flavor?.of === method.id && m.flavor.defaultFor.includes(kind));
 }

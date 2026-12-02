@@ -4,7 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useChatState } from "@/lib/assistant/client/chat-store";
 import { sendMessage, stopRun } from "@/lib/assistant/client/run-client";
 import { useVoiceConfig, loadVoiceConfig, patchVoiceConfig } from "@/lib/voice/client/config-store";
-import { setAgentSpeaking } from "@/lib/voice/client/status-store";
+import { desktopSpeech } from "@/lib/voice/client/desktop-speech";
+import { transcribeRequest } from "@/lib/voice/client/transcribe";
+import { encodeWAV } from "@/lib/voice/client/wav";
+import { openMicrophone, microphoneErrorText } from "@/lib/voice/client/microphone";
+import { speechErrorText } from "@/lib/voice/client/speech-error";
 import type { VoiceConfig, VoiceStatus, VoiceActivationMode, VoiceOutputMode } from "@/lib/voice/types";
 import type { MicVAD } from "@ricky0123/vad-web";
 
@@ -31,7 +35,6 @@ export interface UseVoiceReturn {
   isActive: boolean;
   startListening: () => Promise<void>;
   stopListening: () => void;
-  speak: (text: string) => void;
   stopSpeaking: () => void;
   activate: () => void;
   deactivate: () => void;
@@ -73,53 +76,13 @@ function pcmRMS(samples: Float32Array): number {
   return Math.sqrt(sum / samples.length);
 }
 
-/** Encode mono Float32 PCM chunks as a 16-bit WAV blob. Speaches/Whisper
- *  resample internally, so we send the AudioContext's native rate. */
-function encodeWAV(chunks: Float32Array[], sampleRate: number): Blob {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const buffer = new ArrayBuffer(44 + total * 2);
-  const view = new DataView(buffer);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + total * 2, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);        // PCM
-  view.setUint16(22, 1, true);        // mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, total * 2, true);
-  let off = 44;
-  for (const c of chunks) {
-    for (let i = 0; i < c.length; i++) {
-      const s = Math.max(-1, Math.min(1, c[i]!));
-      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-      off += 2;
-    }
-  }
-  return new Blob([buffer], { type: "audio/wav" });
-}
 
-/** Split off complete sentences (ending in .!?…). minLen guards against
- *  emitting stray punctuation fragments, not against short sentences. */
-function splitSentences(text: string, minLen: number): { complete: string[]; remainder: string } {
-  const complete: string[] = [];
-  const regex = /[.!?…]+(?:\s+|$)/g;
-  let lastEnd = 0;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    const end = match.index + match[0].length;
-    const candidate = text.slice(lastEnd, end).trim();
-    if (candidate.length >= minLen) { complete.push(candidate); lastEnd = end; }
-  }
-  return { complete, remainder: text.slice(lastEnd) };
+
+/** Release an AudioContext. Closing one that is already closed is a no-op
+ *  (the state check); any other failure is logged — the mic stays usable. */
+function closeAudioContext(ctx: AudioContext): void {
+  if (ctx.state === "closed") return;
+  ctx.close().then(undefined, (err: Error) => console.warn("[voice] could not close an AudioContext:", err.message));
 }
 
 // Whisper adds punctuation/casing freely ("Hey, Bos!"), so wake-word matching
@@ -173,10 +136,7 @@ export function useVoice({
   // can act on a stale view of whether output is on (033 §9a).
   const config = useVoiceConfig();
 
-  // Reactive (not a ref): the sentence-streaming effect below gates on it, so a
-  // toggle mid-conversation must re-run that effect.
   const voiceOutput: VoiceOutputMode = config?.voiceOutput ?? "off";
-  const speaks = voiceOutput !== "off";
 
   // Mirror status in a ref so audio callbacks read the live value.
   const statusRef = useRef<VoiceStatus>("idle");
@@ -247,12 +207,6 @@ export function useVoice({
   const keyStreamRef = useRef<MediaStream | null>(null);
   const keyRecRef = useRef<ActiveRecording | null>(null);
 
-  // TTS refs — generation counter cancels queued-but-not-started segments.
-  const ttsAbortRef = useRef<AbortController | null>(null);
-  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
-  const ttsQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const ttsGenRef = useRef(0);
-  const pendingTTSRef = useRef(0);
 
   // Interruption combining
   const lastSubmittedRef = useRef("");
@@ -261,11 +215,11 @@ export function useVoice({
   // within interruptGraceMs of this amend + resubmit; later ones start a new turn.
   const speakingStartedAtRef = useRef<number | null>(null);
 
-  // Run-stream watching for sentence TTS: how many characters of each assistant
-  // message have already been handed to TTS, keyed by message id.
+  // The conversation's run, for the turn lifecycle. Its SPEECH is the desktop
+  // speaker's (061): run-client hands every reply to it, and this hook only
+  // follows whether that speaker is speaking this conversation's run.
   const chatState = useChatState(conversationId);
-  const spokenLenByMessageRef = useRef(new Map<string, number>());
-  const convIdRef = useRef(conversationId);
+  const runIdRef = useRef(chatState.runId);
   const prevRunningRef = useRef(false);
   // Live mirror of chatState.running for stable callbacks (is_generating).
   const runningRef = useRef(false);
@@ -335,85 +289,14 @@ export function useVoice({
     setReadyStatus();
   }, [setReadyStatus, setStatusBoth]);
 
+
   // ── TTS ─────────────────────────────────────────────────────────────────────
 
-  const speakSegment = useCallback(async (text: string): Promise<void> => {
-    if (!text.trim()) return;
-    const abort = new AbortController();
-    ttsAbortRef.current = abort;
-    setStatusBoth("speaking");
-    try {
-      const res = await fetch("/api/voice/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // No session id: the engine session belongs to the presence window, and
-        // the server resolves it from the live presence lease (036).
-        body: JSON.stringify({ text }),
-        signal: abort.signal,
-      });
-      if (!res.ok) {
-        const body = await res.text().catch(() => `HTTP ${res.status}`);
-        throw new Error(body);
-      }
-      if (abort.signal.aborted) return;
-      const result = await res.json() as { ok?: boolean; durationMs?: number; audioUrl?: string | null; error?: string };
-      if (!result.ok) throw new Error(result.error ?? "TTS failed");
-      if (abort.signal.aborted) return;
-      // Stamp the moment the turn's speech becomes audible (first segment only).
-      if (speakingStartedAtRef.current === null) speakingStartedAtRef.current = Date.now();
-      if (result.audioUrl) {
-        // Built-in engine: audio data URL — play locally.
-        const audio = new Audio(result.audioUrl);
-        ttsAudioRef.current = audio;
-        await new Promise<void>((resolve) => {
-          audio.onended = () => resolve();
-          audio.onerror = () => resolve();
-          abort.signal.addEventListener("abort", () => { audio.pause(); resolve(); });
-          void audio.play().catch(resolve);
-        });
-      } else {
-        // Plugin engine (e.g. live-avatar): audio delivered externally.
-        // Wait for the estimated duration, respecting abort.
-        const durationMs = result.durationMs ?? 3000;
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, durationMs);
-          abort.signal.addEventListener("abort", () => { clearTimeout(t); resolve(); });
-        });
-      }
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") showError(`TTS error: ${(e as Error).message}`);
-    }
-  }, [setStatusBoth, showError]);
-
-  const speak = useCallback((text: string) => {
-    const gen = ttsGenRef.current;
-    pendingTTSRef.current += 1;
-    setAgentSpeaking(true);
-    ttsQueueRef.current = ttsQueueRef.current.then(async () => {
-      try {
-        // Skip segments queued before an interruption bumped the generation.
-        if (gen === ttsGenRef.current) await speakSegment(text);
-      } finally {
-        pendingTTSRef.current = Math.max(0, pendingTTSRef.current - 1);
-        if (pendingTTSRef.current === 0) {
-          setAgentSpeaking(false);
-          restoreReadyStatus();
-        }
-      }
-    });
-  }, [speakSegment, restoreReadyStatus]);
-
+  /** Stop ALL speech — the desktop has one speaker, and the user talking over
+   *  it, or turning it off, means silence (061 US2 AS-3). The engine is told
+   *  too (the controller's interrupt). */
   const stopSpeaking = useCallback(() => {
-    ttsGenRef.current += 1; // queued-but-not-started segments will be skipped
-    setAgentSpeaking(false);
-    ttsAbortRef.current?.abort();
-    if (ttsAudioRef.current) { ttsAudioRef.current.pause(); ttsAudioRef.current = null; }
-    // Notify the active engine (e.g. live-avatar) to stop playback immediately.
-    void fetch("/api/voice/interrupt", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => {});
+    desktopSpeech().stopAll();
   }, []);
 
   const setVoiceOutput = useCallback(async (mode: VoiceOutputMode) => {
@@ -451,19 +334,11 @@ export function useVoice({
   // ── Transcription ───────────────────────────────────────────────────────────
 
   const transcribeBlob = useCallback(async (blob: Blob): Promise<string> => {
-    const form = new FormData();
-    const name = blob.type.includes("wav") ? "audio.wav" : "audio.webm";
-    form.append("audio", blob, name);
-    const res = await fetch("/api/voice/stt", { method: "POST", body: form });
-    if (!res.ok) {
-      const body = await res.text().catch(() => `HTTP ${res.status}`);
-      let msg = body;
-      try { msg = (JSON.parse(body) as { error?: string }).error ?? body; } catch { /* raw */ }
-      throw new Error(`STT: ${msg}`);
+    try {
+      return (await transcribeRequest({ bytes: blob })).transcript.trim();
+    } catch (err) {
+      throw new Error(`STT: ${(err as Error).message}`, { cause: err });
     }
-    const data = await res.json() as { transcript?: string; error?: string };
-    if (data.error) throw new Error(`STT: ${data.error}`);
-    return (data.transcript ?? "").trim();
   }, []);
 
   // ── Clip processing (shared by both VAD engines) ───────────────────────────
@@ -551,7 +426,8 @@ export function useVoice({
       isInterruptingRef.current = withinGrace;
       stopSpeaking();
       const convId = conversationIdRef.current;
-      if (convId) void stopRun(convId).catch(() => {});
+      // stopRun reports a refused stop in the chat itself; it never rejects.
+      if (convId) void stopRun(convId);
     }
     if (statusRef.current !== "transcribing") {
       setStatusBoth("listening");
@@ -587,7 +463,7 @@ export function useVoice({
       sessionSourceRef.current.disconnect();
       sessionSourceRef.current = null;
     }
-    if (sessionAudioCtxRef.current) { void sessionAudioCtxRef.current.close().catch(() => {}); sessionAudioCtxRef.current = null; }
+    if (sessionAudioCtxRef.current) { closeAudioContext(sessionAudioCtxRef.current); sessionAudioCtxRef.current = null; }
     sessionStreamRef.current?.getTracks().forEach((t) => t.stop());
     sessionStreamRef.current = null;
     speechActiveRef.current = false;
@@ -668,7 +544,7 @@ export function useVoice({
         baseAssetPath: "/vad/",
         onnxWASMBasePath: "/vad/",
         getStream: async () => {
-          const s = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
+          const s = await openMicrophone(MIC_CONSTRAINTS);
           sessionStreamRef.current = s;
           setStream(s);
           return s;
@@ -697,12 +573,12 @@ export function useVoice({
       // Fallback: energy VAD (noise-sensitive but dependency-free).
       console.warn("[voice] Silero VAD unavailable, falling back to energy VAD:", (e as Error).message);
       try {
-        const mediaStream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
+        const mediaStream = await openMicrophone(MIC_CONSTRAINTS);
         sessionStreamRef.current = mediaStream;
         setStream(mediaStream);
         startEnergySession(mediaStream);
       } catch (micErr) {
-        showError(`Microphone error: ${(micErr as Error).message}`);
+        showError(microphoneErrorText(micErr));
         setStatusBoth("idle");
         setIsActive(false);
         isActiveRef.current = false;
@@ -727,10 +603,10 @@ export function useVoice({
   const startKeySession = useCallback(async () => {
     if (keyStreamRef.current) return;
     try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
+      const mediaStream = await openMicrophone(MIC_CONSTRAINTS);
       keyStreamRef.current = mediaStream;
     } catch (e) {
-      showError(`Microphone error: ${(e as Error).message}`);
+      showError(microphoneErrorText(e));
       setStatusBoth("idle");
       setIsActive(false);
       isActiveRef.current = false;
@@ -741,9 +617,8 @@ export function useVoice({
     // Force-stop an in-flight recording so its onstop doesn't reference a
     // now-closed stream. The onstop handler itself is a no-op when not active.
     const rec = keyRecRef.current;
-    if (rec && rec.recorder.state !== "inactive") {
-      try { rec.recorder.stop(); } catch { /* already stopped */ }
-    }
+    // stop() only throws on an inactive recorder, which the state check excludes.
+    if (rec && rec.recorder.state !== "inactive") rec.recorder.stop();
     keyRecRef.current = null;
     keyStreamRef.current?.getTracks().forEach((t) => t.stop());
     keyStreamRef.current = null;
@@ -812,7 +687,7 @@ export function useVoice({
 
   const stopPTT = useCallback(() => {
     if (ptVADRef.current) { clearInterval(ptVADRef.current); ptVADRef.current = null; }
-    if (ptAudioCtxRef.current) { void ptAudioCtxRef.current.close().catch(() => {}); ptAudioCtxRef.current = null; }
+    if (ptAudioCtxRef.current) { closeAudioContext(ptAudioCtxRef.current); ptAudioCtxRef.current = null; }
     ptSilenceStartRef.current = null;
     const rec = ptRecRef.current;
     if (!rec || rec.recorder.state === "inactive") return;
@@ -841,7 +716,7 @@ export function useVoice({
   const startListening = useCallback(async () => {
     if (statusRef.current === "listening") return;
     try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
+      const mediaStream = await openMicrophone(MIC_CONSTRAINTS);
       ptStreamRef.current = mediaStream;
       setStream(mediaStream);
 
@@ -873,7 +748,7 @@ export function useVoice({
         }
       }, VAD_POLL_INTERVAL_MS);
     } catch (e) {
-      showError(`Microphone error: ${(e as Error).message}`);
+      showError(microphoneErrorText(e));
     }
   }, [stopPTT, showError, setStatusBoth]);
 
@@ -927,71 +802,44 @@ export function useVoice({
     setStatusBoth("idle");
   }, [stopSpeaking, stopSession, stopKeySession, setStatusBoth]);
 
-  // ── Sentence-streaming TTS + turn lifecycle ─────────────────────────────────
+  // ── Speech status + turn lifecycle ──────────────────────────────────────────
   //
-  // This is the ONLY place BOS turns agent replies into speech. It used to share
-  // the job with a second passive player, and the two disagreed about whether
-  // TTS was on — so a reply could be synthesized twice, or once after the user
-  // had switched it off. One producer, one gate (voiceOutput).
-  //
-  // Every character of every reply is spoken exactly once: complete sentences
-  // stream out as they arrive, and the finalized message covers whatever the
-  // stream didn't. The cursor is per MESSAGE ID, not over a snapshot of
-  // streamText, because the store clears streamText the moment a message
-  // finalizes — when a short reply arrives as a single delta React batches the
-  // delta with the finalize and the stream text never appears in a render at
-  // all, so a snapshot cursor would speak nothing.
-  //
-  // The cursor advances even while muted, so switching the speaker on mid-reply
-  // starts at the next sentence instead of re-speaking from the beginning.
+  // Replies are spoken by the desktop's one speaker (061), not here: this hook
+  // once owned a queue and a player, and the Assistant and Build Studio each
+  // mounted one, so two live replies were spoken over each other. What stays
+  // here is the TURN: "speaking" while the speaker is speaking THIS
+  // conversation's run — never because an app's character is talking, which
+  // would make a barge-in amend the Assistant's message — and back to ready
+  // when it stops.
+
+  useEffect(() => {
+    runIdRef.current = chatState.runId;
+  });
+
+  useEffect(() => {
+    let lastError: string | undefined;
+    return desktopSpeech().onState("bos", (state) => {
+      const mine = state.speaking && state.runId !== undefined && state.runId === runIdRef.current;
+      if (mine && statusRef.current !== "speaking") {
+        // Stamp the moment the turn's speech becomes audible (first clip only).
+        if (speakingStartedAtRef.current === null) speakingStartedAtRef.current = Date.now();
+        setStatusBoth("speaking");
+      } else if (!mine && statusRef.current === "speaking") {
+        restoreReadyStatus();
+      }
+      if (state.error && state.error !== lastError) showError(speechErrorText(state));
+      lastError = state.error;
+    });
+  }, [setStatusBoth, restoreReadyStatus, showError]);
 
   useEffect(() => {
     const running = chatState.running;
     runningRef.current = running;
-    const mute = !speaks;
-    // Text is only ever spoken while a run is live (or in the render batch that
-    // ends it). Anything else — a conversation being opened, a switch to another
-    // transcript — is history: recorded as already-spoken, never voiced.
-    const isHistory = !running && !prevRunningRef.current;
-
-    if (convIdRef.current !== conversationId) {
-      convIdRef.current = conversationId;
-      spokenLenByMessageRef.current = new Map();
-    }
-    const spoken = spokenLenByMessageRef.current;
-
-    // 1) Live stream — hand over complete sentences beyond the cursor.
-    const streamId = chatState.streamMessageId;
-    const streamText = chatState.streamText ?? "";
-    if (streamId && streamText) {
-      const len = spoken.get(streamId) ?? 0;
-      const unspoken = streamText.slice(len);
-      const { complete, remainder } = splitSentences(unspoken, 2);
-      if (complete.length) {
-        spoken.set(streamId, len + unspoken.length - remainder.length);
-        if (!mute) for (const sentence of complete) speak(sentence);
-      }
-    }
-
-    // 2) Finalized messages — the tail (or the whole reply, when the stream was
-    //    never rendered).
-    for (const m of chatState.messages) {
-      if (m.role !== "assistant") continue;
-      const content = m.content ?? "";
-      const len = spoken.get(m.id) ?? 0;
-      if (content.length <= len) continue;
-      spoken.set(m.id, content.length);
-      const rest = content.slice(len).trim();
-      if (rest && !mute && !isHistory) speak(rest);
-    }
-
-    // 3) Run finished — leave the turn's status behind even when muted,
-    //    otherwise a voice session with TTS off stays stuck on "thinking".
-    if (!running && prevRunningRef.current && pendingTTSRef.current === 0) {
-      restoreReadyStatus();
-    }
+    // Run finished — leave the turn's status behind when nothing is being
+    // spoken, otherwise a voice session with output off stays on "thinking".
+    if (!running && prevRunningRef.current && statusRef.current === "thinking") restoreReadyStatus();
     prevRunningRef.current = running;
-  }, [conversationId, chatState.messages, chatState.streamText, chatState.streamMessageId, chatState.running, speaks, speak, restoreReadyStatus]);
+  }, [chatState.running, restoreReadyStatus]);
 
   // ── Cleanup on unmount ──────────────────────────────────────────────────────
   // The teardown MUST be unmount-only. With teardown functions in the dep
@@ -1001,8 +849,9 @@ export function useVoice({
 
   const teardownRef = useRef<() => void>(() => {});
   useEffect(() => {
+    // Not stopSpeaking: speech belongs to the desktop, and closing a chat
+    // window must not silence a reply (061 FR-003).
     teardownRef.current = () => {
-      stopSpeaking();
       stopSession();
       stopKeySession();
       stopPTT();
@@ -1022,7 +871,6 @@ export function useVoice({
     isActive,
     startListening,
     stopListening,
-    speak,
     stopSpeaking,
     activate,
     deactivate,

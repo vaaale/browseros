@@ -1,3 +1,4 @@
+import { stringifyOrString } from "@/lib/safe-parse";
 // Framework-free shared types for the Event & Notification System
 // (034-event-notification-system). Imported by both server-only kernel code
 // and client code (the Event Viewer, the bell) — no React, no Node imports.
@@ -5,10 +6,12 @@
 
 export type ProcessingStatus = "pending" | "processed";
 export type ReadStatus = "unread" | "read";
-export type HandlerMode = "headless" | "ui";
+/** Only headless handlers are registrations (086): a manifest-declared handler that opens an
+ *  app is derived from the installed apps per request — see src/lib/associations. */
+export type HandlerMode = "headless";
 export type ProcessedReason = "all-acked" | "no-active-handlers" | "all-settled-with-failures";
 export type AckStatus = "acked" | "failed" | "permanently_failed";
-export type DeclaredBy = "service" | "manifest" | "core";
+export type DeclaredBy = "service" | "core";
 
 export interface EventSource {
   appId: string;
@@ -55,11 +58,6 @@ export interface EventState {
   perHandler: Record<string, PerHandlerState>;
 }
 
-export interface HandlerLaunch {
-  appId: string;
-  componentHint?: string;
-}
-
 export interface HandlerRegistration {
   handlerId: string;
   /** Exact type or a "prefix.*" namespace pattern. */
@@ -73,13 +71,6 @@ export interface HandlerRegistration {
   enabled: boolean;
   timeoutMs: number;
   declaredBy: DeclaredBy;
-  launch?: HandlerLaunch;
-}
-
-export interface HandlerPreference {
-  eventType: string;
-  preferredHandlerId: string;
-  ts: number;
 }
 
 /** One row in a query() list response — denormalized for fast rendering. */
@@ -122,7 +113,6 @@ export type EventErrorCode =
   | "namespace-not-owned" // retired by 037 (Event Namespace Relaxation) — never thrown; kept for compatibility
   | "ack-forbidden"
   | "already-settled"
-  | "invalid-preference"
   | "not-found";
 
 const STATUS_BY_CODE: Record<EventErrorCode, number> = {
@@ -131,7 +121,6 @@ const STATUS_BY_CODE: Record<EventErrorCode, number> = {
   "namespace-not-owned": 403,
   "ack-forbidden": 403,
   "already-settled": 409,
-  "invalid-preference": 400,
   "not-found": 404,
 };
 
@@ -182,10 +171,6 @@ export function deriveSummary(payload: Record<string, unknown>): string {
   if (payload && typeof payload.summary === "string" && payload.summary.trim()) {
     return payload.summary.slice(0, 140);
   }
-  try {
-    const str = JSON.stringify(payload ?? {});
-    return str.length > 140 ? `${str.slice(0, 140)}…` : str;
-  } catch {
-    return "";
-  }
+  const str = stringifyOrString(payload ?? {});
+  return str.length > 140 ? `${str.slice(0, 140)}…` : str;
 }

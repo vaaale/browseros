@@ -20,7 +20,9 @@ import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
+import { orAbsent, pathExists } from "@/os/path-exists";
 import { logger } from "@/lib/logging/server-logger";
+import { methodDir } from "./pack-path";
 
 const COMPONENT = "specs.method.overlay";
 
@@ -33,7 +35,8 @@ export function overlayRoot(root?: string): string {
  *  put user content in a tree the marketplace overwrites on upgrade, which is
  *  exactly what US3 says must not happen. */
 export function packOverlayDir(packId: string, root?: string): string {
-  return path.join(overlayRoot(root), packId);
+  // One segment, refused otherwise: an id of "../x" made this `data/x`.
+  return methodDir(overlayRoot(root), packId);
 }
 
 /** The overlay's agents directory, mirroring the pack's own layout so ONE
@@ -42,16 +45,12 @@ export function overlayAgentsDir(packId: string, root?: string): string {
   return path.join(packOverlayDir(packId, root), "agents");
 }
 
-async function exists(p: string): Promise<boolean> {
-  return fs.access(p).then(() => true).catch(() => false);
-}
-
 /** Does this pack have an overlay with anything in it?
  *
  *  Called with a packId that is ALREADY KNOWN TO BE INSTALLED — see
  *  `orphanOverlays` for why enumeration never runs the other way. */
 export async function hasOverlay(packId: string, root?: string): Promise<boolean> {
-  return exists(overlayAgentsDir(packId, root));
+  return pathExists(overlayAgentsDir(packId, root));
 }
 
 /** Overlay directories whose pack is NOT installed (FR-004a).
@@ -68,7 +67,7 @@ export async function hasOverlay(packId: string, root?: string): Promise<boolean
  *  exists purely to report. */
 export async function orphanOverlays(installedPackIds: Set<string>, root?: string): Promise<string[]> {
   const dir = overlayRoot(root);
-  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const entries = (await orAbsent(fs.readdir(dir, { withFileTypes: true }))) ?? [];
   const orphans = entries
     .filter((e) => e.isDirectory() && !e.name.startsWith("."))
     .map((e) => e.name)

@@ -41,16 +41,36 @@ export function storeIdOf(path: string): string {
   return path.split("/")[0] ?? "";
 }
 
-/** The feature (a directory directly containing spec.md) that owns a given
- *  artifact path. An item-owned group has no Project layer at all — the
- *  store id itself IS the feature (item-stores.ts) — everything else walks
- *  the tree to find the nearest ancestor "feature" node, at any depth. */
+/** Where work at `path` happens (073): its store, and the Project it is in
+ *  when it is inside one — what Build Studio's chat sends with each run start,
+ *  so the run gets the method that governs it. Undefined for no selection. */
+export function workContextOf(tree: SpecTreeNode[], path: string): { store: string; project?: string } | undefined {
+  const store = storeIdOf(path);
+  if (!store) return undefined;
+  const match = findInTree(tree, path);
+  const projectNode = match ? [match.node, ...[...match.ancestors].reverse()].find((n) => n.type === "project") : undefined;
+  const project = projectNode?.path.split("/").pop();
+  return project && project !== store ? { store, project } : { store };
+}
+
+/** The feature (a unit: a directory holding its method's leaf marker) that
+ *  owns a given artifact path — the nearest ancestor "feature" node, at any
+ *  depth. A one-spec item's row is itself that feature (item-stores.ts); an
+ *  item whose method keeps its units in sections (087) has its units below
+ *  its row, and they are what a file in one belongs to. */
 export function featureIdOf(path: string, tree: SpecTreeNode[]): string {
   const storeId = storeIdOf(path);
   const group = tree.find((g) => g.path === storeId);
-  if (group?.owner === "item") return storeId;
+  // The NEAREST feature, items included (087): an app whose method keeps its
+  // work in sections (OpenSpec's changes) has units inside it, and its row —
+  // itself a feature node — is only their container. A one-spec app's files
+  // still resolve to the app, its row being their nearest feature.
   const match = findInTree(tree, path);
-  if (!match) return path.split("/").slice(0, 2).join("/"); // best-effort fallback for a not-yet-refreshed tree
+  if (!match) {
+    // A tree not yet refreshed: best effort — an item store's spec, else the
+    // first two segments.
+    return group?.owner === "item" ? storeId : path.split("/").slice(0, 2).join("/");
+  }
   if (match.node.type === "feature") return match.node.path;
   const featureAncestor = [...match.ancestors].reverse().find((a) => a.type === "feature");
   return featureAncestor?.path ?? match.node.path;

@@ -12,15 +12,14 @@ import { gateFor, gateFromAgent } from "../../gate";
 import { getInRunAgent } from "@/lib/agent/subagents/in-run-agents";
 import { runManager } from "../../run-manager";
 
-// Runtime tool/agent discovery (025 + 041-tool-groups). ALWAYS-available (never
-// registry-gated).
+// Runtime tool/agent discovery (025 + 041-tool-groups). Offered to every agent
+// (never registry-gated) — except one whose discovery is off (057 FR-017).
 //
 // find_tools returns an ENVELOPE `{ results, totalMatches, withheld, ... }`.
 // The v2 loop derives the "revealed" deferred set from `results[].id` in the
-// transcript (src/lib/assistant/messages.ts + src/lib/agent/tool-gate.ts, both
-// of which also still accept the legacy bare-array shape from older
-// conversations), so a discovered tool becomes callable on the next step with
-// no explicit reveal callback.
+// transcript (src/lib/assistant/messages.ts, which also still accepts the
+// legacy bare-array shape from older conversations), so a discovered tool
+// becomes callable on the next step with no explicit reveal callback.
 //
 // RESULTS DELIBERATELY CARRY NO JSON SCHEMA (041 FR-024a / ADR-7). Revealing a
 // tool already un-gates it into the provider's NATIVE tool field on the next
@@ -65,7 +64,7 @@ export function discoveryTools(lookup: (id: string) => AssistantTool | undefined
         // its gate still resolves via gateFor(ctx.agentId).
         const inRunAgent = getInRunAgent(ctx.runId);
         const [gate, maxResults, groups] = await Promise.all([
-          inRunAgent ? gateFromAgent(inRunAgent) : gateFor(ctx.agentId),
+          inRunAgent ? gateFromAgent(inRunAgent) : gateFor(ctx.agentId, { conversationId: ctx.conversationId }),
           getMaxFindResults(),
           getEffectiveGroups(),
         ]);

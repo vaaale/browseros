@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import "@/lib/integrations"; // side-effect: register manifests
 import { getIntegration } from "@/lib/integrations/registry";
 import { getSecretsStore } from "@/lib/integrations/secrets/store";
@@ -30,12 +31,9 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   const { id } = await params;
   const manifest = getIntegration(id);
   if (!manifest) return NextResponse.json({ error: `Unknown integration: ${id}` }, { status: 404 });
-  let body: PatchBody;
-  try {
-    body = (await req.json()) as PatchBody;
-  } catch {
-    return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<PatchBody>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body: PatchBody = bodyResult.body;
 
   const next = await mutateState(id, (prev): IntegrationState => {
     const services: IntegrationState["services"] = { ...prev.services };

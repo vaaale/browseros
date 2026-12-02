@@ -1,0 +1,452 @@
+{
+  "schemaVersion": 1,
+  "id": "spec-kit-bos",
+  "label": "spec-kit · BOS",
+  "description": "spec-kit for BOS's own specs and apps: upstream's commands (the same skills as vanilla, from the same release) run in BOS's homes through speckit_script, BOS's preset (App Target in the spec template) and BOS's extension — UI design, design and its review, test — hooked into upstream's steps. The default wherever work runs in BOS.",
+  "flavor": {
+    "of": "spec-kit",
+    "defaultFor": [
+      "system",
+      "user-specs",
+      "item",
+      "marketplace"
+    ]
+  },
+  "version": "1.0.0",
+  "builtin": true,
+  "sections": [
+    {
+      "rel": "",
+      "kind": "active",
+      "leafMarker": "spec.md",
+      "numbering": "nnn-slug"
+    }
+  ],
+  "constitution": ".specify/memory/constitution.md",
+  "constitutionRoot": "system",
+  "testFile": "e2e/<unit-id>.spec.ts",
+  "artifacts": [
+    {
+      "id": "spec.md",
+      "generates": "specify"
+    },
+    {
+      "id": "plan.md",
+      "generates": "plan",
+      "requires": [
+        "spec.md"
+      ]
+    },
+    {
+      "id": "tasks.md",
+      "generates": "tasks",
+      "requires": [
+        "plan.md"
+      ]
+    },
+    {
+      "id": "research.md"
+    },
+    {
+      "id": "data-model.md"
+    },
+    {
+      "id": "quickstart.md"
+    },
+    {
+      "id": "design.md",
+      "generates": "design",
+      "requires": [
+        "spec.md"
+      ]
+    },
+    {
+      "id": "test-results.md",
+      "generates": "test",
+      "requires": [
+        "tasks.md"
+      ]
+    },
+    {
+      "id": "mockup.html",
+      "generates": "ui-design",
+      "requires": [
+        "spec.md"
+      ]
+    },
+    {
+      "id": "review.md",
+      "generates": "review",
+      "requires": [
+        "design.md"
+      ]
+    }
+  ],
+  "artifactOrder": [
+    "spec.md",
+    "plan.md",
+    "tasks.md",
+    "research.md",
+    "data-model.md",
+    "quickstart.md"
+  ],
+  "phases": [
+    {
+      "id": "constitution",
+      "label": "Constitution",
+      "requires": [],
+      "skills": [
+        "speckit-constitution"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "all",
+            "of": [
+              {
+                "kind": "nonEmpty",
+                "file": {
+                  "rel": ".specify/memory/constitution.md",
+                  "scope": "store",
+                  "roots": [
+                    "system"
+                  ]
+                }
+              },
+              {
+                "kind": "notContains",
+                "file": {
+                  "rel": ".specify/memory/constitution.md",
+                  "scope": "store",
+                  "roots": [
+                    "system"
+                  ]
+                },
+                "text": "[PROJECT_NAME]"
+              }
+            ]
+          },
+          "then": "done"
+        }
+      ],
+      "else": "pending"
+    },
+    {
+      "id": "specify",
+      "label": "Specify",
+      "requires": [],
+      "skills": [
+        "speckit-specify"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "spec.md"
+            }
+          },
+          "then": "done"
+        }
+      ],
+      "else": "pending"
+    },
+    {
+      "id": "clarify",
+      "label": "Clarify",
+      "optional": true,
+      "requires": [],
+      "skills": [
+        "speckit-clarify"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "contains",
+            "file": {
+              "rel": "spec.md"
+            },
+            "text": "## Clarifications"
+          },
+          "then": "done"
+        },
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "spec.md"
+            }
+          },
+          "then": "pending"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "checklist",
+      "label": "Checklist",
+      "optional": true,
+      "requires": [],
+      "skills": [
+        "speckit-checklist"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "count",
+            "glob": "checklists/*.md",
+            "min": 1
+          },
+          "then": "done"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "ui-design",
+      "label": "UI Design",
+      "optional": true,
+      "requires": [],
+      "skills": [
+        "speckit-bos-ui-design"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "mockup.html"
+            }
+          },
+          "then": "done"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "design",
+      "label": "Design",
+      "optional": true,
+      "requires": [],
+      "skills": [
+        "speckit-bos-design"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "design.md"
+            }
+          },
+          "then": "done"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "review",
+      "label": "Review",
+      "requires": [],
+      "skills": [
+        "speckit-bos-review"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "review.md"
+            }
+          },
+          "then": "done"
+        },
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "design.md"
+            }
+          },
+          "then": "pending"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "plan",
+      "label": "Plan",
+      "requires": [],
+      "skills": [
+        "speckit-plan"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "plan.md"
+            }
+          },
+          "then": "done"
+        },
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "spec.md"
+            }
+          },
+          "then": "pending"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "tasks",
+      "label": "Tasks",
+      "requires": [],
+      "skills": [
+        "speckit-tasks"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "tasks.md"
+            }
+          },
+          "then": "done"
+        },
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "plan.md"
+            }
+          },
+          "then": "pending"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "analyze",
+      "label": "Analyze",
+      "optional": true,
+      "requires": [],
+      "skills": [
+        "speckit-analyze"
+      ],
+      "rules": [],
+      "else": "na"
+    },
+    {
+      "id": "implement",
+      "label": "Implement",
+      "requires": [],
+      "skills": [
+        "speckit-implement"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "checklist",
+            "file": {
+              "rel": "tasks.md"
+            },
+            "quantifier": "all"
+          },
+          "then": "done"
+        },
+        {
+          "when": {
+            "kind": "exists",
+            "file": {
+              "rel": "tasks.md"
+            }
+          },
+          "then": "pending"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "test",
+      "label": "Test",
+      "requires": [],
+      "skills": [
+        "speckit-bos-test"
+      ],
+      "rules": [
+        {
+          "when": {
+            "kind": "contains",
+            "file": {
+              "rel": "test-results.md"
+            },
+            "text": "**Status**: PASSED"
+          },
+          "then": "done"
+        },
+        {
+          "when": {
+            "kind": "nonEmpty",
+            "file": {
+              "rel": "test-results.md"
+            }
+          },
+          "then": "pending"
+        },
+        {
+          "when": {
+            "kind": "checklist",
+            "file": {
+              "rel": "tasks.md"
+            },
+            "quantifier": "all"
+          },
+          "then": "pending"
+        }
+      ],
+      "else": "na"
+    },
+    {
+      "id": "converge",
+      "label": "Converge",
+      "optional": true,
+      "requires": [],
+      "skills": [
+        "speckit-converge"
+      ],
+      "rules": [],
+      "else": "na"
+    }
+  ],
+  "stateLabels": {
+    "done": "Done",
+    "pending": "Pending",
+    "blocked": "Blocked",
+    "na": "N/A"
+  },
+  "templates": "specify",
+  "storeRoot": "specs",
+  "itemStoreRoot": "specs",
+  "itemUnits": "features",
+  "driverSkill": "speckit-bos-flavor",
+  "agents": [
+    "build-studio",
+    "architect",
+    "architect-reviewer",
+    "ui-designer",
+    "developer"
+  ],
+  "roles": {
+    "driver": "build-studio",
+    "architect": "architect",
+    "architect-reviewer": "architect-reviewer",
+    "ui-designer": "ui-designer",
+    "implementer": "developer"
+  }
+}

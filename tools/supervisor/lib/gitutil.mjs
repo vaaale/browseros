@@ -5,13 +5,35 @@ import { slog } from "./log.mjs";
 
 const exec = promisify(execFile);
 
+/** Transports the Supervisor's git may use: https, http and ssh remotes, and
+ *  local ones (BOS's `bos-default` is a path, and worktrees and data clones
+ *  are local). Never `ext::` (it runs a command), `fd::`, `git://` or another
+ *  remote helper. GIT_ALLOW_PROTOCOL overrides every `protocol.*.allow` in git
+ *  config — the defence behind BOS's URL allow-list
+ *  (src/lib/gitops/remote-url.ts; BOS's own git runs with the same set,
+ *  src/lib/gitops/remote-policy.ts). */
+export const GIT_ALLOW_PROTOCOL = "https:http:ssh:file";
+
 export async function git(args, cwd = REPO, env) {
   const { stdout } = await exec("git", args, {
     cwd,
     maxBuffer: 8 * 1024 * 1024,
-    ...(env ? { env: { ...process.env, ...env } } : {}),
+    // Last, so no caller's env can widen it.
+    env: { ...process.env, ...(env ?? {}), GIT_ALLOW_PROTOCOL },
   });
   return stdout.trim();
+}
+
+/** `git merge-base --is-ancestor`, which answers through its exit code: 1 is
+ *  a definite "no", anything else is git failing and must not read as "no". */
+export async function isAncestorOf(repoPath, ref, of) {
+  try {
+    await git(["merge-base", "--is-ancestor", ref, of], repoPath);
+    return true;
+  } catch (e) {
+    if (e?.code === 1) return false;
+    throw e;
+  }
 }
 
 /**
@@ -122,11 +144,18 @@ export async function deleteMergedBranch(repo, branch, base, warnings) {
   try {
     await git(["merge-base", "--is-ancestor", branch, base], root);
     merged = true;
-  } catch {
-    // `--is-ancestor` exits non-zero for "no" — the answer, not a fault. A real
-    // git failure lands here too and is treated as "not merged", which is the
-    // safe direction: the branch survives and the caller is told.
-    merged = false;
+  } catch (err) {
+    // `--is-ancestor` exits 1 for "no" — the answer, not a fault. Any other
+    // failure means git could not tell: keep the branch (the safe direction)
+    // and say exactly that, instead of claiming it is not merged.
+    if (err?.code !== 1) {
+      const msg =
+        `${label}could not tell whether ${branch} is merged into ${base} — keeping it. ` +
+        `Nothing was deleted. git said: ${String(err?.stderr || err?.message || err).trim()}`;
+      slog("warn", "mutate", msg);
+      if (Array.isArray(warnings)) warnings.push(msg);
+      return false;
+    }
   }
   if (!merged) {
     const msg =

@@ -63,7 +63,7 @@ test.describe("scheduler lock primitive (042)", () => {
       // The file on disk names the winner, not a later racer.
       expect((await readLock("daemon"))?.token).toBe(winners[0]!.token);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -82,7 +82,7 @@ test.describe("scheduler lock primitive (042)", () => {
       expect(handle).not.toBeNull();
       expect(existsSync(path.join(dir, "scheduler", "daemon.lock"))).toBe(true);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -95,7 +95,7 @@ test.describe("scheduler lock primitive (042)", () => {
       // ...and the holder's record is left untouched.
       expect((await readLock("daemon"))?.token).toBe("pre-existing-token");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -112,7 +112,7 @@ test.describe("scheduler lock primitive (042)", () => {
       expect(handle).not.toBeNull();
       expect((await readLock("daemon"))?.pid).toBe(process.pid);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -128,7 +128,7 @@ test.describe("scheduler lock primitive (042)", () => {
       expect(handle).not.toBeNull();
       expect((await readLock("daemon"))?.token).toBe(handle!.token);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -141,7 +141,7 @@ test.describe("scheduler lock primitive (042)", () => {
       writeFileSync(file, '{"pid": 1', "utf8"); // killed mid-write
       expect(await acquireLock("daemon")).not.toBeNull();
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -197,7 +197,7 @@ test.describe("scheduler lock primitive (042)", () => {
       releaseLockSync(handle);
       expect((await readLock("daemon"))?.token).toBe("someone-else");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -215,7 +215,7 @@ test.describe("scheduler lock primitive (042)", () => {
       expect(existsSync(lockPath("daemon"))).toBe(false);
       expect(await acquireLock("daemon")).not.toBeNull();
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -230,7 +230,7 @@ test.describe("scheduler lock primitive (042)", () => {
       const files = readdirSync(path.join(dir, "scheduler"));
       expect(files.filter((f) => f.includes(".staged.") || f.includes(".stale."))).toEqual([]);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 });

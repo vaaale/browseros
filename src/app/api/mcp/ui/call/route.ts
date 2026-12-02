@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { callServerToolRaw } from "@/lib/mcp/gateway";
+import { readJsonBody } from "@/lib/http/json-body";
 
 export const dynamic = "force-dynamic";
 
@@ -24,21 +25,19 @@ export const dynamic = "force-dynamic";
 // `structuredContent` and `isError` off the real result object, so flattening it
 // the way the agent-facing path does would break it.
 export async function POST(req: NextRequest) {
-  try {
-    const body = (await req.json()) as {
-      server?: string;
-      tool?: string;
-      arguments?: Record<string, unknown>;
-      agent?: string;
-    };
-    if (!body.server || !body.tool) {
-      return NextResponse.json({ error: "server and tool are required" }, { status: 400 });
-    }
-    const res = await callServerToolRaw(body.server, body.tool, body.arguments ?? {}, body.agent);
-    return NextResponse.json(res.error ? { error: res.error } : { result: res.result }, {
-      status: res.error ? 502 : 200,
-    });
-  } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 400 });
+  const parsed = await readJsonBody<{
+    server?: string;
+    tool?: string;
+    arguments?: Record<string, unknown>;
+    agent?: string;
+  }>(req);
+  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+  const body = parsed.body;
+  if (!body.server || !body.tool || !body.agent) {
+    return NextResponse.json({ error: "server, tool and agent are required" }, { status: 400 });
   }
+  const res = await callServerToolRaw(body.server, body.tool, body.arguments ?? {}, { agentId: body.agent, caller: "mcp-app" });
+  return NextResponse.json(res.failure ? { error: res.error } : { result: res.result }, {
+    status: res.failure ? 502 : 200,
+  });
 }

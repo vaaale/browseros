@@ -2,6 +2,10 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { CompactionBudgetIllustration } from "./CompactionBudgetIllustration";
+import { AutoSaveStatus } from "./AutoSaveStatus";
+import { SettingsLoadFailure } from "./SettingsLoadFailure";
+import { useAutoSave } from "./hooks/useAutoSave";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
 
 // Settings → Context Compaction: how the server keeps a growing conversation
 // within the model's context window. Layer 1 clears old tool results, Layer 2
@@ -91,14 +95,11 @@ function NumberField({ label, help, value, onCommit }: {
 export function CompactionTab() {
   const [values, setValues] = useState<CompactionValues>(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      const res = (await fetch("/api/config").then((r) => r.json())) as {
-        schemas?: { namespace: string; values?: Record<string, unknown> }[];
-      };
-      const schema = (res.schemas ?? []).find((s) => s.namespace === "compaction");
-      const v = schema?.values ?? {};
+      const v = (await readConfigNamespace("compaction")).values;
       setValues({
         enabled: typeof v.enabled === "boolean" ? v.enabled : DEFAULTS.enabled,
         assumedContextTokens: typeof v.assumedContextTokens === "number" ? v.assumedContextTokens : DEFAULTS.assumedContextTokens,
@@ -114,10 +115,9 @@ export function CompactionTab() {
         blockSize: typeof v.blockSize === "number" ? v.blockSize : DEFAULTS.blockSize,
         maxRetainedBlocks: typeof v.maxRetainedBlocks === "number" ? v.maxRetainedBlocks : DEFAULTS.maxRetainedBlocks,
       });
-    } catch {
-      /* keep defaults */
-    } finally {
       setLoaded(true);
+    } catch (err) {
+      setLoadError((err as Error).message);
     }
   }, []);
 
@@ -126,24 +126,22 @@ export function CompactionTab() {
     return () => clearTimeout(id);
   }, [load]);
 
-  const save = useCallback((patch: Record<string, unknown>) => {
-    void fetch("/api/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ namespace: "compaction", values: patch }),
-    }).catch(() => { /* silently keep local state */ });
-  }, []);
+  const autoSave = useAutoSave<Record<string, unknown>>((patch) => writeConfigNamespace("compaction", patch));
+  const save = autoSave.save;
 
   const set = useCallback(<K extends keyof CompactionValues>(key: K, value: CompactionValues[K]) => {
     setValues((prev) => ({ ...prev, [key]: value }));
     save({ [key]: value });
   }, [save]);
 
-  if (!loaded) return <p className="text-xs text-white/40">Loading…</p>;
+  if (!loaded) {
+    return loadError ? <SettingsLoadFailure title="Context Compaction" error={loadError} /> : <p className="text-xs text-white/40">Loading…</p>;
+  }
 
   return (
     <div className="flex min-h-0 flex-1 gap-4 overflow-y-auto p-1">
       <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <AutoSaveStatus status={autoSave.status} error={autoSave.error} className="self-end" />
         <div className={CARD}>
           <div className={CARD_TITLE}>Global</div>
           <label className="flex items-center justify-between text-[11px] text-white/80">

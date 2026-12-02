@@ -31,12 +31,10 @@ import { selfHealTools } from "../../src/lib/assistant/tools/server/self-heal";
 import { listCases } from "../../src/lib/self-heal/store";
 import * as intake from "../../src/lib/self-heal/intake";
 import type { ToolContext } from "../../src/lib/assistant/tools";
+import { freshModule } from "../services/_fresh-module";
 
-/* eslint-disable @typescript-eslint/no-require-imports */
 function agentStore(): typeof import("../../src/lib/agent/subagents/store") {
-  const id = require.resolve("../../src/lib/agent/subagents/store");
-  delete require.cache[id];
-  return require(id) as typeof import("../../src/lib/agent/subagents/store");
+  return freshModule(require.resolve("../../src/lib/agent/subagents/store"));
 }
 
 test("the reviewer can open a healing case — a finding has somewhere to go", async () => {
@@ -57,7 +55,7 @@ test("the reviewer can open a healing case — a finding has somewhere to go", a
       expect(body, `the prompt must tell the reviewer when to use ${id}, not just allow it`).toContain(id);
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 

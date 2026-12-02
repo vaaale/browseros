@@ -1,10 +1,11 @@
 // Unit tests for src/lib/gitops/filesystems.ts's getAvailableGitFsInstances() —
 // specifically the hasGitDir() guard on the spec-store loop. Before this guard
 // existed, every listStores() result (including an item-owned store, rooted at
-// a bare subdirectory of the shared user-apps repo with no .git of its own) was
+// a bare subdirectory of the user's marketplace repo with no .git of its own) was
 // pushed unconditionally as a pushable/pullable "GitFS instance" in Settings ->
 // Versions — a remote add/push/pull against it would silently act on the WHOLE
-// user-apps repo instead of the one item it claimed to be scoped to.
+// marketplace repo instead of the one item it claimed to be scoped to.
+// (071: the marketplace is one of the user's, at user-marketplaces/<id>.)
 //   npm run test:unit -- tests/gitops/filesystems.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
@@ -24,8 +25,8 @@ test("an item-owned spec store never appears as a GitFS instance (it owns no .gi
     execFileSync("git", ["init", "-q"], { cwd: userSpecsDir });
 
     // An item-owned store — rooted at <itemPath>/spec, a bare subdirectory of
-    // the shared user-apps repo, with no .git of its own.
-    const itemPath = join(dir, "user-apps", "items", "widget");
+    // the user's marketplace, with no .git of its own.
+    const itemPath = join(dir, "user-marketplaces", "own", "items", "widget");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec.md"), "# Widget\n");
     mkdirSync(join(dir, "system"), { recursive: true });
@@ -35,7 +36,7 @@ test("an item-owned spec store never appears as a GitFS instance (it owns no .gi
     expect(instances.find((i) => i.id === "user-specs")).toBeTruthy();
     expect(instances.find((i) => i.id === "item-widget")).toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -69,20 +70,20 @@ test("a project store whose repo is one level up appears, rooted at the REPO", a
     // The git root, not the store root — it is where every git operation must run.
     expect(found!.root).toBe(realpathSync(repoDir));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 // The companion to the first test, with the guard made load-bearing: on a real
-// deployment `user-apps` IS a git repo (getAvailableGitFsInstances itself calls
-// ensureRepo on it), so an item store's repoRoot has a `.git`. Walking up to
+// deployment the user's marketplace IS a git repo (071: every one under
+// user-marketplaces/ is), so an item store's repoRoot has a `.git`. Walking up to
 // repoRoot for the hasGitDir check therefore re-admits every item store unless
 // item ownership is excluded explicitly — and each one would present itself as
-// a filesystem scoped to a single item while acting on the WHOLE user-apps repo.
-test("an item-owned store stays excluded even though its user-apps repo has a .git", async () => {
+// a filesystem scoped to a single item while acting on the WHOLE marketplace repo.
+test("an item-owned store stays excluded even though its marketplace repo has a .git", async () => {
   const { dir, cleanup } = useTestDataDir("filesystems-item-store-excluded-real-repo");
   try {
-    const userApps = join(dir, "user-apps");
+    const userApps = join(dir, "user-marketplaces", "own");
     const itemPath = join(userApps, "items", "widget");
     mkdirSync(join(itemPath, "spec"), { recursive: true });
     writeFileSync(join(itemPath, "spec", "spec.md"), "# Widget\n");
@@ -93,6 +94,6 @@ test("an item-owned store stays excluded even though its user-apps repo has a .g
     // The shared repo itself is still offered, once, under its own id.
     expect(instances.filter((i) => i.root === realpathSync(userApps))).toHaveLength(1);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

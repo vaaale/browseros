@@ -1,5 +1,6 @@
 import "server-only";
 import { promises as fs } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import * as vfs from "@/os/vfs";
 import type { GitAuth } from "./auth";
@@ -8,6 +9,7 @@ import { gitLogger } from "./logging";
 import {
   runGitCommand,
   isMergeConflict,
+  restore,
   makeError,
   fetchRepo,
   isAncestor,
@@ -37,6 +39,15 @@ import {
   completeSession,
 } from "./sessions/store";
 import { isTerminalStatus, type ConflictSession, type RepoKind, type SessionCompletion, type WorkContext, type WorkMode } from "./sessions/types";
+import { CHATS_DIR, conversationPath, newConversationId } from "@/os/chats-dir";
+import { updateHostedItems } from "@/system/items/update";
+import type { ItemUpdateResult } from "@/system/items/update-summary";
+import { ItemCodeChangeConsentError } from "@/system/items/origin-opt-in";
+
+let launchConflictAgent = startAssistantRun;
+export function _setConflictRunStarterForTests(starter: typeof startAssistantRun | null): void {
+  launchConflictAgent = starter ?? startAssistantRun;
+}
 
 // Shared reconciliation pipeline (001-external-repo-integration, User Story
 // 6): the SAME conflict-handling behavior for every GitFS instance — the BOS
@@ -53,7 +64,6 @@ import { isTerminalStatus, type ConflictSession, type RepoKind, type SessionComp
 // a strict generalization. The strategy-attempt/abort logic below mirrors
 // mergeBranch's, parametrized over an arbitrary `sourceRef` instead.
 
-const CHATS_DIR = "/Documents/Chats";
 const DEFAULT_MAX_ESCALATION_WAIT_MS = 25 * 60 * 1000; // 25 minutes
 // How often the escalation re-checks its session. The session store is
 // in-process, so this is a Map read plus (at most) one small file read.
@@ -86,6 +96,8 @@ export interface ReconcileOptions {
   /** Extra free-text context appended to the DevOps Agent's task. */
   escalationContext?: string;
   maxEscalationWaitMs?: number;
+  /** A user selected the agent after a remote sync already found a conflict. */
+  reviewedConflict?: { ours: string; localBranch: string };
   /** Fires the moment escalation STARTS (conversation created, run kicked
    *  off) — before the potentially-long wait for it to finish. Lets a caller
    *  that itself blocks on `reconcile()` (e.g. a job wrapper polled by the
@@ -146,6 +158,10 @@ export interface ReconcileOutcome {
    *  the Supervisor's promote) may want to surface them alongside a
    *  successful result instead of a false all-clear. */
   warnings?: string[];
+  /** The repository hosts installed items and moved: what THE item update
+   *  did — plugins reloaded, agents re-seeded (src/system/items/update.ts).
+   *  Absent when it hosts none. */
+  items?: ItemUpdateResult;
 }
 
 // FR-022: reject a second concurrent reconciliation against a target that
@@ -166,10 +182,6 @@ function tagStamp(): string {
   return new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14);
 }
 
-function newConversationId(): string {
-  return `c-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-}
-
 /** Create a brand-new, normal, PERSISTED Assistant conversation scoped to the
  *  conflict-resolution agent — visible/discoverable in the Assistant app's
  *  conversation list from the moment it's created (US6 AS9), never ephemeral.
@@ -181,9 +193,9 @@ async function createDevOpsConversation(
   title: string,
 ): Promise<string> {
   const id = newConversationId();
-  await vfs.mkdir(CHATS_DIR).catch(() => undefined);
+  await vfs.mkdir(CHATS_DIR);
   await vfs.writeText(
-    `${CHATS_DIR}/${id}.json`,
+    conversationPath(id),
     JSON.stringify(
       {
         id,
@@ -238,8 +250,8 @@ function defaultRepoLabel(opts: ReconcileOptions): string {
       return "BOS source";
     case "user-specs":
       return "user-specs store";
-    case "user-apps":
-      return "user-apps";
+    case "marketplace":
+      return "marketplace";
     case "vfs-mount":
       return "VFS mount";
     default:
@@ -262,10 +274,7 @@ async function currentOursRef(repoPath: string): Promise<string> {
  *  Every call site below pushes into a shared `warnings` array that flows
  *  all the way to `ReconcileOutcome.warnings`. */
 async function bestEffort(label: string, repoPath: string, fn: () => Promise<unknown>, warnings: string[]): Promise<void> {
-  try {
-    await fn();
-  } catch (e) {
-    const msg = `${label} failed: ${e instanceof Error ? e.message : String(e)}`;
+  for (const msg of await restore([{ label, run: fn }])) {
     gitLogger().warn({ op: `${OP}.cleanup`, repoPath, error: { code: "CLEANUP_FAILED", message: msg } });
     warnings.push(msg);
   }
@@ -305,7 +314,7 @@ async function attemptStrategy(
       // as a hard GIT_MERGE_FAILED — which returns `failed` and never
       // escalates, defeating the whole no-dead-ends invariant (FR-016). The
       // rebase fallback below already checked both; this now matches it.
-      if (exitCode !== 0 && (isMergeConflict(stderr) || isMergeConflict(stdout))) {
+      if (exitCode !== 0 && isMergeConflict({ stdout, stderr })) {
         await bestEffort("reset/clean after squash-merge conflict", repoPath, () => resetHardAndClean(repoPath), warnings);
         gitLogger().warn({ op, repoPath, remote: sourceRef, success: false, error: { code: "MERGE_CONFLICT", message: stderr } });
         return { status: "conflict" };
@@ -330,7 +339,7 @@ async function attemptStrategy(
 
   const args = strategy === "merge-squash" ? ["merge", "--squash", sourceRef] : ["merge", sourceRef];
   const { stdout, stderr, exitCode } = await runGitCommand(args, { cwd: repoPath, env });
-  if (exitCode !== 0 && (isMergeConflict(stderr) || isMergeConflict(stdout))) {
+  if (exitCode !== 0 && isMergeConflict({ stdout, stderr })) {
     if (strategy === "merge-squash") {
       await bestEffort("reset/clean after squash-merge conflict", repoPath, () => resetHardAndClean(repoPath), warnings);
     } else {
@@ -385,7 +394,7 @@ async function attemptRebaseFallback(
       // directly so a stuck rebase never blocks the next operation.
       await bestEffort("remove stray rebase-merge state", repoPath, () => fs.rm(path.join(repoPath, ".git", "rebase-merge"), { recursive: true, force: true }), warnings);
       await bestEffort("remove stray rebase-apply state", repoPath, () => fs.rm(path.join(repoPath, ".git", "rebase-apply"), { recursive: true, force: true }), warnings);
-      if (isMergeConflict(stderr) || isMergeConflict(stdout)) {
+      if (isMergeConflict({ stdout, stderr })) {
         gitLogger().warn({ op, repoPath, remote: sourceRef, success: false, error: { code: "REBASE_CONFLICT", message: stderr || stdout } });
         return { status: "conflict" };
       }
@@ -403,7 +412,9 @@ async function attemptRebaseFallback(
  *  outlived the process (or has been parked in `awaiting-user` since long
  *  before this call) still blocks a parallel pipeline (S12, design S3). */
 async function activeEscalationFor(repoPath: string): Promise<InFlightEscalation | undefined> {
-  const active = await findActiveSessionForRepo(repoPath).catch(() => undefined);
+  // A store that cannot be read is not "no escalation" — that answer would
+  // start the parallel pipeline this guard exists to prevent.
+  const active = await findActiveSessionForRepo(repoPath);
   if (!active) return undefined;
   const entry = { conversationId: active.conversationId, sessionId: active.id };
   inFlightEscalations.set(repoPath, entry);
@@ -495,7 +506,9 @@ async function waitForSession(
           success: false,
           error: { code: "ESCALATION_TIMED_OUT", message: `conflict session ${sessionId} exceeded ${maxWorkingMs}ms of continuous working time` },
         });
-        return timeoutSession(sessionId, `the agent's working phase exceeded ${Math.round(maxWorkingMs / 60000)} minutes`);
+        const timedOut = await timeoutSession(sessionId, `the agent's working phase exceeded ${Math.round(maxWorkingMs / 60000)} minutes`);
+        if (session.completion.stagedOnly && timedOut.status === "timed-out" && session.runId) runManager().cancel(session.runId);
+        return timedOut;
       }
     }
     await new Promise((r) => setTimeout(r, SESSION_POLL_MS));
@@ -525,7 +538,7 @@ async function finalizeAfterRunEnd(session: ConflictSession, runError: string | 
   // another way (the source path's `dev_delegate`), which the pre-035
   // pipeline detected exactly like this: a clean working tree.
   const status = await runGitCommand(["status", "--porcelain"], { cwd: fresh.workContext.repoPath });
-  if (fresh.workContext.mode === "working-tree" && status.exitCode === 0 && status.stdout.trim() === "") {
+  if (!fresh.completion.stagedOnly && fresh.workContext.mode === "working-tree" && status.exitCode === 0 && status.stdout.trim() === "") {
     return completeSession(fresh.id, "resolved by the agent outside the conflict tools (working tree is clean)");
   }
   return failSession(
@@ -557,7 +570,7 @@ export async function reconcile(opts: ReconcileOptions): Promise<ReconcileOutcom
   // a parallel pipeline against the same repo.
   const existingEscalation = inFlightEscalations.get(repoPath) ?? (await activeEscalationFor(repoPath));
   if (existingEscalation) {
-    const existing = await getSession(existingEscalation.sessionId).catch(() => undefined);
+    const existing = await getSession(existingEscalation.sessionId);
     gitLogger().info({ op: `${OP}.already-escalated`, repoPath, remote, success: true, error: undefined });
     opts.onEscalate?.(existingEscalation.conversationId, existingEscalation.sessionId);
     return {
@@ -577,7 +590,7 @@ export async function reconcile(opts: ReconcileOptions): Promise<ReconcileOutcom
     await release();
   };
 
-  const rollbackTag = `bos/pre-reconcile-${tagStamp()}`;
+  const rollbackTag = `bos/pre-reconcile-${tagStamp()}${opts.reviewedConflict ? `-${randomUUID().slice(0, 8)}` : ""}`;
   const warnings: string[] = [];
 
   // 035: the no-working-tree path. When the repo's primary checkout is busy
@@ -599,6 +612,16 @@ export async function reconcile(opts: ReconcileOptions): Promise<ReconcileOutcom
   }
 
   try {
+    if (opts.reviewedConflict) {
+      const head = await runGitCommand(["rev-parse", "HEAD"], { cwd: repoPath });
+      if (head.exitCode !== 0 || head.stdout.trim() !== opts.reviewedConflict.ours ||
+          await currentOursRef(repoPath) !== opts.reviewedConflict.localBranch || await hasUncommittedChanges(repoPath)) {
+        throw makeError("STALE_CONFLICT", "The local branch or working tree changed; retry Pull before starting a resolution.");
+      }
+      const existing = await findActiveSessionForRepo(repoPath);
+      if (existing) return { status: "escalated", rollbackTag: existing.rollbackTag, sessionId: existing.id,
+        devopsConversationId: existing.conversationId, sessionStatus: existing.status };
+    }
     // Step 1: rollback tag — always first, so the pre-reconciliation state is
     // recoverable no matter how the rest of the pipeline goes.
     await createTag(
@@ -608,164 +631,212 @@ export async function reconcile(opts: ReconcileOptions): Promise<ReconcileOutcom
       plumbing ? plumbingBase : undefined,
     );
 
-    if (!plumbing) {
-    // Step 2: sync the local branch with the remote FIRST (if one was given)
-    // — reduces the odds of a conflict a plain fast-forward would have
-    // avoided entirely. Skipped for a purely local reconciliation (e.g. the
-    // Supervisor merging a feature branch onto an already-synced base).
-    if (remote && branch) {
-      await fetchRepo(repoPath, remote, branch, auth);
-      if (await isAncestor(repoPath, "HEAD", `${remote}/${branch}`)) {
-        await fastForwardMerge(repoPath, remote, branch);
-        gitLogger().info({ op: `${OP}.sync`, repoPath, remote, success: true, error: undefined });
+    // Steps 2–5 move the working tree. A repository that hosts installed
+    // items (one of the user's marketplaces, a marketplace clone) moves inside THE item update —
+    // consent for changed item code before, the new code running after
+    // (src/system/items/update.ts) — which is why step 2's fetch comes first:
+    // the question is about what the remote has NOW. The plumbing path never
+    // touches a tree, so it changes no running item.
+    if (!plumbing && remote && branch) await fetchRepo(repoPath, remote, branch, auth);
+
+    const pipeline = async (): Promise<ReconcileOutcome> => {
+      if (!plumbing && !opts.reviewedConflict) {
+      // Step 2: sync the local branch with the remote FIRST (if one was given)
+      // — reduces the odds of a conflict a plain fast-forward would have
+      // avoided entirely. Skipped for a purely local reconciliation (e.g. the
+      // Supervisor merging a feature branch onto an already-synced base).
+      if (remote && branch) {
+        if (await isAncestor(repoPath, "HEAD", `${remote}/${branch}`)) {
+          await fastForwardMerge(repoPath, remote, branch);
+          gitLogger().info({ op: `${OP}.sync`, repoPath, remote, success: true, error: undefined });
+        } else {
+          gitLogger().debug({ op: `${OP}.sync`, repoPath, remote, success: true, error: undefined });
+        }
       } else {
         gitLogger().debug({ op: `${OP}.sync`, repoPath, remote, success: true, error: undefined });
       }
-    } else {
-      gitLogger().debug({ op: `${OP}.sync`, repoPath, remote, success: true, error: undefined });
-    }
 
-    // Step 3: the configured strategy.
-    const strategyResult = await attemptStrategy(repoPath, sourceRef, strategy, warnings);
-    if (strategyResult.status === "success") {
-      gitLogger().info({ op: OP, repoPath, remote, success: true, error: undefined });
-      await releaseLock();
-      return { status: "success", method: strategy, rollbackTag, ...(warnings.length ? { warnings } : {}) };
-    }
-    if (strategyResult.status === "failed") {
-      gitLogger().error({ op: OP, repoPath, remote, success: false, error: strategyResult.error });
-      await releaseLock();
-      return { status: "failed", rollbackTag, error: strategyResult.error, ...(warnings.length ? { warnings } : {}) };
-    }
+      // Step 3: the configured strategy.
+      const strategyResult = await attemptStrategy(repoPath, sourceRef, strategy, warnings);
+      if (strategyResult.status === "success") {
+        gitLogger().info({ op: OP, repoPath, remote, success: true, error: undefined });
+        await releaseLock();
+        return { status: "success", method: strategy, rollbackTag, ...(warnings.length ? { warnings } : {}) };
+      }
+      if (strategyResult.status === "failed") {
+        gitLogger().error({ op: OP, repoPath, remote, success: false, error: strategyResult.error });
+        await releaseLock();
+        return { status: "failed", rollbackTag, error: strategyResult.error, ...(warnings.length ? { warnings } : {}) };
+      }
 
-    // Step 4: scripted rebase-based fallback.
-    const rebaseResult = await attemptRebaseFallback(repoPath, sourceRef, warnings);
-    if (rebaseResult.status === "success") {
-      gitLogger().info({ op: OP, repoPath, remote, success: true, error: undefined });
-      await releaseLock();
-      return { status: "success", method: "rebase-fallback", rollbackTag, ...(warnings.length ? { warnings } : {}) };
-    }
-    if (rebaseResult.status === "failed") {
-      gitLogger().error({ op: OP, repoPath, remote, success: false, error: rebaseResult.error });
-      await releaseLock();
-      return { status: "failed", rollbackTag, error: rebaseResult.error, ...(warnings.length ? { warnings } : {}) };
-    }
-    }
+      // Step 4: scripted rebase-based fallback.
+      const rebaseResult = await attemptRebaseFallback(repoPath, sourceRef, warnings);
+      if (rebaseResult.status === "success") {
+        gitLogger().info({ op: OP, repoPath, remote, success: true, error: undefined });
+        await releaseLock();
+        return { status: "success", method: "rebase-fallback", rollbackTag, ...(warnings.length ? { warnings } : {}) };
+      }
+      if (rebaseResult.status === "failed") {
+        gitLogger().error({ op: OP, repoPath, remote, success: false, error: rebaseResult.error });
+        await releaseLock();
+        return { status: "failed", rollbackTag, error: rebaseResult.error, ...(warnings.length ? { warnings } : {}) };
+      }
+      }
 
-    // Step 5: escalate to the conflict-resolution agent.
-    gitLogger().warn({
-      op: `${OP}.escalate`,
-      repoPath,
-      remote,
-      success: false,
-      error: {
-        code: "RECONCILE_UNRESOLVED",
-        message: plumbing
-          ? "no working tree available (plumbing mode) — the conflict is escalated directly"
-          : `configured strategy (${strategy}) and the scripted rebase fallback both conflicted`,
-      },
-    });
+      // Step 5: escalate to the conflict-resolution agent.
+      gitLogger().warn({
+        op: `${OP}.escalate`,
+        repoPath,
+        remote,
+        success: false,
+        error: {
+          code: "RECONCILE_UNRESOLVED",
+          message: plumbing
+            ? "no working tree available (plumbing mode) — the conflict is escalated directly"
+            : `configured strategy (${strategy}) and the scripted rebase fallback both conflicted`,
+        },
+      });
 
-    // The snapshot comes from REFS, not merge-index stages: steps 3–4 above
-    // already aborted the merge/rebase, so `:1:`/`:2:`/`:3:` are gone. The
-    // three refs survive both that abort and a process restart, which is
-    // exactly what makes the session resumable (FR-002).
-    const oursRef = plumbing ? plumbingBase! : await currentOursRef(repoPath);
-    const { snapshot, raw } = await captureSnapshot(repoPath, oursRef, sourceRef);
-    const workContext = await buildWorkContext(opts, oursRef, snapshot.base);
-    const agentId = await conflictAgentId();
+      // The snapshot comes from REFS, not merge-index stages: steps 3–4 above
+      // already aborted the merge/rebase, so `:1:`/`:2:`/`:3:` are gone. The
+      // three refs survive both that abort and a process restart, which is
+      // exactly what makes the session resumable (FR-002).
+      const oursRef = plumbing ? plumbingBase! : await currentOursRef(repoPath);
+      const { snapshot, raw } = await captureSnapshot(repoPath, opts.reviewedConflict?.ours ?? oursRef, sourceRef);
+      const workContext = await buildWorkContext(opts, oursRef, snapshot.base);
+      const agentId = await conflictAgentId();
 
-    const conversationId = await createDevOpsConversation(
-      agentId,
-      opts.featureBranchForDelegate,
-      `Resolve conflict: ${sourceRef}${branch ? ` → ${remote}/${branch}` : ""}`,
-    );
+      const conversationId = await createDevOpsConversation(
+        agentId,
+        opts.featureBranchForDelegate,
+        `Resolve conflict: ${sourceRef}${branch ? ` → ${remote}/${branch}` : ""}`,
+      );
 
-    const session = await createSession({
-      workContext,
-      featureBranch: opts.featureBranchForDelegate ?? sourceRef,
-      baseBranch: branch ?? oursRef,
-      rollbackTag,
-      conversationId,
-      agentId,
-      snapshot,
-      completion: {
-        kind: opts.completion?.kind ?? (workContext.mode === "plumbing" ? "plumbing-merge" : "merge"),
-        strategy: opts.completion?.strategy ?? strategy,
-        plumbingBaseBranch: opts.completion?.plumbingBaseBranch,
-        ff: opts.completion?.ff,
-        pruneWorktree: opts.completion?.pruneWorktree,
-      },
-      operationLabel: opts.operationLabel ?? "reconcile",
-      warnings,
-    });
-    await tagConversationWithSession(conversationId, session.id);
+      const session = await createSession({
+        workContext,
+        featureBranch: opts.featureBranchForDelegate ?? sourceRef,
+        baseBranch: branch ?? oursRef,
+        rollbackTag,
+        conversationId,
+        agentId,
+        snapshot,
+        completion: {
+          kind: opts.completion?.kind ?? (workContext.mode === "plumbing" ? "plumbing-merge" : "merge"),
+          strategy: opts.completion?.strategy ?? strategy,
+          plumbingBaseBranch: opts.completion?.plumbingBaseBranch,
+          ff: opts.completion?.ff,
+          pruneWorktree: opts.completion?.pruneWorktree,
+          ...(opts.reviewedConflict ? { stagedOnly: true } : {}),
+        },
+        operationLabel: opts.operationLabel ?? "reconcile",
+        warnings,
+      });
+      await tagConversationWithSession(conversationId, session.id);
 
-    inFlightEscalations.set(repoPath, { conversationId, sessionId: session.id });
-    gitLogger().info({ op: `${OP}.escalate`, repoPath, remote, success: true, error: undefined });
+      inFlightEscalations.set(repoPath, { conversationId, sessionId: session.id });
+      gitLogger().info({ op: `${OP}.escalate`, repoPath, remote, success: true, error: undefined });
 
-    // FR-007: auto-launch. Emitting BEFORE the run starts means the pane is
-    // already up while the agent does its first pass.
-    await emitEscalatedEvent(session);
-    opts.onEscalate?.(conversationId, session.id);
+      // FR-007: auto-launch. Emitting BEFORE the run starts means the pane is
+      // already up while the agent does its first pass.
+      await emitEscalatedEvent(session);
+      opts.onEscalate?.(conversationId, session.id);
 
-    const task = buildEscalationTask({
-      opts,
-      session,
-      rollbackTag,
-      strategy,
-      mergeTreeOutput: raw,
-    });
+      const task = buildEscalationTask({
+        opts,
+        session,
+        rollbackTag,
+        strategy,
+        mergeTreeOutput: raw,
+      });
 
-    let run: Awaited<ReturnType<typeof startAssistantRun>>["run"];
-    try {
-      ({ run } = await startAssistantRun({ conversationId, agentId, message: task }));
-      await setSessionRun(session.id, run.id);
-    } catch (e) {
-      await releaseLock();
-      const message = (e as Error).message ?? String(e);
-      // FR-021 / FR-025: an agent that cannot be started (missing, no tools,
-      // …) fails LOUDLY with the rollback tag — never a silent success.
-      await failSession(session.id, `could not start the conflict-resolution agent "${agentId}": ${message}`).catch(() => undefined);
+      let run: Awaited<ReturnType<typeof startAssistantRun>>["run"];
+      try {
+        ({ run } = await launchConflictAgent({ conversationId, agentId, message: task }));
+        await setSessionRun(session.id, run.id);
+      } catch (e) {
+        await releaseLock();
+        const message = (e as Error).message ?? String(e);
+        // FR-021 / FR-025: an agent that cannot be started (missing, no tools,
+        // …) fails LOUDLY with the rollback tag — never a silent success.
+        await bestEffort(
+          "marking the conflict session failed",
+          repoPath,
+          () => failSession(session.id, `could not start the conflict-resolution agent "${agentId}": ${message}`),
+          warnings,
+        );
+        inFlightEscalations.delete(repoPath);
+        return {
+          status: "failed",
+          rollbackTag,
+          devopsConversationId: conversationId,
+          sessionId: session.id,
+          sessionStatus: "failed",
+          error: makeError("ESCALATION_AGENT_FAILED", message),
+          ...(warnings.length ? { warnings } : {}),
+        };
+      } finally {
+        // Release BEFORE the (potentially long) wait — the escalation's own git
+        // work happens through the agent's tools, not through this pipeline's
+        // lock hold, and the lock's own auto-release is 30s anyway.
+        await releaseLock();
+      }
+
+      // Wait for the SESSION (not the run) to settle. Under park-and-rewake a
+      // run ends every time the agent asks the user something, so run
+      // completion is no longer the same event as resolution — and a parked
+      // `awaiting-user` session waits indefinitely by design (D3), with the
+      // 25-minute budget applying only to continuous `working` time (§9.3).
+      const settled = await waitForSession(session.id, maxEscalationWaitMs, repoPath, remote);
       inFlightEscalations.delete(repoPath);
+
+      const final = (await getSession(session.id)) ?? settled;
+      const runStatus = runManager().get(final.runId ?? run.id)?.status;
+      gitLogger().info({
+        op: `${OP}.escalate.finished`,
+        repoPath,
+        remote,
+        success: final.status === "resolved",
+        error: final.result?.error ? { code: "CONFLICT_AGENT_ERROR", message: final.result.error } : undefined,
+      });
+      const allWarnings = [...warnings, ...final.warnings.filter((w) => !warnings.includes(w))];
+
+      if (final.status === "timed-out") {
+        return {
+          status: "timed-out",
+          rollbackTag,
+          devopsConversationId: conversationId,
+          sessionId: session.id,
+          sessionStatus: final.status,
+          runStatus,
+          ...(allWarnings.length ? { warnings: allWarnings } : {}),
+        };
+      }
+      if (final.status === "failed" || final.status === "abandoned") {
+        // Never report a non-resolution as "escalated and clean" — a caller
+        // that trusted that (the Supervisor's requireReconciled) would happily
+        // promote an unmerged branch. PR-4: the user always has the wheel, and
+        // the rollback tag is how they take it.
+        return {
+          status: "failed",
+          rollbackTag,
+          devopsConversationId: conversationId,
+          sessionId: session.id,
+          sessionStatus: final.status,
+          runStatus,
+          error: makeError(
+            final.status === "abandoned" ? "CONFLICT_ABANDONED" : "CONFLICT_UNRESOLVED",
+            final.result?.error ?? final.result?.reason ?? "the conflict resolution did not complete",
+            opts.reviewedConflict
+              ? "Return to Settings, then Repositories, and retry the operation."
+              : `Restore the pre-reconciliation state with \`git reset --hard ${rollbackTag}\`, then retry.`,
+          ),
+          ...(allWarnings.length ? { warnings: allWarnings } : {}),
+        };
+      }
+
       return {
-        status: "failed",
-        rollbackTag,
-        devopsConversationId: conversationId,
-        sessionId: session.id,
-        sessionStatus: "failed",
-        error: makeError("ESCALATION_AGENT_FAILED", message),
-        ...(warnings.length ? { warnings } : {}),
-      };
-    } finally {
-      // Release BEFORE the (potentially long) wait — the escalation's own git
-      // work happens through the agent's tools, not through this pipeline's
-      // lock hold, and the lock's own auto-release is 30s anyway.
-      await releaseLock();
-    }
-
-    // Wait for the SESSION (not the run) to settle. Under park-and-rewake a
-    // run ends every time the agent asks the user something, so run
-    // completion is no longer the same event as resolution — and a parked
-    // `awaiting-user` session waits indefinitely by design (D3), with the
-    // 25-minute budget applying only to continuous `working` time (§9.3).
-    const settled = await waitForSession(session.id, maxEscalationWaitMs, repoPath, remote);
-    inFlightEscalations.delete(repoPath);
-
-    const final = (await getSession(session.id)) ?? settled;
-    const runStatus = runManager().get(final.runId ?? run.id)?.status;
-    gitLogger().info({
-      op: `${OP}.escalate.finished`,
-      repoPath,
-      remote,
-      success: final.status === "resolved",
-      error: final.result?.error ? { code: "CONFLICT_AGENT_ERROR", message: final.result.error } : undefined,
-    });
-    const allWarnings = [...warnings, ...final.warnings.filter((w) => !warnings.includes(w))];
-
-    if (final.status === "timed-out") {
-      return {
-        status: "timed-out",
+        status: "escalated",
+        method: "devops-agent",
         rollbackTag,
         devopsConversationId: conversationId,
         sessionId: session.id,
@@ -773,39 +844,20 @@ export async function reconcile(opts: ReconcileOptions): Promise<ReconcileOutcom
         runStatus,
         ...(allWarnings.length ? { warnings: allWarnings } : {}),
       };
-    }
-    if (final.status === "failed" || final.status === "abandoned") {
-      // Never report a non-resolution as "escalated and clean" — a caller
-      // that trusted that (the Supervisor's requireReconciled) would happily
-      // promote an unmerged branch. PR-4: the user always has the wheel, and
-      // the rollback tag is how they take it.
-      return {
-        status: "failed",
-        rollbackTag,
-        devopsConversationId: conversationId,
-        sessionId: session.id,
-        sessionStatus: final.status,
-        runStatus,
-        error: makeError(
-          final.status === "abandoned" ? "CONFLICT_ABANDONED" : "CONFLICT_UNRESOLVED",
-          final.result?.error ?? final.result?.reason ?? "the conflict resolution did not complete",
-          `Restore the pre-reconciliation state with \`git reset --hard ${rollbackTag}\`, then retry.`,
-        ),
-        ...(allWarnings.length ? { warnings: allWarnings } : {}),
-      };
-    }
-
-    return {
-      status: "escalated",
-      method: "devops-agent",
-      rollbackTag,
-      devopsConversationId: conversationId,
-      sessionId: session.id,
-      sessionStatus: final.status,
-      runStatus,
-      ...(allWarnings.length ? { warnings: allWarnings } : {}),
     };
+
+    if (plumbing) return await pipeline();
+    const { moved, items } = await updateHostedItems(repoPath, { target: sourceRef, source: opts.repoLabel ?? repoPath }, pipeline);
+    const changedItems = items.reloaded.length || items.reloadFailures.length || items.assets.length;
+    return changedItems ? { ...moved, items } : moved;
   } catch (e) {
+    if (e instanceof ItemCodeChangeConsentError) {
+      // Refused before anything moved. This pipeline has no one to ask; the
+      // Marketplace's sync does.
+      const error = makeError(e.code, `${e.message} Nothing was merged — sync it from the Marketplace, which asks for that consent.`);
+      gitLogger().warn({ op: OP, repoPath, remote, success: false, error });
+      return { status: "failed", rollbackTag, error, ...(warnings.length ? { warnings } : {}) };
+    }
     const gitErr = e as GitError;
     const error = { code: gitErr.code ?? "RECONCILE_FAILED", message: gitErr.message ?? String(e), suggestion: gitErr.suggestion };
     gitLogger().error({ op: OP, repoPath, remote, success: false, error });

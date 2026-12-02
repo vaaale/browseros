@@ -72,3 +72,11 @@ a.copilotKitMarkdownElement:hover {
   font-size: var(--bos-chat-font-size, 1rem);
   font-family: var(--bos-chat-font, inherit);
 }
+
+/* While a pointer drag is held (a pane's ResizeHandle, a window's move or
+   resize), no iframe takes pointer events: capture does not reach into an
+   out-of-process (sandboxed) iframe in current Chrome, which swallowed the
+   drag's moves and its pointerup. See src/components/apps/pointer-drag-guard.ts. */
+.bos-pointer-drag iframe {
+  pointer-events: none;
+}

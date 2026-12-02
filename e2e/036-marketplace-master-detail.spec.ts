@@ -10,9 +10,11 @@ import { test, expect } from "./fixtures";
 const CATALOG = {
   marketplaces: [
     {
-      id: "user-apps",
-      url: "(local) dataDir()/user-apps/",
+      // 071: one of the user's own marketplaces — listed first, writable.
+      id: "my-apps",
+      url: "(local) dataDir()/user-marketplaces/my-apps/",
       name: "My Apps",
+      writable: true,
       lastSynced: null,
       items: [{ id: "my-widget", name: "My Widget", description: "a local thing", app: { version: "1.0.0" } }],
     },

@@ -2,31 +2,7 @@ import "server-only";
 import { complete } from "@/lib/agent/llm";
 import { hasCredentials } from "@/lib/agent/provider";
 import { getSkill, saveSkill, type Skill } from "./store";
-
-const PROPOSE_SYSTEM =
-  "You decide whether a conversation revealed a GENERALLY reusable skill worth saving for future, unrelated tasks. " +
-  'Return ONLY JSON: {"create": boolean, "name": string, "description": string, "whenToUse": string, "content": string}. ' +
-  "content must be concise step-by-step instructions. If nothing reusable, return {\"create\": false}.";
-
-/** Propose and save a new skill from a conversation, if warranted. */
-export async function proposeSkillFromConversation(transcript: string): Promise<Skill | null> {
-  if (!(await hasCredentials())) return null;
-  try {
-    const text = await complete({ system: PROPOSE_SYSTEM, prompt: transcript });
-    const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
-    const parsed = JSON.parse(json) as { create?: boolean; name?: string; description?: string; whenToUse?: string; content?: string };
-    if (!parsed.create || !parsed.name || !parsed.content) return null;
-    return await saveSkill({
-      name: parsed.name,
-      description: parsed.description ?? "",
-      whenToUse: parsed.whenToUse,
-      content: parsed.content,
-      score: 1,
-    });
-  } catch {
-    return null;
-  }
-}
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 /** Lightweight positive/negative reinforcement: nudge a skill's score by `delta`
  *  (clamped 0-10) without an LLM rewrite. Used for thumbs-up on a turn that used
@@ -67,24 +43,24 @@ export async function improveSkill(idOrName: string, feedback: string): Promise<
   // BEFORE the model call below, not discovered as saveSkill's throw inside a
   // catch that reports it as "no improvement".
   if (skill.readOnly) return null;
-  try {
-    const prompt = `SKILL "${skill.name}"\nCurrent description: ${skill.description}\nCurrent instructions:\n${skill.content}\n\nFEEDBACK:\n${feedback}`;
-    const text = await complete({ system: IMPROVE_SYSTEM, prompt });
-    const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
-    const parsed = JSON.parse(json) as { content?: string; description?: string; score?: number };
-    if (!parsed.content) return null;
-    // Score is an absolute quality rating and may move in EITHER direction, so a
-    // criticism-driven improvement can lower a skill's score (no max() clamp).
-    const newScore =
-      typeof parsed.score === "number" ? Math.max(0, Math.min(10, parsed.score)) : (skill.score ?? 0);
-    return await saveSkill({
-      name: skill.name,
-      description: parsed.description || skill.description,
-      whenToUse: skill.whenToUse,
-      content: parsed.content,
-      score: newScore,
-    });
-  } catch {
-    return null;
-  }
+  // No catch around the model call or the save: a provider failure or a save
+  // that fails is an error the caller reports — it used to come back as null,
+  // i.e. "no improvement", indistinguishable from the model declining.
+  const prompt = `SKILL "${skill.name}"\nCurrent description: ${skill.description}\nCurrent instructions:\n${skill.content}\n\nFEEDBACK:\n${feedback}`;
+  const text = await complete({ system: IMPROVE_SYSTEM, prompt });
+  const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
+  // A reply that is not the requested JSON is "no usable improvement".
+  const parsed = parseJsonOrUndefined(json) as { content?: string; description?: string; score?: number } | null | undefined;
+  if (!parsed?.content) return null;
+  // Score is an absolute quality rating and may move in EITHER direction, so a
+  // criticism-driven improvement can lower a skill's score (no max() clamp).
+  const newScore =
+    typeof parsed.score === "number" ? Math.max(0, Math.min(10, parsed.score)) : (skill.score ?? 0);
+  return saveSkill({
+    name: skill.name,
+    description: parsed.description || skill.description,
+    whenToUse: skill.whenToUse,
+    content: parsed.content,
+    score: newScore,
+  });
 }

@@ -2,15 +2,11 @@
 
 ## When
 
-The issue is at `Spec Drafted` or `Fix Proposed` — you posted a *draft* deliverable in a comment and stopped — and a human has now commented. You arrived here from `references/notes.md`, which is where the approval-vs-feedback judgement is made.
+The issue is at `Spec Drafted` or `Fix Proposed` — you posted a *draft* deliverable in a comment and stopped — and **your task says the comment is an APPROVAL**: BrowserOS verified it is the `/approve` command from one of the integration's Approvers (`references/notes.md`, "Approval or feedback?").
 
-**Do not enter this file until you have made that judgement.** Everything below allocates a feature number and a branch; doing it for a comment that was actually feedback burns a number nobody can reuse and leaves an empty branch behind.
+**Do not enter this file otherwise.** A run whose comment is not an approval does not have the tools below — `gitlab_start_feature`, `file_write`, `dev_delegate` are refused — and a branch is the approver's decision, not your reading of a comment. Feedback goes back to `references/notes.md`: revise the draft, re-post it as a new comment, keep the same status label.
 
-- The comment **approves** ("approved", "looks good", "go ahead", "lgtm", "ship it", "yes please") → continue here.
-- The comment **asks for a change** → this is feedback. Go back to `references/notes.md`: revise the draft, re-post it as a new comment, keep the same status label, and **do not create a branch**.
-- You genuinely cannot tell → treat it as feedback and ask. `Needs Input` with a one-line question costs one comment; a branch created on a misread costs a number and a cleanup.
-
-Say which reading you chose, in the reply you post. A misread is then one comment to correct.
+Text after `/approve` is the approver's direction (e.g. "/approve — call it log-filter"); follow it. Name the approver in the reply you post.
 
 ## What changes at this gate
 
@@ -23,13 +19,23 @@ You are running the method **headless**. You have no browser and no window. Ever
 ### 1. Create the feature branch — `gitlab_start_feature`
 
 ```
-gitlab_start_feature({ project: "<user-specs project id>", slug: "<kebab-case-feature-slug>" })
-  → { branch, featureId, featurePath, store }
+gitlab_start_feature({ slug: "<kebab-case-feature-slug>", project?, scope?, itemId?, marketplaceId?, repositoryId? })
+  → { branch, scope, featurePath, … }   or   { ambiguous: { choices }, question }
 ```
 
-- Pick the `project` from the `user-specs` store — `file_list('/Specs/user-specs')` shows them. Pick the one the feature belongs in; if nothing fits, say so and ask (`Needs Input`) rather than inventing a project.
+**Which repository the branch is in** is decided, in this order:
+
+1. **The issue's own project.** When this issue lives in one of the user's marketplaces or registered repositories, BOS knows it already — pass **no `scope`**. An issue in a marketplace is a change to one of its apps: pass the app's `itemId` if it changes an existing app (`app_list` shows them). An issue in a registered repository: pass its `project`. A `scope` that contradicts the issue's project is refused.
+2. **Otherwise, what the issue is about:**
+   - BrowserOS itself → `scope: "bos-core"` (or omit it) and a `project` from the `user-specs` store — `file_list('/Specs/user-specs')` shows them;
+   - one of the user's apps → `scope: "marketplace-item"` and its `itemId`; the app's marketplace is where it already lives;
+   - a NEW app → `scope: "marketplace-item"`, the new app's `itemId`, and `marketplaceId` only once the user has said which;
+   - a registered repository → `scope: "repository"`, `repositoryId` and a `project` of it.
+3. **`ambiguous`** — the user has several marketplaces and nothing says which one a new app goes in. **No branch was created.** Post the returned `question` and its choices as a comment on the issue — asking an Approver to answer with `/approve` and the choice (e.g. "`/approve` marketplace: alex-apps", written inline) — set `Needs Input`, and end the run. Their approved reply brings you back here: call `gitlab_start_feature` again with the `marketplaceId` they chose. Never pick one yourself.
+
+- Pick the `project` the feature belongs in; if nothing fits, say so and ask (`Needs Input`) rather than inventing a project.
 - Derive the `slug` from the feature, not from the issue title verbatim: lowercase kebab-case, short. The tool adds the number.
-- **Use what the tool RETURNS.** `featurePath` is where the artifacts go and `branch` is what you name in your comments. Never quote a branch or path you composed yourself — the number is computed at the moment of the call, and a name you guessed earlier may belong to another issue by now.
+- **Use what the tool RETURNS.** `featurePath` is where the artifacts go and `branch` is what you name in your comments. An existing app's `featurePath` is the feature folder in it this branch is for (`/Specs/item-<id>/<NNN-slug>`: an app is a project of numbered features). When it names the app alone (`/Specs/item-<id>`), the app has no specs yet: start them with `app_spec_create({ id, name })` and use the path it returns. A NEW app has none yet either — create it with `app_spec_create`, which puts it in the app on this branch. Never quote a branch or path you composed yourself — the number is computed at the moment of the call, and a name you guessed earlier may belong to another issue by now.
 - Call it **once**. If you are here again after a revision, calling it again simply returns the branch already bound to this issue — one issue is one feature.
 - It does **not** call `dev_branch_request`. That is a frontend elicitation, and you have no browser to answer it with. Do not look for it.
 
@@ -37,7 +43,7 @@ Only `Feature` and `Improvement` issues take the full artifact set below. A `Bug
 
 ### 2. Load the method
 
-`skill_load` the **`spec-kit-driver`** skill and follow it. You are running the same pipeline Build Studio runs; the templates live under `/Methods/spec-kit/templates`. Do not re-derive a pipeline of your own — the artifacts have to be the ones Build Studio and the Developer will read.
+`skill_load` the **`speckit-bos-flavor`** skill and follow it: it is spec-kit · BOS's driver, and each step is its own skill (`speckit-specify`, `speckit-plan`, …). You are running the same pipeline Build Studio runs. The feature is the `featurePath` the tool returned: it is the `SPECIFY_FEATURE_DIRECTORY` `speckit-specify` asks for, and the `feature` you pass to `speckit_script` (store-prefixed, without `/Specs/`). Do not re-derive a pipeline of your own — the artifacts have to be the ones Build Studio and the Developer will read.
 
 ### 3. `spec.md` — the specify step
 
@@ -67,7 +73,7 @@ The branch holds the truth, but a human reviewing in GitLab must be able to see 
 
 Set the status label to **`Design Complete`** and stop.
 
-**Do not call `dev_delegate` here.** This gate exists so a human can read the design before anything is built; implementing through it removes the approval the user asked for. The implementation is approval 2 — `references/approve-design.md` — and it only starts when they comment again.
+**Do not call `dev_delegate` here.** This gate exists so a human can read the design before anything is built; implementing through it removes the approval the user asked for. The implementation is approval 2 — `references/approve-design.md` — and it only starts when an Approver comments `/approve` again.
 
 ## The boundary
 

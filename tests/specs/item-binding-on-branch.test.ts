@@ -58,13 +58,17 @@ const BMAD: MethodDescriptor = {
   roles: {},
 };
 
+/** The user's marketplace (071: `user-marketplaces/<id>`, in base and mounted
+ *  at the same place in the branch's data clone). */
+const MARKETPLACE = "own";
+
 function initUserApps(root: string, branch?: string): string {
-  const apps = join(root, "user-apps");
+  const apps = join(root, "user-marketplaces", MARKETPLACE);
   mkdirSync(apps, { recursive: true });
   git(apps, ["init", "-q", "-b", "main"]);
   writeFileSync(
     join(apps, "marketplace.json"),
-    JSON.stringify({ id: "user-apps", name: "My Apps", version: "1.0.0", items: [] }, null, 2),
+    JSON.stringify({ id: MARKETPLACE, name: "My Apps", version: "1.0.0", items: [] }, null, 2),
   );
   git(apps, ["add", "-A"]);
   git(apps, ["commit", "-q", "-m", "init"]);
@@ -108,13 +112,13 @@ async function withBranchClone(fn: (dirs: { dataDir: string; clone: string }) =>
   mkdirSync(join(worktree, "specs"), { recursive: true });
   const clone = join(dataDir, "preview-data");
   initUserApps(clone, BRANCH);
-  await setBranchScope(BRANCH, { kind: "marketplace-item", itemId: "follow-the-money" });
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: "follow-the-money" });
   const restore = stubSupervisor(worktree, clone);
   try {
     await fn({ dataDir, clone });
   } finally {
     restore();
-    cleanup();
+    await cleanup();
   }
 }
 
@@ -128,7 +132,7 @@ test("creating an item under a method ON A BRANCH binds it, and does not throw",
     });
     expect(id).toBe("follow-the-money");
 
-    const itemDir = join(clone, "user-apps", "items", id, "spec");
+    const itemDir = join(clone, "user-marketplaces", MARKETPLACE, "items", id, "spec");
     // The artifact proves the workflow reached creation…
     expect(existsSync(join(itemDir, "product-brief.md")), "named by BMAD's leaf marker").toBe(true);
     // …and the manifest, next to it, is the half that was lost.
@@ -137,7 +141,7 @@ test("creating an item under a method ON A BRANCH binds it, and does not throw",
     expect(String((JSON.parse(readFileSync(manifestPath, "utf8")) as { workflow?: string }).workflow)).toContain("bmad");
 
     // On the branch, and ONLY there — base has no such item to bind.
-    expect(existsSync(join(dataDir, "user-apps", "items", id)), "nothing leaked into base").toBe(false);
+    expect(existsSync(join(dataDir, "user-marketplaces", MARKETPLACE, "items", id)), "nothing leaked into base").toBe(false);
   });
 });
 
@@ -158,8 +162,10 @@ test("and the tree reads that binding back on the branch", async () => {
 test("an item created with NO method is left unbound, not half-written", async () => {
   await withBranchClone(async ({ clone }) => {
     const { id } = await createItemSpec({ name: "Plain App", specBody: "# Plain\n", branch: BRANCH });
-    const itemDir = join(clone, "user-apps", "items", id, "spec");
-    expect(existsSync(join(itemDir, "spec.md")), "the default method's leaf marker").toBe(true);
-    expect(existsSync(join(itemDir, STORE_MANIFEST)), "no binding claimed").toBe(false);
+    // 092: the default's folder is `specs/`, found by its manifest — which
+    // marks the folder and binds nothing.
+    const itemDir = join(clone, "user-marketplaces", MARKETPLACE, "items", id, "specs");
+    expect(existsSync(join(itemDir, `001-${id}`, "spec.md")), "the default method's leaf marker, in the first feature").toBe(true);
+    expect(JSON.parse(readFileSync(join(itemDir, STORE_MANIFEST), "utf8")), "no binding claimed").toEqual({});
   });
 });

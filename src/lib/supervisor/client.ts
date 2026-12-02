@@ -49,7 +49,7 @@ export interface PostResult {
    *  never silent, always surfaced. */
   pushResults?: { remoteName: string; status: "success" | "failed"; error?: string }[];
   /** Non-fatal cleanup/merge failures collected during the operation (e.g. a
-   *  spec-store or user-apps merge conflict during promote) — the operation
+   *  spec-store or marketplace merge conflict during promote) — the operation
    *  still succeeded overall, but this must be shown, not silently dropped. */
   warnings?: string[];
   /** Fix C: per-item service config (API key / settings) set in preview that
@@ -59,19 +59,24 @@ export interface PostResult {
    *  base. A dedicated structured field (not folded into `warnings: string[]`)
    *  so the item + files survive for the UI to render. */
   dataLossWarnings?: { item: string; files: string[]; message: string }[];
-  /** Per-coupled-repo merge outcome from a promote (every spec store + user-apps).
+  /** Per-coupled-repo merge outcome from a promote (the spec stores and marketplace the branch couples).
    *  Structured for the same reason `dataLossWarnings` is: "the code promoted
-   *  but user-apps did not" has to be distinguishable from a cleanup warning,
+   *  but the marketplace did not" has to be distinguishable from a cleanup warning,
    *  and a line in `warnings: string[]` cannot say which it is. `merged: false`
    *  with `nothingToMerge` is the ordinary case of a repo this branch never
    *  wrote to — not a failure. */
   coupled?: { id: string; merged: boolean; target?: string; reason?: string; nothingToMerge?: boolean }[];
   /** 035 (FR-018): set when a conflict during this operation was escalated. */
   sessionId?: string;
-  /** Present on promote's initial (immediate) response — see promoteAndWait. */
+  /** Present on a background job's initial (immediate) response — a promote's
+   *  or a base redeploy's; see waitForJob. */
   jobId?: string;
   /** Present only in a raw promote-status poll response, never elsewhere. */
   status?: "running" | "done" | "failed";
+  /** A base redeploy's result: the commit base now serves, and whether it was
+   *  already serving it. */
+  commit?: string;
+  upToDate?: boolean;
 }
 
 export async function supervisorPost(path: string, body?: Record<string, unknown>): Promise<PostResult> {
@@ -88,7 +93,8 @@ export async function supervisorPost(path: string, body?: Record<string, unknown
   }
   try {
     return (await r.json()) as PostResult;
-  } catch {
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     // The request DID reach a server (unlike the network failure above), but its
     // body wasn't JSON. The common cause: a reverse proxy in front of BOS (e.g.
     // Dokploy's Traefik) times out waiting on a long-running operation (a
@@ -103,45 +109,66 @@ export async function supervisorPost(path: string, body?: Record<string, unknown
   }
 }
 
-const PROMOTE_POLL_MS = 3000;
+const JOB_POLL_MS = 3000;
 
-async function fetchPromoteStatus(jobId: string): Promise<PostResult> {
+async function fetchJobStatus(jobId: string): Promise<PostResult> {
   try {
+    // "promote-status" answers for ANY job, a redeploy's too: the name predates
+    // redeploys, and an older Supervisor (it does not hot-reload) knows no other.
     const r = await fetch(`/__supervisor/promote-status?jobId=${encodeURIComponent(jobId)}`, { headers: sessionHeader() });
     return (await r.json()) as PostResult;
-  } catch {
-    // A poll request failing (network blip) must not be read as the promote
+  } catch (err) {
+    // A poll that could not reach the server (a TypeError from fetch) or got a
+    // proxy's non-JSON page (a SyntaxError) must not be read as the job
     // itself having failed — keep polling rather than surface a false error.
+    // It is still logged; anything else is a real bug and propagates.
+    if (!(err instanceof TypeError) && !(err instanceof SyntaxError)) throw err;
+    console.warn(`[supervisor] promote-status poll for ${jobId} failed, will retry:`, err);
     return { status: "running" };
   }
 }
 
-/** Promote can take minutes (a full base rebuild) — the server responds to
- *  the initial POST immediately with a job id instead of blocking that one
- *  HTTP request for the whole duration (which reverse proxies like Dokploy's
- *  time out on well before the real operation finishes, even though it keeps
- *  running to completion regardless). This polls "promote-status" until the
- *  job is done or failed, then returns the SAME shape a synchronous promote
- *  used to — every existing caller (promoteIssues, the sessionId/ok checks in
- *  VersionsTab) needs no other change. */
-export async function promoteAndWait(branch: string): Promise<PostResult> {
-  const started = await supervisorPost("promote", { branch });
+/** Start a Supervisor background job and wait for it. A promote or a base
+ *  redeploy can take minutes (a full base rebuild) — the server answers the
+ *  initial POST at once with a job id instead of blocking that one HTTP
+ *  request for the whole duration (which reverse proxies like Dokploy's time
+ *  out on well before the real operation finishes, even though it keeps
+ *  running to completion regardless). This polls "promote-status" until the job
+ *  is done or failed, and returns that poll: the job's own result, or its
+ *  error. A refusal to start is returned as it is. */
+async function waitForJob(path: string, body: Record<string, unknown>, pollMs: number): Promise<PostResult> {
+  const started = await supervisorPost(path, body);
   if (started.ok === false || !started.jobId) return started;
   const jobId = started.jobId;
   for (;;) {
-    await new Promise((resolve) => setTimeout(resolve, PROMOTE_POLL_MS));
-    const poll = await fetchPromoteStatus(jobId);
-    if (poll.status === "running") continue;
-    // Only now — once base has actually finished rebuilding and is healthy
-    // again — switch the pin to it. The initial POST deliberately doesn't
-    // (see the matching comment in control.mjs's promote route): clearing
-    // it any earlier would bounce the browser to base while it's mid-
-    // rebuild and unreachable. A failed promote never touches the pin
-    // either, matching the old synchronous behavior — stay wherever the
-    // user already was.
-    if (poll.status === "done") await supervisorPost("pin", { version: "base" });
-    return poll;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    const poll = await fetchJobStatus(jobId);
+    if (poll.status !== "running") return poll;
   }
+}
+
+/** Promote, waited for (waitForJob) — the SAME shape a synchronous promote
+ *  used to return, so every caller (promoteIssues, the sessionId/ok checks in
+ *  VersionsTab) needs no other change. */
+export async function promoteAndWait(branch: string): Promise<PostResult> {
+  const poll = await waitForJob("promote", { branch }, JOB_POLL_MS);
+  // Only now — once base has actually finished rebuilding and is healthy
+  // again — switch the pin to it. The initial POST deliberately doesn't
+  // (see the matching comment in control.mjs's promote route): clearing
+  // it any earlier would bounce the browser to base while it's mid-
+  // rebuild and unreachable. A failed promote never touches the pin
+  // either, matching the old synchronous behavior — stay wherever the
+  // user already was.
+  if (poll.status === "done") await supervisorPost("pin", { version: "base" });
+  return poll;
+}
+
+/** Make base SERVE the commit its checkout is at, after a Pull of BrowserOS's
+ *  own source moved it (the Pull answers `redeployBase: true`). Base is down
+ *  while it rebuilds; the caller reloads once this answers "done", because
+ *  the page's own code is the old build's too. */
+export function redeployBaseAndWait({ pollMs = JOB_POLL_MS }: { pollMs?: number } = {}): Promise<PostResult> {
+  return waitForJob("base/redeploy", {}, pollMs);
 }
 
 /** Combine a promote's `pushResults` failures and `warnings` into one
@@ -177,7 +204,7 @@ export function promoteIssues(r: PostResult): string[] | null {
  *  ONE implementation because it is a policy, and both promote call sites
  *  (VersionControls and VersionsTab) need it to be the same policy. The
  *  headline it replaces was `Promoted ${branch}, but with issues` — printed
- *  unchanged over a promote whose user-apps half had merged nothing at all,
+ *  unchanged over a promote whose marketplace half had merged nothing at all,
  *  and followed by a `window.location.reload()` that took the only copy of
  *  that text with it. */
 export function promoteAlert(branch: string, r: PostResult): string | null {

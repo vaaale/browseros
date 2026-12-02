@@ -191,7 +191,7 @@ test.describe("createBosContainer wiring — the choke point actually calls it",
     // createBosContainer and assert the image appears as a side effect —
     // covering first provision, re-provision and self-heal in one go, since
     // all four call sites funnel through here.
-    const { createBosContainer } = await import("../../bastion/src/docker");
+    const { createBosContainer, userNetworkName } = await import("../../bastion/src/docker");
     const tag = uniqueTag("wiring");
     const username = `imgtest${randomBytes(4).toString("hex")}`;
     const net = `bos-imgtest-net-${randomBytes(4).toString("hex")}`;
@@ -209,14 +209,24 @@ test.describe("createBosContainer wiring — the choke point actually calls it",
       });
       // May resolve (container created but never started) or reject on this
       // host's mount setup — either way the image must exist afterwards, which
-      // is the only thing under test here.
-      await createBosContainer(username, cfg).catch(() => {});
+      // is the only thing under test here. The rejection is KEPT, not swallowed:
+      // when the image is missing it is the only account of why (a loaded full
+      // run once failed here with nothing to read).
+      const outcome = await createBosContainer(username, cfg).then(
+        () => "created",
+        (err: Error) => `rejected: ${err.message}`,
+      );
 
-      expect(await imageExists(tag)).toBe(true);
+      expect(await imageExists(tag), `the image was not built; createBosContainer ${outcome}`).toBe(true);
     } finally {
       await daemon().getContainer(`bos-${username}`).remove({ force: true }).catch(() => {});
       await daemon().getVolume(`bos-nm-${username}`).remove({ force: true }).catch(() => {});
       await daemon().getNetwork(net).remove().catch(() => {});
+      // createBosContainer makes the user's own network before the container
+      // (and then fails to attach this test process, which is no container).
+      await daemon().getNetwork(userNetworkName(username)).remove().catch((err: { statusCode?: number }) => {
+        if (err.statusCode !== 404) throw err;
+      });
       await removeImage(tag);
       await cleanup();
       await fs.rm(volumeBase, { recursive: true, force: true });

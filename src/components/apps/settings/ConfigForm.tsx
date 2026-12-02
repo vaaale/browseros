@@ -2,27 +2,55 @@
 
 import { useEffect, useState } from "react";
 import type { ConfigField, ConfigOption, ConfigSchemaView } from "@/lib/config/types";
+import { writeConfigNamespace } from "@/lib/config/client";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { selectChoices } from "./select-choices";
 
 // Generic settings form rendered from a registered config schema. Used for any
-// namespace that doesn't provide a custom component.
+// namespace that doesn't provide a custom component, and by Settings → Voice
+// for a plugin engine's settings.
+//
+// Save sends only the fields edited here. The same namespace can be open on two
+// pages (an item's own page and Settings → Voice) or changed by the assistant,
+// and a form that sent every value it loaded wrote the old ones back over
+// those changes.
+//
+// What is shown is the user's EDITS over the LATEST stored values. A re-read
+// of the page (Settings re-reads a page when it is opened) refreshes every
+// field the user has not touched and never what they typed — the form used to
+// be remounted by it, which threw away typing in flight. After a save, the
+// latest values are the server's answer.
 export function ConfigForm({ schema, onSaved }: { schema: ConfigSchemaView; onSaved?: () => void }) {
-  const [values, setValues] = useState<Record<string, unknown>>(schema.values);
+  const [latest, setLatest] = useState<Record<string, unknown>>(schema.values);
+  // Adopt a re-read's values during render (not in an effect, which would
+  // paint the stale ones first).
+  const [seen, setSeen] = useState(schema.values);
+  if (schema.values !== seen) {
+    setSeen(schema.values);
+    setLatest(schema.values);
+  }
+  const [edits, setEdits] = useState<Record<string, unknown>>({});
+  const values = { ...latest, ...edits };
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  // Each save: a select's options may depend on what was saved (070 FR-020:
+  // higgs-tts's voices are its NEW server's once its Server API changed).
+  const [saves, setSaves] = useState(0);
 
-  const set = (key: string, value: unknown) => setValues((v) => ({ ...v, [key]: value }));
+  const set = (key: string, value: unknown) => setEdits((e) => ({ ...e, [key]: value }));
 
   const save = async () => {
     setSaving(true);
     setStatus(null);
     try {
-      const res = await fetch("/api/config", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ namespace: schema.namespace, values }),
-      }).then((r) => r.json());
-      setStatus(res.error ? `Error: ${res.error}` : "Saved.");
-      if (!res.error) onSaved?.();
+      const stored = await writeConfigNamespace(schema.namespace, edits);
+      setLatest(stored.values);
+      setEdits({});
+      setSaves((n) => n + 1);
+      setStatus("Saved.");
+      onSaved?.();
+    } catch (err) {
+      setStatus(`Error: ${(err as Error).message}`);
     } finally {
       setSaving(false);
     }
@@ -37,7 +65,7 @@ export function ConfigForm({ schema, onSaved }: { schema: ConfigSchemaView; onSa
           return (
             <FieldRow key={f.key} label={f.label}>
               {f.type === "select" ? (
-                <SelectField field={f} value={val} onChange={(v) => set(f.key, v)} />
+                <SelectField field={f} value={val} onChange={(v) => set(f.key, v)} refresh={saves} />
               ) : f.type === "boolean" ? (
                 <input type="checkbox" checked={!!val} onChange={(e) => set(f.key, e.target.checked)} />
               ) : f.type === "textarea" ? (
@@ -87,10 +115,13 @@ function SelectField({
   field,
   value,
   onChange,
+  refresh,
 }: {
   field: ConfigField;
   value: unknown;
   onChange: (v: string) => void;
+  /** Changes after each save: the options are fetched again. */
+  refresh: number;
 }) {
   const [dynamicOptions, setDynamicOptions] = useState<ConfigOption[] | null>(null);
   const [status, setStatus] = useState<"idle" | "loading" | "error">(field.optionsEndpoint ? "loading" : "idle");
@@ -101,8 +132,11 @@ function SelectField({
     let cancelled = false;
     fetch(field.optionsEndpoint)
       .then(async (res) => {
-        const body = await res.json().catch(() => null);
-        if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
+        // An answer that is not JSON is told by its text — never read as "no options".
+        const text = await res.text();
+        const body = parseJsonOrUndefined(text) as { error?: string } | undefined;
+        if (!res.ok) throw new Error(body?.error || text || `HTTP ${res.status}`);
+        if (body === undefined) throw new Error(`the options are not JSON: ${text.slice(0, 120)}`);
         return body;
       })
       .then((body: unknown) => {
@@ -118,29 +152,27 @@ function SelectField({
     return () => {
       cancelled = true;
     };
-  }, [field.optionsEndpoint]);
+  }, [field.optionsEndpoint, refresh]);
 
-  const options = dynamicOptions ?? field.options ?? [];
   const current = String(value ?? "");
+  const { choices, unavailable } = selectChoices(dynamicOptions ?? field.options ?? [], current, status);
 
   return (
     <select
       value={current}
       onChange={(e) => onChange(e.target.value)}
-      className="rounded border border-white/10 bg-black/30 px-2 py-1.5 text-xs outline-none focus:border-white/30"
+      title={unavailable ? `"${current}" is not among this field's choices — pick another` : undefined}
+      // Amber is the style guide's "needs attention" (§2): the saved value is not one the list offers.
+      className={`rounded border px-2 py-1.5 text-xs outline-none ${unavailable ? "border-amber-400/20 bg-amber-400/10 text-amber-100 focus:border-amber-400/40" : "border-white/10 bg-black/30 focus:border-white/30"}`}
     >
       <option value="">
         {status === "loading" ? "Loading…" : status === "error" ? `— ${errorMsg} —` : ""}
       </option>
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
+      {choices.map((o) => (
+        <option key={o.value} value={o.value} disabled={o.disabled}>
           {o.label}
         </option>
       ))}
-      {/* Preserve a previously-saved value that no longer appears in the fetched list. */}
-      {current && !options.some((o) => o.value === current) && status !== "loading" && (
-        <option value={current}>{current}</option>
-      )}
     </select>
   );
 }

@@ -1,8 +1,8 @@
 import "server-only";
-import type { AssistantTool } from "../../tools";
+import type { AssistantTool, ToolContext } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { addMcpServer, removeMcpServer } from "@/lib/mcp/store";
-import { allowedServers, findTools, listServerTools, getToolSchema, callServerTool } from "@/lib/mcp/gateway";
+import { allowedServers, findTools, listServerTools, getToolSchema, callServerTool, serverSummary, type McpCaller } from "@/lib/mcp/gateway";
 import { parseToolArgs } from "@/lib/mcp/args";
 import { persistAttachments } from "../../attachments";
 import type { McpServerConfig } from "@/lib/mcp/types";
@@ -52,13 +52,18 @@ function normalizeConfig(body: Partial<McpServerConfig>): McpServerConfig {
   };
 }
 
+/** The run's agent, as the gateway's caller (062 ADR-1). */
+const asCaller = (ctx: ToolContext): McpCaller => ({ agentId: ctx.agentId, caller: "assistant", runId: ctx.runId });
+
 export function mcpTools(): Record<string, AssistantTool> {
   return {
     mcp_server_list: serverTool(
       "mcp_server_list",
       "List the MCP servers available to you, with their descriptions (what each is for).",
       schema(),
-      async (_input, ctx) => JSON.stringify(await allowedServers(ctx.agentId)),
+      // Summaries, never configs: a config holds the server's credentials, and
+      // a tool result is the model's context and the chat's transcript.
+      async (_input, ctx) => JSON.stringify((await allowedServers(asCaller(ctx))).map(serverSummary)),
     ),
 
     mcp_tool_search: serverTool(
@@ -75,7 +80,7 @@ export function mcpTools(): Record<string, AssistantTool> {
         const query = String(input.query ?? "");
         const server = typeof input.server === "string" && input.server ? input.server : undefined;
         if (server) {
-          const res = await listServerTools(server, ctx.agentId);
+          const res = await listServerTools(server, asCaller(ctx));
           if (res.error) return `Error: ${res.error}`;
           const match = query.toLowerCase();
           const tools = (res.tools ?? []).filter(
@@ -83,7 +88,7 @@ export function mcpTools(): Record<string, AssistantTool> {
           );
           return JSON.stringify({ tools });
         }
-        return JSON.stringify(await findTools(query, ctx.agentId));
+        return JSON.stringify(await findTools(query, asCaller(ctx)));
       },
     ),
 
@@ -91,7 +96,7 @@ export function mcpTools(): Record<string, AssistantTool> {
       "mcp_server_tools",
       "List all tools a specific MCP server exposes, each with its description and input JSON schema.",
       schema({ server: p.str("MCP server name") }, ["server"]),
-      async (input, ctx) => JSON.stringify(await listServerTools(String(input.server ?? ""), ctx.agentId)),
+      async (input, ctx) => JSON.stringify(await listServerTools(String(input.server ?? ""), asCaller(ctx))),
     ),
 
     mcp_tool_schema: serverTool(
@@ -105,7 +110,7 @@ export function mcpTools(): Record<string, AssistantTool> {
         ["server", "tool"],
       ),
       async (input, ctx) =>
-        JSON.stringify(await getToolSchema(String(input.server ?? ""), String(input.tool ?? ""), ctx.agentId)),
+        JSON.stringify(await getToolSchema(String(input.server ?? ""), String(input.tool ?? ""), asCaller(ctx))),
     ),
 
     mcp_tool_call: serverTool(
@@ -129,12 +134,18 @@ export function mcpTools(): Record<string, AssistantTool> {
       async (input, ctx) => {
         const parsed = parseToolArgs(input.args);
         if (parsed.error) return `Error: ${parsed.error}`;
-        const out = await callServerTool(
-          String(input.server ?? ""),
-          String(input.tool ?? ""),
-          parsed.args ?? {},
-          ctx.agentId,
-        );
+        const server = String(input.server ?? "");
+        const tool = String(input.tool ?? "");
+        // The run's stop reaches the server as a cancel, and each progress
+        // notification is a tool_progress event — which also re-arms the run's
+        // idle timeout, so a long call that reports progress is not cut off.
+        // No top-level `tool` key: the chat card would draw it as a nested
+        // child card (ToolCardSummary.childrenFromLive).
+        const out = await callServerTool(server, tool, parsed.args ?? {}, {
+          ...asCaller(ctx),
+          signal: ctx.signal,
+          onProgress: (p) => ctx.onEvent({ type: "mcp_progress", mcp: { server, tool }, ...p }),
+        });
         if (out.error) return `Error: ${out.error}`;
         const text = String(out.result ?? "");
         // An MCP tool that returned images: park the bytes in the VFS and hand
@@ -142,8 +153,12 @@ export function mcpTools(): Record<string, AssistantTool> {
         // model (as a provider image block) and the chat (as an attachment on
         // this tool result). Returning the bare string here is what used to
         // make a generated image unreachable from either.
-        if (!out.attachments?.length) return text;
-        return { text, attachments: await persistAttachments(out.attachments) };
+        if (!out.attachments?.length && !out.mcpUi) return text;
+        return {
+          text,
+          ...(out.attachments?.length ? { attachments: await persistAttachments(out.attachments, ctx.conversationId) } : {}),
+          ...(out.mcpUi ? { mcpUi: out.mcpUi } : {}),
+        };
       },
     ),
 
@@ -167,7 +182,7 @@ export function mcpTools(): Record<string, AssistantTool> {
       async (input) => {
         const cfg = normalizeConfig(input as Partial<McpServerConfig>);
         const servers = await addMcpServer(cfg);
-        return `Connected. Servers: ${JSON.stringify(servers)}`;
+        return `Connected. Servers: ${JSON.stringify(servers.map(serverSummary))}`;
       },
     ),
 
@@ -179,7 +194,7 @@ export function mcpTools(): Record<string, AssistantTool> {
         const name = String(input.name ?? "");
         if (!name) return "Error: mcp_server_remove: name is required — pass the server name from mcp_server_list.";
         const servers = await removeMcpServer(name);
-        return `Remaining servers: ${JSON.stringify(servers ?? [])}`;
+        return `Remaining servers: ${JSON.stringify((servers ?? []).map(serverSummary))}`;
       },
     ),
   };

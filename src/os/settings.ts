@@ -1,13 +1,13 @@
 import "server-only";
-import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "./data-dir";
 import { writeFileAtomic } from "./atomic-write";
+import { readJsonFile } from "./json-file";
 import type { OSSettings } from "./types";
 import { DEFAULT_WALLPAPER } from "./wallpapers";
 
-const DATA_DIR = dataDir();
-const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
+// Resolved per call — never at module load (see bos-lint/no-module-scope-data-path).
+const settingsFile = () => path.join(dataDir(), "settings.json");
 
 export const DEFAULT_SETTINGS: OSSettings = {
   wallpaper: DEFAULT_WALLPAPER,
@@ -29,17 +29,16 @@ export const DEFAULT_SETTINGS: OSSettings = {
   frostedGlassBlur: 12,
 };
 
+/** The saved settings over the defaults; the defaults alone when nothing is
+ *  saved yet. A damaged settings.json THROWS — read as defaults, the next
+ *  updateSettings would write the defaults over the user's appearance. */
 export async function getSettings(): Promise<OSSettings> {
-  try {
-    const raw = await fs.readFile(SETTINGS_FILE, "utf8");
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<OSSettings>) };
-  } catch {
-    return DEFAULT_SETTINGS;
-  }
+  const saved = (await readJsonFile(settingsFile(), "appearance settings file settings.json")) as Partial<OSSettings> | undefined;
+  return saved === undefined ? DEFAULT_SETTINGS : { ...DEFAULT_SETTINGS, ...saved };
 }
 
 export async function updateSettings(patch: Partial<OSSettings>): Promise<OSSettings> {
   const next = { ...(await getSettings()), ...patch };
-  await writeFileAtomic(SETTINGS_FILE, JSON.stringify(next, null, 2));
+  await writeFileAtomic(settingsFile(), JSON.stringify(next, null, 2));
   return next;
 }

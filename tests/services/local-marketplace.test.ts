@@ -1,10 +1,12 @@
-// dataDir()/user-apps/ is the user's own PRIVATE MARKETPLACE — structurally
-// identical to any registered clone: a root marketplace.json plus items under
-// items/<id>/ (034-user-apps-marketplace-parity). It occupies the slot keyed by
-// LOCAL_MARKETPLACE_ID ("user-apps"), and BOS MAINTAINS its manifest by merge
-// (add discovered items, prune vanished ones, never touch authored fields).
-// Installing copies nothing — one symlink at dataDir()/system/<id> (035).
-//   npx playwright test -c playwright.unit.config.ts tests/services/local-marketplace.test.ts
+// Each of the user's own marketplaces — dataDir()/user-marketplaces/<id>/ (071;
+// the single dataDir()/user-apps/ before it) — is a PRIVATE MARKETPLACE,
+// structurally identical to any registered clone: a root marketplace.json plus
+// items under items/<id>/ (034-user-apps-marketplace-parity). It is keyed by its
+// folder id (here the fixture's "own"; no id is special), and BOS MAINTAINS its
+// manifest by merge (add discovered items, prune vanished ones, never touch
+// authored fields). Installing copies nothing — one symlink at
+// dataDir()/system/<id> (035).
+//   npm run test:unit -- tests/services/local-marketplace.test.ts
 import "./_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
@@ -16,11 +18,20 @@ import {
   removeMarketplace,
   syncMarketplace,
   installMarketplaceService,
-  LOCAL_MARKETPLACE_ID,
 } from "../../src/lib/marketplace/client";
 import { isInstalled } from "../../src/system/marketplace/install/symlinkManager";
 import { useTestDataDir, resetServiceSingletons } from "./_test-env";
 import { RESPONSIVE_WORKER } from "./_worker-fixtures";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+
+/** The user's own marketplace these tests use (071: any id; none is special). */
+const OWN = "own";
+
+/** `<dataDir>/user-marketplaces/own`, a git repository — made on first use. */
+function ownMarketplace(dataDir: string): string {
+  const root = join(dataDir, "user-marketplaces", OWN);
+  return existsSync(join(root, ".git")) ? root : makeMarketplace(dataDir, OWN);
+}
 
 function setupTest(label: string) {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- useTestDataDir is a test helper (temp-dir setup), not a React hook
@@ -28,16 +39,16 @@ function setupTest(label: string) {
   resetServiceSingletons();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       resetServiceSingletons();
-      cleanup();
+      await cleanup();
     },
   };
 }
 
-/** Lays out a user-apps/items/<id>/ item bundling both a service and an app. */
+/** Lays out an items/<id>/ item in the own marketplace bundling both a service and an app. */
 function layOutServiceAndApp(dataDir: string, id: string): void {
-  const itemPath = join(dataDir, "user-apps", "items", id);
+  const itemPath = join(ownMarketplace(dataDir), "items", id);
   mkdirSync(join(itemPath, "services"), { recursive: true });
   mkdirSync(join(itemPath, "config"), { recursive: true });
   mkdirSync(join(itemPath, "app"), { recursive: true });
@@ -50,15 +61,16 @@ function layOutServiceAndApp(dataDir: string, id: string): void {
   writeFileSync(join(itemPath, "app", "index.html"), "<!doctype html><title>test app</title>");
 }
 
-test.describe("local marketplace (dataDir()/user-apps/)", () => {
+test.describe("the user's own marketplace (dataDir()/user-marketplaces/<id>/)", () => {
   test("listCatalog auto-discovers items under items/ and writes the manifest BOS maintains", async () => {
     const { dir, dispose } = setupTest("local-mkt-catalog");
     try {
       layOutServiceAndApp(dir, "widget");
 
       const catalog = await listCatalog();
-      const local = catalog.find((m) => m.id === LOCAL_MARKETPLACE_ID);
+      const local = catalog.find((m) => m.id === OWN);
       expect(local).toBeDefined();
+      expect(local?.writable).toBe(true);
       expect(local?.items).toHaveLength(1);
       const item = local!.items[0];
       expect(item.id).toBe("widget");
@@ -70,12 +82,12 @@ test.describe("local marketplace (dataDir()/user-apps/)", () => {
 
       // BOS maintains this repo's marketplace.json (034 FR-002/FR-003), which is
       // the reverse of the old rule that it must never write here.
-      const manifestPath = join(dir, "user-apps", "marketplace.json");
+      const manifestPath = join(dir, "user-marketplaces", OWN, "marketplace.json");
       expect(existsSync(manifestPath)).toBe(true);
       const written = JSON.parse(readFileSync(manifestPath, "utf8")) as { items: { id: string }[] };
       expect(written.items.map((i) => i.id)).toEqual(["widget"]);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -84,13 +96,13 @@ test.describe("local marketplace (dataDir()/user-apps/)", () => {
     try {
       layOutServiceAndApp(dir, "widget");
       await listCatalog();
-      const manifestPath = join(dir, "user-apps", "marketplace.json");
+      const manifestPath = join(dir, "user-marketplaces", OWN, "marketplace.json");
       const first = readFileSync(manifestPath, "utf8");
 
       await listCatalog();
       expect(readFileSync(manifestPath, "utf8")).toBe(first);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -99,26 +111,27 @@ test.describe("local marketplace (dataDir()/user-apps/)", () => {
     try {
       layOutServiceAndApp(dir, "widget");
       await listCatalog();
-      rmSync(join(dir, "user-apps", "items", "widget"), { recursive: true, force: true });
+      rmSync(join(dir, "user-marketplaces", OWN, "items", "widget"), { recursive: true, force: true });
 
       const catalog = await listCatalog();
-      expect(catalog.find((m) => m.id === LOCAL_MARKETPLACE_ID)?.items).toHaveLength(0);
+      expect(catalog.find((m) => m.id === OWN)?.items).toHaveLength(0);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
   test("listCatalog omits an item shape that isn't a recognised item type", async () => {
     const { dir, dispose } = setupTest("local-mkt-unrecognised");
     try {
-      mkdirSync(join(dir, "user-apps", "items", "not-an-item"), { recursive: true });
-      writeFileSync(join(dir, "user-apps", "items", "not-an-item", "README.md"), "just a stray folder");
+      const own = ownMarketplace(dir);
+      mkdirSync(join(own, "items", "not-an-item"), { recursive: true });
+      writeFileSync(join(own, "items", "not-an-item", "README.md"), "just a stray folder");
 
       const catalog = await listCatalog();
-      const local = catalog.find((m) => m.id === LOCAL_MARKETPLACE_ID);
+      const local = catalog.find((m) => m.id === OWN);
       expect(local?.items).toHaveLength(0);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -127,7 +140,7 @@ test.describe("local marketplace (dataDir()/user-apps/)", () => {
     try {
       layOutServiceAndApp(dir, "widget");
 
-      const result = await installMarketplaceService(LOCAL_MARKETPLACE_ID, "widget");
+      const result = await installMarketplaceService(OWN, "widget");
       expect(result.serviceId).toBe("widget");
       expect(await isInstalled("widget")).toBe(true);
 
@@ -135,7 +148,7 @@ test.describe("local marketplace (dataDir()/user-apps/)", () => {
       // lives — no copy, and no per-facet link farm (035 FR-002).
       const link = join(dir, "system", "widget");
       expect(lstatSync(link).isSymbolicLink()).toBe(true);
-      expect(realpathSync(link)).toBe(realpathSync(join(dir, "user-apps", "items", "widget")));
+      expect(realpathSync(link)).toBe(realpathSync(join(dir, "user-marketplaces", OWN, "items", "widget")));
       expect(existsSync(join(dir, "system", "services"))).toBe(false);
       expect(existsSync(join(dir, "system", "app"))).toBe(false);
 
@@ -144,59 +157,64 @@ test.describe("local marketplace (dataDir()/user-apps/)", () => {
       expect(existsSync(seeded)).toBe(true);
       expect(lstatSync(join(dir, "system", "config", "widget")).isSymbolicLink()).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
-  test("addMarketplace rejects a real marketplace that claims the reserved local-marketplace id", async () => {
+  test("addMarketplace rejects a real marketplace that claims the id of one of the user's own marketplaces", async () => {
     const { dir, dispose } = setupTest("local-mkt-reserved-add");
     try {
+      // 071: no id is reserved any more ("user-apps" was); what is refused is an id
+      // one of the user's OWN marketplaces already has — they share one namespace (FR-012).
+      ownMarketplace(dir);
       // A real local git repo (allowed as a marketplace URL outside production)
-      // whose marketplace.json claims id "user-apps" — the reserved id must be
+      // whose marketplace.json claims id "own" — the taken id must be
       // rejected even for an otherwise-valid, reachable marketplace.
       const repoDir = join(dir, "fake-remote");
       mkdirSync(repoDir, { recursive: true });
       writeFileSync(
         join(repoDir, "marketplace.json"),
-        JSON.stringify({ id: LOCAL_MARKETPLACE_ID, name: "Impostor", version: "1.0.0", items: [] }),
+        JSON.stringify({ id: OWN, name: "Impostor", version: "1.0.0", items: [] }),
       );
       execFileSync("git", ["init", "-q"], { cwd: repoDir });
       execFileSync("git", ["-c", "user.email=t@t.com", "-c", "user.name=t", "add", "-A"], { cwd: repoDir });
       execFileSync("git", ["-c", "user.email=t@t.com", "-c", "user.name=t", "commit", "-q", "-m", "init"], { cwd: repoDir });
 
-      await expect(addMarketplace(repoDir)).rejects.toThrow(/reserved marketplace id/i);
+      // 071: the refusal names the user's marketplace instead of a reserved id.
+      await expect(addMarketplace(repoDir)).rejects.toThrow(/already your own marketplace/i);
+      expect(existsSync(join(dir, "marketplace", OWN))).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
-  test("removeMarketplace on the local marketplace never touches user-apps/ on disk", async () => {
+  test("removeMarketplace on one of the user's own marketplaces never touches it on disk", async () => {
     const { dir, dispose } = setupTest("local-mkt-remove-noop");
     try {
       layOutServiceAndApp(dir, "widget");
-      await expect(removeMarketplace(LOCAL_MARKETPLACE_ID)).rejects.toThrow();
-      expect(existsSync(join(dir, "user-apps", "items", "widget"))).toBe(true);
+      await expect(removeMarketplace(OWN)).rejects.toThrow();
+      expect(existsSync(join(dir, "user-marketplaces", OWN, "items", "widget"))).toBe(true);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });
 
-test("top-level skills/ in user-apps are catalogued as skill items (034 parity)", async () => {
+test("top-level skills/ in an own marketplace are catalogued as skill items (034 parity)", async () => {
   const { dir, cleanup } = useTestDataDir("local-mkt-skills");
   try {
     // 034 says user-apps has the same layout as any marketplace clone, and a
     // CLONE's skills are catalogued. The local scan only walked items/, so a
     // skill sitting in user-apps/skills/ was git-tracked, present on disk, and
     // completely invisible in the Marketplace — uninstallable from it.
-    const skillDir = join(dir, "user-apps", "skills", "gws-gmail");
+    const skillDir = join(ownMarketplace(dir), "skills", "gws-gmail");
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(
       join(skillDir, "SKILL.md"),
       ['---', 'name: gws-gmail', 'description: "Gmail: Send, read, and manage email."', "metadata:", "  version: 0.22.5", '---', "# Body"].join("\n"),
     );
     // A folder without SKILL.md is not installable, so it must not be offered.
-    mkdirSync(join(dir, "user-apps", "skills", "not-a-skill"), { recursive: true });
+    mkdirSync(join(dir, "user-marketplaces", OWN, "skills", "not-a-skill"), { recursive: true });
 
     const catalog = await listCatalog();
     const local = catalog.find((m) => m.items.some((i) => i.id === "gws-gmail"));
@@ -210,7 +228,7 @@ test("top-level skills/ in user-apps are catalogued as skill items (034 parity)"
 
     expect(local!.items.some((i) => i.id === "not-a-skill")).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -228,13 +246,13 @@ test("a curated entry the local scanner can never re-emit is NOT pruned while it
     // spec, services or plugin, so scanLocalItems skips it as an unrecognised
     // shape, and it is not under `skills/` so scanLocalSkills never sees it. If
     // the prune drops it, it is gone for good.
-    const ua = join(dir, "user-apps");
+    const ua = ownMarketplace(dir);
     mkdirSync(join(ua, "items", "my-integration"), { recursive: true });
     writeFileSync(join(ua, "items", "my-integration", "README.md"), "# not a recognised shape\n");
     writeFileSync(
       join(ua, "marketplace.json"),
       JSON.stringify({
-        id: "user-apps", name: "Mine", version: "1.0.0",
+        id: OWN, name: "Mine", version: "1.0.0",
         items: [
           { id: "my-integration", name: "My Integration", description: "d", integration: { entrypoint: "items/my-integration", version: "1.0.0" } },
           { id: "ghost", name: "Ghost", description: "d", skill: { path: "skills/ghost", version: "1.0.0" } },
@@ -251,7 +269,7 @@ test("a curated entry the local scanner can never re-emit is NOT pruned while it
     // must never advertise something that cannot be installed.
     expect(ids, "entry with no surviving facet should be pruned").not.toContain("ghost");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -299,6 +317,6 @@ test("a registered marketplace stops advertising an item whose folder was delete
     const cloneManifest = JSON.parse(readFileSync(join(dir, "marketplace", reg.id, "marketplace.json"), "utf8")) as { items: { id: string }[] };
     expect(cloneManifest.items.map((i) => i.id), "the clone's own marketplace.json is read-only to BOS").toContain("welcome");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

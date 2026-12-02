@@ -3,28 +3,27 @@ import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { listConfigSchemas, getRegistration } from "@/lib/config/registry";
 import type { ConfigField } from "@/lib/config/types";
+import { coerceMapField } from "@/lib/config/map-field";
+import { isBlankSecret, maskConfigValues } from "@/lib/config/mask";
 
 // Configuration tools, ported from ConfigActions.tsx: every registered config
 // namespace is readable/writable by the assistant. Secret values are masked on
-// read (same contract as /api/config) and empty secrets are skipped on write.
-
-function maskValues(fields: ConfigField[], raw: Record<string, unknown>): Record<string, unknown> {
-  const values: Record<string, unknown> = {};
-  for (const f of fields) values[f.key] = f.secret ? "" : (raw[f.key] ?? "");
-  return values;
-}
+// read and empty secrets are skipped on write — the one policy of
+// src/lib/config/mask.ts, which /api/config uses too.
 
 function coerce(fields: ConfigField[], input: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const f of fields) {
     if (!(f.key in input)) continue;
     const v = input[f.key];
-    if (f.secret && (v === "" || v == null)) continue; // empty secret = keep existing
+    if (f.secret && isBlankSecret(v)) continue; // a blank secret keeps the stored one
     if (f.type === "number") {
       const n = Number(v);
       if (!Number.isNaN(n) && v !== "") out[f.key] = n;
     } else if (f.type === "boolean") {
       out[f.key] = v === "false" ? false : !!v;
+    } else if (f.type === "map") {
+      out[f.key] = coerceMapField(f.key, v);
     } else {
       out[f.key] = v;
     }
@@ -48,7 +47,7 @@ export function configTools(): Record<string, AssistantTool> {
             namespace: s.namespace,
             title: s.title,
             fields: s.fields.map((f) => f.key),
-            values: maskValues(s.fields, raw),
+            values: maskConfigValues(s.fields, raw).values,
           });
         }
         return JSON.stringify(out);

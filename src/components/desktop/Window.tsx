@@ -7,17 +7,19 @@ import { chromeBackground } from "@/os/chrome";
 import { useOSStore } from "@/store/os-provider";
 import { getAppComponent } from "@/components/apps/registry";
 import { IframeApp } from "@/components/apps/IframeApp";
+import { holdPointerDrag } from "@/components/apps/pointer-drag-guard";
+import { DESKTOP_INSET, MIN_WINDOW, TOPBAR_H } from "@/os/window-place";
+import { launchOf } from "@/os/window-open";
 
-const TOPBAR_H = 32;
 // Higher than zCounter can plausibly reach in a session, so a pinned window can
 // never be covered by focusing an unpinned one.
 const PIN_Z_BAND = 1_000_000;
-// Mirrors os-store's own resize() floor (it re-clamps regardless) — duplicated
-// here because dragging the north/west edges must shrink width/height AND grow
-// x/y in lockstep, and that lockstep math needs to know the same floor the
-// store will apply, not just let the store clamp it after the fact.
-const MIN_W = 280;
-const MIN_H = 180;
+// os-store's own resize() floor (it re-clamps regardless) — read here because
+// dragging the north/west edges must shrink width/height AND grow x/y in
+// lockstep, and that lockstep math needs to know the same floor the store will
+// apply, not just let the store clamp it after the fact.
+const MIN_W = MIN_WINDOW.width;
+const MIN_H = MIN_WINDOW.height;
 
 type ResizeDir = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
@@ -59,6 +61,10 @@ export function Window({ win }: { win: WindowInstance }) {
   // by the React Compiler lint rule as an unsafe stale-closure pattern.
   const dragEndRef = useRef<() => void>(() => {});
   const resizeEndRef = useRef<() => void>(() => {});
+  // Releases of the pointer-drag guard (pointer-drag-guard.ts) held by an
+  // in-flight move or resize.
+  const releaseDragGuard = useRef<(() => void) | null>(null);
+  const releaseResizeGuard = useRef<(() => void) | null>(null);
 
   const applyDragFrame = useCallback(() => {
     const d = dragState.current;
@@ -87,6 +93,8 @@ export function Window({ win }: { win: WindowInstance }) {
 
   const onDragEnd = useCallback(() => {
     const d = dragState.current;
+    releaseDragGuard.current?.();
+    releaseDragGuard.current = null;
     window.removeEventListener("pointermove", onDragMove);
     window.removeEventListener("pointerup", dragEndRef.current);
     window.removeEventListener("pointercancel", dragEndRef.current);
@@ -119,6 +127,9 @@ export function Window({ win }: { win: WindowInstance }) {
       // leaving dragState stuck and the drag "resuming" on the next stray
       // pointermove that reaches window.
       e.currentTarget.setPointerCapture(e.pointerId);
+      // Capture does not reach into an out-of-process (sandboxed) iframe in
+      // current Chrome: iframes take no pointer events while this drag lasts.
+      releaseDragGuard.current = holdPointerDrag();
       window.addEventListener("pointermove", onDragMove);
       window.addEventListener("pointerup", onDragEnd, { once: true });
       window.addEventListener("pointercancel", onDragEnd, { once: true });
@@ -156,6 +167,8 @@ export function Window({ win }: { win: WindowInstance }) {
 
   const onResizeEnd = useCallback(() => {
     resizeState.current = null;
+    releaseResizeGuard.current?.();
+    releaseResizeGuard.current = null;
     window.removeEventListener("pointermove", onResizeMove);
     window.removeEventListener("pointerup", resizeEndRef.current);
     window.removeEventListener("pointercancel", resizeEndRef.current);
@@ -181,6 +194,7 @@ export function Window({ win }: { win: WindowInstance }) {
       // (worse) pointerup, so the resize never ends and resumes on the next
       // pointermove that reaches window instead of a fresh pointerdown.
       e.currentTarget.setPointerCapture(e.pointerId);
+      releaseResizeGuard.current = holdPointerDrag(); // see startDrag
       window.addEventListener("pointermove", onResizeMove);
       window.addEventListener("pointerup", onResizeEnd, { once: true });
       window.addEventListener("pointercancel", onResizeEnd, { once: true });
@@ -190,6 +204,8 @@ export function Window({ win }: { win: WindowInstance }) {
 
   useEffect(() => {
     return () => {
+      releaseDragGuard.current?.();
+      releaseResizeGuard.current?.();
       const d = dragState.current;
       if (d?.rafId != null) cancelAnimationFrame(d.rafId);
       window.removeEventListener("pointermove", onDragMove);
@@ -225,7 +241,7 @@ export function Window({ win }: { win: WindowInstance }) {
 
   const style: React.CSSProperties = {
     ...(win.maximized
-      ? { top: TOPBAR_H + 8, left: 8, right: 8, bottom: 84 }
+      ? { ...DESKTOP_INSET } // the desktop a window may use (069 placement clamps to it too)
       : {
           top: 0,
           left: 0,
@@ -243,6 +259,8 @@ export function Window({ win }: { win: WindowInstance }) {
     <div
       ref={containerRef}
       data-testid={`window-${win.appId}`}
+      // 069: every window of an app has the testid above; a keyed one says which it is.
+      data-window-key={win.key}
       className={`absolute flex flex-col overflow-hidden rounded-xl border shadow-2xl transition-shadow ${
         isFocused ? "border-white/20 ring-1 ring-white/10" : "border-white/10"
       }`}
@@ -304,7 +322,8 @@ export function Window({ win }: { win: WindowInstance }) {
         style={{ background: chrome.contentBackground }}
       >
         {manifest?.kind === "iframe" ? (
-          <IframeApp windowId={win.id} appId={win.appId} params={{ ...win.params, url: manifest.url, capabilities: manifest.capabilities, origin: manifest.origin }} />
+          // BOS's launch params and the app's own (069 FR-004) travel apart.
+          <IframeApp windowId={win.id} appId={win.appId} params={{ ...win.params, url: manifest.url, capabilities: manifest.capabilities, origin: manifest.origin }} launch={launchOf(win)} />
         ) : AppComponent ? (
           createElement(AppComponent, { windowId: win.id, appId: win.appId, params: win.params })
         ) : (

@@ -3,6 +3,8 @@ import { readFileSync, writeFileSync, existsSync, renameSync, mkdirSync } from "
 import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { dataDir } from "@/os/data-dir";
+import { tempPathFor } from "@/os/atomic-write";
+import { parseJson } from "@/os/json-file";
 import { gitLogger } from "./logging";
 
 export interface GitMountConfig {
@@ -15,20 +17,21 @@ export interface GitMountConfig {
   updatedAt: string;
 }
 
-const CONFIG_PATH = join(dataDir(), "config", "git-mounts.json");
+// Resolved per call — never at module load (see bos-lint/no-module-scope-data-path).
+const configPath = () => join(dataDir(), "config", "git-mounts.json");
 
 function readMounts(): GitMountConfig[] {
-  if (!existsSync(CONFIG_PATH)) return [];
-  const content = readFileSync(CONFIG_PATH, "utf-8");
-  return JSON.parse(content);
+  if (!existsSync(configPath())) return [];
+  return parseJson(readFileSync(configPath(), "utf-8"), "git mounts file git-mounts.json") as GitMountConfig[];
 }
 
 function writeMounts(mounts: GitMountConfig[]): void {
   const dir = join(dataDir(), "config");
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tempPath = `${CONFIG_PATH}.tmp`;
+  // A unique temp name (the shared convention), so two writers never share one.
+  const tempPath = tempPathFor(configPath());
   writeFileSync(tempPath, JSON.stringify(mounts, null, 2));
-  renameSync(tempPath, CONFIG_PATH);
+  renameSync(tempPath, configPath());
   gitLogger().info({ op: "write_mounts" });
 }
 
@@ -42,8 +45,15 @@ function remoteHash(url: string): string {
   return createHash("sha256").update(url).digest("hex").slice(0, 16);
 }
 
+/** Where a mounted remote's repository lives — THE one path for it; the mount
+ *  tool clones here and sync status reads here. Sync status once derived its
+ *  own (`.git-cache/<name>`), a directory that never existed. */
+export function mountCachePath(remoteName: string): string {
+  return join(dataDir(), ".git-cache", remoteHash(remoteName));
+}
+
 export function ensureBareCacheDir(remoteName: string): string {
-  const dir = join(dataDir(), ".git-cache", remoteHash(remoteName));
+  const dir = mountCachePath(remoteName);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   return dir;
 }

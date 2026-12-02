@@ -55,9 +55,20 @@ export const DEFAULT_PUBLIC_PORT = 8190;
  * against a developer's checkout. Pointing it at a clone makes that reaping,
  * the worktree churn and `git clean` harmless.
  */
-export function rigEnv({ root, basePort = DEFAULT_BASE_PORT, publicPort = DEFAULT_PUBLIC_PORT, prod = false }) {
+/** The spawn meter's preload (spawn-meter.cjs), by absolute path: the
+ *  Supervisor runs from the rig's clone, not from this checkout. Resolved from
+ *  the cwd, which is the checkout's root for every `npm run e2e:rig`. */
+export const spawnMeterPreload = () => path.join(process.cwd(), "e2e", "rig", "spawn-meter.cjs");
+
+/** `spawnMeter`: a file to record every spawn of every process the Supervisor
+ *  starts into (spec 058 §3.9) — off unless given. `nodeOptions`: the
+ *  NODE_OPTIONS being inherited, which the preload is appended to. */
+export function rigEnv({ root, basePort = DEFAULT_BASE_PORT, publicPort = DEFAULT_PUBLIC_PORT, prod = false, spawnMeter = "", nodeOptions = "" }) {
   const p = rigPaths(root);
   return {
+    ...(spawnMeter
+      ? { BOS_RIG_SPAWN_METER: spawnMeter, NODE_OPTIONS: [nodeOptions, `--require ${spawnMeterPreload()}`].filter(Boolean).join(" ") }
+      : {}),
     BOS_REPO: p.repo,
     BOS_CANONICAL_DATA: p.data,
     // base.mjs passes CANONICAL_DATA down as BOS_DATA_DIR, but the rig sets it

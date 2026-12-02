@@ -11,13 +11,14 @@ import { execFileSync } from "child_process";
 import { NextRequest } from "next/server";
 import { useTestDataDir } from "../services/_test-env";
 import { ensureStores } from "../../src/lib/specs/seed";
-import { listCatalog } from "../../src/lib/marketplace/client";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 import { createProject } from "../../src/lib/specs/projects";
 import { history } from "../../src/lib/gitfs/store";
 import { readFileAtRef } from "../../src/lib/specs/store-git";
 import * as specfs from "../../src/lib/dev/spec-fs";
 import { GET, POST } from "../../src/app/api/specs/history/route";
 import { gitLogger } from "../../src/lib/gitops/logging";
+import { stubConversationBranch } from "./_conversation-branch";
 
 // Creating a folder is a WRITE like any other now: the `project.json`
 // exemption from the feature-branch rule is gone (spec-fs.ts prepareWrite),
@@ -73,7 +74,7 @@ test("history() lists every commit that touched a path; readFileAtRef reads any 
     expect(await readFileAtRef(root, oldest.hash, "alpha/001-foo/spec.md")).toContain("v1");
   } finally {
     await gitLogger().flush();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -95,7 +96,7 @@ test("history({all:true}) spans any branch in the repo, not just the current che
     expect(withoutAll.length).toBe(0); // current checkout (master) has no such commit in its own history
   } finally {
     await gitLogger().flush();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -117,7 +118,7 @@ test("GET lists history and reads content at a ref through the route", async () 
     expect((await contentRes.json()).content).toContain("v1");
   } finally {
     await gitLogger().flush();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -131,21 +132,23 @@ test("POST restores a historical version as a NEW commit, gated by the active-fe
     const [v1] = await history(root, "alpha/001-foo/spec.md", 50, { all: true });
     commitDirect(root, "alpha/001-foo/spec.md", "# Foo v2\n", "v2");
 
+    // The restore rides the CONVERSATION's branch, which the route resolves.
+    const conv = stubConversationBranch();
     const restoreRes = await POST(
       new NextRequest("http://local/api/specs/history", {
         method: "POST",
-        body: JSON.stringify({ path: "user-specs/alpha/001-foo/spec.md", ref: v1.hash, branch: "alpha/work" }),
+        body: JSON.stringify(conv.on(BR.branch, { path: "user-specs/alpha/001-foo/spec.md", ref: v1.hash })),
       }),
-    );
+    ).finally(() => conv.restore());
     expect(restoreRes.status).toBe(200);
-    expect(await specfs.readFile("user-specs/alpha/001-foo/spec.md")).toContain("v1");
+    expect(await specfs.readFile("user-specs/alpha/001-foo/spec.md", BR)).toContain("v1");
 
     // Restore created a NEW commit rather than rewriting history — 3 total now.
     const afterRestore = await history(root, "alpha/001-foo/spec.md", 50, { all: true });
     expect(afterRestore.length).toBe(3);
   } finally {
     await gitLogger().flush();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -167,13 +170,14 @@ test("POST restore is refused with no feature branch given, same as any other wr
     expect((await res.json()).error).toContain("feature branch");
   } finally {
     await gitLogger().flush();
-    cleanup();
+    await cleanup();
   }
 });
 
 // --- item-owned stores ----------------------------------------------------
-// An item store's root is `user-apps/items/<id>/spec`, a SUBDIRECTORY of the
-// shared user-apps repo rather than a repo root of its own. Both git surfaces
+// An item store's root is `user-marketplaces/<m>/items/<id>/spec` (071; was
+// `user-apps/items/<id>/spec`), a SUBDIRECTORY of the shared marketplace repo
+// rather than a repo root of its own. Both git surfaces
 // here used to be handed that root and silently produced nothing: history()
 // bailed because there is no `.git` at the store root, and `git show
 // <ref>:<path>` resolves its path against the REPO root, so the store-relative
@@ -181,8 +185,11 @@ test("POST restore is refused with no feature branch given, same as any other wr
 // item's spec showing an empty list forever, with no error. Everything now
 // goes through store.repoRoot + storeRepoRelative().
 
+/** The user's marketplace the item lives in (071). */
+const MARKETPLACE = "own";
+
 function layOutLocalItemWithSpec(dataDir: string, id: string, specBody: string): string {
-  const itemPath = join(dataDir, "user-apps", "items", id);
+  const itemPath = join(makeMarketplace(dataDir, MARKETPLACE), "items", id);
   mkdirSync(join(itemPath, "spec"), { recursive: true });
   writeFileSync(join(itemPath, "spec", "spec.md"), specBody);
   mkdirSync(join(dataDir, "system"), { recursive: true });
@@ -190,13 +197,15 @@ function layOutLocalItemWithSpec(dataDir: string, id: string, specBody: string):
   return itemPath;
 }
 
-test("an ITEM store's history is listed from the shared user-apps repo, not its (repo-less) store root", async () => {
+test("an ITEM store's history is listed from the shared marketplace repo, not its (repo-less) store root", async () => {
   const { dir, cleanup } = useTestDataDir("history-item-store");
   try {
     layOutLocalItemWithSpec(dir, "widget", "# Widget Spec\n\nv1.\n");
-    await listCatalog(); // discovers the item, ensureRepo()s + commits user-apps/
-
-    const userAppsRoot = join(dir, "user-apps");
+    const userAppsRoot = join(dir, "user-marketplaces", MARKETPLACE);
+    // The user's committed v1. (Before 071 `listCatalog()` committed it as a
+    // side effect of ensureRepo()ing user-apps; BOS commits nothing on read now.)
+    git(userAppsRoot, ["add", "-A"]);
+    git(userAppsRoot, ["commit", "-q", "-m", "items"]);
     commitDirect(userAppsRoot, "items/widget/spec/spec.md", "# Widget Spec\n\nv2.\n", "spec: write spec.md");
 
     const res = await GET(
@@ -204,7 +213,7 @@ test("an ITEM store's history is listed from the shared user-apps repo, not its 
     );
     expect(res.status).toBe(200);
     const entries = (await res.json()).history as { hash: string; message: string }[];
-    // Two commits touch it: the initial user-apps commit and the edit above.
+    // Two commits touch it: the initial marketplace commit and the edit above.
     expect(entries.length).toBeGreaterThanOrEqual(2);
     expect(entries[0].message).toContain("spec: write spec.md");
 
@@ -223,6 +232,6 @@ test("an ITEM store's history is listed from the shared user-apps repo, not its 
     expect((await oldest.json()).content).toContain("v1");
   } finally {
     await gitLogger().flush();
-    cleanup();
+    await cleanup();
   }
 });

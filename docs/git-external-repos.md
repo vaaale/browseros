@@ -36,8 +36,11 @@ The core modules, with no barrel file — each is imported directly.
 | `git-ops.ts` | 597 | Thin wrappers around the `git` CLI via `child_process.spawn`. **Every git call in BOS that touches a remote goes through here** — it is what registers the credential helper. Locking is the caller's responsibility. |
 | `lock.ts` | 195 | Per-repo serialization of git operations (dual-layer: in-memory queue + `.git-lock` file). |
 | `auth.ts` | 203 | Credential resolution from `SecretsStore` — by remote name (`resolveAuth`) or, for a URL with no remote yet, by host (`resolveAuthForUrl`) — plus SSH key management and OAuth refresh. |
-| `remote-url.ts` | 45 | Pure remote-URL parsing (`remoteHost`, `isRemoteUrl`) — framework-free and importable from the client, like `git-credential-helper-script.ts`. |
-| `remote-config.ts` | 80 | CRUD for `data/config/git-remotes.json` — remote metadata (provider, autoPush, timestamps). |
+| `remote-url.ts` | 146 | Pure remote-URL parsing (`remoteHost`, `isRemoteUrl`, `sameRemoteUrl`) and **the remote-URL allow-list** (`remoteUrlKind`, `remoteUrlRefusal`, `remoteNameRefusal`) — framework-free and importable from the client, like `git-credential-helper-script.ts`. |
+| `remote-policy.ts` | 60 | The server side of the allow-list: where its switches come from (`allowHttpRemotes` setting; the unit suite's `BOS_TEST_LOCAL_GIT_REMOTES`), `remoteRefusal`/`assertAllowedRemote`, and the `GIT_ALLOW_PROTOCOL` every git run carries. See [Security](#security). |
+| `remote-config.ts` | 80 | CRUD for `data/config/git-remotes.json` — remote metadata (provider, autoPush, timestamps). Owns `belongsToFilesystem`, the ONE rule for which repository a remote config belongs to. |
+| `remote-sync.ts` | 420 | Pull, Push and Adopt against one remote of one GitFS instance — the logic behind `/api/git-remotes` `fetch`/`push`/`adopt`, returning `{ status, body }`. Push recovers a plain rejection (unshallow, fetch, rebase, push again) and reports the recovery's own failure with the original rejection. A Pull or Adopt moves the checkout inside the item update (`src/system/items/update.ts`), so a repository hosting installed items — one of the user's marketplaces — runs its new item code at once. |
+| `transcript.ts` | 70 | Records every git invocation (command, cwd, exit code, stdout, stderr, duration) at `runGit`, for as long as `withGitTranscript` is on the stack — an AsyncLocalStorage scope, so concurrent requests never mix. Credential plumbing is never part of the command; URL userinfo is masked; each stream is capped. The shape is `transcript-types.ts`, framework-free so the client can import it. |
 | `mount-manager.ts` | 135 | CRUD for `data/config/git-mounts.json` — mount registry, path validation, bare-cache directory creation. |
 | `sync-status.ts` | 194 | Fetch + ahead/behind computation, conflict detection (dry-run merge), conflict resolution (merge/rebase). |
 | `auto-push.ts` | 55 | Push to all remotes where `autoPush === true` (excluding `origin`). |
@@ -69,7 +72,7 @@ Credentials are resolved from the encrypted `SecretsStore`:
 - **Token (PAT):** Stored as `{ token: string }`, keyed by remote name.
 - **How the token reaches git:** never through the URL. `runGit` (`git-ops.ts`) registers the credential helper (`git-credential-helper.ts`) with `-c credential.helper=…` and passes the token in the environment, so it appears in neither argv nor the URL — embedding it breaks git's URL parser, because the token's `:` is read as a port separator. `GIT_TERMINAL_PROMPT=0` is always set, so a missing credential fails immediately instead of blocking on a prompt there is no terminal for.
 - **SSH:** Stored as `{ keyData: string, passphrase?: string }`. Written to a temporary file (`data/.ssh-keys/tmp-<ts>-<rand>.key`) with mode `0o600`. A cleanup function deletes the file after use. SSH commands use `StrictHostKeyChecking=no` and `BatchMode=yes`.
-- **Protocol rejection:** `git://` URLs are explicitly rejected.
+- **Which URLs:** an allow-list, not a deny-list, and never one carrying a credential — see [Security](#security).
 - **Token expiry:** `isTokenExpiringSoon()` returns true if the token expires within 24 hours.
 - **OAuth refresh:** `maybeRefreshOAuth()` checks expiry, then calls `OAuthManager.refreshToken()`.
 
@@ -114,24 +117,26 @@ All 12 tools are **server-side only** (no frontend declarations). They are regis
 
 **File:** `src/lib/assistant/tools/server/git-remotes.ts`
 
-Register a new git remote — adds to local git config, stores credentials in `SecretsStore`, persists metadata in `git-remotes.json`.
+Register a new git remote — adds to local git config, stores its `token` where the credential helper reads it (`setRemoteToken` / `setRemoteSshKey`, as the Repositories route does; OAuth is provider-wide, so a per-remote OAuth token is not stored), persists metadata (with its `authType`) in `git-remotes.json`.
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `repoPath` | string | yes | Absolute path to local git repo |
 | `name` | string | yes | Short name (e.g., `origin`, `upstream`) |
-| `url` | string | yes | Remote URL (`https://`, `ssh://`, or `git@`) |
+| `url` | string | yes | Remote URL (`https://`, `ssh://`, or `git@host:path`; `http://` only with the user's opt-in) |
 | `authType` | string | yes | `token`, `oauth`, or `ssh` |
 | `provider` | string | no | `github`, `gitlab`, or `generic` (auto-detected from URL) |
-| `token` | string | no | Credential to store (PAT, OAuth token, or SSH key data) |
+| `token` | string | no | Credential to store: a PAT (`token`) or SSH key data (`ssh`) |
 
 **Returns:** `{ name, url, status: "ok", message }`. If the name collides, auto-renames and returns `uniqueName`.
 
-**Errors:** `MISSING_PARAMS`, `INVALID_URL` (git:// rejected), `INVALID_AUTH_TYPE`, `GIT_ADD_REMOTE_FAILED`.
+A `token` is stored through the credential helper (`token:<name>` / `ssh:<name>`), the same keys every reader uses; OAuth is provider-wide and never stored per remote.
+
+**Errors:** `MISSING_PARAMS`, `INVALID_URL` (outside the allow-list, or a credential in the URL), `INVALID_NAME` (a name not starting with a letter or digit, or with other characters than letters, digits, `.`, `_`, `-`), `INVALID_AUTH_TYPE`, `GIT_ADD_REMOTE_FAILED`.
 
 ### `git_remove_remote`
 
-Remove a git remote from local config and metadata store. Deletes all stored credentials.
+Remove a git remote from local config and metadata store. Deletes its per-remote token and SSH key; a failed delete is reported, not swallowed.
 
 | Param | Type | Required |
 |---|---|---|
@@ -164,7 +169,9 @@ List all branches on a remote (via `ls-remote`). Does not need a local repo.
 
 **Returns:** `{ branches: string[] }`.
 
-**Errors:** `MISSING_PARAMS`, `INVALID_AUTH_TYPE`, `GIT_LIST_BRANCHES_FAILED`.
+The URL goes through the same allow-list as `git_add_remote`, before `ls-remote` runs.
+
+**Errors:** `MISSING_PARAMS`, `INVALID_URL`, `INVALID_AUTH_TYPE`, `GIT_LIST_BRANCHES_FAILED`.
 
 ### `git_push`
 
@@ -293,6 +300,12 @@ The **Git Remotes** section displays a list of configured remotes. Each remote c
 - Action buttons: **Push**, **Fetch**, **Test**, **Edit**, **Remove**
 
 The **Add Remote** button opens a modal with fields for name, URL, provider (auto-detected), auth type (Token/OAuth/SSH), and optional credential input. The **Edit** modal allows changing provider and auto-push settings.
+
+**Pull and Push show git's own output.** `POST /api/git-remotes` with `action: "fetch"` (Pull) or `"push"` answers with `transcript` — every git command the operation ran and what git said (`GitInvocation[]`) — on success, on a git error, and on an unexpected throw alike. `useGitRemotes().runSync` opens `GitOutputDialog` the moment the button is pressed ("Running git…"), then fills in the outcome line and each command with its exit code and output. A request that never reached BrowserOS, or came back as something other than JSON (a proxy's 502 page), is reported as such, with "No git command ran". Follow-up dialogs (Adopt, diverged) open beneath it.
+
+**A Pull of one of the user's marketplaces updates the items installed from it.** Each is a marketplace of the user's own (034, 071), and an installed item is a link into it, so moving its checkout changes the code of every item it hosts. Pull (fast-forward, rebase, or a conflicted rebase's escalation through `reconcile`) and Adopt therefore move it inside **the item update** — `updateHostedItems` in `src/system/items/update.ts`, the same function the Marketplace's sync uses: consent for changed server code first (never needed for the user's own items; a move that would need it is refused by name, 409 `plugin-consent-required`, nothing moved), then the changed items' bundled agents are re-seeded and every hosted plugin is reloaded. The answer carries `{ reloaded, reloadFailures, assets }` and its `message` says what needs the user; the row's line is red when new plugin code failed to load (`tests/apps/repository-pull-updates-items.test.ts`).
+
+**Which repository, and what failed.** A `filesystem` that names no GitFS instance is `FILESYSTEM_NOT_FOUND` (404) — never resolved to BrowserOS's own source repo, which is what the old fallback did. When discovery itself failed to open a content root, `getGitFsInstance` throws that failure instead of answering "not found". Git failures are not swallowed into plausible values: a failed `git remote -v` is an error, not "no remotes in git config", and `remove` tolerates only the one expected absence (`No such remote`).
 
 ### Git Providers — Settings → Integrations
 
@@ -447,7 +460,7 @@ BrowserOS uses **PKCE (Proof Key for Code Exchange, RFC 7636)**:
 3. **Authorize:** User approves in the provider's OAuth page.
 4. **Callback:** Provider redirects to `/api/git-remotes/oauth/callback?code=...&state=...`. The route exchanges the code + verifier for tokens via `POST` to the provider's `tokenUrl`.
 5. **Store:** The access token and expiry are saved to `SecretsStore` under `git_remote:<remoteName>:oauth`. The remote config is updated with `oauthTokenExpiresAt`.
-6. **Complete:** The callback returns an HTML page that posts a `bos-git-oauth` message back to the parent window via `window.opener.postMessage()`.
+6. **Complete:** The callback returns an HTML page (`oauthCallbackPage`, `src/lib/integrations/oauth/callback-page.ts`, shared with the integrations callback) that posts a `bos-git-oauth` message object back to the BOS window that opened it — addressed to BOS's own origin, never `'*'`; the Settings listener ignores any other origin. The page runs only its own nonce'd script (`Content-Security-Policy: default-src 'none'; script-src 'nonce-…'`), and the provider's text reaches it only escaped (`escapeHtml`, `jsonForInlineScript` in `src/lib/http/html.ts`): an `?error=` holding `</script>` once ran as script on BOS's origin.
 
 ### Token Refresh
 
@@ -507,9 +520,11 @@ Conflicts are detected in two ways:
 ## Security
 
 - **SSH keys are never logged.** The `GitLogger` throws if any log entry contains fields named `sshKey`, `sshKeyData`, `sshKeyPath`, `privateKey`, or `private_key`.
-- **URLs are sanitized before logging.** Embedded credentials (`user:pass@host`) are replaced with `****@`.
-- **Sensitive values are redacted.** All log entries pass through `redactSensitiveStrings()` which replaces values of sensitive keys (`token`, `access_token`, `refresh_token`, `pat`, `password`, etc.) with `[REDACTED]`.
-- **Protocol rejection.** `git://` URLs are rejected in `applyAuthToUrl()` and by `git_add_remote` validation.
+- **Every git-ops.log record is redacted before it is written** — the file record and the copy forwarded to central logging alike — by the one log redaction, `redactSecrets` (`tools/supervisor/redact.cjs`): any URL's userinfo (`user:pass@`, a bare `token@`) becomes `***@`, and the value of a secret-named key (`token`, `password`, `pat`, `secret`, `authorization`, …) becomes `[redacted]` — and the value of every secret BOS holds (a remote's token, an OAuth token, an SSH key's passphrase, …) becomes `[redacted]` wherever it appears, under any key (`redactHeldSecrets`, `src/lib/config/secret-values.ts`; `tests/gitops/git-ops-log-held-secrets.test.ts`). The git transcript a Pull/Push shows masks URLs with the same rule.
+- **Remote URLs are an allow-list** (integrations/001 FR-011; `remoteUrlRefusal` in `remote-url.ts`), and a URL carrying a credential is refused whatever its transport (SSH's bare user is kept). Accepted: `https://`, `ssh://` and scp-like `user@host:path`; `http://` only when the user turns on **Allow http:// remotes** (Settings → Repositories, `allowHttpRemotes` in the `self-modification` namespace). Refused, before git runs: local paths and `file://` (they read the host's files), `git://`, `ext::` (runs a command), `fd::` and every other `<transport>::` remote helper, a host-less `host:path`, a URL or host starting with `-` (git and ssh would read it as an option), and whitespace or control characters. One check guards every way a URL enters: the remotes API (`add`, `update`), `git_add_remote`, `git_list_branches`, `addRemote`/`setRemoteUrl` themselves, `cloneWithCredentials` (Settings → Repositories, the user's marketplaces) and the setup wizard. A local path is admitted only under `BOS_TEST_LOCAL_GIT_REMOTES=1`, which the unit suite sets and no deployment does. Remotes already in git config are used by name and not re-judged (`bos-default` is a local path).
+- **Remote names** are `[A-Za-z0-9][A-Za-z0-9._-]*` (`remoteNameRefusal`): git itself accepts `-v` as a name.
+- **`--` before every positional** that can carry a user string — `remote add/set-url/rename/remove`, `fetch`, `push`, `ls-remote`, `clone` — here, in the marketplace clone and in the Supervisor's fetches and pushes.
+- **`GIT_ALLOW_PROTOCOL` on every git run** — `runGit` (git-ops), the marketplace's git and the Supervisor's `gitutil.mjs` `git()`. It overrides every `protocol.*.allow` in git config, so even a remote that reached git config some other way can never run `ext::` or a remote helper: a remote already configured may use `https:http:ssh:file`; a URL that just entered runs with only what its policy admits (`https:ssh`, plus `http`/`file` if allowed).
 - **Mount paths stay within `data/vfs/`.** `validateMountPath()` resolves the path and checks it starts with the VFS root.
 - **Symlink escape scanning.** `scanSymlinkEscapes()` recursively walks cloned directories and flags symlinks pointing outside the root.
 - **Bare cache in `data/.git-cache/`.** Cloned repos are stored in a sandboxed cache directory, separate from the VFS.
@@ -530,7 +545,8 @@ Conflicts are detected in two ways:
 | `MOUNT_PATH_INVALID` | Mount path resolves outside `data/vfs/` | Use a relative path like `Documents/my-repo`. |
 | `REMOTE_NOT_FOUND` | Trying to mount an unregistered remote | Run `git_add_remote` first, or add via Settings → Versions. |
 | `MISSING_PARAMS` | Required tool parameters not provided | Check the tool schema for required params. |
-| `git://` rejected | Used unencrypted git protocol | Convert URL to `https://` or `ssh://` format. |
+| `INVALID_URL` | The URL is outside the allow-list (local path, `file://`, `git://`, `ext::`, `http://` without the opt-in, …) | Use an `https://`, `ssh://` or `git@host:path` URL; for a self-hosted http-only server, turn on **Allow http:// remotes** in Settings → Repositories. |
+| `INVALID_NAME` | The remote name starts with something other than a letter or digit, or has other characters | Use letters, digits, `.`, `_` and `-`. |
 
 ### Lock Timeout Issues
 

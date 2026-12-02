@@ -5,7 +5,6 @@ import { Folder, FileText, Image as ImageIcon } from "lucide-react";
 import type { VfsEntry } from "@/os/types";
 import type { Selection, Rect } from "./selection";
 
-const IMAGE_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
 /** Why a row is highlighted as freshly created by a move/copy: it was moved
  *  into the view (the "MOVED" chip) or created by a copy (the "NEW" chip) —
@@ -183,7 +182,7 @@ export function FileList({
             >
               {entry.type === "dir" ? (
                 <Folder size={16} className="shrink-0 text-sky-300" />
-              ) : IMAGE_RE.test(entry.name) ? (
+              ) : entry.mime?.startsWith("image/") ? (
                 <ImageIcon size={16} className="shrink-0 text-emerald-300" />
               ) : (
                 <FileText size={16} className="shrink-0 text-white/60" />

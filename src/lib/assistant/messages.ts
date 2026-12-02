@@ -1,3 +1,4 @@
+import type { SpeechCue } from "@/lib/cues/cues";
 // The persisted chat message contract (framework-free — client, server, tests).
 // This is the SAME shape historical conversations already use on disk
 // (/Documents/Chats/<id>.json), so v2 renders old history unchanged and the
@@ -41,6 +42,12 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "tool";
   content?: string;
+  /** When this message was written (059 FR-018). OPTIONAL and never
+   *  backfilled: absent means unknown, because a message written before 059
+   *  genuinely has no recorded time and inventing one would be a lie. BOS
+   *  shares one canonical data dir across versions, so an older build must
+   *  keep reading these files (AGENTS.md §1.3). */
+  createdAt?: number;
   toolCalls?: ToolCallRef[];
   /** role:"tool" only — the assistant toolCall this message answers. */
   toolCallId?: string;
@@ -48,6 +55,8 @@ export interface ChatMessage {
    *  role:"tool" — a server tool's own result can attach an image it read or
    *  generated (see ToolExecuteResult). */
   attachments?: Attachment[];
+  /** Tool result presentation supplied separately by the MCP gateway. */
+  mcpUi?: import("@/lib/mcp/ui").McpUiPayload;
   /** Thumbs feedback stamped by the UI; consumed by the memory fast loop. */
   feedback?: { rating: "up" | "down"; at: number };
   /** role:"assistant" only — reasoning/thinking text emitted by the model via
@@ -55,6 +64,11 @@ export interface ChatMessage {
    *  Stored separately from content so it never gets injected back into the model
    *  context. The UI renders it as a collapsible "Reasoning" card. */
   reasoning?: string;
+  /** role:"assistant" only — speech cues (054) the model wrote, separated from
+   *  `content` where the text entered BOS (agent-loop.ts). `content` is always
+   *  clean; only the voice and the model's own context use these. Absent when
+   *  there are none. */
+  cues?: SpeechCue[];
   /** role:"assistant" only — set when the model turn failed; `content` holds the
    *  provider error. The UI renders it as an error card (retry / dismiss) rather
    *  than as a normal reply. */
@@ -79,6 +93,25 @@ export function isModelImage(a: Attachment): a is Attachment & { data: string } 
   return a.type === "image" && a.mimeType.startsWith("image/") && !!a.data;
 }
 
+/** A PDF the model can be shown as a document block (Anthropic only, and only
+ *  where the user attached it) — one that still has its bytes. */
+export function isModelDocument(a: Attachment): a is Attachment & { data: string } {
+  return a.mimeType === "application/pdf" && !!a.data;
+}
+
+/**
+ * Whether any provider adapter sends this kind of attachment, on a message of
+ * this role: an image anywhere; a PDF only where the user attached it (no
+ * tool-result form accepts a document). Everything else — audio, video, an
+ * archive — is kept in the transcript for reference and never sent, so it
+ * costs a request nothing. Whether the bytes are present is a separate
+ * question (isModelImage / isModelDocument); this one is about the kind.
+ */
+export function isSentToModel(a: Attachment, role: ChatMessage["role"]): boolean {
+  if (a.type === "image" && a.mimeType.startsWith("image/")) return true;
+  return role === "user" && a.mimeType === "application/pdf";
+}
+
 /**
  * The `src` an `<img>`/`<a>` should use for an attachment.
  *
@@ -92,6 +125,17 @@ export function isModelImage(a: Attachment): a is Attachment & { data: string } 
 export function attachmentSrc(a: Attachment): string {
   if (a.vfsPath) return `/api/fs/raw?path=${encodeURIComponent(a.vfsPath)}`;
   return `data:${a.mimeType};base64,${a.data}`;
+}
+
+/** A transcript message, stamped with the time it was written (059 FR-018).
+ *
+ *  A helper rather than a `Date.now()` at each of the loop's six creation
+ *  sites, so "when does a message get its time" has one answer. Messages built
+ *  only to feed a single model call — `llm.ts`, `web-search.ts`, the A2UI
+ *  service — deliberately do NOT use this: they never reach a conversation, so
+ *  they have no time worth recording. */
+export function stamped<T extends ChatMessage>(message: T): T {
+  return { ...message, createdAt: Date.now() };
 }
 
 export function newMessageId(): string {
@@ -150,17 +194,6 @@ export function buildRetryPrompt(messages: ChatMessage[], errorText: string): st
   ].join("\n");
 }
 
-/** Truncate the history for an edit-resubmit: drop `messageId` (which must be
- *  the LAST user message) and everything after it. Throws when the id does not
- *  identify the last user message — the route surfaces this as a 409. */
-export function truncateForEdit(messages: ChatMessage[], messageId: string): ChatMessage[] {
-  const idx = lastUserIndex(messages);
-  if (idx === -1 || messages[idx].id !== messageId) {
-    throw new Error(`Message ${messageId} is not the last user message; cannot edit-resubmit.`);
-  }
-  return messages.slice(0, idx);
-}
-
 /**
  * Tool ids a single find_tools tool-result reveals.
  *
@@ -174,9 +207,6 @@ export function truncateForEdit(messages: ChatMessage[], messageId: string): Cha
  * harmless today (those tools are visible by definition) but would become a
  * gate bypass the moment it carried something the agent isn't granted, and
  * `groups` is an index, not a grant.
- *
- * Shared with src/lib/agent/tool-gate.ts so the two derivation sites cannot
- * drift — a disagreement there fails SILENTLY, by simply not revealing a tool.
  */
 export function idsFromFindToolsPayload(payload: unknown): string[] {
   const rows = Array.isArray(payload)
@@ -193,8 +223,7 @@ export function idsFromFindToolsPayload(payload: unknown): string[] {
 }
 
 /** Tool ids revealed by prior find_tools results in THIS conversation (025).
- *  Derived statelessly from the transcript, mirroring tool-gate.ts, but over
- *  the persisted message shape.
+ *  Derived statelessly from the transcript, over the persisted message shape.
  *
  *  Reads the CANONICAL transcript, never the compacted model view (041 R9):
  *  agent-loop.ts calls this with `messages`, not `contextMessages`. Compaction
@@ -213,11 +242,16 @@ export function deriveRevealedIds(messages: ChatMessage[]): Set<string> {
   for (const m of messages) {
     if (m.role !== "tool" || !m.toolCallId) continue;
     if (callNames.get(m.toolCallId) !== "find_tools") continue;
+    // A find_tools result that is not JSON reveals nothing. Caught narrowly,
+    // inline: this module is deliberately import-free (client-safe).
+    let payload: unknown;
     try {
-      for (const id of idsFromFindToolsPayload(JSON.parse(m.content ?? ""))) revealed.add(id);
-    } catch {
-      /* malformed find_tools payload — skip */
+      payload = JSON.parse(m.content ?? "");
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+      continue;
     }
+    for (const id of idsFromFindToolsPayload(payload)) revealed.add(id);
   }
   return revealed;
 }

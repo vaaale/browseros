@@ -3,21 +3,28 @@ import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
-import type { Agent, AgentType } from "./types";
+import { orAbsent, pathExists } from "@/os/path-exists";
+import { logger } from "@/lib/logging";
+import type { Agent, AgentType, AgentVisibility } from "./types";
 import { parseFrontmatter, buildFrontmatter, asString, asList, asBool } from "./markdown";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
 import { CAPABILITIES } from "@/lib/agent/capabilities-registry";
-import { reconcileInstalledItemAssets, restampInstalledAsset } from "@/system/marketplace/install/bundledAssets";
+import { reconcileInstalledItemAssets, itemAgentCopies } from "@/system/marketplace/install/bundledAssets";
+import { ownerOf } from "@/os/chats-dir";
+import { applyOverlay, overlayFor, PERMISSION_FIELDS, type PermissionLists, type PermissionOverlay } from "@/lib/agent/agent-permissions";
+import { AgentPermissionsDamagedError, readAgentPermissions, updateAgentPermissions } from "./permissions-file";
 // Marker filenames are declared centrally (`@/os/asset-bookkeeping`) because
 // bundled-asset seeding hashes these same directories to decide whether the USER
 // edited an installed agent. A marker declared privately here counts as content
 // there, and BOS's own migration then reports itself as a user edit.
 import {
-  CAPABILITIES_MIGRATED_MARKER,
   CONFLICT_TOOLS_BACKFILL_MARKER,
   SELF_HEAL_TOOLS_BACKFILL_MARKER,
   BROWSER_TOOLS_BACKFILL_MARKER,
   REVIEWER_MODE1_TOOLS_BACKFILL_MARKER,
+  METHOD_TOOLS_BACKFILL_MARKER,
+  REVIEWER_WRITE_TOOLS_REVOKED_MARKER,
+  GITLAB_TRIAGE_TOOLS_REVOKED_MARKER,
 } from "@/os/asset-bookkeeping";
 import { archiveSeededDir, decideSeedAction, readSeedStamp, seedRev, writeSeedStamp } from "@/lib/agent/seed-sync";
 import { agentRoots, collisionsAmong, shadowedPackAgents, type AgentCollision, type AgentRoot, type ProviderAgentRoot, type ProviderOutput, type ShadowedPackAgent } from "./roots";
@@ -29,8 +36,12 @@ import { agentRoots, collisionsAmong, shadowedPackAgents, type AgentCollision, t
 function agentsDir(): string {
   return path.join(dataDir(), "agents");
 }
-/** Agents moved aside by seed reconciliation (never deleted) — see seed-sync.ts. */
-const ARCHIVE_DIR = path.join(agentsDir(), ".archive");
+/** Agents moved aside by seed reconciliation (never deleted) — see seed-sync.ts.
+ *  Per call, like agentsDir(): computed at module load it was whichever data
+ *  dir was current when this module was first imported. */
+function archiveDir(): string {
+  return path.join(agentsDir(), ".archive");
+}
 
 // Folder id of the shared "default prompt" template. Not a runnable agent — its
 // body is prepended to any agent whose useDefaultPrompt is true. Managed via
@@ -52,7 +63,7 @@ function slugify(name: string): string {
 
 /** Returns all agent ids present in the seed directory. */
 async function listSeedIds(): Promise<string[]> {
-  const entries = await fs.readdir(SEED_DIR, { withFileTypes: true }).catch(() => []);
+  const entries = (await orAbsent(fs.readdir(SEED_DIR, { withFileTypes: true }))) ?? [];
   return entries.filter((e) => e.isDirectory()).map((e) => e.name);
 }
 
@@ -63,26 +74,23 @@ async function listSeedIds(): Promise<string[]> {
  * allowlist backfills below all count as edits, which is the point).
  */
 async function applySeedAgent(id: string): Promise<string | null> {
-  const seedRaw = await fs.readFile(path.join(SEED_DIR, id, "AGENT.md"), "utf8").catch(() => null);
-  if (seedRaw === null) return null;
+  const seedRaw = await orAbsent(fs.readFile(path.join(SEED_DIR, id, "AGENT.md"), "utf8"));
+  if (seedRaw === undefined) return null;
   const dir = path.join(agentsDir(), id);
-  const liveRaw = await fs.readFile(path.join(dir, "AGENT.md"), "utf8").catch(() => null);
+  const liveRaw = await orAbsent(fs.readFile(path.join(dir, "AGENT.md"), "utf8"));
   const action = decideSeedAction({
     inSeed: true,
-    liveRev: liveRaw === null ? undefined : seedRev([liveRaw]),
+    liveRev: liveRaw === undefined ? undefined : seedRev([liveRaw]),
     stamp: await readSeedStamp(dir),
     seedRev: seedRev([seedRaw]),
   });
   if (action !== "seed" && action !== "update") return null;
   await fs.mkdir(dir, { recursive: true });
   await writeFileAtomic(path.join(dir, "AGENT.md"), seedRaw);
-  // Refreshing an agent restores the seed's own frontmatter, which carries no
-  // tool allowlist — so the backfills below must run over it again, and their
-  // per-agent marker (which exists to make them one-shot) has to go with it.
-  // Without this an updated agent would come back with an EMPTY allowlist, and
-  // under `empty allowlist = zero tools` that is a silently mute agent.
+  // Refreshing an agent restores the seed's own frontmatter — so the named
+  // backfills below must run over it again, and their per-agent marker (which
+  // exists to make them one-shot) has to go with it.
   if (action === "update") {
-    await fs.rm(path.join(dir, CAPABILITIES_MIGRATED_MARKER), { force: true });
     await fs.rm(path.join(dir, CONFLICT_TOOLS_BACKFILL_MARKER), { force: true });
   }
   return id;
@@ -98,10 +106,10 @@ async function stampSeededAgents(ids: string[]): Promise<void> {
   for (const id of ids) {
     const dir = path.join(agentsDir(), id);
     const [seedRaw, liveRaw] = await Promise.all([
-      fs.readFile(path.join(SEED_DIR, id, "AGENT.md"), "utf8").catch(() => null),
-      fs.readFile(path.join(dir, "AGENT.md"), "utf8").catch(() => null),
+      orAbsent(fs.readFile(path.join(SEED_DIR, id, "AGENT.md"), "utf8")),
+      orAbsent(fs.readFile(path.join(dir, "AGENT.md"), "utf8")),
     ]);
-    if (seedRaw === null || liveRaw === null) continue;
+    if (seedRaw === undefined || liveRaw === undefined) continue;
     await writeSeedStamp(dir, { seed: seedRev([seedRaw]), live: seedRev([liveRaw]) });
   }
 }
@@ -116,18 +124,18 @@ async function archiveDroppedSeedAgents(seedIds: string[]): Promise<void> {
   // deleted" — that would archive the whole agent set on a broken deployment.
   if (seedIds.length === 0) return;
   const shipped = new Set(seedIds);
-  const entries = await fs.readdir(agentsDir(), { withFileTypes: true }).catch(() => []);
+  const entries = (await orAbsent(fs.readdir(agentsDir(), { withFileTypes: true }))) ?? [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     if (shipped.has(entry.name) || isProtectedAgentId(entry.name)) continue;
     const dir = path.join(agentsDir(), entry.name);
-    const liveRaw = await fs.readFile(path.join(dir, "AGENT.md"), "utf8").catch(() => null);
+    const liveRaw = (await orAbsent(fs.readFile(path.join(dir, "AGENT.md"), "utf8"))) ?? null;
     const action = decideSeedAction({
       inSeed: false,
       liveRev: liveRaw === null ? undefined : seedRev([liveRaw]),
       stamp: await readSeedStamp(dir),
     });
-    if (action === "archive") await archiveSeededDir(dir, ARCHIVE_DIR, entry.name);
+    if (action === "archive") await archiveSeededDir(dir, archiveDir(), entry.name);
   }
 }
 
@@ -142,13 +150,20 @@ function toMarkdown(a: Agent): string {
       tools: a.tools,
       skills: a.skills,
       mcp: a.mcp,
-      kbs: a.kbs,
+      methods: a.methods,
       deferredTools: a.deferredTools,
       useDefaultPrompt: a.useDefaultPrompt,
+      // Written only when they are not the default, so an edited copy keeps
+      // what it was — a delegate-only agent saved in Settings must not become
+      // picker-visible, nor an item's agent delegatable (057 FR-016).
+      visibility: a.visibility && a.visibility !== "picker" ? a.visibility : undefined,
+      discovery: a.discovery === false ? false : undefined,
     },
     a.systemPrompt,
   );
 }
+
+const VISIBILITIES: readonly AgentVisibility[] = ["picker", "delegate-only", "item"];
 
 function fromMarkdown(id: string, src: string): Agent {
   const { meta, body } = parseFrontmatter(src);
@@ -162,11 +177,13 @@ function fromMarkdown(id: string, src: string): Agent {
     tools: asList(meta.tools),
     skills: asList(meta.skills),
     mcp: asList(meta.mcp),
-    kbs: asList(meta.kbs),
+    methods: asList(meta.methods),
     deferredTools: asList(meta.deferredTools),
     useDefaultPrompt: asBool(meta.useDefaultPrompt),
     model: asString(meta.model),
     subagentType: asString(meta.subagent_type),
+    ...(VISIBILITIES.includes(asString(meta.visibility) as AgentVisibility) ? { visibility: asString(meta.visibility) as AgentVisibility } : {}),
+    ...(asBool(meta.discovery) === false ? { discovery: false } : {}),
   };
 }
 
@@ -197,13 +214,6 @@ async function ensureSeed(): Promise<void> {
   // reinstalls an item they already have. Same additive contract as the seed
   // agents above: never overwrites a locally-modified copy.
   await reconcileInstalledItemAssets();
-  // Phase B strict-allowlist migration: with `empty allowlist = zero tools`,
-  // any legacy agent that relied on "unset ⇒ all" would silently lose every
-  // tool on upgrade. Backfill each such agent's allowlist with the FULL set
-  // of capability ids the ONE TIME they're first read on the new code. The
-  // per-agent marker file makes this idempotent — a user who later saves an
-  // explicit empty allowlist will keep it (the marker prevents re-migration).
-  await backfillLegacyAllowlists();
   // 035: a pre-existing data/agents/devops/AGENT.md (from any prior install)
   // is never re-seeded — applySeedAgent returns early when the destination
   // exists — so it would silently lack the conflict_* tools and every
@@ -223,6 +233,19 @@ async function ensureSeed(): Promise<void> {
   await backfillBrowserTools();
   // The reviewer's query pair (this change) — same reason as every grant above.
   await backfillReviewerMode1Tools();
+  // 073/074: Build Studio's agent says where it works (the run then has the
+  // method that governs it) and updates a method's upstream. Same additive,
+  // marker-guarded grant.
+  await backfillAgentTools(METHOD_TOOLS_BACKFILL_MARKER, { "build-studio": ["workspace_select", "methods_update"] });
+  // The other direction, once: the Diagnostician (conversation-reviewer) was
+  // seeded with write and delegation tools its prompt and the self-heal spec
+  // deny it. The seed no longer grants them; an installed copy the seed will
+  // not refresh — and the backfills above make this one read as edited — has
+  // them taken back here.
+  await revokeAgentTools(REVIEWER_WRITE_TOOLS_REVOKED_MARKER, REVIEWER_REVOKED_TOOL_IDS);
+  // And once for the Gitlab Issue Agent, which ran on issue text anyone can
+  // write while holding a shell, memory, the web and a browser.
+  await revokeAgentTools(GITLAB_TRIAGE_TOOLS_REVOKED_MARKER, GITLAB_TRIAGE_REVOKED);
   // LAST: the backfills above rewrite the files applySeedAgent just wrote,
   // so the stamp has to describe the bytes that ended up on disk. Stamping any
   // earlier makes every seeded agent look locally edited on the next boot.
@@ -244,24 +267,28 @@ const CONFLICT_TOOL_IDS = [
 async function backfillConflictTools(): Promise<void> {
   const agentDir = path.join(agentsDir(), "devops");
   const marker = path.join(agentDir, CONFLICT_TOOLS_BACKFILL_MARKER);
-  try {
-    await fs.access(marker);
-    return;
-  } catch { /* not backfilled yet */ }
+  if (await pathExists(marker)) return;
 
   const file = path.join(agentDir, "AGENT.md");
-  let src: string;
-  try {
-    src = await fs.readFile(file, "utf8");
-  } catch {
-    return; // no devops agent on this install — the seed will bring the new one
-  }
+  const src = await orAbsent(fs.readFile(file, "utf8"));
+  if (src === undefined) return; // no devops agent on this install — the seed will bring the new one
   const agent = fromMarkdown("devops", src);
   const missing = CONFLICT_TOOL_IDS.filter((id) => !agent.tools?.includes(id));
   if (missing.length > 0) {
     await writeFileAtomic(file, toMarkdown({ ...agent, tools: [...missing, ...(agent.tools ?? [])] }));
   }
-  await writeFileAtomic(marker, "1").catch(() => undefined);
+  await writeBackfillMarker(marker);
+}
+
+/** The one-shot marker of an additive backfill. Its failure is logged with the
+ *  cause, not thrown — a contained step: the grant itself is written, and a
+ *  missing marker only means the next start grants it again. */
+async function writeBackfillMarker(marker: string): Promise<void> {
+  try {
+    await writeFileAtomic(marker, "1");
+  } catch (err) {
+    logger().error("agents.store", `could not record ${marker}; the next start applies the grant again`, err);
+  }
 }
 
 /** Tool ids each agent needs for the self-healing mechanism to function (031). */
@@ -289,24 +316,17 @@ async function backfillAgentTools(marker: string, grants: Record<string, readonl
   for (const [id, toolIds] of Object.entries(grants)) {
     const agentDir = path.join(agentsDir(), id);
     const markerPath = path.join(agentDir, marker);
-    try {
-      await fs.access(markerPath);
-      continue; // already backfilled for this agent
-    } catch { /* not backfilled yet */ }
+    if (await pathExists(markerPath)) continue; // already backfilled for this agent
 
     const file = path.join(agentDir, "AGENT.md");
-    let src: string;
-    try {
-      src = await fs.readFile(file, "utf8");
-    } catch {
-      continue; // not installed here — the seed brings the new definition
-    }
+    const src = await orAbsent(fs.readFile(file, "utf8"));
+    if (src === undefined) continue; // not installed here — the seed brings the new definition
     const agent = fromMarkdown(id, src);
     const missing = toolIds.filter((toolId) => !agent.tools?.includes(toolId));
     if (missing.length > 0) {
       await writeFileAtomic(file, toMarkdown({ ...agent, tools: [...(agent.tools ?? []), ...missing] }));
     }
-    await writeFileAtomic(markerPath, "1").catch(() => undefined);
+    await writeBackfillMarker(markerPath);
   }
 }
 
@@ -332,6 +352,107 @@ const REVIEWER_MODE1_TOOL_IDS: Record<string, readonly string[]> = {
 
 async function backfillReviewerMode1Tools(): Promise<void> {
   await backfillAgentTools(REVIEWER_MODE1_TOOLS_BACKFILL_MARKER, REVIEWER_MODE1_TOOL_IDS);
+}
+
+/** What the Diagnostician must not hold (031 FR-007; its own prompt: "read-only
+ *  except for their one report file … delegates to nothing"). Its job is to
+ *  read, report and escalate (`self_heal_request`); these write the user's
+ *  files, memory or scratchpad, open windows, or hand work to another agent —
+ *  and a failure signature it is asked to diagnose is text an attacker can
+ *  shape. */
+const REVIEWER_REVOKED_TOOL_IDS: Record<string, AgentRevocation> = {
+  "conversation-reviewer": {
+    tools: [
+      "file_write",
+      "file_edit",
+      "file_patch",
+      "agent_delegate",
+      "dev_delegate",
+      "app_spec_create",
+      "memory_save",
+      "scratchpad_write",
+      "scratchpad_edit",
+      "scratchpad_delete",
+      "bos_app_launch",
+      "web_view",
+    ],
+  },
+};
+
+/** What the Gitlab Issue Agent must not hold (spec 002 FR-024): its runs read
+ *  GitLab text anyone with access to the project wrote, and the pipeline needs
+ *  none of these — a shell, memory, the web, the scratchpad, BOS-source reads,
+ *  or a browser (the playwright MCP server). The dispatcher's per-run ceiling
+ *  (integrations/services/gitlab/triage/run-tools.ts) bounds every triage run
+ *  regardless; this takes the grants out of the agent's own definition. */
+const GITLAB_TRIAGE_REVOKED: Record<string, AgentRevocation> = {
+  "gitlab-issue-agent": {
+    tools: [
+      "run_command",
+      "memory_search",
+      "memory_save",
+      "memory_recall",
+      "memory_replace",
+      "memory_remove",
+      "web_search",
+      "web_fetch",
+      "scratchpad_write",
+      "scratchpad_read",
+      "scratchpad_edit",
+      "scratchpad_delete",
+      "bos_source_search",
+      "bos_source_read",
+      "bos_source_list",
+      "dev_git_status",
+      "agent_list",
+    ],
+    mcp: ["playwright"],
+  },
+};
+
+/** Tool ids (from `tools` and `deferredTools`) and MCP server ids (from `mcp`)
+ *  to take out of one agent. */
+interface AgentRevocation {
+  tools: readonly string[];
+  mcp?: readonly string[];
+}
+
+/** The subtractive twin of `backfillAgentTools`: takes tool ids (and MCP
+ *  server ids) out of an installed agent's lists, once. Marker-guarded for the
+ *  same reason — a user who grants one back afterwards keeps it — and it
+ *  touches nothing else in the lists. A grant BOS made and should not have is BOS's to take back; the
+ *  seed refresh alone cannot, because it never writes a copy that reads as
+ *  edited. */
+async function revokeAgentTools(marker: string, revocations: Record<string, AgentRevocation>): Promise<void> {
+  for (const [id, revocation] of Object.entries(revocations)) {
+    const agentDir = path.join(agentsDir(), id);
+    const markerPath = path.join(agentDir, marker);
+    if (await pathExists(markerPath)) continue;
+
+    const file = path.join(agentDir, "AGENT.md");
+    const src = await orAbsent(fs.readFile(file, "utf8"));
+    if (src === undefined) continue; // not installed here — the seed brings the new definition
+    const agent = fromMarkdown(id, src);
+    const toolIds = revocation.tools;
+    const mcpIds = revocation.mcp ?? [];
+    const kept = {
+      tools: agent.tools?.filter((t) => !toolIds.includes(t)),
+      deferredTools: agent.deferredTools?.filter((t) => !toolIds.includes(t)),
+      mcp: agent.mcp?.filter((m) => !mcpIds.includes(m)),
+    };
+    if (
+      kept.tools?.length !== agent.tools?.length ||
+      kept.deferredTools?.length !== agent.deferredTools?.length ||
+      kept.mcp?.length !== agent.mcp?.length
+    ) {
+      await writeFileAtomic(file, toMarkdown({ ...agent, ...kept }));
+      logger().info("agents.store", `revoked tools from agent ${id}`, {
+        revoked: toolIds.filter((t) => agent.tools?.includes(t) || agent.deferredTools?.includes(t)),
+        revokedMcp: mcpIds.filter((m) => agent.mcp?.includes(m)),
+      });
+    }
+    await writeBackfillMarker(markerPath);
+  }
 }
 
 /** Tool ids the browser-automation redesign adds (004 v2) — the stateful
@@ -362,46 +483,10 @@ async function backfillBrowserTools(): Promise<void> {
   await backfillAgentTools(BROWSER_TOOLS_BACKFILL_MARKER, { assistant: BROWSER_TOOL_IDS });
 }
 
-// One-time backfill executed at first read after upgrade. Uses a per-agent
-// marker file (.capabilities-migrated) instead of a frontmatter field so the
-// Agent schema stays clean.
+/** Every capability id: what a new agent is given when its creator names no
+ *  tools (`createSubAgent`). A named list, so it obeys the one allow-list rule
+ *  (072) — nothing READS an absent list as this. */
 const ALL_CAPABILITY_IDS: string[] = CAPABILITIES.map((c) => c.id);
-
-async function backfillLegacyAllowlists(): Promise<void> {
-  const entries = await fs.readdir(agentsDir(), { withFileTypes: true }).catch(() => [] as import("fs").Dirent[]);
-  for (const d of entries) {
-    if (!d.isDirectory()) continue;
-    if (d.name === DEFAULT_PROMPT_AGENT_ID) continue;
-    const agentDir = path.join(agentsDir(), d.name);
-    const marker = path.join(agentDir, CAPABILITIES_MIGRATED_MARKER);
-    try {
-      await fs.access(marker);
-      continue; // already migrated
-    } catch { /* not migrated yet */ }
-
-    const file = path.join(agentDir, "AGENT.md");
-    let src: string;
-    try {
-      src = await fs.readFile(file, "utf8");
-    } catch {
-      continue; // no AGENT.md — skip
-    }
-    const agent = fromMarkdown(d.name, src);
-    if (!agent.tools || agent.tools.length === 0) {
-      const updated: Agent = { ...agent, tools: [...ALL_CAPABILITY_IDS] };
-      await writeFileAtomic(file, toMarkdown(updated));
-      // This loop walks EVERY directory under data/agents/, which includes
-      // agents installed from a marketplace item. Their provenance hash means
-      // "unchanged since BOS installed it", so a rewrite BOS just performed has
-      // to be recorded as BOS's — otherwise the next reconciliation pass reports
-      // it to the user as an edit they made.
-      await restampInstalledAsset(agentDir);
-    }
-    // Marker written regardless — a user who deliberately saves an empty
-    // allowlist after this point should not be re-migrated.
-    await writeFileAtomic(marker, "1");
-  }
-}
 
 
 /** 048 T004 — provider results, cached on (packId, max mtime over watch[]).
@@ -431,8 +516,12 @@ async function watchStamp(root: ProviderAgentRoot): Promise<string | null> {
   for (const target of root.watch) {
     try {
       newest = Math.max(newest, await newestMtime(target));
-    } catch {
-      return null; // unreadable ⇒ ambiguous ⇒ re-resolve
+    } catch (err) {
+      // Ambiguous ⇒ re-resolve (never a stale agent list). A path that is not
+      // there is ordinary; anything else is worth knowing about.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") logger().warn("agents.store", `could not stat ${target} for ${root.packId}'s agents`, { error: (err as Error).message });
+      return null;
     }
   }
   return `${root.watch.length}:${newest}`;
@@ -456,7 +545,16 @@ async function resolveProvider(root: ProviderAgentRoot): Promise<ProviderOutput>
   const hit = providerCache.get(root.packId);
   if (stamp !== null && hit && hit.stamp === stamp) return hit.output;
 
-  const output = await root.resolve().catch(() => ({ agents: [] }) as ProviderOutput);
+  let output: ProviderOutput;
+  try {
+    output = await root.resolve();
+  } catch (err) {
+    // One pack's broken provider must not take every other agent with it: its
+    // agents are missing, logged with the cause, and not cached — the next
+    // listing asks it again.
+    logger().error("agents.store", `the agent provider of ${root.packId} failed; its agents are not listed`, err);
+    return { agents: [] };
+  }
   if (stamp !== null) providerCache.set(root.packId, { stamp, output });
   else providerCache.delete(root.packId);
   return output;
@@ -485,7 +583,7 @@ async function entriesIn(root: AgentRoot): Promise<RootEntry[]> {
       .filter((a) => a.id !== DEFAULT_PROMPT_AGENT_ID)
       .map((a) => ({ id: a.id, load: async () => a }));
   }
-  const dirs = await fs.readdir(root.path, { withFileTypes: true }).catch(() => []);
+  const dirs = (await orAbsent(fs.readdir(root.path, { withFileTypes: true }))) ?? [];
   return dirs
     .filter((d) => d.isDirectory())
     // `.archive/` holds agents seed reconciliation moved aside — not agents.
@@ -494,11 +592,10 @@ async function entriesIn(root: AgentRoot): Promise<RootEntry[]> {
     .map((d) => ({
       id: d.name,
       load: async () => {
-        try {
-          return fromMarkdown(d.name, await fs.readFile(path.join(root.path, d.name, "AGENT.md"), "utf8"));
-        } catch {
-          return null; // a directory without an AGENT.md is not an agent
-        }
+        // A directory without an AGENT.md is not an agent; one that cannot be
+        // read is an error, not an absence.
+        const src = await orAbsent(fs.readFile(path.join(root.path, d.name, "AGENT.md"), "utf8"));
+        return src === undefined ? null : fromMarkdown(d.name, src);
       },
     }));
 }
@@ -521,27 +618,199 @@ export async function shadowedPackAgentReport(): Promise<ShadowedPackAgent[]> {
   return shadowedPackAgents(await Promise.all(roots.map(async (root) => ({ root, ids: await idsIn(root) }))));
 }
 
-/** Every discoverable agent, merged across roots by precedence (FR-001).
- *
- *  Highest-precedence root wins per id: a `data/agents/` copy shadows a pack's,
- *  which shadows `seed/agents/`. `delegate-only` roots are EXCLUDED here and
- *  only here — see listDelegatableAgents. */
+// WHO SEES WHAT (057 design §3.9) — one place. Every list is the one merge
+// across all roots by precedence (FR-001: a `data/agents/` copy shadows a
+// pack's, which shadows `seed/agents/`), filtered by each agent's effective
+// visibility — its own frontmatter's, else its root's.
+
+/** The agent picker: `picker` agents only. */
 export async function listSubAgents(): Promise<Agent[]> {
-  await ensureSeed();
-  await ensurePackAgentRoots();
-  return listAgentsAcrossRoots(agentRoots().filter((r) => r.visibility === "picker"));
+  return (await listResolvableAgents()).filter((a) => a.visibility === "picker");
 }
 
-/** Every agent that can be DELEGATED to, including `delegate-only` roots.
+/** Every agent that can be DELEGATED to: all but an item's own (`item`).
  *
- *  Registration and delegability are unconditional; visibility scopes
- *  discovery only (FR-001b). An agent a pack's own driver delegates to must
- *  resolve even though it is deliberately absent from the picker — a hidden
- *  agent that cannot be delegated to is not hidden, it is broken. */
+ *  Delegate-only agents included (FR-001b): an agent a pack's own driver
+ *  delegates to must resolve even though it is absent from the picker — a
+ *  hidden agent that cannot be delegated to is not hidden, it is broken. An
+ *  item's agent is the exception by design: it runs only in its item's own
+ *  conversations (057 FR-016, SC-005). find_agent, agent_list and the method
+ *  packs' role check read this. */
 export async function listDelegatableAgents(): Promise<Agent[]> {
+  return (await listResolvableAgents()).filter((a) => a.visibility !== "item");
+}
+
+/** Every agent, item agents included — what getAgent searches: prompt
+ *  composition, gates and MCP allow-lists must find an item agent for its own
+ *  runs, and the surface-agent backstop must not let a surface agent take its
+ *  id. Delegation refuses one separately (refuseItemAgent). An item's copy
+ *  whose permission overlay is damaged is left out (it runs nowhere until it
+ *  is fixed; `getAgent` names why — see resolveAgents). */
+export async function listResolvableAgents(): Promise<Agent[]> {
+  return (await resolveAgents()).filter((r) => !r.item?.damaged).map((r) => r.agent);
+}
+
+/** One resolved agent, and — for the item copy that won resolution — what the
+ *  composition knows about it. */
+interface ResolvedAgent {
+  /** The EFFECTIVE agent: for an item's copy, its definition with the user's
+   *  overlay applied; for a damaged overlay, its definition alone. */
+  agent: Agent;
+  item?: {
+    itemId: string;
+    /** data/agents/<id> — the copy. */
+    dir: string;
+    /** The definition's lists: what the item ships. */
+    defaults: PermissionLists;
+    /** Its overlay could not be read. */
+    damaged?: AgentPermissionsDamagedError;
+  };
+}
+
+/** The five permission lists of an agent as it is defined. */
+function permissionListsOf(a: Agent): PermissionLists {
+  return { tools: a.tools ?? [], skills: a.skills ?? [], mcp: a.mcp ?? [], deferredTools: a.deferredTools ?? [], methods: a.methods ?? [] };
+}
+
+/** THE composition point (068 ADR-3): every agent across the roots, and for
+ *  each item copy that won — the one in data/agents whose provenance names its
+ *  item (`itemAgentCopies`, 057) — its definition with the user's permission
+ *  overlay applied. Every reader of tools/skills/mcp/deferredTools (the
+ *  run's gate, the prompt, the MCP gateway, `sdk.mcp`, Settings) gets its agent
+ *  through here, so each sees the user's allowance without knowing an overlay
+ *  exists.
+ *
+ *  A damaged overlay fails CLOSED and says why — a containment decision: that
+ *  agent is resolved on nothing (`getAgent` throws its error, naming the file),
+ *  Settings lists it with the cause, and every other agent is unaffected.
+ *  Running it on its defaults would be "damaged = no overlay"; failing every
+ *  listing for one file would take the whole assistant down. */
+async function resolveAgents(): Promise<ResolvedAgent[]> {
   await ensureSeed();
   await ensurePackAgentRoots();
-  return listAgentsAcrossRoots(agentRoots());
+  const agents = await listAgentsAcrossRoots(agentRoots());
+  const copies = new Map((await itemAgentCopies(undefined, { edited: false })).map((c) => [c.id, c]));
+  return Promise.all(
+    agents.map(async (agent): Promise<ResolvedAgent> => {
+      // Only the copy that wins — the one in data/agents — is the item's.
+      const copy = agent.sourceDir === path.join(agentsDir(), agent.id) ? copies.get(agent.id) : undefined;
+      if (!copy) return { agent };
+      const item = { itemId: copy.itemId, dir: copy.dir, defaults: permissionListsOf(agent) };
+      const own: Agent = { ...agent, itemId: copy.itemId };
+      let overlay: PermissionOverlay | undefined;
+      try {
+        overlay = await readAgentPermissions(copy.dir);
+      } catch (err) {
+        if (!(err instanceof AgentPermissionsDamagedError)) throw err;
+        return { agent: own, item: { ...item, damaged: err } };
+      }
+      return { agent: overlay ? { ...own, ...applyOverlay(item.defaults, overlay) } : own, item };
+    }),
+  );
+}
+
+/** The resolved agent `idOrName` names: by exact id, or — `byName` — also by
+ *  id or name, case-insensitive (getAgent's rule). */
+async function resolveOne(idOrName: string, byName: boolean): Promise<ResolvedAgent | undefined> {
+  const key = idOrName.toLowerCase();
+  return (await resolveAgents()).find((r) =>
+    byName ? r.agent.id.toLowerCase() === key || r.agent.name.toLowerCase() === key : r.agent.id === idOrName,
+  );
+}
+
+/** The agent, or its overlay's damage as the error. */
+function effectiveOf(r: ResolvedAgent | undefined): Agent | undefined {
+  if (r?.item?.damaged) throw r.item.damaged;
+  return r?.agent;
+}
+
+/** One agent as Settings → Agents lists it. */
+export interface AgentListing extends Agent {
+  /** The item it was copied from — BOS's own record (its provenance), never
+   *  the agent's claim — and whether that item is still installed. */
+  item?: { id: string; name: string; installed: boolean };
+  /** An item's copy the user changed: kept when its item is uninstalled. */
+  edited?: boolean;
+  /** An item's copy: the lists the item ships (its definition's), beside the
+   *  effective ones above — what Settings marks "Yours" against (068 FR-003). */
+  itemDefaults?: PermissionLists;
+  /** An item's copy whose permission overlay cannot be read: why (068 ADR-3).
+   *  It is listed with its item's defaults, and runs nowhere until fixed. */
+  permissionsError?: string;
+}
+
+/** Settings → Agents: every agent, with what it is (FR-016a) — an item's
+ *  copy with its item, whether the user edited its CONTENT, the lists the item
+ *  ships (`itemDefaults`, 068 FR-003) and, when its overlay is damaged, why
+ *  (listed on its defaults, so Settings can show the cause on it). */
+export async function listAllAgents(): Promise<AgentListing[]> {
+  const resolved = await resolveAgents();
+  const edited = new Map((await itemAgentCopies()).map((c) => [c.id, c.edited]));
+  const items = new Map<string, Promise<{ id: string; name: string; installed: boolean }>>();
+  const itemOf = (itemId: string) => {
+    if (!items.has(itemId)) items.set(itemId, itemView(itemId));
+    return items.get(itemId)!;
+  };
+  return Promise.all(
+    resolved.map(async ({ agent, item }) => {
+      if (!item) return agent;
+      return {
+        ...agent,
+        item: await itemOf(item.itemId),
+        edited: edited.get(agent.id) ?? false,
+        itemDefaults: item.defaults,
+        ...(item.damaged ? { permissionsError: item.damaged.message } : {}),
+      };
+    }),
+  );
+}
+
+/** An item as Settings names it: id, display name, whether it is installed. */
+export async function itemView(itemId: string): Promise<{ id: string; name: string; installed: boolean }> {
+  const { getInstalledItem } = await import("@/system/items/installed");
+  const { getItemDisplayName, titleCaseItemId } = await import("@/lib/marketplace/item-manifest");
+  const item = await getInstalledItem(itemId);
+  return { id: itemId, name: item ? await getItemDisplayName(item) : titleCaseItemId(itemId), installed: !!item };
+}
+
+/** An item's agent is never delegated to (057 FR-016, SC-005): the refusal a
+ *  delegation answers with, naming the item — undefined for any other agent.
+ *  Called where every delegation starts: delegateToAgent (agent_delegate,
+ *  dev_delegate), runSubAgent (the scheduler, Telegram, GitLab triage) and the
+ *  delegate route, before it opens its stream. */
+export async function refuseItemAgent(agent: Agent, caller: string): Promise<string | undefined> {
+  if (agent.visibility !== "item") return undefined;
+  return `Error: ${caller}: ${await belongsToItem(agent)}; it cannot be delegated to`;
+}
+
+/** An item agent's place, in words: `"<id>" belongs to the item <Name> and
+ *  runs only in that item's own conversations`. */
+async function belongsToItem(agent: Agent): Promise<string> {
+  const itemId = (await itemOfAgent(agent.id)) ?? agent.packId?.split(":")[0];
+  const name = itemId ? (await itemView(itemId)).name : "an item";
+  return `"${agent.id}" belongs to the item ${name} and runs only in that item's own conversations`;
+}
+
+/** An item's agent runs only in its item's own conversations (057 FR-016, 062
+ *  A-8): the refusal for a run of `agentId` in `conversationId`, or undefined
+ *  when it may run there — any agent that is not an item's, or an item's in a
+ *  conversation that item owns. */
+export async function refuseItemAgentOutside(agentId: string, conversationId: string): Promise<string | undefined> {
+  const agent = await getAgent(agentId);
+  if (agent?.visibility !== "item") return undefined;
+  const owner = ownerOf(conversationId);
+  if (owner !== "bos" && (await itemOfAgent(agent.id)) === owner.item) return undefined;
+  return belongsToItem(agent);
+}
+
+/** Whose agent is `agentId` (062 ADR-4): the item whose copy, in
+ *  data/agents/<agentId>, its provenance names — BOS's own record, never the
+ *  agent's claim. Matched by EXACT id, never getAgent's name match. An edited
+ *  copy is still its item's; a user's own agent that declined the item's copy
+ *  (no `contentHash`) is not. Undefined: not an item's agent. */
+export async function itemOfAgent(agentId: string): Promise<string | undefined> {
+  const copy = (await itemAgentCopies(undefined, { edited: false })).find((c) => c.id === agentId);
+  return copy?.itemId;
 }
 
 /** Make sure this module instance knows that the BUILT-IN pack contributes
@@ -551,9 +820,9 @@ export async function listDelegatableAgents(): Promise<Agent[]> {
  *  `agent_list`, delegation and the picker all arrive through the two functions
  *  above, and a registration only some entry points perform is the bug this
  *  fixes — /api/subagents called neither ensure and the picker was therefore
- *  missing spec-kit's architect, architect-reviewer, ui-designer and
- *  devil-s-advocate, while a delegation from the boot instance resolved them
- *  fine.
+ *  missing spec-kit's agents (then architect, architect-reviewer, ui-designer
+ *  and devil-s-advocate — BOS's own seeded agents since 089), while a
+ *  delegation from the boot instance resolved them fine.
  *
  *  THE BUILT-IN PACK ONLY. Re-running INSTALLED-pack discovery from a read path
  *  was the first attempt and is wrong: `uninstallMethodPack` unregisters a
@@ -581,7 +850,13 @@ async function listAgentsAcrossRoots(roots: AgentRoot[]): Promise<Agent[]> {
       if (claimed.has(entry.id)) continue; // an earlier (higher-precedence) root won
       const agent = await entry.load();
       if (!agent) continue;
-      agents.push({ ...agent, sourceRoot: root.label, ...(root.packId ? { packId: root.packId } : {}) });
+      agents.push({
+        ...agent,
+        visibility: agent.visibility ?? root.visibility,
+        sourceRoot: root.label,
+        ...(root.kind === "dir" ? { sourceDir: path.join(root.path, entry.id) } : {}),
+        ...(root.packId ? { packId: root.packId } : {}),
+      });
       claimed.add(entry.id);
     }
   }
@@ -593,12 +868,8 @@ async function listAgentsAcrossRoots(roots: AgentRoot[]): Promise<Agent[]> {
  *  Default Agent — NOT surfaced by listSubAgents. */
 export async function getDefaultPromptAgent(): Promise<Agent | undefined> {
   await ensureSeed();
-  try {
-    const src = await fs.readFile(path.join(agentsDir(), DEFAULT_PROMPT_AGENT_ID, "AGENT.md"), "utf8");
-    return fromMarkdown(DEFAULT_PROMPT_AGENT_ID, src);
-  } catch {
-    return undefined;
-  }
+  const src = await orAbsent(fs.readFile(path.join(agentsDir(), DEFAULT_PROMPT_AGENT_ID, "AGENT.md"), "utf8"));
+  return src === undefined ? undefined : fromMarkdown(DEFAULT_PROMPT_AGENT_ID, src);
 }
 
 /** Rewrite the shared default-prompt template's body (and optionally its meta).
@@ -633,8 +904,43 @@ export async function setDefaultPromptAgent(input: { systemPrompt: string; descr
  *  `listDelegatableAgents()` directly rather than through this function, which
  *  is the path a real delegation takes. */
 export async function getAgent(idOrName: string): Promise<Agent | undefined> {
-  const key = idOrName.toLowerCase();
-  return (await listDelegatableAgents()).find((a) => a.id.toLowerCase() === key || a.name.toLowerCase() === key);
+  return effectiveOf(await resolveOne(idOrName, true));
+}
+
+/** One agent by its EXACT id — never the name match `getAgent` also makes.
+ *  For callers that hold an id BOS gave out (an item's `sdk.mcp` `as`, a
+ *  Settings link). Like getAgent, an item agent whose overlay is damaged is
+ *  that error, never "no such agent" (which `sdk.mcp` would report as the
+ *  wrong cause). */
+export async function getAgentById(id: string): Promise<Agent | undefined> {
+  return effectiveOf(await resolveOne(id, false));
+}
+
+/** Where an edit of `agent` is written (057 Q-11): a pack's agent goes to that
+ *  pack's overlay (`data/method-packs/<pack>/agents/<id>/`, 048 — the root that
+ *  exists to shadow a pack), so it stays a customisation of the pack and keeps
+ *  its place; written to data/agents it became a permanent fork above the
+ *  overlay that never received a pack upgrade. Everything else is
+ *  data/agents/<id>. */
+export function agentWriteDir(agent: Agent): string {
+  if (agent.packId) return path.join(dataDir(), "method-packs", agent.packId.split(":")[0], "agents", agent.id);
+  return path.join(agentsDir(), agent.id);
+}
+
+async function writeAgent(agent: Agent): Promise<void> {
+  const dir = agentWriteDir(agent);
+  await fs.mkdir(dir, { recursive: true });
+  await writeFileAtomic(path.join(dir, "AGENT.md"), toMarkdown(agent));
+}
+
+/** An agent is created under an id another agent already holds. Creating
+ *  never replaces: `createSubAgent` wrote over `data/agents/<id>/AGENT.md`
+ *  whatever was there — a seeded agent's prompt and permissions included. */
+export class AgentExistsError extends Error {
+  constructor(readonly id: string) {
+    super(`An agent with the id "${id}" already exists — choose another name, or edit that agent in Settings → Agents.`);
+    this.name = "AgentExistsError";
+  }
 }
 
 export async function createSubAgent(input: {
@@ -643,21 +949,27 @@ export async function createSubAgent(input: {
   type?: AgentType;
   systemPrompt: string;
   tools?: string[];
+  deferredTools?: string[];
+  skills?: string[];
+  mcp?: string[];
+  methods?: string[];
   model?: string;
   subagentType?: string;
 }): Promise<Agent> {
   await ensureSeed();
   const id = slugify(input.name);
-  // Under Phase B, empty/missing tools means ZERO tools. New agents created
-  // without an explicit tools list would otherwise land with no capabilities,
-  // which is not the intent — mirror the migration by defaulting to the full
-  // capability set. Callers that want a locked-down agent should pass tools: [].
+  // Every root an agent resolves from (a seeded or item agent, a pack's), and
+  // a folder that holds no agent yet: either way, the id is taken.
+  if ((await resolveOne(id, false)) || (await pathExists(path.join(agentsDir(), id)))) throw new AgentExistsError(id);
+  // An absent list is none (072), and a new agent with no tools would be mute:
+  // one created without a tools list is given every tool, written explicitly.
+  // Its skills and MCP servers start empty — none until the user allows some.
+  // Callers that want a locked-down agent pass tools: []. An AGENT creating
+  // one never reaches this default: `agent_create` names the creator's own.
   const tools = input.tools ?? [...ALL_CAPABILITY_IDS];
   const agent: Agent = { id, type: input.type ?? "local", ...input, tools };
   await fs.mkdir(path.join(agentsDir(), id), { recursive: true });
   await writeFileAtomic(path.join(agentsDir(), id, "AGENT.md"), toMarkdown(agent));
-  // Mark migrated so ensureSeed doesn't try to re-backfill this agent.
-  await writeFileAtomic(path.join(agentsDir(), id, CAPABILITIES_MIGRATED_MARKER), "1");
   return agent;
 }
 
@@ -671,45 +983,79 @@ export async function removeSubAgent(idOrName: string): Promise<void> {
 // resolution for a request requires that explicit id (see composeInstructions) —
 // there is no mutable global to fall back to.
 
-/** Replace an agent's system prompt (its instructions/personality), preserving its metadata. */
-export async function setAgentSystemPrompt(id: string, systemPrompt: string): Promise<Agent | undefined> {
-  const agent = await getAgent(id);
-  if (!agent) return undefined;
-  const updated: Agent = { ...agent, systemPrompt };
-  await writeFileAtomic(path.join(agentsDir(), agent.id, "AGENT.md"), toMarkdown(updated));
-  return updated;
+/** What of an agent is its CONTENT (068 FR-002, ADR-4): what an item update
+ *  replaces, and what makes an item's copy "edited". `useDefaultPrompt` changes
+ *  the prompt the agent runs with, so it is content too (S-8). */
+export type AgentContentChange = Partial<Pick<Agent, "name" | "description" | "systemPrompt" | "useDefaultPrompt">>;
+
+/** THE writer of an agent (068 ADR-4): every setter below is one line over
+ *  it. Resolves the agent once (getAgent's id-or-name rule) and returns it
+ *  effective.
+ *
+ *  An ITEM's copy keeps two things apart: a permission change goes to the
+ *  user's overlay (`.permissions.json`, a diff against the item's defaults),
+ *  a content change to AGENT.md — written from the copy's DEFINITION, never
+ *  from the effective agent. Writing the effective agent is the trap: one
+ *  prompt save would bake the overlay into the definition, the "Yours" diff
+ *  would vanish, and an uninstall would no longer remove it (C-3). Any other
+ *  agent keeps both in its AGENT.md (C-1). */
+export async function saveAgentChange(
+  id: string,
+  change: { content?: AgentContentChange; permissions?: Partial<PermissionLists> },
+): Promise<Agent | undefined> {
+  const resolved = await resolveOne(id, true);
+  if (!resolved) return undefined;
+  const content = change.content ?? {};
+  const permissions = Object.fromEntries(
+    PERMISSION_FIELDS.filter((f) => change.permissions?.[f] !== undefined).map((f) => [f, change.permissions![f]]),
+  ) as Partial<PermissionLists>;
+  // Nothing to change is not a write: a rewrite would still normalise the file.
+  if (!Object.keys(content).length && !Object.keys(permissions).length) return effectiveOf(resolved);
+  if (!resolved.item) {
+    const updated: Agent = { ...resolved.agent, ...content, ...permissions };
+    await writeAgent(updated);
+    return updated;
+  }
+
+  const { dir } = resolved.item;
+  const file = path.join(dir, "AGENT.md");
+  let definition = fromMarkdown(resolved.agent.id, await fs.readFile(file, "utf8"));
+  if (Object.keys(content).length) {
+    definition = { ...definition, ...content };
+    await writeFileAtomic(file, toMarkdown(definition));
+  }
+  const defaults = permissionListsOf(definition);
+  let overlay: PermissionOverlay | undefined;
+  if (Object.keys(permissions).length) {
+    await updateAgentPermissions(dir, (current) => (overlay = overlayFor(defaults, permissions, current)));
+  } else if (resolved.item.damaged) {
+    // The content is saved; what the agent may reach is still unreadable.
+    throw resolved.item.damaged;
+  } else {
+    overlay = await readAgentPermissions(dir);
+  }
+  const { visibility, sourceRoot, sourceDir, packId, itemId } = resolved.agent;
+  return { ...definition, visibility, sourceRoot, sourceDir, itemId, ...(packId ? { packId } : {}), ...applyOverlay(defaults, overlay) };
 }
 
-/** Update an agent's capability allowlists (tools/skills/mcp/kbs/deferredTools).
- *  Only provided classes are changed. Tools use the strict allowlist migrated
- *  above; skills/MCP/kbs keep their unset/empty-means-all behavior; deferredTools
- *  is the agent's sole (no registry-wide default) deferred-tool list. */
-export async function setAgentCapabilities(
-  id: string,
-  caps: { tools?: string[]; skills?: string[]; mcp?: string[]; kbs?: string[]; deferredTools?: string[] },
-): Promise<Agent | undefined> {
-  const agent = await getAgent(id);
-  if (!agent) return undefined;
-  const updated: Agent = {
-    ...agent,
-    tools: caps.tools ?? agent.tools,
-    skills: caps.skills ?? agent.skills,
-    mcp: caps.mcp ?? agent.mcp,
-    kbs: caps.kbs ?? agent.kbs,
-    deferredTools: caps.deferredTools ?? agent.deferredTools,
-  };
-  await writeFileAtomic(path.join(agentsDir(), agent.id, "AGENT.md"), toMarkdown(updated));
-  return updated;
+/** Replace an agent's system prompt (its instructions/personality), preserving its metadata. */
+export async function setAgentSystemPrompt(id: string, systemPrompt: string): Promise<Agent | undefined> {
+  return saveAgentChange(id, { content: { systemPrompt } });
+}
+
+/** Update an agent's capability allowlists (tools/skills/mcp/deferredTools).
+ *  Only provided classes are changed. Every list is read with the one rule
+ *  (072): it permits exactly what it names; deferredTools is the agent's sole
+ *  (no registry-wide default) deferred-tool list. */
+export async function setAgentCapabilities(id: string, caps: Partial<PermissionLists>): Promise<Agent | undefined> {
+  const permissions = Object.fromEntries(Object.entries(caps).filter(([, v]) => v !== undefined)) as Partial<PermissionLists>;
+  return saveAgentChange(id, { permissions });
 }
 
 /** Toggle whether the shared default prompt (default_agent template) is
  *  prepended to this agent's personality. */
 export async function setAgentUseDefaultPrompt(id: string, value: boolean): Promise<Agent | undefined> {
-  const agent = await getAgent(id);
-  if (!agent) return undefined;
-  const updated: Agent = { ...agent, useDefaultPrompt: value };
-  await writeFileAtomic(path.join(agentsDir(), agent.id, "AGENT.md"), toMarkdown(updated));
-  return updated;
+  return saveAgentChange(id, { content: { useDefaultPrompt: value } });
 }
 
 /** Update an agent's name and/or description without touching its system prompt
@@ -718,15 +1064,12 @@ export async function setAgentMeta(
   id: string,
   meta: { name?: string; description?: string },
 ): Promise<Agent | undefined> {
-  const agent = await getAgent(id);
-  if (!agent) return undefined;
-  const updated: Agent = {
-    ...agent,
-    name: typeof meta.name === "string" ? meta.name : agent.name,
-    description: typeof meta.description === "string" ? meta.description : agent.description,
-  };
-  await writeFileAtomic(path.join(agentsDir(), agent.id, "AGENT.md"), toMarkdown(updated));
-  return updated;
+  return saveAgentChange(id, {
+    content: {
+      ...(typeof meta.name === "string" ? { name: meta.name } : {}),
+      ...(typeof meta.description === "string" ? { description: meta.description } : {}),
+    },
+  });
 }
 
 /** The default assistant agent cannot be deleted — the main chat's personality

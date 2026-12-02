@@ -2,6 +2,8 @@ import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { jailResolveReal, linkResolvesWithin, realLocation } from "@/os/path-jail";
+import { orAbsent, pathExists } from "@/os/path-exists";
 import { listStores, getStore, STORE_MANIFEST, PROJECT_MANIFEST, type SpecStore } from "@/lib/specs/stores";
 import { ITEM_STORE_PREFIX } from "@/lib/specs/item-stores";
 import { commitOnSave, readFileAtBranch } from "@/lib/specs/store-git";
@@ -9,40 +11,26 @@ import { ensureStoresOnce } from "@/lib/specs/seed";
 import { supervisorEnabled, supervisorBeginOrThrow, forgetBranch } from "@/lib/devharness/supervisor";
 import { logger } from "@/lib/logging/server-logger";
 import { searchTerms, lineMatchesTerms } from "./text-search";
-import { BRANCH_REQUIRED } from "@/lib/specs/error-codes";
-import { BRANCH_PREFIXES } from "@/lib/agent/feature-branch";
+import { getBranchScope } from "@/lib/specs/branch-scope";
+import { writableRoot } from "@/lib/marketplace/writable";
+import {
+  assertFeatureBranch,
+  branchReadRoot,
+  BranchRequiredError,
+  prepareStoreWrite,
+  routedStore,
+  StoreNotOnBranchError,
+  StoreReadOnlyError,
+  storeWriteRefusal as gateRefusal,
+  type RouteEnv,
+  type WriteTarget,
+} from "@/lib/specs/branch-route";
 
-/** 053: a project branch routes to that project's workspace, not to a preview's
- *  coupled mount. Imported rather than spelled, so the two spellings of one
- *  prefix cannot drift — the exact failure mode this subsystem has a test for. */
-const PROJECT_BRANCH_PREFIX = BRANCH_PREFIXES.project;
+// The refusal a write with no branch meets — defined with the rest of the gate
+// (branch-route.ts) and re-exported here, where callers have always found it.
+export { BranchRequiredError };
 
 const COMPONENT = "dev-spec-fs";
-
-/** A write was attempted against a writable store with no feature branch active.
- *
- *  A CLASS rather than a bare `Error` because this failure has two audiences
- *  with irreconcilable needs, and for a while only one of them was served.
- *
- *  The message below is written for an AGENT, deliberately: a sub-agent that
- *  hits this mid-run has no way to guess the recovery, and the observed failure
- *  was one stalling while it searched its tool list for something that would
- *  create a branch. So it names the tool, the argument, and the retry.
- *
- *  A HUMAN in Build Studio was shown that same text — instructions for a tool
- *  they do not have, about a step the branch dropdown in front of them already
- *  performs. `code` lets the UI recognise this case and say what a person can
- *  actually act on, without parsing the prose. */
-export class BranchRequiredError extends Error {
-  readonly code = BRANCH_REQUIRED;
-  constructor(readonly storeId: string) {
-    super(
-      `Store "${storeId}" needs an active feature branch before it can be edited. ` +
-        `Call dev_branch_request (task = a one-line description of this work), wait for the user to confirm the branch name, then retry this exact write. ` +
-        `Do not look for another tool and do not skip the write.`,
-    );
-  }
-}
 
 // Multi-root spec filesystem (018-external-spec-store). A spec-fs path is
 // `<storeId>/<relPath>`: the first segment selects a discovered spec store and
@@ -50,34 +38,30 @@ export class BranchRequiredError extends Error {
 // a non-writable store is refused.
 //
 // Branch coupling (020): every op takes an optional SpecCtx.branch — the SAME
-// `bos/*` feature branch used for BOS's own source code. When one is active, ALL
-// ops on a directory-scanned store target that branch's mounted spec-store
-// worktree (`<codeWorktree>/specs/<storeId>`, provisioned via the Supervisor)
-// instead of the base checkout — so specs land on the SAME branch/worktree the
-// Developer works in (visible on disk immediately, and the commit advances the
-// `bos/*` ref the tree's draft overlay reads). With no branch (or no Supervisor),
-// ops use the base checkout and commit-on-save to its default branch. There is no
-// separate per-Project git-activation mechanism (retired) — `user-specs` writes
-// require a real feature branch precisely because a genuine BOS customization
+// feature branch used for BOS's own source code. Where that branch's copy of a
+// directory-scanned store is — the Supervisor's mount
+// (`<codeWorktree>/specs/<storeId>`), a project's workspace, or without a
+// Supervisor a worktree of the store on the branch — is decided by
+// src/lib/specs/branch-route.ts, the ONE route the VFS's `/Specs` door
+// (src/os/fs/spec-fs.ts) takes too; so is the write gate. A write always lands
+// on the branch, never on the store's default branch. There is no separate
+// per-Project git-activation mechanism (retired) — `user-specs` writes require
+// a real feature branch precisely because a genuine BOS customization
 // eventually needs code, and the spec should travel with it; `bos-system-specs`
-// is never writable at all, branch or not (see `prepareWrite`).
+// is never writable at all, branch or not.
 //
 // Item-owned stores (`owner: "item"`) obey the SAME rule, via the same feature
-// branch. Their content lives in `data/user-apps`, which is itself a coupled
-// repo (the Supervisor mounts it on the feature branch at
-// `<previewDataDir>/user-apps`), so an item's spec travels with its app/service
-// code and with BOS's own source, and promotes or discards as one operation.
-// The mount root differs from a directory-scanned store's — user-apps is a
-// different repo from the `<codeWorktree>/specs/<storeId>` mounts — which is
+// branch. Their content lives in one of the user's marketplaces, which is a
+// coupled repo (the Supervisor mounts the branch's marketplace on the feature
+// branch at `<previewDataDir>/user-marketplaces/<id>`), so an item's spec
+// travels with its app/service code and with BOS's own source, and promotes or
+// discards as one operation. The mount root differs from a directory-scanned
+// store's — a marketplace is a different repo from the
+// `<codeWorktree>/specs/<storeId>` mounts — which is
 // the ONLY reason item stores get their own resolver (branchItemStoreRoot)
 // rather than a separate policy. The former app-candidate mechanism, a second
 // in-place branch scheme over the same repo, is retired.
 
-/** Cheap existence check, used to tell "this mount is missing" from "the whole
- *  worktree/clone is gone" — only the latter invalidates a memoised begin. */
-async function pathExists(p: string): Promise<boolean> {
-  return fs.access(p).then(() => true).catch(() => false);
-}
 
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SEARCH_RESULTS = 200;
@@ -87,69 +71,6 @@ const SEARCH_TEXT_EXT = new Set([".md", ".markdown", ".txt", ".json", ".yml", ".
  *  routes reads and writes to that branch's provisioned worktree spec store. */
 export interface SpecCtx {
   branch?: string;
-}
-
-/** The specs container inside a feature branch's provisioned worktree.
- *  Idempotent: supervisorBeginOrThrow reuses an existing preview worktree.
- *  Checks the specific store's own subdirectory, not just the shared
- *  `specs/` container — the container exists as soon as ANY store mounts
- *  into it, so checking only that would silently treat one store's
- *  successful mount as proof every store mounted.
- *
- *  With `storeId`: a caller passing it explicitly wants THAT store's
- *  content, so this THROWS (with the real cause — a Supervisor/git-auth
- *  failure, or that specific store's own mount error) rather than returning
- *  null when it's not available; a caller silently falling back to the base
- *  checkout on null would read stale content or, worse, write onto the
- *  store's default branch instead of the feature branch with no indication
- *  anything went wrong.
- *  Without `storeId` (search's cross-store use): returns null on ANY
- *  failure, since "no branch-specific search root yet" is a normal,
- *  low-stakes fallback (search still runs, just without narrowing to the
- *  branch) — the real cause is still logged so it's distinguishable from
- *  "branch not written to yet". */
-async function branchSpecsRoot(branch: string, storeId?: string): Promise<string | null> {
-  if (!branch || !supervisorEnabled()) return null;
-  if (!storeId) {
-    // A PROJECT branch has no `specs/` fan-out to search across: it belongs to
-    // exactly one repository, so the only honest narrowing is "nothing extra" —
-    // search falls back to the base checkout rather than asking the preview
-    // routes for a mount that cannot exist (053).
-    if (branch.startsWith(PROJECT_BRANCH_PREFIX)) return null;
-    try {
-      const { worktree } = await supervisorBeginOrThrow(branch);
-      const specsDir = path.join(worktree, "specs");
-      await fs.access(specsDir);
-      return specsDir;
-    } catch (err) {
-      logger().warn(COMPONENT, "branchSpecsRoot failed for cross-store search; continuing without it", { branch, err: String(err) });
-      return null;
-    }
-  }
-  // A PROJECT branch resolves to that project's WORKSPACE — a worktree of the
-  // project's own repository — not to a BrowserOS preview's coupled mount
-  // (053). The two are different control routes on purpose, and the preview one
-  // REFUSES a `prj/*` branch: without this, the first thing a user does after
-  // starting a project branch (open Build Studio) throws on every read, because
-  // every row in the tree resolves a store root through here.
-  if (branch.startsWith(PROJECT_BRANCH_PREFIX)) {
-    const { supervisorWorkspaceBeginOrThrow } = await import("@/lib/devharness/supervisor");
-    const { worktree } = await supervisorWorkspaceBeginOrThrow(branch, storeId);
-    return worktree;
-  }
-  const { worktree, mountErrors } = await supervisorBeginOrThrow(branch);
-  const mount = path.join(worktree, "specs", storeId);
-  try {
-    await fs.access(mount);
-    return mount;
-  } catch {
-    // The provisioning answer is memoised; if the worktree it named is not
-    // there, the memo is what has to go, or every later call repeats this
-    // failure against a path that will never appear.
-    if (!(await pathExists(worktree))) forgetBranch(branch);
-    const cause = mountErrors?.[storeId] ?? "mount did not complete for an unknown reason";
-    throw new Error(`Store "${storeId}" is not mounted on branch "${branch}": ${cause}`);
-  }
 }
 
 // A store's root inside its branch mount is `store.repoOffset`, recorded at
@@ -163,64 +84,82 @@ async function branchSpecsRoot(branch: string, storeId?: string): Promise<string
 // spec write landed at the repository ROOT: right content, wrong place, no
 // error. Found by 050 T017's diff, which is the only thing that would have.
 
-/** `branch` does not couple `user-apps`, so item-owned stores are not part of
- *  this branch's work at all.
+/** No store has this id — in particular an item store uninstalled since the
+ *  listing a caller is working from. A class, so a caller holding such a
+ *  listing can tell that one case apart (pipeline.ts) from any other failure. */
+export class UnknownSpecStore extends Error {
+  constructor(readonly storeId: string) {
+    super(`Unknown spec store "${storeId}". Prefix paths with a store id (e.g. "bos-system-specs/...").`);
+    this.name = "UnknownSpecStore";
+  }
+}
+
+/** `branch` does not couple the marketplace this item lives in, so the item's
+ *  store is not part of this branch's work at all.
  *
  *  A DISTINCT type, because this is the one case that is not a failure. Since
  *  branch coupling became scoped (a `bos-core` branch takes BOS's source and
- *  user-specs; a `repository` branch takes only that repository), a branch that
- *  never touches marketplace items legitimately has no user-apps mount — and
- *  the tree read it unconditionally, so opening Build Studio on a bos-core
- *  branch failed to load the ENTIRE sidebar over one store that was never
- *  supposed to be there.
+ *  user-specs; a `repository` branch takes only that repository; a
+ *  `marketplace-item` branch takes ONE marketplace, 071), a branch that never
+ *  touches this item's marketplace legitimately has no mount of it — and the
+ *  tree read it unconditionally, so opening Build Studio on a bos-core branch
+ *  failed to load the ENTIRE sidebar over one store that was never supposed to
+ *  be there.
  *
  *  Callers that can sensibly fall back to base catch THIS and nothing else, so
  *  a genuine mount failure (EACCES, a half-provisioned worktree) still travels
  *  as the error it is instead of being read as "no item specs here". */
-export class UserAppsNotCoupled extends Error {
+export class MarketplaceNotCoupled extends Error {
   constructor(
     readonly branch: string,
     readonly storeId: string,
     readonly cause_: string,
   ) {
-    super(`user-apps is not coupled to branch "${branch}" (${cause_}); item store "${storeId}" is not on it.`);
-    this.name = "UserAppsNotCoupled";
+    super(`The marketplace of item store "${storeId}" is not coupled to branch "${branch}" (${cause_}); it is not on this branch.`);
+    this.name = "MarketplaceNotCoupled";
   }
 }
 
-/** An ITEM-owned store's root on a feature branch: the item's `spec/` folder
- *  inside the branch-coupled `user-apps` worktree the Supervisor mounts in the
+/** An ITEM-owned store's root on a feature branch: the item's spec folder
+ *  inside the branch's marketplace worktree, which the Supervisor mounts in the
  *  preview's data clone. Throws rather than returning null for the same reason
- *  branchSpecsRoot does with an explicit storeId — a caller that passed a
+ *  a directory-scanned store's branch route does (branch-route.ts) — a caller that passed a
  *  branch wants THAT branch's content, and quietly resolving to the base
  *  checkout would write onto the live default branch with no indication
  *  anything went wrong. */
-async function branchItemStoreRoot(branch: string, storeId: string): Promise<string> {
-  if (!storeId.startsWith(ITEM_STORE_PREFIX)) {
-    // Guards the slice below: a non-prefixed id would silently yield a
+async function branchItemStoreRoot(branch: string, store: SpecStore): Promise<string> {
+  if (!store.id.startsWith(ITEM_STORE_PREFIX) || !store.marketplaceId) {
+    // Guards the slice below: a non-item store would silently yield a
     // truncated, wrong item directory rather than an error.
-    throw new Error(`branchItemStoreRoot: "${storeId}" is not an item-owned store id.`);
+    throw new Error(`branchItemStoreRoot: "${store.id}" is not an item-owned store.`);
+  }
+  // The branch couples ONE marketplace (its scope) — an item in another is not
+  // on this branch, which is the normal case, not a failure.
+  const scope = await getBranchScope(branch);
+  if (scope?.kind !== "marketplace-item") {
+    throw new MarketplaceNotCoupled(branch, store.id, scope ? `the branch is for ${scope.kind}` : "no scope recorded");
+  }
+  if (scope.marketplaceId !== store.marketplaceId) {
+    throw new MarketplaceNotCoupled(branch, store.id, `the branch couples ${scope.marketplaceId}, the item lives in ${store.marketplaceId}`);
   }
   const { dataDir } = await supervisorBeginOrThrow(branch);
   if (!dataDir) {
-    throw new Error(`Supervisor returned no data clone for branch "${branch}"; cannot resolve item store "${storeId}" on it.`);
+    throw new Error(`Supervisor returned no data clone for branch "${branch}"; cannot resolve item store "${store.id}" on it.`);
   }
-  const userApps = path.join(dataDir, "user-apps");
-  try {
-    await fs.access(userApps);
-  } catch (err) {
-    // A branch that does not couple user-apps is the NORMAL case here
-    // (UserAppsNotCoupled below), so the absence of the mount says nothing
-    // about the memo. The DATA CLONE being gone does: that is a discarded
-    // branch, and the remembered answer is stale.
+  const mount = path.join(writableRoot(dataDir), scope.marketplaceId);
+  if (!(await pathExists(mount))) {
+    // The DATA CLONE being gone is a discarded branch, and the remembered
+    // answer is stale. The marketplace the scope names not being mounted in a
+    // clone that IS there is a real provisioning failure — not "not coupled".
     if (!(await pathExists(dataDir))) forgetBranch(branch);
-    // The real errno (ENOENT = never mounted, EACCES = a permissions problem
-    // needing a different fix) is preserved rather than flattened away.
-    logger().warn(COMPONENT, "user-apps mount missing for branch", { branch, storeId, userApps, err: String(err) });
-    throw new UserAppsNotCoupled(branch, storeId, (err as NodeJS.ErrnoException)?.code ?? "unknown");
+    logger().warn(COMPONENT, "the branch's marketplace is not mounted", { branch, storeId: store.id, mount });
+    throw new Error(`Marketplace "${scope.marketplaceId}" is not mounted for branch "${branch}" (${mount}); item store "${store.id}" cannot be resolved on it.`);
   }
-  const root = path.join(userApps, "items", storeId.slice(ITEM_STORE_PREFIX.length), "spec");
-  logger().debug(COMPONENT, "resolved item store on branch", { branch, storeId, root });
+  // The item's spec folder ON THE BRANCH (087): `spec/`, or its method's own.
+  const itemDir = path.join(mount, "items", store.id.slice(ITEM_STORE_PREFIX.length));
+  const { itemSpecFolder } = await import("@/system/items/spec-folder");
+  const root = path.join(itemDir, await itemSpecFolder(itemDir));
+  logger().debug(COMPONENT, "resolved item store on branch", { branch, storeId: store.id, root });
   return root;
 }
 
@@ -239,16 +178,9 @@ function splitStorePath(p: string): { storeId: string; rel: string } {
   return { storeId: storeId || "", rel: rest.join("/") };
 }
 
-/** The Project id a store-relative path belongs to — its first segment — or
- *  undefined for a bare store-root path. Meaningless for item-owned stores
- *  (they have no Projects at all). Projects are pure organizational folders
- *  now (no independent activation semantics) — this is only used to enforce
- *  "writes must target a file inside a Project," not to look up any session. */
-function projectIdOf(rel: string): string | undefined {
-  return rel.split("/")[0] || undefined;
-}
-
-async function resolveInStore(p: string, ctx?: SpecCtx): Promise<{ store: SpecStore; rel: string; abs: string; root: string }> {
+/** The store a store-prefixed path names, and the path within it. Discovery
+ *  only — no routing. */
+async function findStore(p: string, ctx?: SpecCtx): Promise<{ store: SpecStore; rel: string }> {
   await ensureStoresOnce();
   const { storeId, rel } = splitStorePath(p);
   // Base first, and only then the branch. A branch-widened lookup asks the
@@ -257,41 +189,85 @@ async function resolveInStore(p: string, ctx?: SpecCtx): Promise<{ store: SpecSt
   // only on the case that needs it: an app created ON the branch, which appears
   // in no base listing at all and would otherwise be "Unknown spec store".
   const store = (await getStore(storeId)) ?? (ctx?.branch ? await getStore(storeId, ctx.branch) : undefined);
-  if (!store) throw new Error(`Unknown spec store "${storeId}". Prefix paths with a store id (e.g. "bos-system-specs/...").`);
-  // An item-owned store (item-stores.ts) routes to the branch-coupled
-  // `user-apps` worktree, NOT to `<codeWorktree>/specs/<id>` — user-apps is a
-  // different repo from the spec-store mounts, so resolving it the same way
-  // would land the write in the wrong repo entirely. Hence a separate
-  // resolver; the branch POLICY is identical to every other writable store.
+  if (!store) throw new UnknownSpecStore(storeId);
+  return { store, rel };
+}
+
+/** `rel` under `root`, through the one jail (src/os/path-jail.ts) — the same
+ *  one the /Specs door's LocalFS uses: by text AND by real location, so a link
+ *  planted in a store (or a registered project's repo) cannot reach a host
+ *  file. `entry`: the op acts on the entry itself (remove, either side of a
+ *  rename) and never follows it, so a planted link can be removed. */
+function jailed(root: string, rel: string, p: string, entry = false): Promise<string> {
+  return jailResolveReal(root, rel, { what: "store root", where: p, entry });
+}
+
+/** Where an op on `p` resolves when it does not write (`opts.entry`: see
+ *  `jailed`). Where a READ of `p` resolves. A directory-scanned store goes through the
+ *  shared route (branch-route.ts `branchReadRoot`): its branch copy, or base
+ *  when the branch has none of it to offer — and a FAILURE, never base, when
+ *  the copy should be there and is not. An item-owned store routes to the
+ *  branch's marketplace worktree, NOT to `<codeWorktree>/specs/<id>` — a
+ *  marketplace is a different repo from the spec-store mounts — which is why it
+ *  has its own resolver (branchItemStoreRoot); without a Supervisor an item's
+ *  data root is this process's own (003 FR-025), so its base. */
+async function resolveInStore(
+  p: string,
+  ctx?: SpecCtx,
+  opts: { entry?: boolean } = {},
+): Promise<{ store: SpecStore; rel: string; abs: string; root: string }> {
+  const { store, rel } = await findStore(p, ctx);
   let root = store.root;
-  if (store.owner === "item" && ctx?.branch && supervisorEnabled()) {
-    root = await branchItemStoreRoot(ctx.branch, store.id);
-  } else if (store.owner !== "item" && ctx?.branch && supervisorEnabled()) {
-    // A caller passing ctx.branch explicitly wants THAT branch's content —
-    // silently substituting the base checkout when its mount isn't ready
-    // (Supervisor busy, or a per-store mount failure) would read stale/
-    // missing content, or worse, WRITE straight onto the store's default
-    // branch instead of the feature branch, with no indication anything went
-    // wrong. Fail loudly instead; the caller can retry once the mount is up.
-    // (With no Supervisor at all — standalone dev, or this file's own unit
-    // tests — there is no worktree mechanism to route into at all, so this
-    // check is skipped entirely and content lives in the base checkout, same
-    // as always; branch-gating for THAT mode is enforced by prepareWrite.)
-    // branchSpecsRoot throws (with the real cause) rather than returning
-    // null when a storeId is passed — see its doc comment. The null check
-    // below is unreachable in practice; it's here only to narrow the type.
-    const mount = await branchSpecsRoot(ctx.branch, store.id);
-    if (!mount) throw new Error(`Store "${store.id}" is not mounted on branch "${ctx.branch}"`);
-    // The mount is the store's REPO. For a store that IS its repo the offset is
-    // empty and this is a no-op; for a registered repository it descends into
-    // the folder the method chose (`specs/`, `openspec/`, `docs/`).
-    root = path.join(mount, store.repoOffset);
+  if (store.owner === "item") {
+    if (ctx?.branch) {
+      assertFeatureBranch(ctx.branch);
+      if (supervisorEnabled()) root = await branchItemStoreRoot(ctx.branch, store);
+    }
+  } else {
+    const gitRoot = await branchReadRoot(routedStore(store), ctx?.branch);
+    // The branch copy is the store's REPO: descend its offset (`specs/`,
+    // `openspec/` for a registered repository; nothing for a store that IS it).
+    if (gitRoot) root = path.join(gitRoot, store.repoOffset);
   }
-  const abs = path.resolve(root, rel);
-  if (abs !== root && !abs.startsWith(root + path.sep)) {
-    throw new Error(`Path escapes the store root: ${p}`);
-  }
-  return { store, rel, abs, root };
+  return { store, rel, abs: await jailed(root, rel, p, opts.entry), root };
+}
+
+/** Where a WRITE of `targets` (store-prefixed) lands — through the shared
+ *  write preparation (branch-route.ts `prepareStoreWrite`): the gate, the
+ *  branch copy, the Project rule, the frozen sections. Every write here goes
+ *  through this, so no door is left open. */
+async function resolveForWrite(
+  targets: Array<{ path: string; kind: WriteTarget["kind"] }>,
+  ctx?: SpecCtx,
+): Promise<{ store: SpecStore; root: string; at: Array<{ rel: string; abs: string }> }> {
+  const found = await Promise.all(targets.map((t) => findStore(t.path, ctx)));
+  const store = found[0].store;
+  if (found.some((f) => f.store.id !== store.id)) throw new Error("Cannot rename a spec file across two different stores.");
+  const { contentRoot } = await prepareStoreWrite(
+    routedStore(store),
+    ctx?.branch,
+    found.map((f, i) => ({ rel: f.rel, kind: targets[i].kind })),
+    writeRoute(store),
+  );
+  // A remove, and both sides of a rename, act on the ENTRY (never follow it).
+  const entry = (k: WriteTarget["kind"]) => k === "existing" || k === "like-source";
+  const at = await Promise.all(
+    found.map(async (f, i) => ({ rel: f.rel, abs: await jailed(contentRoot, f.rel, targets[i].path, entry(targets[i].kind)) })),
+  );
+  return { store, root: contentRoot, at };
+}
+
+/** An item-owned store's branch copy is the item's folder in the branch's
+ *  marketplace mount; without a Supervisor, its base (003 FR-025). Every other
+ *  store takes the shared route as is. */
+function writeRoute(store: SpecStore): RouteEnv & { route?: (branch: string) => Promise<{ gitRoot: string; contentRoot: string }> } {
+  if (store.owner !== "item") return {};
+  return {
+    route: async (b) => {
+      const root = supervisorEnabled() ? await branchItemStoreRoot(b, store) : store.root;
+      return { gitRoot: root, contentRoot: root };
+    },
+  };
 }
 
 /** Resolve a store-prefixed path to its real absolute path on disk — for
@@ -320,7 +296,7 @@ export async function resolveStoreRoot(p: string, branch?: string): Promise<{ st
   await ensureStoresOnce();
   const { storeId, rel } = splitStorePath(p);
   const store = (await getStore(storeId)) ?? (branch ? await getStore(storeId, branch) : undefined);
-  if (!store) throw new Error(`Unknown spec store "${storeId}". Prefix paths with a store id (e.g. "bos-system-specs/...").`);
+  if (!store) throw new UnknownSpecStore(storeId);
   return { store, rel };
 }
 
@@ -339,33 +315,32 @@ export async function listDir(p = "", ctx?: SpecCtx): Promise<SpecEntry[]> {
   const { storeId } = splitStorePath(p);
   if (!storeId) return listStoreEntries(ctx);
   const { store, rel, abs } = await resolveInStore(p, ctx);
-  const names = await fs.readdir(abs, { withFileTypes: true }).catch(() => [] as import("fs").Dirent[]);
+  // A directory that is not there lists as empty; one that cannot be read is
+  // an error (tests/specs/spec-fs-failures.test.ts).
+  const names = (await orAbsent(fs.readdir(abs, { withFileTypes: true }))) ?? [];
   const out: SpecEntry[] = [];
   for (const d of names) {
     if (d.name.startsWith(".") || d.name === STORE_MANIFEST || d.name === PROJECT_MANIFEST) continue;
     const childRel = path.posix.join(rel, d.name);
     const childPath = path.posix.join(store.id, childRel);
-    let size = 0;
-    if (d.isFile()) {
-      try {
-        size = (await fs.stat(path.join(abs, d.name))).size;
-      } catch {
-        /* ignore */
-      }
-    }
+    // Gone since the readdir: size 0, like any file that is not there.
+    const size = d.isFile() ? ((await orAbsent(fs.stat(path.join(abs, d.name))))?.size ?? 0) : 0;
     out.push({ name: d.name, path: childPath, type: d.isDirectory() ? "dir" : "file", size });
   }
   return out.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
 }
 
 export async function exists(p: string, ctx?: SpecCtx): Promise<boolean> {
+  let abs: string;
   try {
-    const { abs } = await resolveInStore(p, ctx);
-    await fs.access(abs);
-    return true;
-  } catch {
-    return false;
+    ({ abs } = await resolveInStore(p, ctx));
+  } catch (err) {
+    // A path in no store exists nowhere; every other failure — a path that
+    // escapes its store, a branch mount that is not up — is an error.
+    if (err instanceof UnknownSpecStore) return false;
+    throw err;
   }
+  return pathExists(abs);
 }
 
 export async function readFile(p: string, ctx?: SpecCtx): Promise<string> {
@@ -377,49 +352,56 @@ export async function readFile(p: string, ctx?: SpecCtx): Promise<string> {
   return buf.toString("utf8");
 }
 
-/** Ensure a store is ready to receive a write, or throw with a clear reason.
- *  A non-writable store (`bos-system-specs`) is refused outright, branch or
- *  not. EVERY writable store — directory-scanned and item-owned alike —
- *  requires a real feature branch (`ctx.branch`, the SAME `bos/*` branch used
- *  for BOS's own source; there is no separate per-Project activation, and no
- *  separate app-candidate for items anymore). The gate is unconditional: it
- *  does NOT depend on the Supervisor being present, matching the rule that
- *  only branch ROUTING is Supervisor-conditional (resolveInStore) while the
- *  branch REQUIREMENT never is — otherwise a standalone run would silently
- *  write live.
- *
- *  Directory-scanned stores additionally require a path inside a Project
- *  (Projects are pure organizational folders). Item stores have no Projects, so
- *  only the branch rule applies.
- *
- *  The Project manifest USED to be exempt from the branch rule, on the grounds
- *  that requiring a branch to create an empty folder is friction. It is not
- *  exempt any more, for two reasons the exemption could not survive:
- *
- *    - 050 opened these stores to the USER'S OWN repositories, where every
- *      write is a commit on their branch. "Creating a folder" there meant
- *      committing to whatever branch was checked out — usually `main` — which
- *      is exactly what 050 FR-013 promises never happens. The spec gives every
- *      writable kind the SAME contract ("arbitrary repos included ... writable
- *      on a branch"), so an exemption for one write is an exemption for all.
- *    - It produced a half-made thing. The folder landed on the default branch
- *      and then every attempt to put anything IN it was refused for want of a
- *      branch, so the friction the exemption avoided arrived one step later,
- *      with a stray commit already made. */
-async function prepareWrite(store: SpecStore, rel: string, ctx?: SpecCtx): Promise<void> {
-  if (!store.writable) {
-    throw new Error(`Spec store "${store.id}" is read-only (${store.owner}); it cannot be edited here.`);
+/** THE store write gate: a writable store, and a feature branch active
+ *  (branch-route.ts) — for a write into a store's repository that does not go
+ *  through this module's own writes: a method's runtime install (079), which
+ *  writes where the work's code lives. */
+export function assertStoreWritable(store: SpecStore, ctx?: SpecCtx): void {
+  const refusal = storeWriteRefusal(store, ctx);
+  if (refusal) throw refusal;
+}
+
+/** Why the gate would refuse a write, or undefined when it would pass — for a
+ *  caller that reports writability rather than writing. */
+export function storeWriteRefusal(store: SpecStore, ctx?: SpecCtx): Error | undefined {
+  return gateRefusal(store, ctx?.branch);
+}
+
+/** A store and its root as the given branch sees it — the same routing every
+ *  READ uses (`resolveInStore`). Not for a writer: see storeWriteRootOn. */
+export async function storeRootOn(storeId: string, ctx?: SpecCtx): Promise<{ store: SpecStore; root: string }> {
+  const { store, root } = await resolveInStore(storeId, ctx);
+  return { store, root };
+}
+
+/** Where a WRITE beside a store lands — for a caller that writes into a
+ *  store's repository without going through this module's own writes (079: a
+ *  method's runtime at a repository's root, written with `fs`). The same gate
+ *  and route as every spec write (branch-route.ts `prepareStoreWrite`): the
+ *  branch's copy, never base. When the gate refuses — a read-only store, no
+ *  branch, a store the branch does not couple — the refusal is returned rather
+ *  than thrown, beside the root a READ would see, for a caller that reports
+ *  writability before writing. Any other failure throws. */
+export async function storeWriteRootOn(storeId: string, ctx?: SpecCtx): Promise<{ store: SpecStore; root: string; refusal?: Error }> {
+  const { store } = await findStore(storeId, ctx);
+  try {
+    const { contentRoot } = await prepareStoreWrite(routedStore(store), ctx?.branch, [], writeRoute(store));
+    return { store, root: contentRoot };
+  } catch (err) {
+    if (err instanceof StoreReadOnlyError || err instanceof BranchRequiredError || err instanceof StoreNotOnBranchError) {
+      return { store, root: (await resolveInStore(storeId, ctx)).root, refusal: err };
+    }
+    // An item whose marketplace the branch does not couple: not on it, so its
+    // content is base's (003 FR-023) — and it cannot be written there.
+    if (err instanceof MarketplaceNotCoupled) return { store, root: store.root, refusal: err };
+    throw err;
   }
-  if (store.owner !== "item" && !projectIdOf(rel)) {
-    throw new Error(`Cannot write directly to the root of store "${store.id}" — writes must target a file inside a Project.`);
-  }
-  if (!ctx?.branch) throw new BranchRequiredError(store.id);
 }
 
 /** A store-relative path re-expressed relative to the store's GIT REPO root
  *  (`store.repoRoot`). Identity for a directory-scanned store, which is its own
  *  repo root; for an item-owned store it prefixes `items/<id>/spec/`, since
- *  that store's root is a subdirectory of the shared `user-apps` repo. Every
+ *  that store's root is a subdirectory of its marketplace repo. Every
  *  git surface that addresses a path by REPO — `git log -- <path>`, and
  *  `git show <ref>:<path>`, which resolves against the repo root rather than
  *  the cwd — must go through this instead of using the store-relative path.
@@ -446,42 +428,38 @@ export async function readFileAt(p: string, branch: string): Promise<string> {
 }
 
 export async function writeFile(p: string, content: string, ctx?: SpecCtx): Promise<string> {
-  const { store, rel, abs, root } = await resolveInStore(p, ctx);
-  await prepareWrite(store, rel, ctx);
+  const { store, root, at: [{ rel, abs }] } = await resolveForWrite([{ path: p, kind: "file" }], ctx);
   await fs.mkdir(path.dirname(abs), { recursive: true });
   await writeFileAtomic(abs, content ?? "");
   await commitOnSave(root, `spec: write ${rel}`);
   return `${store.id}/${rel}`;
 }
 
-/** Delete a spec file (gated the same as a write — an active session for
- *  directory-scanned stores, none required for item-owned stores). */
+/** Delete a spec file or folder (gated the same as a write). */
 export async function remove(p: string, ctx?: SpecCtx): Promise<void> {
-  const { store, rel, abs, root } = await resolveInStore(p, ctx);
-  await prepareWrite(store, rel, ctx);
+  const { root, at: [{ rel, abs }] } = await resolveForWrite([{ path: p, kind: "existing" }], ctx);
   await fs.rm(abs, { recursive: true, force: false });
   await commitOnSave(root, `spec: remove ${rel}`);
 }
 
 /** Rename/move a spec file within the same store (gated the same as a write). */
 export async function rename(fromP: string, toP: string, ctx?: SpecCtx): Promise<string> {
-  const from = await resolveInStore(fromP, ctx);
-  const to = await resolveInStore(toP, ctx);
-  if (from.store.id !== to.store.id) {
-    throw new Error("Cannot rename a spec file across two different stores.");
-  }
-  await prepareWrite(from.store, from.rel, ctx);
-  await prepareWrite(to.store, to.rel, ctx);
+  const { store, root, at: [from, to] } = await resolveForWrite(
+    [
+      { path: fromP, kind: "existing" },
+      { path: toP, kind: "like-source" },
+    ],
+    ctx,
+  );
   await fs.mkdir(path.dirname(to.abs), { recursive: true });
   await fs.rename(from.abs, to.abs);
-  await commitOnSave(from.root, `spec: rename ${from.rel} -> ${to.rel}`);
-  return `${to.store.id}/${to.rel}`;
+  await commitOnSave(root, `spec: rename ${from.rel} -> ${to.rel}`);
+  return `${store.id}/${to.rel}`;
 }
 
 /** Replace the single occurrence of `find` with `replace` in a spec artifact. */
 export async function editFile(p: string, find: string, replace: string, ctx?: SpecCtx): Promise<string> {
-  const { store, rel, abs, root } = await resolveInStore(p, ctx);
-  await prepareWrite(store, rel, ctx);
+  const { store, root, at: [{ rel, abs }] } = await resolveForWrite([{ path: p, kind: "file" }], ctx);
   const src = await fs.readFile(abs, "utf8");
   const idx = src.indexOf(find);
   if (idx === -1) throw new Error(`The search text was not found in ${store.id}/${rel}.`);
@@ -504,8 +482,7 @@ export interface SpecHunk {
  *  fails to match uniquely, NOTHING is written — a bad patch never leaves a
  *  partial edit. This is the surgical alternative to a wholesale writeFile. */
 export async function patchFile(p: string, hunks: SpecHunk[], ctx?: SpecCtx): Promise<string> {
-  const { store, rel, abs, root } = await resolveInStore(p, ctx);
-  await prepareWrite(store, rel, ctx);
+  const { store, root, at: [{ rel, abs }] } = await resolveForWrite([{ path: p, kind: "file" }], ctx);
   if (!Array.isArray(hunks) || hunks.length === 0) {
     throw new Error("patch requires at least one { find, replace } hunk.");
   }
@@ -549,30 +526,25 @@ export async function search(query: string, opts?: { dir?: string; caseSensitive
   const terms = searchTerms(query, opts?.caseSensitive);
   if (!terms.length) return [];
   const hits: SearchHit[] = [];
-  // When a feature branch is active, search inside its worktree spec stores.
-  const branchRoot = opts?.branch ? await branchSpecsRoot(opts.branch) : null;
+  const ctx = opts?.branch ? { branch: opts.branch } : undefined;
 
-  async function walk(absDir: string, relPath: string): Promise<void> {
+  /** `realRoot`: the real location of the store root the walk is jailed to —
+   *  a linked file is read only when it resolves inside it (a linked
+   *  directory is never descended into). */
+  async function walk(absDir: string, relPath: string, realRoot: string): Promise<void> {
     if (hits.length >= MAX_SEARCH_RESULTS) return;
-    let entries: import("fs").Dirent[];
-    try {
-      entries = await fs.readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = await orAbsent(fs.readdir(absDir, { withFileTypes: true }));
+    if (!entries) return; // removed while the search walked
     for (const e of entries) {
       if (hits.length >= MAX_SEARCH_RESULTS) return;
       if (e.name.startsWith(".")) continue;
       const childRel = path.posix.join(relPath, e.name);
       if (e.isDirectory()) {
-        await walk(path.join(absDir, e.name), childRel);
+        await walk(path.join(absDir, e.name), childRel, realRoot);
       } else if (SEARCH_TEXT_EXT.has(path.extname(e.name))) {
-        let content: string;
-        try {
-          content = await fs.readFile(path.join(absDir, e.name), "utf8");
-        } catch {
-          continue;
-        }
+        if (e.isSymbolicLink() && !(await linkResolvesWithin(path.join(absDir, e.name), realRoot))) continue;
+        const content = await orAbsent(fs.readFile(path.join(absDir, e.name), "utf8"));
+        if (content === undefined) continue; // removed while the search walked
         const lines = content.split("\n");
         for (let i = 0; i < lines.length; i++) {
           if (lineMatchesTerms(lines[i], terms, opts?.caseSensitive)) {
@@ -585,21 +557,25 @@ export async function search(query: string, opts?: { dir?: string; caseSensitive
   }
 
   if (opts?.dir) {
-    const { store, rel, abs } = await resolveInStore(opts.dir, opts.branch ? { branch: opts.branch } : undefined);
-    await walk(abs, path.posix.join(store.id, rel));
+    const { store, rel, abs, root } = await resolveInStore(opts.dir, ctx);
+    // Fenced at the store's real location: the walk does not follow a link out.
+    await walk(abs, path.posix.join(store.id, rel), await realLocation(root));
   } else {
     // Through the branch: a search that cannot see a store cannot report a hit
     // in it, and the store a user is most likely searching is the one they are
-    // working on right now.
+    // working on right now. Each store resolves as a read of it does — the same
+    // route — so a search reports what a read would show.
     for (const store of await listStores(opts?.branch)) {
-      // Same descent as resolveInStore: the branch mount is the store's REPO, so
-      // a store that lives in a subdirectory of it must be searched THERE.
-      // Without the offset this walked a registered project's whole source tree
-      // and reported code files as spec hits.
-      const root = branchRoot
-        ? path.join(branchRoot, store.id, store.repoOffset)
-        : store.root;
-      await walk(root, store.id);
+      let root: string;
+      try {
+        ({ root } = await resolveInStore(store.id, ctx));
+      } catch (err) {
+        // An item whose marketplace this branch does not couple is not on it:
+        // its content is base's (003 FR-023) — the one case read from base.
+        if (!(err instanceof MarketplaceNotCoupled)) throw err;
+        root = store.root;
+      }
+      await walk(root, store.id, await realLocation(root));
     }
   }
   return hits;

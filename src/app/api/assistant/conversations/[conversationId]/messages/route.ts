@@ -1,75 +1,72 @@
 import { NextRequest, NextResponse } from "next/server";
-import * as vfs from "@/os/vfs";
-import { enqueuePerKey } from "@/lib/agent/write-queue";
-import {
-  loadConversationMessages,
-  loadConversationMessagesForViewer,
-  saveConversationMessages,
-} from "@/lib/assistant/conversation-store";
-import { lastUserIndex } from "@/lib/assistant/messages";
-import { runManager } from "@/lib/assistant/run-manager";
+import { assertCallerOwns, callerFromRequest } from "@/lib/assistant/conversation-access";
+import { deleteLastTurn, loadConversationForViewer, setMessageFeedback } from "@/lib/assistant/conversation-store";
+import { conversationErrorResponse } from "@/lib/assistant/conversation-http";
+import { readJsonBody } from "@/lib/http/json-body";
 
 export const dynamic = "force-dynamic";
 
-// GET — the transcript as a viewer should see it. Run-aware: a conversation
-// whose run is still going is returned as persisted (the caller attaches to the
-// run's event stream next), while an ended mid-run tail is still made inert.
-export async function GET(_req: NextRequest, ctx: { params: Promise<{ conversationId: string }> }) {
+// A thin delegate: the owner check (059), the body's shape, the store — and
+// every failure through the one mapping (conversationErrorResponse, 064 §11),
+// so a busy lock is a 503 naming its holder here as in every conversation
+// route, and a run in progress a 409 naming the run.
+
+type Ctx = { params: Promise<{ conversationId: string }> };
+
+// GET — the transcript as a viewer should see it, and its reply versions.
+// Run-aware: a conversation whose run is still going is returned as persisted
+// (the caller attaches to the run's event stream next), while an ended mid-run
+// tail is still made inert.
+export async function GET(req: NextRequest, ctx: Ctx) {
   const { conversationId } = await ctx.params;
-  const messages = await loadConversationMessagesForViewer(conversationId);
-  return NextResponse.json({ messages });
+  try {
+    assertCallerOwns(conversationId, callerFromRequest(req));
+    // The reply versions beside the transcript, from the same read (064 §5).
+    const { messages, alternatives } = await loadConversationForViewer(conversationId);
+    return NextResponse.json({ messages, alternatives });
+  } catch (e) {
+    return conversationErrorResponse(e);
+  }
 }
 
 // PATCH { messageId, feedback: { rating, at } } — stamp thumbs feedback on a
-// message. The transcript is server-owned, so this is the ONE client-driven
-// message mutation, and it goes through the same per-conversation write queue
-// as the loop. The memory fast loop reads the stamp from the file.
-export async function PATCH(req: NextRequest, ctx: { params: Promise<{ conversationId: string }> }) {
+// message. The transcript is server-owned; the mutation lives in the store
+// (setMessageFeedback), which runs it inside the conversation's write queue and
+// refuses while a reply is running — a rating written then would be overwritten
+// by the loop's next whole-transcript save (055 D-4). The memory fast loop
+// reads the stamp from the file.
+export async function PATCH(req: NextRequest, ctx: Ctx) {
   const { conversationId } = await ctx.params;
-  const body = (await req.json().catch(() => ({}))) as {
-    messageId?: string;
-    feedback?: { rating?: string; at?: number };
-  };
-  const messageId = body.messageId?.trim();
-  const rating = body.feedback?.rating;
-  if (!messageId || (rating !== "up" && rating !== "down")) {
-    return NextResponse.json({ error: "messageId and feedback.rating (up|down) are required" }, { status: 400 });
-  }
-  const path = `/Documents/Chats/${conversationId}.json`;
   try {
-    await enqueuePerKey(conversationId, async () => {
-      const file = JSON.parse(await vfs.readText(path)) as { messages?: Array<{ id?: string }> };
-      const msg = file.messages?.find((m) => m?.id === messageId);
-      if (!msg) throw new Error(`message ${messageId} not found`);
-      (msg as Record<string, unknown>).feedback = { rating, at: body.feedback?.at ?? Date.now() };
-      await vfs.writeText(path, JSON.stringify(file, null, 2));
-    });
+    assertCallerOwns(conversationId, callerFromRequest(req));
+    const bodyResult = await readJsonBody<{ messageId?: string; feedback?: { rating?: string; at?: number } }>(req);
+    if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+    const body = bodyResult.body ?? {};
+    const messageId = body.messageId?.trim();
+    const rating = body.feedback?.rating;
+    if (!messageId || (rating !== "up" && rating !== "down")) {
+      return NextResponse.json({ error: "messageId and feedback.rating (up|down) are required" }, { status: 400 });
+    }
+    await setMessageFeedback(conversationId, messageId, { rating, at: body.feedback?.at ?? Date.now() });
     return NextResponse.json({ ok: true });
   } catch (e) {
-    return NextResponse.json({ error: (e as Error).message }, { status: 404 });
+    return conversationErrorResponse(e);
   }
 }
 
 // DELETE — remove the last turn: the most recent user message and everything
 // after it (its assistant/tool responses), or just the trailing user message if
-// the agent never responded. The transcript is server-owned, so like feedback
-// this is a client-driven mutation gated on there being no active run.
-export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ conversationId: string }> }) {
+// the agent never responded. Like feedback, it runs inside the conversation's
+// write queue and is refused while a run is active (deleteLastTurn).
+export async function DELETE(req: NextRequest, ctx: Ctx) {
   const { conversationId } = await ctx.params;
-
-  if (runManager().activeFor(conversationId)) {
-    return NextResponse.json({ error: "Cannot delete a turn while a run is active." }, { status: 409 });
+  try {
+    assertCallerOwns(conversationId, callerFromRequest(req));
+    // The index too (064 C-2): the turn before becomes the last one, and its
+    // kept versions switchable again.
+    const { messages, alternatives } = await deleteLastTurn(conversationId);
+    return NextResponse.json({ messages, alternatives });
+  } catch (e) {
+    return conversationErrorResponse(e);
   }
-
-  const messages = await loadConversationMessages(conversationId);
-  const idx = lastUserIndex(messages);
-  if (idx === -1) {
-    return NextResponse.json({ error: "No turn to delete." }, { status: 404 });
-  }
-
-  const next = messages.slice(0, idx);
-  // agentId is only used to seed metadata when the file is missing; the file
-  // already exists here, so its stored agentId is preserved.
-  await saveConversationMessages(conversationId, "", next);
-  return NextResponse.json({ messages: next });
 }

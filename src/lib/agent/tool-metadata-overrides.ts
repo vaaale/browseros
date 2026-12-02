@@ -3,6 +3,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { readJsonFile } from "@/os/json-file";
 import { listCapabilities, type Capability } from "@/lib/agent/capabilities-registry";
 
 // Persistent per-tool metadata overrides edited from Settings → Tools. A user
@@ -20,8 +21,9 @@ import { listCapabilities, type Capability } from "@/lib/agent/capabilities-regi
 //  - Any legacy `deferred` entries in an existing metadata-overrides.json are
 //    silently dropped on read (they no longer round-trip through this store).
 
-const FILE = path.join(dataDir(), "tool-metadata-overrides.json");
-const OLD_DESC_FILE = path.join(dataDir(), "tool-descriptions.json");
+// Resolved per call — never at module load (see bos-lint/no-module-scope-data-path).
+const overridesFile = () => path.join(dataDir(), "tool-metadata-overrides.json");
+const oldDescFile = () => path.join(dataDir(), "tool-descriptions.json");
 
 export interface ToolMetadataOverride {
   description?: string;
@@ -56,27 +58,24 @@ function parseOverrides(raw: unknown): ToolMetadataOverrides {
 }
 
 async function readOldDescriptions(): Promise<Record<string, string>> {
-  try {
-    const parsed = JSON.parse(await fs.readFile(OLD_DESC_FILE, "utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object") return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === "string" && v.trim().length > 0) out[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
+  const parsed = await readJsonFile(oldDescFile(), "legacy tool descriptions file tool-descriptions.json");
+  if (!parsed || typeof parsed !== "object") return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string" && v.trim().length > 0) out[k] = v;
   }
+  return out;
 }
 
 // Merge old description-only overrides into the new file iff the new file
 // doesn't yet exist. After migration the old file is removed.
 async function migrateIfNeeded(): Promise<ToolMetadataOverrides | null> {
   try {
-    await fs.access(FILE);
+    await fs.access(overridesFile());
     return null; // new file exists — nothing to migrate
-  } catch {
-    /* new file missing — check old */
+  } catch (err) {
+    // Only a MISSING new file means "migrate"; anything else is a real failure.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   const old = await readOldDescriptions();
   if (Object.keys(old).length === 0) return null;
@@ -85,13 +84,13 @@ async function migrateIfNeeded(): Promise<ToolMetadataOverrides | null> {
     if (baseCapability(id)) merged[id] = { description: desc };
   }
   await writeAll(merged);
-  await fs.rm(OLD_DESC_FILE, { force: true }).catch(() => {});
+  await fs.rm(oldDescFile(), { force: true });
   return merged;
 }
 
 async function writeAll(overrides: ToolMetadataOverrides): Promise<void> {
-  await fs.mkdir(path.dirname(FILE), { recursive: true });
-  await writeFileAtomic(FILE, JSON.stringify(overrides, null, 2) + "\n");
+  await fs.mkdir(path.dirname(overridesFile()), { recursive: true });
+  await writeFileAtomic(overridesFile(), JSON.stringify(overrides, null, 2) + "\n");
 }
 
 /** Load the raw stored overrides. Migrates from tool-descriptions.json on first
@@ -99,11 +98,10 @@ async function writeAll(overrides: ToolMetadataOverrides): Promise<void> {
 export async function readMetadataOverrides(): Promise<ToolMetadataOverrides> {
   const migrated = await migrateIfNeeded();
   if (migrated) return migrated;
-  try {
-    return parseOverrides(JSON.parse(await fs.readFile(FILE, "utf8")));
-  } catch {
-    return {};
-  }
+  // No file: no overrides. A damaged one is an error — read as "no overrides",
+  // the next setMetadataOverride would drop every other tool's override.
+  const parsed = await readJsonFile(overridesFile(), "tool overrides file tool-metadata-overrides.json");
+  return parsed === undefined ? {} : parseOverrides(parsed);
 }
 
 /**

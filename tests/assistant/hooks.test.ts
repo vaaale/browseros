@@ -1,32 +1,42 @@
 // RunHooks composition + loop integration:
-//   npx playwright test -c playwright.unit.config.ts
+//   npm run test:unit -- tests/assistant/hooks.test.ts
 
 import { test } from "@playwright/test";
 import { strict as assert } from "node:assert";
 
-import { composeHooks, type RunHooks, type HookContext } from "../../src/lib/assistant/hooks";
+import { composeHooks, RUN_HOOK_TIMEOUT_MS, type RunHooks, type HookContext, type HookSet } from "../../src/lib/assistant/hooks";
 import { runAgentLoop, type AgentLoopDeps } from "../../src/lib/assistant/agent-loop";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 import type { AssistantTool } from "../../src/lib/assistant/tools";
+import { testHookContext, scopedHooks } from "./_scoped-hooks";
+import { gateGranting } from "./_gate";
 
-const ctx: HookContext = { runId: "r1", conversationId: "c1", agentId: "a1" };
+const ctx: HookContext = testHookContext({ runId: "r1", conversationId: "c1", agentId: "a1" });
+
+/** Bare hooks as the run composes them: named sets, each with its limit. */
+const sets = (...hooks: RunHooks[]): HookSet[] =>
+  hooks.map((h, i) => ({ id: `set-${i + 1}`, hooks: h, limitMs: RUN_HOOK_TIMEOUT_MS }));
 
 test.describe("composeHooks", () => {
   test("extendSystemPrompt concatenates contributions", async () => {
-    const h = composeHooks([
-      { extendSystemPrompt: async () => "part one" },
-      { extendSystemPrompt: async () => undefined },
-      { extendSystemPrompt: async () => "part two" },
-    ]);
+    const h = composeHooks(
+      sets(
+        { extendSystemPrompt: async () => "part one" },
+        { extendSystemPrompt: async () => undefined },
+        { extendSystemPrompt: async () => "part two" },
+      ),
+    );
     assert.equal(await h.extendSystemPrompt!(ctx), "part one\n\npart two");
   });
 
   test("beforeToolCall: first deny wins", async () => {
-    const h = composeHooks([
-      { beforeToolCall: async () => undefined },
-      { beforeToolCall: async () => ({ allow: false, reason: "policy A" }) },
-      { beforeToolCall: async () => ({ allow: false, reason: "policy B" }) },
-    ]);
+    const h = composeHooks(
+      sets(
+        { beforeToolCall: async () => undefined },
+        { beforeToolCall: async () => ({ allow: false, reason: "policy A" }) },
+        { beforeToolCall: async () => ({ allow: false, reason: "policy B" }) },
+      ),
+    );
     const d = await h.beforeToolCall!({ id: "c1", name: "x", arguments: "{}" }, ctx);
     assert.deepEqual(d, { allow: false, reason: "policy A" });
   });
@@ -34,14 +44,14 @@ test.describe("composeHooks", () => {
   test("a throwing hook is contained and reported", async () => {
     const errors: string[] = [];
     const h = composeHooks(
-      [
+      sets(
         {
           extendSystemPrompt: async () => {
             throw new Error("broken hook");
           },
         },
         { extendSystemPrompt: async () => "survivor" },
-      ],
+      ),
       (msg) => errors.push(msg),
     );
     assert.equal(await h.extendSystemPrompt!(ctx), "survivor");
@@ -55,7 +65,7 @@ test.describe("composeHooks", () => {
       afterToolCall: async () => void seen.push(`after:${id}`),
       onRunFinished: async () => void seen.push(`finish:${id}`),
     });
-    const h = composeHooks([mk("1"), mk("2")]);
+    const h = composeHooks(sets(mk("1"), mk("2")));
     await h.afterToolCall!({ id: "c", name: "t", arguments: "{}" }, "ok", ctx);
     await h.onRunFinished!({ reason: "completed" }, ctx);
     assert.deepEqual(seen, ["after:1", "after:2", "finish:1", "finish:2"]);
@@ -83,7 +93,7 @@ test.describe("hooks in the loop", () => {
       },
       composeSystem: async () => "base prompt",
       tools: opts?.tools ?? {},
-      gate: { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} },
+      gate: gateGranting(opts?.tools ?? {}),
       io: {
         loadMessages: async () => [...store.messages],
         saveMessages: async (m) => {
@@ -93,7 +103,7 @@ test.describe("hooks in the loop", () => {
       awaitFrontendResult: async () => ({ kind: "timeout" }),
       maxSteps: 4,
       toolTimeoutMs: 500,
-      hooks: composeHooks([hooks]),
+      hooks: scopedHooks(composeHooks(sets(hooks)), { runId: "r1", conversationId: "c1", agentId: "a1" }),
     };
     return { deps, store, systems };
   }
@@ -165,18 +175,20 @@ test.describe("hooks in the loop", () => {
         new Promise((_, reject) => o.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true })),
       composeSystem: async () => "s",
       tools: {},
-      gate: { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} },
+      gate: gateGranting({}),
       io: { loadMessages: async () => [], saveMessages: async () => undefined },
       awaitFrontendResult: async () => ({ kind: "timeout" }),
       maxSteps: 4,
       toolTimeoutMs: 500,
-      hooks: composeHooks([
-        {
-          onRunFinished: async (s) => {
-            finished = s.reason;
-          },
-        },
-      ]),
+      hooks: scopedHooks(
+        composeHooks(
+          sets({
+            onRunFinished: async (s) => {
+              finished = s.reason;
+            },
+          }),
+        ),
+      ),
     };
     const running = runAgentLoop(deps, { userMessage: { content: "hi" } });
     setTimeout(() => abort.abort(), 20);

@@ -2,26 +2,19 @@
   "schemaVersion": 1,
   "id": "spec-kit",
   "label": "GitHub Spec Kit",
-  "version": "1.0.0",
+  "description": "spec-kit as upstream ships it (v1.4.5): its own commands as skills, its .specify/ runtime and scripts beside specs/ at the repository root, its bundled extensions as modules. For software used outside BOS: a registered repository.",
+  "version": "1.4.5",
   "builtin": true,
   "sections": [
     {
-      "rel": "",
+      "rel": "specs",
       "kind": "active",
       "leafMarker": "spec.md",
       "numbering": "nnn-slug"
     }
   ],
   "constitution": ".specify/memory/constitution.md",
-  "constitutionRoot": "system",
-  "discrepancies": {
-    "rel": "discrepancies.md",
-    "roots": [
-      "system",
-      "user"
-    ]
-  },
-  "testFile": "e2e/<unit-id>.spec.ts",
+  "constitutionRoot": "own",
   "artifacts": [
     {
       "id": "spec.md",
@@ -49,27 +42,6 @@
     },
     {
       "id": "quickstart.md"
-    },
-    {
-      "id": "design.md",
-      "generates": "design"
-    },
-    {
-      "id": "test-results.md",
-      "generates": "test"
-    },
-    {
-      "id": "discrepancies.md",
-      "generates": "converge",
-      "scope": "store"
-    },
-    {
-      "id": "mockup.html",
-      "generates": "ui-design"
-    },
-    {
-      "id": "review.md",
-      "generates": "review"
     }
   ],
   "artifactOrder": [
@@ -85,6 +57,9 @@
       "id": "constitution",
       "label": "Constitution",
       "requires": [],
+      "skills": [
+        "speckit-constitution"
+      ],
       "rules": [
         {
           "when": {
@@ -96,7 +71,7 @@
                   "rel": ".specify/memory/constitution.md",
                   "scope": "store",
                   "roots": [
-                    "system"
+                    "own"
                   ]
                 }
               },
@@ -106,7 +81,7 @@
                   "rel": ".specify/memory/constitution.md",
                   "scope": "store",
                   "roots": [
-                    "system"
+                    "own"
                   ]
                 },
                 "text": "[PROJECT_NAME]"
@@ -116,13 +91,15 @@
           "then": "done"
         }
       ],
-      "else": "pending",
-      "instructions": "templates/commands/constitution.md"
+      "else": "pending"
     },
     {
       "id": "specify",
       "label": "Specify",
       "requires": [],
+      "skills": [
+        "speckit-specify"
+      ],
       "rules": [
         {
           "when": {
@@ -134,13 +111,16 @@
           "then": "done"
         }
       ],
-      "else": "pending",
-      "instructions": "templates/commands/specify.md"
+      "else": "pending"
     },
     {
       "id": "clarify",
       "label": "Clarify",
+      "optional": true,
       "requires": [],
+      "skills": [
+        "speckit-clarify"
+      ],
       "rules": [
         {
           "when": {
@@ -162,65 +142,22 @@
           "then": "pending"
         }
       ],
-      "else": "na",
-      "optional": true,
-      "instructions": "templates/commands/clarify.md"
-    },
-    {
-      "id": "ui-design",
-      "label": "UI Design",
-      "requires": [],
-      "rules": [
-        {
-          "when": {
-            "kind": "exists",
-            "file": {
-              "rel": "mockup.html"
-            }
-          },
-          "then": "done"
-        }
-      ],
-      "else": "na",
-      "optional": true
-    },
-    {
-      "id": "design",
-      "label": "Design",
-      "requires": [],
-      "rules": [
-        {
-          "when": {
-            "kind": "exists",
-            "file": {
-              "rel": "design.md"
-            }
-          },
-          "then": "done"
-        },
-        {
-          "when": {
-            "kind": "exists",
-            "file": {
-              "rel": "spec.md"
-            }
-          },
-          "then": "pending"
-        }
-      ],
       "else": "na"
     },
     {
-      "id": "review",
-      "label": "Review",
+      "id": "checklist",
+      "label": "Checklist",
+      "optional": true,
       "requires": [],
+      "skills": [
+        "speckit-checklist"
+      ],
       "rules": [
         {
           "when": {
-            "kind": "exists",
-            "file": {
-              "rel": "review.md"
-            }
+            "kind": "count",
+            "glob": "checklists/*.md",
+            "min": 1
           },
           "then": "done"
         },
@@ -240,6 +177,9 @@
       "id": "plan",
       "label": "Plan",
       "requires": [],
+      "skills": [
+        "speckit-plan"
+      ],
       "rules": [
         {
           "when": {
@@ -260,13 +200,15 @@
           "then": "pending"
         }
       ],
-      "else": "na",
-      "instructions": "templates/commands/plan.md"
+      "else": "na"
     },
     {
       "id": "tasks",
       "label": "Tasks",
       "requires": [],
+      "skills": [
+        "speckit-tasks"
+      ],
       "rules": [
         {
           "when": {
@@ -287,21 +229,26 @@
           "then": "pending"
         }
       ],
-      "else": "na",
-      "instructions": "templates/commands/tasks.md"
+      "else": "na"
     },
     {
       "id": "analyze",
       "label": "Analyze",
+      "optional": true,
       "requires": [],
+      "skills": [
+        "speckit-analyze"
+      ],
       "rules": [],
-      "else": "na",
-      "instructions": "templates/commands/analyze.md"
+      "else": "na"
     },
     {
       "id": "implement",
       "label": "Implement",
       "requires": [],
+      "skills": [
+        "speckit-implement"
+      ],
       "rules": [
         {
           "when": {
@@ -315,66 +262,25 @@
         },
         {
           "when": {
-            "kind": "checklist",
+            "kind": "exists",
             "file": {
               "rel": "tasks.md"
-            },
-            "quantifier": "any"
+            }
           },
           "then": "pending"
         }
       ],
-      "else": "na",
-      "instructions": "templates/commands/implement.md"
+      "else": "na"
     },
     {
       "id": "converge",
       "label": "Converge",
+      "optional": true,
       "requires": [],
-      "rules": [
-        {
-          "when": {
-            "kind": "containsUnitId",
-            "file": {
-              "rel": "discrepancies.md",
-              "scope": "store",
-              "roots": [
-                "system",
-                "user"
-              ]
-            }
-          },
-          "then": "done"
-        }
+      "skills": [
+        "speckit-converge"
       ],
-      "else": "na",
-      "instructions": "templates/commands/converge.md"
-    },
-    {
-      "id": "test",
-      "label": "Test",
-      "requires": [],
-      "rules": [
-        {
-          "when": {
-            "kind": "contains",
-            "file": {
-              "rel": "test-results.md"
-            },
-            "text": "**Status**: PASSED"
-          },
-          "then": "done"
-        },
-        {
-          "when": {
-            "kind": "nonEmpty",
-            "file": {
-              "rel": "test-results.md"
-            }
-          },
-          "then": "pending"
-        }
-      ],
+      "rules": [],
       "else": "na"
     }
   ],
@@ -384,25 +290,69 @@
     "blocked": "Blocked",
     "na": "N/A"
   },
-  "templates": "templates",
-  "storeRoot": "specs",
-  "driverSkill": "spec-kit-driver",
+  "templates": "runtime/templates",
+  "storeRoot": ".",
+  "storeKinds": [
+    "arbitrary"
+  ],
+  "detect": [
+    ".specify"
+  ],
+  "driverSkill": "speckit-bos",
+  "projectRuntime": {
+    "dir": ".specify",
+    "from": "runtime",
+    "marker": "memory/constitution.md",
+    "preserve": [
+      "memory",
+      "templates/overrides",
+      "presets",
+      "extensions.yml",
+      "feature.json",
+      "workflows/workflow-registry.json"
+    ]
+  },
+  "modules": [
+    {
+      "id": "git",
+      "label": "Git branching (feature branches, commits)",
+      "description": "Upstream's git extension: feature branches and commits around each step. BOS already branches a registered repository (prj/*), so its before-specify branch hook duplicates that; choose it only if the project wants upstream's own branch naming.",
+      "default": false
+    },
+    {
+      "id": "github",
+      "label": "GitHub issues from tasks",
+      "description": "Turn tasks into GitHub issues.",
+      "default": false
+    },
+    {
+      "id": "bug",
+      "label": "Bug triage (assess, fix, test)",
+      "description": "Assess, fix and verify bug reports (.specify/bugs/).",
+      "default": false
+    },
+    {
+      "id": "assess",
+      "label": "Idea assessment (intake → decide)",
+      "description": "Assess an idea before specifying it: intake, research, define, shape, decide.",
+      "default": false
+    },
+    {
+      "id": "agent-context",
+      "label": "Agent context file updates",
+      "description": "Keep an agent context file (AGENTS.md and the like) in step with the plan.",
+      "default": false
+    }
+  ],
   "agents": [
     "build-studio",
     "architect",
     "architect-reviewer",
     "ui-designer",
-    "developer",
-    "devil-s-advocate"
+    "developer"
   ],
   "roles": {
     "driver": "build-studio",
-    "architect": "architect",
-    "architect-reviewer": "architect-reviewer",
-    "ui-designer": "ui-designer",
-    "implementer": "developer",
-    "critic": "devil-s-advocate"
-  },
-  "agentsDir": "agents",
-  "agentVisibility": "picker"
+    "implementer": "developer"
+  }
 }

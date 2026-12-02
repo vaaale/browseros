@@ -1,11 +1,10 @@
 import "server-only";
 import type { AssistantTool, ToolGateConfig } from "./tools";
 import { gateFor } from "./gate";
-import { composeInstructions, buildSkillsIndexBlock, buildMcpIndexBlock, buildKbIndexBlock, buildToolGroupsBlock, currentDateTimeBlock } from "@/lib/agent/instructions";
+import { composeInstructions, buildSkillsIndexBlock, buildMcpIndexBlock, buildToolGroupsBlock, currentDateTimeBlock } from "@/lib/agent/instructions";
 import { getDefaultPromptAgent } from "@/lib/agent/subagents/store";
 import { listSkills } from "@/lib/agent/skills/store";
 import { listMcpServers } from "@/lib/mcp/store";
-import { listKnowledgeBases } from "@/lib/agent/kb-catalog";
 
 // Per-delegation-kind gate + system-prompt builders (025-agent-delegation-v2).
 // A named agent's gate/prompt are unchanged from today's primary-personality
@@ -47,6 +46,8 @@ export function ephemeralDelegationGate(parentGate: ToolGateConfig, tools: Recor
     deferred: new Set(),
     registryIds: parentGate.registryIds,
     descriptions: parentGate.descriptions,
+    // The parent's discovery, as every derived gate (057 FR-017).
+    ...(parentGate.discovery === false ? { discovery: false } : {}),
   });
 }
 
@@ -62,6 +63,7 @@ export function surfaceDelegationGate(toolNames: string[], parentGate: ToolGateC
     deferred: new Set(),
     registryIds: parentGate.registryIds,
     descriptions: parentGate.descriptions,
+    ...(parentGate.discovery === false ? { discovery: false } : {}),
   });
 }
 
@@ -73,39 +75,44 @@ export function surfaceDelegationGate(toolNames: string[], parentGate: ToolGateC
 export function namedComposeSystem(
   agentId: string,
   run?: { gate: ToolGateConfig; tools: Record<string, AssistantTool> },
+  /** The delegating run's conversation: the delegate works where it does (073). */
+  conversationId?: string,
 ): () => Promise<string> {
-  return () => composeInstructions(agentId, run);
+  return () => composeInstructions(agentId, run, { conversationId });
 }
 
 /** Ephemeral agent: default prompt + systemPrompt as personality, plus the
- *  inherited skills/mcp/kbs index blocks (FR-016; kbs per 038-knowledge-base),
- *  filtered against the DELEGATING agent's own `skills`/`mcp`/`kbs` fields
- *  (unset ⇒ inherit everything — `buildSkillsIndexBlock`/`buildMcpIndexBlock`/
- *  `buildKbIndexBlock` are already unset-aware). No memory snapshot (FR-017 —
+ *  inherited skills/mcp index blocks (FR-016), filtered against the DELEGATING
+ *  agent's own `skills`/`mcp` lists, read with the one allow-list rule (072:
+ *  a parent that names none passes on none). No memory snapshot (FR-017 —
  *  an ephemeral agent has no identity to have memory of). */
 export function ephemeralComposeSystem(
   systemPrompt: string,
-  parentAllowlists: { skills?: string[]; mcp?: string[]; kbs?: string[] },
+  parentAllowlists: { skills?: string[]; mcp?: string[] },
   // 041-tool-groups: an ephemeral agent's gate has an EMPTY deferred set, so its
   // block lists groups with no "more available here" lines — which is correct
   // and is exactly why the block must be built from the gate rather than from an
   // agent record. Without this it would receive no tool guidance at all, since
   // it never reads an AGENT.md.
   run?: { gate: ToolGateConfig; tools: Record<string, AssistantTool> },
+  /** Where the delegation works (073): the delegating run's conversation and
+   *  agent — the delegate gets the methods that apply there. */
+  from?: { conversationId?: string; agentId: string },
 ): () => Promise<string> {
   return async () => {
-    const [skills, mcpServers, kbs, defaultAgent] = await Promise.all([
+    const { selectRunSkills, buildMethodsBlock } = await import("@/lib/agent/skills/run-skills");
+    const [skills, mcpServers, defaultAgent, methods] = await Promise.all([
       listSkills(),
       listMcpServers(),
-      listKnowledgeBases(),
       getDefaultPromptAgent(),
+      from ? selectRunSkills(from) : Promise.resolve([]),
     ]);
     const defaultBody = defaultAgent?.systemPrompt?.trim() || "";
     let out = currentDateTimeBlock() + "\n\n";
     out += defaultBody ? `${defaultBody}\n\n## Personality\n${systemPrompt}` : systemPrompt;
     out += buildSkillsIndexBlock(parentAllowlists.skills, skills);
-    out += buildMcpIndexBlock(parentAllowlists.mcp, mcpServers);
-    out += buildKbIndexBlock(parentAllowlists.kbs, kbs);
+    out += buildMethodsBlock(methods);
+    out += buildMcpIndexBlock(parentAllowlists.mcp, mcpServers, { discovery: run?.gate.discovery !== false });
     if (run) out += await buildToolGroupsBlock(run.gate, run.tools);
     return out;
   };

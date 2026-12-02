@@ -4,7 +4,7 @@ import { memo, useEffect, useMemo } from "react";
 import { Ban, ChevronDown, ChevronRight, Wrench } from "lucide-react";
 import { registerCard, toggleCard, useCardOpen, useCardScope } from "@/lib/agent/card-collapse";
 import { summarizeToolCall, type ChildCardData } from "./ToolCardSummary";
-import type { Attachment } from "@/lib/assistant/messages";
+import type { Attachment, ChatMessage } from "@/lib/assistant/messages";
 import { toggleSection, useSectionOpen } from "./ToolCardSectionState";
 import { InputSection, OutputSection } from "./ToolCardSections";
 
@@ -35,6 +35,7 @@ export interface ToolCardData {
   /** Images/files the tool returned alongside its text result. The card does
    *  NOT draw these — they belong to the message body (see `toolImagesFor`). */
   attachments?: Attachment[];
+  mcpUi?: ChatMessage["mcpUi"];
   /** Live nested progress (tool_progress events) while running. */
   progress?: unknown[];
 }
@@ -71,7 +72,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call, nested = false }:
   const progress = call.progress ?? [];
   // Empty/null result → no Output section (spec edge case); the recursion holds
   // for every other state.
-  const showOutput = busy || resultText !== "";
+  const showOutput = busy || resultText !== "" || Boolean(call.mcpUi);
 
   const renderChild = (child: ChildCardData) => <ToolCallCard call={child} nested />;
 
@@ -106,7 +107,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call, nested = false }:
           <div className="space-y-1 px-2 pb-2">
             <InputSection callId={call.callId} name={call.name} args={call.args} />
             {showOutput ? (
-              <OutputSection callId={call.callId} status={call.status} result={resultText} progress={progress} renderChild={renderChild} />
+              <OutputSection callId={call.callId} status={call.status} result={resultText} mcpUi={call.mcpUi} progress={progress} renderChild={renderChild} />
             ) : (
               <div className="pl-4 text-[11px] italic text-white/30">No output</div>
             )}

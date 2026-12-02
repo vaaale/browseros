@@ -1,14 +1,17 @@
 import fs from "fs";
 import path from "path";
 import type { Config } from "./config";
+import type { UserDirectory } from "./auth/index";
 import {
   containerName,
   createBosContainer,
   startContainer,
+  startUserContainer,
   stopContainer,
   inspectContainer,
-  listBosContainers,
-  reconcileNetworkAttachment,
+  listUserContainers,
+  placeOnUserNetwork,
+  NotAUserContainerError,
   waitForHealthy,
   fetchSupervisorHealth,
 } from "./docker";
@@ -44,6 +47,7 @@ const instances = new Map<string, InstanceState>();
 const inFlight = new Map<string, Promise<void>>();
 
 let _cfg: Config;
+let _users: UserDirectory | null = null;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
 
 /** How often the health monitor re-checks every known instance. */
@@ -56,15 +60,35 @@ const HEALTH_POLL_MS = 30_000;
  */
 const STARTUP_TIMEOUT_MS = 20 * 60_000;
 
-export function initLifecycle(cfg: Config): void {
+/** `users` is the one user store: no instance is started or provisioned for
+ *  a name it does not know. */
+export function initLifecycle(cfg: Config, users: UserDirectory): void {
   _cfg = cfg;
+  _users = users;
   loadInstancesFromDisk(cfg);
   startHealthMonitor(cfg);
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/** A start or (re)provision asked for a user the user store does not know. */
+export class UnknownUserError extends Error {
+  constructor(readonly username: string) {
+    super(`No such user "${username}" — refusing to start or provision an instance for them`);
+  }
+}
+
+/** Throws UnknownUserError unless the user store knows `username`. Every path
+ *  that would bring an instance up goes through it: a deleted user's request
+ *  — by a session that outlived them or by a secret still on disk — must
+ *  never build them a fresh container. */
+export async function assertKnownUser(username: string): Promise<void> {
+  if (!_users) throw new Error("[bastion] lifecycle used before initLifecycle()");
+  if (!(await _users.getUser(username))) throw new UnknownUserError(username);
+}
+
 export async function getOrProvision(username: string, cfg: Config): Promise<void> {
+  await assertKnownUser(username);
   const existing = inFlight.get(username);
   if (existing) return existing;
 
@@ -85,18 +109,18 @@ function log(username: string, msg: string, cfg: Config): void {
 }
 
 /**
- * Self-heal a stale container by recreating it fresh against the CURRENT network
- * and waiting for health. The common trigger is a container bound to a network
- * ID that no longer exists after a `docker compose` rebuild/recreate of bos-net
- * ("network … not found" on start). createBosContainer ensures the network
- * exists and evicts the stale container first; src/data bind mounts are
- * preserved, so no user data is lost. Returns the new container ID.
+ * Self-heal a stale container by recreating it fresh on the user's own network
+ * and waiting for health. Triggers: a container bound to a network ID that no
+ * longer exists ("network … not found" on start), one that could not be put on
+ * its own network, one that never became healthy. createBosContainer ensures
+ * the network exists and evicts the stale container first; src/data bind
+ * mounts are preserved, so no user data is lost. Returns the new container ID.
  */
 async function recreateAndHeal(username: string, cfg: Config): Promise<string> {
   const newId = await createBosContainer(username, cfg, (msg) => log(username, msg, cfg));
   await startContainer(newId);
   updateState(username, { containerId: newId, status: "provisioning", provisionError: undefined, lastActive: Date.now() }, cfg);
-  await waitForHealthy(username, STARTUP_TIMEOUT_MS);
+  await waitForHealthy(username, cfg, STARTUP_TIMEOUT_MS);
   return newId;
 }
 
@@ -124,11 +148,16 @@ async function _getOrProvision(username: string, cfg: Config): Promise<void> {
       log(username, "Container is running — waiting for supervisor to become healthy…", cfg);
       updateState(username, { containerId: cid, status: "provisioning", provisionError: undefined, lastActive: Date.now() }, cfg);
       try {
-        await waitForHealthy(username, STARTUP_TIMEOUT_MS);
+        // A running container this Bastion did not start (adopted after a
+        // restart, or started by hand) is put on its own network first; one
+        // that cannot be is stopped, and recreated below, rather than served
+        // while other users' containers can reach it.
+        await isolateRunning(username, cid, cfg);
+        await waitForHealthy(username, cfg, STARTUP_TIMEOUT_MS);
       } catch (err) {
-        // A "running" container can still be unreachable — e.g. bos-net was
-        // recreated underneath it, breaking its networking. Recreate it once
-        // against the current network before giving up.
+        // A "running" container can still be unreachable — its network was
+        // recreated underneath it, or it could not be isolated. Recreate it
+        // once on its own network before giving up.
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`[bastion] [${username}] Health check failed, recreating container:`, msg);
         log(username, `Health check failed (${msg}) — recreating container against current network…`, cfg);
@@ -151,19 +180,15 @@ async function _getOrProvision(username: string, cfg: Config): Promise<void> {
     log(username, "Container is stopped — starting…", cfg);
     updateState(username, { containerId: cid, status: "stopped", provisionError: undefined }, cfg);
     try {
-      // Defensive re-check in case the network changed since startup
-      // reconciliation ran (rare, but cheap to guard against). See FR-019.
-      await reconcileNetworkAttachment(cid, cfg.bosNet).catch((err) => {
-        console.error(`[bastion] [${username}] pre-start network reconcile failed (non-fatal):`, err);
-      });
-      await startContainer(cid);
+      // The one start path: on its own network (moved off bos-net if an older
+      // Bastion left it there), then started.
+      cid = await startUserContainer(username, cfg, (msg) => log(username, msg, cfg));
       log(username, "Container started — waiting for supervisor and Next.js to become healthy (npm install may run)…", cfg);
-      await waitForHealthy(username, STARTUP_TIMEOUT_MS);
+      await waitForHealthy(username, cfg, STARTUP_TIMEOUT_MS);
     } catch (err) {
       // Self-heal: a stopped container often can't be started after infra
-      // changes — most commonly it references a network ID that no longer exists
-      // once `docker compose` rebuilt/recreated bos-net ("network … not found").
-      // Recreate it fresh against the current network.
+      // changes — most commonly it references a network ID that no longer
+      // exists ("network … not found"). Recreate it fresh on its own network.
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[bastion] [${username}] Start failed, recreating container:`, msg);
       log(username, `Start failed (${msg}) — recreating container against current network…`, cfg);
@@ -199,7 +224,7 @@ async function _getOrProvision(username: string, cfg: Config): Promise<void> {
     // several minutes with no explanation.
     const containerId = await provisionUser(username, cfg, (msg) => log(username, msg, cfg));
     log(username, "Container created — waiting for supervisor and Next.js to become healthy (npm install will run on first start)…", cfg);
-    await waitForHealthy(username, STARTUP_TIMEOUT_MS);
+    await waitForHealthy(username, cfg, STARTUP_TIMEOUT_MS);
     log(username, "Instance is ready!", cfg);
     updateState(username, { containerId, status: "running", error: undefined, lastActive: Date.now() }, cfg);
   } catch (err) {
@@ -231,10 +256,17 @@ export function touchInstance(username: string): void {
  */
 export async function stopInstance(username: string, reason = "explicit request"): Promise<void> {
   // Re-inspect by name so we use the current container ID, not a stale one.
-  const info = await inspectContainer(containerName(username)).catch(() => null);
+  // A daemon that cannot answer is an error, never "not running": callers act
+  // on a stop (a data wipe deletes data/ next), so a failed one must reach them.
+  const info = await inspectContainer(containerName(username));
   if (info?.State.Running) {
     log(username, `Stopping container (${reason})…`, _cfg);
-    await stopContainer(info.Id).catch(console.error);
+    try {
+      await stopContainer(info.Id);
+    } catch (err) {
+      log(username, `ERROR: the container could not be stopped: ${(err as Error).message}`, _cfg);
+      throw err;
+    }
     log(username, "Container stopped.", _cfg);
   } else {
     log(username, `Stop requested (${reason}) but container is not running.`, _cfg);
@@ -280,7 +312,12 @@ export async function refreshHealth(username: string, cfg: Config): Promise<Inst
   // Never fight an in-flight provision/start for ownership of the status field.
   if (state?.status === "provisioning" || inFlight.has(username)) return state;
 
-  const info = await inspectContainer(containerName(username)).catch(() => null);
+  // A daemon that cannot answer leaves the state "unknown" (what it is), and
+  // says why — a poll has no caller to throw to.
+  const info = await inspectContainer(containerName(username)).catch((err: unknown) => {
+    console.error(`[bastion] [${username}] health check could not inspect the container:`, err);
+    return null;
+  });
   if (!info) {
     updateState(username, { status: "unknown", containerId: undefined, health: null, healthCheckedAt: Date.now() }, cfg);
     return instances.get(username);
@@ -290,7 +327,7 @@ export async function refreshHealth(username: string, cfg: Config): Promise<Inst
     return instances.get(username);
   }
 
-  const health = await fetchSupervisorHealth(username);
+  const health = await fetchSupervisorHealth(username, cfg);
   const serving = health?.ok === true;
   const previous = instances.get(username)?.status;
   updateState(username, {
@@ -318,29 +355,75 @@ export function getInstanceState(username: string): InstanceState | undefined {
   return instances.get(username);
 }
 
+/** Put one instance into a known state for a test, without Docker and without
+ *  persisting. Returns the restore function — call it in `finally`. */
+export function _setInstanceStateForTests(username: string, state: Omit<InstanceState, "username">): () => void {
+  const previous = instances.get(username);
+  instances.set(username, { ...state, username });
+  return () => {
+    if (previous) instances.set(username, previous);
+    else instances.delete(username);
+  };
+}
+
 export function getAllInstances(): InstanceState[] {
   return [...instances.values()];
 }
 
 export async function reconcileOnStartup(cfg: Config): Promise<void> {
-  const running = await listBosContainers();
-  for (const c of running) {
-    const username = c.name.replace(/^bos-/, "");
-    // Proactively repair a stale bos-net attachment (most commonly left behind
-    // by a `docker compose down`/`up` cycle recreating the network with a new
-    // ID) before any login attempt can reach this container. Best-effort: if
-    // it fails, getOrProvision's existing recreate-and-heal fallback still
-    // covers it on first use. See 024 FR-019.
-    await reconcileNetworkAttachment(c.id, cfg.bosNet).catch((err) => {
-      console.error(`[bastion] [${username}] startup network reconcile failed (non-fatal):`, err);
-    });
-    const status: InstanceStatus = c.status === "running" ? "running" : "stopped";
+  // Only containers the Bastion created for a user — a Compose sibling named
+  // bos-* (the Bastion's own container under a project called "bos") is not
+  // one, and is never moved or stopped (listUserContainers).
+  const containers = await listUserContainers();
+  for (const c of containers) {
+    const username = c.username;
+    // Migration and repair in one: every container goes onto its own network
+    // and off every other — `bos-net` for one an older Bastion created, a
+    // recreated network for one whose stored id went stale — before any login
+    // can reach it. The Bastion (re)joins each user's network here too: a
+    // recreated Bastion container starts on bos-net alone.
+    let status: InstanceStatus = c.status === "running" ? "running" : "stopped";
+    try {
+      await placeOnUserNetwork(c.id, username);
+    } catch (err) {
+      console.error(`[bastion] [${username}] could not put the container on its own network:`, err);
+      if (status === "running") {
+        await containUnisolated(username, c.id, cfg);
+        status = "stopped";
+      }
+    }
     updateState(username, { containerId: c.id, status, lastActive: Date.now() }, cfg);
   }
   // Anything in our map with no matching Docker container is truly gone.
   for (const [username] of instances) {
-    const found = running.find((c) => c.name === `bos-${username}`);
+    const found = containers.find((c) => c.username === username);
     if (!found) updateState(username, { containerId: undefined, status: "unknown" }, cfg);
+  }
+}
+
+/** Put a running container on its own network, or stop it and throw. */
+async function isolateRunning(username: string, containerId: string, cfg: Config): Promise<void> {
+  try {
+    await placeOnUserNetwork(containerId, username);
+  } catch (err) {
+    // Not ours to stop: a container the Bastion did not create.
+    if (err instanceof NotAUserContainerError) throw err;
+    await containUnisolated(username, containerId, cfg);
+    throw new Error(`${containerName(username)} could not be put on its own network, so it was stopped: ${(err as Error).message}`, { cause: err });
+  }
+}
+
+/** A running container that could not be isolated is reachable from other
+ *  users' containers — stop it. Its next start goes through
+ *  startUserContainer, which isolates it or fails visibly. */
+async function containUnisolated(username: string, containerId: string, cfg: Config): Promise<void> {
+  log(username, "Container could not be put on its own network — stopping it so no other user's container can reach it.", cfg);
+  await stopContainer(containerId);
+  const after = await inspectContainer(containerId);
+  if (after?.State.Running) {
+    const msg = `${containerName(username)} could not be isolated AND could not be stopped — it is still reachable on a shared network`;
+    console.error(`[bastion] [${username}] ${msg}`);
+    logStore.append(username, `ERROR: ${msg}`);
   }
 }
 
@@ -416,13 +499,29 @@ function persistInstancesToDisk(cfg: Config): void {
   }
 }
 
+/** Load the registry cache. Only a missing file is "no registry yet". A file
+ *  that cannot be read, is not JSON or is not a list of instances is logged
+ *  with its cause, naming it, and the registry starts empty — a deliberate
+ *  containment: instances.json is only a cache of what Docker knows, which
+ *  reconcileOnStartup rebuilds (and persists over the damaged file), so
+ *  failing start-up over it would take sign-in from every user for nothing
+ *  that cannot be recovered (tests/bastion/instances-registry-damaged.test.ts). */
 function loadInstancesFromDisk(cfg: Config): void {
   const file = path.join(cfg.dataDir, "instances.json");
+  let data: unknown;
   try {
-    const data = JSON.parse(fs.readFileSync(file, "utf8")) as InstanceState[];
-    for (const s of data) {
-      // Load as "unknown" — reconcileOnStartup will correct the status.
-      instances.set(s.username, { ...s, status: "unknown" });
-    }
-  } catch { /* no file yet */ }
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    console.error(`[bastion] the instance registry ${file} could not be loaded — starting empty; reconcileOnStartup rebuilds it from Docker:`, err);
+    return;
+  }
+  if (!Array.isArray(data) || !data.every((s) => s && typeof s === "object" && typeof (s as InstanceState).username === "string")) {
+    console.error(`[bastion] the instance registry ${file} is not a list of instances — starting empty; reconcileOnStartup rebuilds it from Docker`);
+    return;
+  }
+  for (const s of data as InstanceState[]) {
+    // Load as "unknown" — reconcileOnStartup will correct the status.
+    instances.set(s.username, { ...s, status: "unknown" });
+  }
 }

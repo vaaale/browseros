@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createReadStream } from "fs";
 import { Readable } from "stream";
 import { getDocAsset } from "@/lib/docs/store";
+import { INERT_CONTENT_HEADERS } from "@/os/app-sandbox";
 
 // Serves the images a documentation page embeds.
 //
@@ -35,8 +36,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ path: string[]
       // third-party content on BOS's own origin. `default-src 'none'` is what
       // stops an SVG navigated to directly from running script there; nosniff
       // stops the content type being second-guessed.
-      "Content-Security-Policy": "default-src 'none'; sandbox",
-      "X-Content-Type-Options": "nosniff",
+      ...INERT_CONTENT_HEADERS,
       // Not cached: the docs root follows the active feature branch and each
       // preview worktree, so the same URL legitimately means different bytes
       // per version — and a stale screenshot is the exact failure this route

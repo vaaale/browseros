@@ -5,6 +5,8 @@ import { useOSStore } from "@/store/os-provider";
 import { useAgentSpeaking } from "@/lib/voice/client/status-store";
 import { patchVoiceConfig } from "@/lib/voice/client/config-store";
 import type { AppProps } from "@/components/apps/types";
+import { IframeApp } from "@/components/apps/IframeApp";
+import type { AppManifest } from "@/os/types";
 
 // Host for a voice engine's visual surface (036). BOS owns the lifecycle; the
 // surface only renders media and reports what it is doing:
@@ -32,14 +34,28 @@ interface SurfaceMessage {
   message?: string;
 }
 
+type PresenceState = "open" | "playing" | "stopped" | "closed";
+
+async function sendPresence(engineId: string, state: PresenceState, sessionId?: string) {
+  const response = await fetch("/api/voice/presence", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ engineId, state, sessionId }),
+  });
+  const result = await response.json() as { app?: AppManifest; sessionId?: string; error?: string };
+  if (!response.ok) throw new Error(result.error ?? `Presence request failed (HTTP ${response.status})`);
+  return result;
+}
+
 export function PresenceApp({ windowId, params }: AppProps) {
   const engineId = typeof params?.engineId === "string" ? params.engineId : "";
-  const url = typeof params?.url === "string" ? params.url : "";
   const label = typeof params?.label === "string" ? params.label : "";
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const sessionIdRef = useRef<string>("");
   const playingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<{ engineId: string; app: AppManifest } | null>(null);
+  const app = resolved?.engineId === engineId ? resolved.app : null;
   const speaking = useAgentSpeaking();
   const resize = useOSStore((s) => s.resize);
   const move = useOSStore((s) => s.move);
@@ -53,16 +69,18 @@ export function PresenceApp({ windowId, params }: AppProps) {
     iframeRef.current?.contentWindow?.postMessage({ ...message, pluginId: engineId }, "*");
   }, [engineId]);
 
-  const signal = useCallback(async (state: "open" | "playing" | "stopped" | "closed") => {
+  const signal = useCallback(async (state: "playing" | "stopped") => {
+    const sessionId = sessionIdRef.current;
+    if (!sessionId) return;
     try {
-      const res = await fetch("/api/voice/presence", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ engineId, state, sessionId: sessionIdRef.current || undefined }),
-      }).then((r) => r.json() as Promise<{ sessionId?: string; error?: string }>);
-      if (res.sessionId) sessionIdRef.current = res.sessionId;
-      if (res.error) setError(res.error);
-    } catch { /* a missed renew just lets the lease lapse — the safe direction */ }
+      await sendPresence(engineId, state, sessionId);
+    } catch (err) {
+      // A failed renewal lets the lease expire and returns speech to BOS.
+      if (sessionIdRef.current === sessionId) {
+        playingRef.current = false;
+        setError((err as Error).message);
+      }
+    }
   }, [engineId]);
 
   // Session open for as long as this window exists. The "closed" signal is what
@@ -70,9 +88,26 @@ export function PresenceApp({ windowId, params }: AppProps) {
   // never leave audio routed into the void.
   useEffect(() => {
     if (!engineId) return;
-    void signal("open");
-    return () => { void signal("closed"); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per window
+    let disposed = false;
+    let opened: string | undefined;
+    const close = (id: string) => sendPresence(engineId, "closed", id).catch((err: unknown) => {
+      console.error("Could not close Presence session", err);
+    });
+    void sendPresence(engineId, "open").then(({ sessionId, app }) => {
+      if (!sessionId || !app?.url) throw new Error("Presence did not return an installed app.");
+      if (disposed) return close(sessionId);
+      opened = sessionId;
+      sessionIdRef.current = sessionId;
+      setResolved({ engineId, app });
+    }).catch((err: unknown) => {
+      if (!disposed) setError((err as Error).message);
+    });
+    return () => {
+      disposed = true;
+      playingRef.current = false;
+      sessionIdRef.current = "";
+      if (opened) void close(opened);
+    };
   }, [engineId]);
 
   // Renew while the surface reports it is rendering.
@@ -132,23 +167,20 @@ export function PresenceApp({ windowId, params }: AppProps) {
   // Forward speaking state so the face can animate while the agent talks.
   useEffect(() => {
     post({ type: "bos-surface-speaking", speaking });
-  }, [speaking, post]);
+  }, [speaking, post, app]);
 
   return (
     <div className="relative h-full w-full bg-black" data-testid="presence-surface">
-      {url ? (
-        // Same-origin on purpose: this HTML is served by a BOS plugin, and a
-        // plugin already runs as trusted server-side code — sandboxing its own
-        // page would buy nothing and would block it from reaching its routes.
-        <iframe
-          ref={iframeRef}
-          src={url}
-          className="h-full w-full border-0"
-          sandbox="allow-scripts allow-same-origin"
-          title="Assistant presence"
+      {app ? (
+        <IframeApp
+          windowId={windowId}
+          appId={app.id}
+          params={{ url: app.url, origin: app.origin, capabilities: app.capabilities }}
+          frameRef={iframeRef}
+          allow="autoplay *"
         />
       ) : (
-        <p className="p-3 text-xs text-white/50">No presence surface configured.</p>
+        <p className="p-3 text-xs text-white/50">{engineId ? "Opening Presence..." : "No presence surface configured."}</p>
       )}
       {error && (
         <div className="absolute inset-0 flex flex-col justify-end gap-1.5 bg-black/85 p-2.5 text-[11px] text-rose-200">

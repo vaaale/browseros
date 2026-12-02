@@ -19,7 +19,10 @@ import { join, delimiter } from "node:path";
 
 const FAKE_SERVER_BODY = `#!/usr/bin/env node
 import http from "node:http";
+import { writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
+// FAKE_ARGV_FILE: record how the Supervisor invoked the server.
+if (process.env.FAKE_ARGV_FILE) writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(args));
 const port = Number(args[args.indexOf("-p") + 1]);
 const server = http.createServer((req, res) => {
   if (req.url === "/api/health") {

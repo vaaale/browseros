@@ -6,8 +6,8 @@ import type { AppProps } from "@/components/apps/types";
 import { registerAppSurfaceTools } from "@/lib/assistant/client/surface-tools";
 import { registerSurfaceAgent } from "@/lib/assistant/client/surface-agents";
 import { uiPreviewSurfaceTools } from "./agent-tools-v2";
-import { bosA2UICatalog } from "./catalog";
-import { applySurfaceAction, type A2UIActionMessage } from "./surface-actions";
+import { bosA2UICatalog } from "@/components/a2ui/catalog";
+import { applySurfaceAction, type A2UIActionMessage } from "@/lib/a2ui/surface-actions";
 
 type PushOps = (operations: Record<string, unknown>[]) => void;
 
@@ -161,7 +161,18 @@ export default function UIPreviewApp({ windowId }: AppProps) {
     const handled = applySurfaceAction(message, {
       pushOps: (ops) => pushOpsRef.current?.(ops),
       openUrl: (url) => window.open(url, "_blank", "noopener,noreferrer"),
+      refuse: (reason) => {
+        void import("@/lib/logging/client/browser-logger").then(({ clog }) => clog("warn", "ui-preview.action", reason));
+      },
     });
+    // A design surface has no one to send to: its Send buttons are part of the
+    // mockup. Recorded, so a click is never a silent nothing.
+    if (handled === "submit") {
+      void import("@/lib/logging/client/browser-logger").then(({ clog }) =>
+        clog("debug", "ui-preview.action", "submit on a design surface — nothing to send it to"),
+      );
+      return;
+    }
     if (!handled && message?.userAction?.name) {
       void import("@/lib/logging/client/browser-logger").then(({ clog }) =>
         clog("debug", "ui-preview.action", "unhandled surface action", { name: message.userAction?.name }),

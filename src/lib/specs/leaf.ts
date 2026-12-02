@@ -22,7 +22,15 @@ import type { MethodDescriptor, SectionSpec } from "./method/types";
  *  descriptor may declare several sections with different markers (OpenSpec's
  *  changes/ and specs/ do not use the same one). */
 export function leafMarkers(descriptor: MethodDescriptor): string[] {
-  return [...new Set(descriptor.sections.map((s) => s.leafMarker))];
+  return [...new Set(descriptor.sections.flatMap(markersOf))];
+}
+
+/** Every file that makes a directory a unit in ONE section: its `leafMarker`
+ *  (what BOS writes on create) and any `alsoLeafMarkers` — 081 D8: OpenSpec's
+ *  own `new change` writes `.openspec.yaml`, not `proposal.md`, and the change
+ *  exists from that moment. */
+function markersOf(section: SectionSpec): string[] {
+  return [section.leafMarker, ...(section.alsoLeafMarkers ?? [])];
 }
 
 /** THE section rule: which section owns a store-relative path.
@@ -69,8 +77,26 @@ export function isLeafListing(
   descriptor: MethodDescriptor,
   relPath?: string,
 ): boolean {
-  const markers = relPath === undefined ? leafMarkers(descriptor) : [sectionFor(descriptor, relPath).leafMarker];
+  const markers = relPath === undefined ? leafMarkers(descriptor) : markersOf(sectionFor(descriptor, relPath));
   return entries.some((e) => e.type === "file" && markers.includes(e.name));
+}
+
+/** THE leaf test for a listed directory: the listing, plus — by stat — any
+ *  marker the listing cannot show. A spec listing hides dot-files (`.git`,
+ *  `.DS_Store`), and OpenSpec's own marker is one: `.openspec.yaml` (081 D8). */
+export async function isLeafAt(
+  storeId: string,
+  relPath: string,
+  entries: { type: string; name: string }[],
+  descriptor: MethodDescriptor,
+  /** Read through this branch — an item's (087), like its listing. */
+  ctx?: specfs.SpecCtx,
+): Promise<boolean> {
+  if (isLeafListing(entries, descriptor, relPath)) return true;
+  for (const marker of markersOf(sectionFor(descriptor, relPath))) {
+    if (marker.startsWith(".") && (await specfs.exists(`${storeId}/${relPath}/${marker}`, ctx))) return true;
+  }
+  return false;
 }
 
 /** Leaf test by STAT — for a path we have not listed. */

@@ -23,7 +23,7 @@ export interface BriefInput {
    *  a spec (clarification C3): the `specify` step must produce a real spec.md
    *  from it. */
   reportBody: string;
-  /** Set for class e; absent for class d-bis (which delivers via app_build). */
+  /** Set for class e and d-bis (071: an app fix rides a branch scoped to the item and its marketplace). */
   featureBranch?: string;
 }
 
@@ -135,14 +135,19 @@ function coreDelivery(record: HealingCase, featureBranch: string): string[] {
   ];
 }
 
-/** Class d-bis: the user owns the item, so the fix ships as an `app_build`. */
-function appDelivery(record: HealingCase): string[] {
+/** Class d-bis: the user owns the item, so the fix ships as an `app_build`,
+ *  on a feature branch scoped to the item and the marketplace it lives in
+ *  (071) — `app_build` refuses without one, and this run cannot ask. */
+function appDelivery(record: HealingCase, branch: string): string[] {
   const appId = record.appId ?? "(the item id from the report)";
+  const where = record.marketplaceId ? `data/user-marketplaces/${record.marketplaceId}/items/${appId}/` : `the marketplace it lives in`;
   return [
     "## Delivery — a user-owned marketplace item, via `app_build`",
     "",
-    `This fix targets the user-owned item \`${appId}\` in \`data/user-apps/items/${appId}/\`.`,
-    "It is NOT a BOS-source change: there is no feature branch and no Supervisor preview.",
+    `This fix targets the user-owned item \`${appId}\` in \`${where}\`.`,
+    `The feature branch \`${branch}\` is ALREADY the active feature branch on this conversation, scoped to that item`,
+    `and its marketplace — do NOT call \`dev_branch_request\`: it opens an elicitation card nothing will answer in this run.`,
+    "It is not a change to BOS's own source: `app_build` writes the item onto that branch, and it promotes with it.",
     "",
     "Delegate the code change with `agent_delegate` + `contentOnly` into a fresh staging",
     "directory laid out as the item root, then call `app_build` with the item's EXISTING",
@@ -156,7 +161,7 @@ function appDelivery(record: HealingCase): string[] {
 /** The full first-user-message for the autonomous BS conversation. */
 export function buildAutonomousBrief(input: BriefInput): string {
   const { record, cfg, reportBody, featureBranch } = input;
-  const branch = featureBranch ?? (record.scopeClass === "e" ? selfHealBranchFor(record.id) : undefined);
+  const branch = featureBranch ?? (record.scopeClass === "e" || record.scopeClass === "d-bis" ? selfHealBranchFor(record.id) : undefined);
   return [
     `# Self-heal fix — case ${humanCaseId(record.id)}`,
     "",
@@ -183,7 +188,7 @@ export function buildAutonomousBrief(input: BriefInput): string {
     "",
     ...developerMandate(cfg),
     "",
-    ...(record.scopeClass === "d-bis" ? appDelivery(record) : coreDelivery(record, branch ?? selfHealBranchFor(record.id))),
+    ...(record.scopeClass === "d-bis" ? appDelivery(record, branch ?? selfHealBranchFor(record.id)) : coreDelivery(record, branch ?? selfHealBranchFor(record.id))),
     "",
     "## Documentation (Constitution VI)",
     "",

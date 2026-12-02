@@ -50,7 +50,7 @@ test("concurrent writes to different keys all survive", async () => {
     expect(Object.keys(data).sort()).toEqual([...keys].sort());
     for (const key of keys) expect(data[key]).toBe(`${key}-value`);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -66,7 +66,7 @@ test("the last write to the SAME key wins, and nothing else is disturbed", async
     expect(data.k).toBe("second");
     expect(data.keep).toBe("kept");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -86,7 +86,7 @@ test("a remove racing a set of another key removes only its own", async () => {
     expect(data.survivor).toBe("y");
     expect(data.fresh).toBe("z");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -103,6 +103,6 @@ test("apps keep separate namespaces, and an unusable app id is refused", async (
     const escape = await post({ app: "../etc", op: "set", key: "k", value: "nope" });
     expect(escape.status).toBe(400);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -2,7 +2,7 @@ import "server-only";
 import type { AssistantTool } from "../../tools";
 import { serverTool, schema } from "./util";
 import { status } from "@/lib/system/git";
-import { supervisorNextChanges } from "@/lib/devharness/supervisor";
+import { candidateOf, supervisorNextChanges } from "@/lib/devharness/supervisor";
 import { getConversationActiveFeatureBranch } from "@/lib/agent/conversations-server";
 
 // Read-only git status, ported from GitActions.tsx. Self-modification is owned
@@ -17,12 +17,11 @@ export function gitTools(): Record<string, AssistantTool> {
       schema(),
       async (_input, ctx) => {
         const base = await status();
-        const branch = await getConversationActiveFeatureBranch(ctx.conversationId).catch(() => undefined);
-        const sup = (await supervisorNextChanges(branch).catch(() => null)) as
-          | { ok?: boolean; candidate?: unknown }
-          | null;
-        const candidate = sup && sup.ok && sup.candidate ? sup.candidate : null;
-        return JSON.stringify({ ...base, candidate });
+        // Not caught: "could not tell the branch" must not read as "no branch".
+        const branch = await getConversationActiveFeatureBranch(ctx.conversationId);
+        // `call()` (devharness/supervisor.ts) already answers null — logged —
+        // when the Supervisor is absent or its request fails; it never rejects.
+        return JSON.stringify({ ...base, ...candidateOf(await supervisorNextChanges(branch)) });
       },
     ),
   };

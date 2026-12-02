@@ -6,6 +6,9 @@ import type { AutoSaveStatus as AutoSaveStatusValue } from "./hooks/useAutoSave"
 
 export interface AutoSaveStatusProps {
   status: AutoSaveStatusValue;
+  /** The failed save's cause, shown with the error — "Error" alone does not
+   *  say what to fix. */
+  error?: Error | null;
   className?: string;
 }
 
@@ -14,7 +17,7 @@ export interface AutoSaveStatusProps {
  * emerald "Saved" that fades out ~2s after success, transient "Saving…", and
  * a red error state that stays until the next save attempt.
  */
-export function AutoSaveStatus({ status, className }: AutoSaveStatusProps) {
+export function AutoSaveStatus({ status, error, className }: AutoSaveStatusProps) {
   // Retain the last non-idle status so the label keeps its text while it fades.
   const [shown, setShown] = useState<Exclude<AutoSaveStatusValue, "idle">>("saved");
   const [prevStatus, setPrevStatus] = useState<AutoSaveStatusValue>(status);
@@ -25,7 +28,7 @@ export function AutoSaveStatus({ status, className }: AutoSaveStatusProps) {
 
   const visible = status !== "idle";
 
-  const label = shown === "saving" ? "Saving…" : shown === "error" ? "Error" : "Saved";
+  const label = shown === "saving" ? "Saving…" : shown === "error" ? (error ? `Not saved: ${error.message}` : "Error") : "Saved";
   const color =
     shown === "saved" ? "text-emerald-400" : shown === "error" ? "text-red-400" : "text-white/60";
   const Icon = shown === "saving" ? Loader2 : shown === "error" ? AlertCircle : Check;

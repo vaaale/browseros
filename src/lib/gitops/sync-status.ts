@@ -1,10 +1,7 @@
 import "server-only";
-import { spawn } from "node:child_process";
-import path from "node:path";
-import { dataDir } from "@/os/data-dir";
 import { gitLogger } from "./logging";
-import { getMountStatus } from "./mount-manager";
-import { fetchRepo, hasUncommittedChanges, isMergeConflict } from "./git-ops";
+import { getMountStatus, mountCachePath } from "./mount-manager";
+import { fetchRepo, gitOrThrow, hasUncommittedChanges, isMergeConflict, notRestored, restore, runGitCommand } from "./git-ops";
 
 export interface SyncStatus {
   remoteName: string;
@@ -18,34 +15,7 @@ export interface SyncStatus {
 }
 
 function getRepoPath(remoteName: string): string {
-  return path.join(dataDir(), ".git-cache", remoteName);
-}
-
-function runGit(
-  args: string[],
-  opts: { cwd?: string } = {},
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolve) => {
-    const child = spawn("git", args, {
-      cwd: opts.cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", () => {
-      resolve({ stdout: "", stderr: "spawn failed", exitCode: 1 });
-    });
-    child.on("close", (code) => {
-      resolve({ stdout: stdout.trim(), stderr: stderr.trim(), exitCode: code ?? 1 });
-    });
-  });
+  return mountCachePath(remoteName);
 }
 
 export async function getSyncStatus(remoteName: string): Promise<SyncStatus> {
@@ -60,26 +30,13 @@ export async function getSyncStatus(remoteName: string): Promise<SyncStatus> {
     throw new Error(`Remote "${remoteName}" is not mounted`);
   }
 
+  // A fetch or a status that fails is the answer's failure, not "0 ahead, 0
+  // behind, nothing uncommitted" — read that way, every mount looked in sync
+  // (the routes report each mount's failure on its own row).
   const repoPath = getRepoPath(remoteName);
-  let localAhead = 0;
-  let localBehind = 0;
-  let lastFetched: string | null = null;
-
-  try {
-    const ab = await fetchRepo(repoPath, "origin", mount.branch);
-    localAhead = ab.ahead;
-    localBehind = ab.behind;
-    lastFetched = new Date().toISOString();
-  } catch {
-    gitLogger().warn({ op, remote: remoteName, error: { code: "FETCH_FAILED", message: "Fetch failed during sync status check" } });
-  }
-
-  let uncommitted = false;
-  try {
-    uncommitted = await hasUncommittedChanges(repoPath);
-  } catch {
-    // If we can't check (e.g. not a git repo), assume no changes.
-  }
+  const { ahead: localAhead, behind: localBehind } = await fetchRepo(repoPath, "origin", mount.branch);
+  const lastFetched = new Date().toISOString();
+  const uncommitted = await hasUncommittedChanges(repoPath);
 
   const status: SyncStatus = {
     remoteName,
@@ -109,28 +66,18 @@ export async function hasConflict(remoteName: string): Promise<boolean> {
     throw new Error(`Remote "${remoteName}" is not mounted`);
   }
 
-  try {
-    // Dry-run merge to detect conflicts without modifying working tree.
-    const { exitCode } = await runGit(
-      ["merge", "--no-commit", "--no-ff", `origin/${mount.branch}`],
-      { cwd: repoPath },
-    );
-
-    if (exitCode !== 0) {
-      // Abort the merge attempt.
-      await runGit(["merge", "--abort"], { cwd: repoPath });
-      gitLogger().info({ op, remote: remoteName });
-      return true;
-    }
-
-    // Clean up the merge attempt.
-    await runGit(["merge", "--abort"], { cwd: repoPath });
-    gitLogger().info({ op, remote: remoteName });
-    return false;
-  } catch {
-    gitLogger().warn({ op, remote: remoteName, error: { code: "CHECK_FAILED", message: "Conflict check failed" } });
-    return false;
+  // A dry-run merge, undone afterwards. Up to date leaves no merge to undo
+  // (git has no MERGE_HEAD then, and `merge --abort` would fail).
+  const result = await runGitCommand(["merge", "--no-commit", "--no-ff", `origin/${mount.branch}`], { cwd: repoPath });
+  const conflict = result.exitCode !== 0 && isMergeConflict(result);
+  if (result.exitCode !== 0 && !conflict) {
+    throw new Error(`Conflict check failed: ${result.stderr || result.stdout}`);
   }
+  const merging = (await runGitCommand(["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd: repoPath })).exitCode === 0;
+  const unrestored = merging ? notRestored(await restore([{ label: "merge --abort", run: () => gitOrThrow(["merge", "--abort"], { cwd: repoPath }) }])) : null;
+  if (unrestored) throw new Error(`Conflict check left a merge in progress. ${unrestored}`);
+  gitLogger().info({ op, remote: remoteName });
+  return conflict;
 }
 
 /** The working context for a VFS-mounted repo, so a conflict here escalates
@@ -168,14 +115,12 @@ export async function resolveConflict(
   const t0 = Date.now();
 
   if (strategy === "rebase") {
-    const { exitCode, stderr } = await runGit(
-      ["rebase", `origin/${mount.branch}`],
-      { cwd: repoPath },
-    );
+    const { exitCode, stdout, stderr } = await runGitCommand(["rebase", `origin/${mount.branch}`], { cwd: repoPath });
     if (exitCode !== 0) {
-      await runGit(["rebase", "--abort"], { cwd: repoPath });
+      const unrestored = notRestored(await restore([{ label: "rebase --abort", run: () => gitOrThrow(["rebase", "--abort"], { cwd: repoPath }) }]));
+      if (unrestored) throw new Error(`Rebase failed: ${stderr || stdout}\n${unrestored}`);
       const durationMs = Date.now() - t0;
-      if (isMergeConflict(stderr)) {
+      if (isMergeConflict({ stdout, stderr })) {
         gitLogger().warn({ op, remote: remoteName, durationMs, error: { code: "REBASE_CONFLICT", message: stderr } });
         return { status: "conflict" };
       }
@@ -189,14 +134,12 @@ export async function resolveConflict(
       throw new Error(`Rebase failed: ${stderr}`);
     }
   } else {
-    const { exitCode, stderr } = await runGit(
-      ["merge", `origin/${mount.branch}`],
-      { cwd: repoPath },
-    );
+    const { exitCode, stdout, stderr } = await runGitCommand(["merge", `origin/${mount.branch}`], { cwd: repoPath });
     if (exitCode !== 0) {
       const durationMs = Date.now() - t0;
-      if (isMergeConflict(stderr)) {
-        await runGit(["merge", "--abort"], { cwd: repoPath });
+      if (isMergeConflict({ stdout, stderr })) {
+        const unrestored = notRestored(await restore([{ label: "merge --abort", run: () => gitOrThrow(["merge", "--abort"], { cwd: repoPath }) }]));
+        if (unrestored) throw new Error(`Merge conflicted, and ${unrestored.charAt(0).toLowerCase()}${unrestored.slice(1)}`);
         gitLogger().warn({ op, remote: remoteName, durationMs, error: { code: "MERGE_CONFLICT", message: stderr } });
         return { status: "conflict" };
       }

@@ -1,5 +1,6 @@
 // Adopting a marketplace item's spec forks it into the user's OWN marketplace —
-// a new item in user-apps with a spec/ facet — on the active feature branch.
+// a new item in one of the user's marketplaces with a spec/ facet — on the
+// active feature branch (071: the one the branch is tied to).
 //
 // REPRODUCTION (2026-10-15, production, user "swon" with a fresh, local-only
 // user-specs): adopting "Falling Blocks" ran
@@ -16,7 +17,8 @@
 // branch.
 //
 // Adoption is a fork the user owns (028), and the user's own items live in
-// user-apps — so an adopted spec becomes a user-apps item, through the ONE
+// their marketplaces (071: `user-marketplaces/<id>`, was the one `user-apps`)
+// — so an adopted spec becomes an item there, through the ONE
 // item-creation path (createItemSpec → installItem), exactly like Build
 // Studio's "New app" and the agent's app_spec_create.
 //
@@ -28,10 +30,24 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFil
 import { useTestDataDir } from "../services/_test-env";
 import { adoptSpec } from "../../src/lib/marketplace/client";
 import { specTree } from "../../src/lib/specs/pipeline";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+import { registerClone } from "../fixtures/registered-marketplace";
 
 const BRANCH = "bos/testfixture-adopt";
 const MARKETPLACE = "testfixture-market";
 const ITEM = "falling-blocks";
+/** The user's OWN marketplace the fork lands in (071). */
+const OWN = "own";
+
+/** 071: the fork is created in the marketplace BRANCH is tied to — so the data
+ *  dir has one, and the branch is scoped to it as dev_branch_request records.
+ *  Returns its root. */
+async function ownMarketplace(dataDir: string): Promise<string> {
+  const root = makeMarketplace(dataDir, OWN);
+  await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: OWN });
+  return root;
+}
 
 /** A registered marketplace clone with one item whose spec/ facet holds a
  *  feature's worth of artifacts, one of them nested. */
@@ -55,18 +71,21 @@ function layOutMarketplace(dataDir: string, files: Record<string, string | Buffe
       items: [{ id: ITEM, name: "Falling Blocks", spec: { path: `items/${ITEM}/spec`, version: "0.0.0" } }],
     }),
   );
+  registerClone(dataDir, MARKETPLACE);
   return join(root, "items", ITEM);
 }
 
-test("adopting forks the item's whole spec folder into a new user-apps item", async () => {
+test("adopting forks the item's whole spec folder into a new item in the user's marketplace", async () => {
   const { dir, cleanup } = useTestDataDir("adopt-spec-fork");
   try {
+    const own = await ownMarketplace(dir);
     layOutMarketplace(dir);
     const adopted = await adoptSpec(MARKETPLACE, ITEM, { branch: BRANCH });
     expect(adopted.id).toBe(ITEM);
-    expect(adopted.specPath).toBe(`item-${ITEM}/spec.md`);
+    // 092: the adopted one-spec folder becomes the new app's first feature.
+    expect(adopted.specPath).toBe(`item-${ITEM}/001-${ITEM}/spec.md`);
 
-    const spec = join(dir, "user-apps", "items", ITEM, "spec");
+    const spec = join(own, "items", ITEM, "specs", `001-${ITEM}`);
     expect(readFileSync(join(spec, "spec.md"), "utf8")).toContain("A block-stacking game.");
     expect(readFileSync(join(spec, "plan.md"), "utf8")).toBe("# Plan\n");
     expect(readFileSync(join(spec, "e2e", "001-play.spec.ts"), "utf8")).toBe("// e2e\n");
@@ -77,13 +96,14 @@ test("adopting forks the item's whole spec folder into a new user-apps item", as
     const loose = existsSync(userSpecs) ? readdirSync(userSpecs).filter((e) => e.startsWith(ITEM)) : [];
     expect(loose).toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("the adopted spec is visible in the spec tree — what Build Studio renders", async () => {
   const { dir, cleanup } = useTestDataDir("adopt-spec-visible");
   try {
+    await ownMarketplace(dir);
     layOutMarketplace(dir);
     const adopted = await adoptSpec(MARKETPLACE, ITEM, { branch: BRANCH });
     const group = (await specTree()).find((g) => g.path === adopted.storePath);
@@ -91,19 +111,20 @@ test("the adopted spec is visible in the spec tree — what Build Studio renders
     expect(group?.owner).toBe("item");
     expect(JSON.stringify(group?.children ?? [])).toContain("spec.md");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("adopting without a feature branch is refused, and writes nothing", async () => {
   const { dir, cleanup } = useTestDataDir("adopt-spec-nobranch");
   try {
+    const own = await ownMarketplace(dir);
     layOutMarketplace(dir);
     await expect(adoptSpec(MARKETPLACE, ITEM, {})).rejects.toThrow(/feature branch/i);
-    expect(existsSync(join(dir, "user-apps", "items", ITEM))).toBe(false);
+    expect(existsSync(join(own, "items", ITEM))).toBe(false);
     expect(existsSync(join(dir, "specs", "user-specs", ITEM))).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -111,34 +132,39 @@ test("when the marketplace original is installed, the fork gets its own id", asy
   // One id, one install link: the fork cannot share the original's.
   const { dir, cleanup } = useTestDataDir("adopt-spec-installed");
   try {
+    const own = await ownMarketplace(dir);
     const original = layOutMarketplace(dir);
     mkdirSync(join(dir, "system"), { recursive: true });
     symlinkSync(original, join(dir, "system", ITEM));
 
     const adopted = await adoptSpec(MARKETPLACE, ITEM, { branch: BRANCH });
     expect(adopted.id).toBe(`${ITEM}-2`);
-    expect(existsSync(join(dir, "user-apps", "items", `${ITEM}-2`, "spec", "spec.md"))).toBe(true);
+    expect(existsSync(join(own, "items", `${ITEM}-2`, "specs", `001-${ITEM}-2`, "spec.md"))).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("a spec file that is not UTF-8 text is refused by name, before anything is written", async () => {
-  // installItem takes file contents as strings; decoding binary as UTF-8 would
-  // silently corrupt it. Refusing names the file instead.
+test("a spec file that is not UTF-8 text is adopted byte-for-byte", async () => {
+  // It used to be refused by name, because installItem took file contents as
+  // strings only and decoding binary as UTF-8 would corrupt it. Since 055 D-3
+  // item files are text OR bytes, so a spec's diagram travels with it intact.
   const { dir, cleanup } = useTestDataDir("adopt-spec-binary");
   try {
-    layOutMarketplace(dir, { "diagram.png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0xc3]) });
-    await expect(adoptSpec(MARKETPLACE, ITEM, { branch: BRANCH })).rejects.toThrow(/diagram\.png/);
-    expect(existsSync(join(dir, "user-apps", "items", ITEM))).toBe(false);
+    const own = await ownMarketplace(dir);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0xc3]);
+    layOutMarketplace(dir, { "diagram.png": png });
+    const adopted = await adoptSpec(MARKETPLACE, ITEM, { branch: BRANCH });
+    expect(readFileSync(join(own, "items", adopted.id, "specs", `001-${adopted.id}`, "diagram.png")).equals(png)).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("an item without a spec facet cannot be adopted", async () => {
   const { dir, cleanup } = useTestDataDir("adopt-spec-nospec");
   try {
+    await ownMarketplace(dir);
     layOutMarketplace(dir);
     const manifestPath = join(dir, "marketplace", MARKETPLACE, "marketplace.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -146,6 +172,6 @@ test("an item without a spec facet cannot be adopted", async () => {
     writeFileSync(manifestPath, JSON.stringify(manifest));
     await expect(adoptSpec(MARKETPLACE, "no-spec", { branch: BRANCH })).rejects.toThrow(/no adoptable spec/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -12,16 +12,20 @@
  *             (verified via the settings schema response; backend forcing is
  *              server-side and environment-gated, so we verify the API shape)
  */
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
+
+/** Dismiss the setup wizard if it is showing. `isVisible` answers false for a
+ *  missing element rather than throwing, so it needs no catch. */
+async function skipWizard(page: Page): Promise<void> {
+  const skip = page.getByRole("button", { name: "Skip" });
+  if (await skip.isVisible()) await skip.click();
+}
 
 // Extend the base fixture so tests can optionally intercept /api/system/session.
 const test = base.extend<{ page: ReturnType<typeof base.use> }>({
   page: async ({ page }, provide) => {
     await page.goto("/");
-    const skip = page.getByRole("button", { name: "Skip" });
-    if (await skip.isVisible().catch(() => false)) {
-      await skip.click().catch(() => {});
-    }
+    await skipWizard(page);
     await provide(page);
   },
 });
@@ -109,8 +113,7 @@ test.describe("Topbar — simulated multi-user mode", () => {
     );
 
     await page.goto("/");
-    const skip = page.getByRole("button", { name: "Skip" });
-    if (await skip.isVisible().catch(() => false)) await skip.click().catch(() => {});
+    await skipWizard(page);
 
     // Wait for the component to fetch and render.
     await expect(page.getByTitle("My profile")).toBeVisible({ timeout: 5000 });
@@ -127,8 +130,7 @@ test.describe("Topbar — simulated multi-user mode", () => {
     );
 
     await page.goto("/");
-    const skip = page.getByRole("button", { name: "Skip" });
-    if (await skip.isVisible().catch(() => false)) await skip.click().catch(() => {});
+    await skipWizard(page);
 
     await expect(page.getByTitle("My profile")).toBeVisible({ timeout: 5000 });
     const href = await page.getByTitle("My profile").getAttribute("href");
@@ -145,8 +147,7 @@ test.describe("Topbar — simulated multi-user mode", () => {
     );
 
     await page.goto("/");
-    const skip = page.getByRole("button", { name: "Skip" });
-    if (await skip.isVisible().catch(() => false)) await skip.click().catch(() => {});
+    await skipWizard(page);
 
     // Wait for the profile link to appear, then check the img src attribute.
     // We check the DOM attribute rather than visual visibility because the
@@ -155,6 +156,45 @@ test.describe("Topbar — simulated multi-user mode", () => {
     await expect(page.getByTitle("My profile")).toBeVisible({ timeout: 5000 });
     const img = page.locator('a[title="My profile"] img');
     await expect(img).toHaveAttribute("src", "/avatar/alice");
+  });
+});
+
+// ── Toolbar — failures are reported, not hidden ─────────────────────────────
+//
+// Both reads in MultiUserControls swallowed their failures:
+//
+//   fetch("/api/system/session").then((r) => r.json()).then(setSession).catch(() => {});
+//   await fetch("/logout", { method: "POST" }).catch(() => {});
+//   window.location.href = "/app/login";
+//
+// so a session read that failed looked like standalone mode, and a logout whose
+// POST never cleared the cookie still sent the user to the login page — while
+// they were, in fact, still logged in.
+
+test.describe("Topbar — failures", () => {
+  test("a failed session read is reported with its cause", async ({ page }) => {
+    await page.route("/api/system/session", (route) =>
+      route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "session store unavailable" }) }),
+    );
+    const errors: string[] = [];
+    page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+    await page.goto("/");
+    await expect.poll(() => errors.some((e) => e.includes("session store unavailable")), { timeout: 10_000 }).toBe(true);
+  });
+
+  test("a logout that failed keeps the user here and says so", async ({ page }) => {
+    await page.route("/api/system/session", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ multiUser: true, username: "testuser" }) }),
+    );
+    await page.route("/logout", (route) =>
+      route.fulfill({ status: 502, contentType: "application/json", body: JSON.stringify({ error: "bastion unreachable" }) }),
+    );
+    await page.goto("/");
+    await skipWizard(page);
+    await page.getByTitle("Log out").click();
+    await expect(page.getByRole("alert").filter({ hasText: "Log out failed" })).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole("alert").filter({ hasText: "Log out failed" })).toHaveAttribute("title", /bastion unreachable/);
+    expect(new URL(page.url()).pathname).toBe("/");
   });
 });
 

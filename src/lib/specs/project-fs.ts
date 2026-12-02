@@ -133,15 +133,13 @@ export class ProjectFS implements FSBackend {
       {
         hideDotfiles: false,
         startupSweep: false,
-        // A project's branch resolves to its WORKSPACE — a worktree of this
-        // repository — not to `<codeWorktree>/specs/<id>`, which is a BrowserOS
-        // preview's coupled-mount layout and does not exist for a `prj/*`
-        // branch (the preview routes refuse one by design).
-        branchRoot: async (branch) => {
-          const { supervisorWorkspaceBeginOrThrow } = await import("@/lib/devharness/supervisor");
-          const { worktree } = await supervisorWorkspaceBeginOrThrow(branch, store.id);
-          return { gitRoot: worktree };
-        },
+        // A registered repository: a `prj/*` branch resolves to its WORKSPACE —
+        // a worktree of this repository — not to `<codeWorktree>/specs/<id>`,
+        // which is a BrowserOS preview's coupled-mount layout and does not
+        // exist for a `prj/*` branch (the preview routes refuse one by design).
+        // The shared route (branch-route.ts) knows that by the kind; it is
+        // also what leaves a repository's root free of the Project rule.
+        kind: "arbitrary",
       },
     );
   }

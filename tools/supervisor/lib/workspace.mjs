@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { pathExists } from "./fsutil.mjs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -52,24 +53,6 @@ const exec = promisify(execFile);
 //
 // A step is BrowserOS-specific if it is specific to BrowserOS, not if it
 // happens to live in a BrowserOS-named function.
-
-/** Does `p` exist?
- *
- *  ENOENT/ENOTDIR is an ordinary "no" — a workspace that was never provisioned,
- *  or one a merge already removed. Anything else (EACCES, EIO, a dead mount) is
- *  a FAILURE and propagates: reporting it as absence is how a workspace that
- *  exists but cannot be read gets silently re-provisioned over the top of the
- *  agent's work.
- */
-async function pathExists(p) {
-  try {
-    await fs.access(p);
-    return true;
-  } catch (e) {
-    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return false;
-    throw e;
-  }
-}
 
 /** Every live workspace, keyed by branch. Runtime state only — a workspace is
  *  rediscoverable from disk (`reconcileWorkspaces`), so nothing here is
@@ -139,13 +122,21 @@ async function repoFor(repoId) {
   return { id: repoId, root: store.root, storeRoot: store.storeRoot, offset: store.offset, kind: "project" };
 }
 
+/** No workspace is recorded for a branch and none is on disk — the one
+ *  genuinely absent case, told apart from any other failure to resolve. */
+class NoWorkspaceError extends Error {
+  constructor(branch) {
+    super(`no project workspace is recorded for "${branch}", and none was found on disk.`);
+  }
+}
+
 /** The workspace record for `branch`, re-resolved from disk when this process
  *  did not provision it (a Supervisor restart empties the map). */
 async function resolve(branch, repoId) {
   const known = workspaces.get(branch);
   if (known && (!repoId || known.repoId === repoId)) return known;
   const id = repoId ?? (await discoverRepoId(branch));
-  if (!id) throw new Error(`no project workspace is recorded for "${branch}", and none was found on disk.`);
+  if (!id) throw new NoWorkspaceError(branch);
   const repo = await repoFor(id);
   const worktree = workspacePath(id, branch);
   const record = { branch, repoId: id, root: repo.root, worktree, repo };
@@ -467,9 +458,11 @@ export async function discardWorkspace(branch, repoId) {
   let w;
   try {
     w = await resolve(branch, repoId);
-  } catch {
+  } catch (err) {
     // Nothing recorded and no ref anywhere: discarding is already done. This is
-    // the one genuinely absent case, and it is idempotent by design.
+    // the one genuinely absent case, and it is idempotent by design. Any other
+    // failure to resolve is NOT "already discarded".
+    if (!(err instanceof NoWorkspaceError)) throw err;
     return { ok: true, warnings };
   }
   const repo = w.repo ?? (await repoFor(w.repoId));
@@ -516,7 +509,16 @@ export async function reconcileWorkspaces() {
     return { removed };
   }
 
-  const stores = await listSpecStores();
+  // Contained like the workspace-root read above: nothing is reclaimed on the
+  // strength of a listing that failed (a store it could not see would read as
+  // deregistered), and the Supervisor still boots.
+  let stores;
+  try {
+    stores = await listSpecStores();
+  } catch (e) {
+    slog("error", "reconcile", `project workspaces not reconciled this boot — ${e?.message || e}`);
+    return { removed };
+  }
   for (const repoDir of repoDirs) {
     if (!repoDir.isDirectory()) continue;
     const store = stores.find((s) => s.id === repoDir.name);

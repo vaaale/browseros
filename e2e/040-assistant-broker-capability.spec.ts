@@ -60,6 +60,7 @@ const APP_HTML = String.raw`<!doctype html>
   <div>tool: <b data-testid="tool"></b></div>
   <div>claimed: <b data-testid="claimed"></b></div>
   <div>finished: <b data-testid="finished"></b></div>
+  <div>storage: <b data-testid="storage"></b></div>
 <script>
 (function () {
   var set = function (id, v) {
@@ -67,7 +68,24 @@ const APP_HTML = String.raw`<!doctype html>
     if (el) el.textContent = String(v);
   };
 
-  var conversationId = "e2e-040-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  // The SDK replaces localStorage with its plain-object shim ONLY when the
+  // native one throws a SecurityError — which is browser behaviour, so only a
+  // real browser can prove the opaque-origin frame really gets the shim (055).
+  try {
+    set("storage", window.localStorage instanceof Storage ? "native" : "shim");
+  } catch (e) {
+    set("storage", "threw:" + ((e && e.name) || e));
+  }
+
+  // An app runs in its OWN conversations only (059): "app.<its id>.<uuid>". A
+  // BOS-style id is refused by name, which is what this fixture used to send
+  // after 059 landed. The app's id is the second segment of its own URL.
+  function uuid() {
+    var h = "";
+    for (var i = 0; i < 32; i++) h += Math.floor(Math.random() * 16).toString(16);
+    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-4" + h.slice(13, 16) + "-a" + h.slice(17, 20) + "-" + h.slice(20, 32);
+  }
+  var conversationId = "app." + location.pathname.split("/")[2] + "." + uuid();
   set("conv", conversationId);
 
   // Two scripted turns: the first emits a FRONTEND tool call (the surface tool
@@ -181,9 +199,9 @@ function installFixtureApp(id: string, name: string, capabilities: string[]): vo
 
 function removeFixtureApp(id: string): void {
   rmSync(path.join(DATA_DIR, "system", id), { force: true, recursive: true });
-  // Grants are BOS-owned state that deliberately survives uninstall — remove it
-  // too, or a re-run inherits a stale grant and the denial test passes for the
-  // wrong reason.
+  // Grants are BOS-owned state that the one uninstall removes; this fixture
+  // unlinks by hand, so it removes them too, or a re-run inherits a stale
+  // grant and the denial test passes for the wrong reason.
   rmSync(path.join(DATA_DIR, "system", "config", id), { force: true, recursive: true });
   rmSync(path.join(DATA_DIR, "marketplace", MARKETPLACE_ID, "items", id), { force: true, recursive: true });
 }
@@ -204,11 +222,14 @@ async function launchFixtureApp(page: Page, id: string): Promise<FrameLocator> {
 test.describe.configure({ mode: "serial" });
 
 test.describe("Assistant broker capability (040)", () => {
-  test.beforeAll(() => {
+  test.beforeAll(async ({ request }) => {
     // Declaring `assistant` in app.json is what makes it grantable (ADR-6); the
-    // grant itself is then migrated into BOS-owned state on first read.
+    // grant itself is the user's — given here the way Settings → Apps gives it.
+    // A declaration alone grants nothing (tests/apps/install-grants.test.ts).
     installFixtureApp(GRANTED_ID, GRANTED_NAME, ["assistant"]);
     installFixtureApp(UNGRANTED_ID, UNGRANTED_NAME, []);
+    const granted = await request.put(`/api/apps/${GRANTED_ID}/capabilities`, { data: { capabilities: ["assistant"] } });
+    expect(granted.ok(), await granted.text()).toBe(true);
   });
 
   test.afterAll(() => {
@@ -220,7 +241,7 @@ test.describe("Assistant broker capability (040)", () => {
   test("US1+US2/SC-001: a marketplace app runs a full agentic exchange through the broker", async ({ page }) => {
     test.setTimeout(120_000);
 
-    // Sanity: the grant migrated from the manifest declaration, and the app is
+    // Sanity: the app declares and was granted `assistant`, and the app is
     // marketplace-origin (so its iframe really is opaque-origin sandboxed).
     const caps = await page.request
       .get(`/api/apps/${GRANTED_ID}/capabilities`)
@@ -231,6 +252,10 @@ test.describe("Assistant broker capability (040)", () => {
     expect(apps.apps.find((a) => a.id === GRANTED_ID)?.origin).toBe("marketplace");
 
     const app = await launchFixtureApp(page, GRANTED_ID);
+
+    // The opaque-origin frame got the SDK's storage shim: its native
+    // localStorage threw a SecurityError, which is the only error that shims.
+    await expect(app.getByTestId("storage")).toHaveText("shim", { timeout: 30000 });
 
     // US1: the run started and text deltas streamed in over __bos_event.
     await expect(app.getByTestId("run")).not.toBeEmpty({ timeout: 30000 });
@@ -252,8 +277,9 @@ test.describe("Assistant broker capability (040)", () => {
 
     // The run really was server-owned: the transcript has a tool message.
     const conv = await app.getByTestId("conv").textContent();
+    // An app-owned conversation is readable by its owner only (059).
     const { messages } = await page.request
-      .get(`/api/assistant/conversations/${encodeURIComponent(conv ?? "")}/messages`)
+      .get(`/api/assistant/conversations/${encodeURIComponent(conv ?? "")}/messages`, { headers: { "x-bos-app": GRANTED_ID } })
       .then((r) => r.json());
     expect((messages as { role: string }[]).some((m) => m.role === "tool")).toBe(true);
   });

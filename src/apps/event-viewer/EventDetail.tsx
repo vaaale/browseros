@@ -1,18 +1,38 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, AlertTriangle, Check, RotateCw, Inbox } from "lucide-react";
+import { ArrowLeft, AlertTriangle, Check, ChevronDown, RotateCw, Inbox } from "lucide-react";
 import { AppIcon } from "@/components/desktop/icons";
 import { subscribeEventStream } from "@/components/desktop/subscribeEventStream";
 import type { EventFullView } from "@/lib/events/types";
 import { relTime, formatValue, MetaChip } from "./format";
+import { associationsClient } from "@/lib/os-client";
+import type { CapableApp, CapableEventApp, EventAnswer, FileAnswer } from "@/os/associations";
 
-// The generic (default) event detail view (FR-017) — always available, and
-// the ONLY detail rendered inside the viewer: a resolved UI handler instead
-// launches its owning app's window via launch() (design.md §3.5), so by
-// construction this component only renders for the zero-UI-handler case.
-export function EventDetail({ eventId, onBack }: { eventId: string; onBack: () => void }) {
+// The event's own detail view (FR-017) — the fallback of Open: an event whose type
+// has an associated app opens THAT app (launch(), design.md §3.5), so this renders
+// when nothing is set for the type (086). It is also where Open with lives: every
+// app that can handle the event, and — for an event that refers to a file — that
+// file's Open and Open with.
+export function EventDetail({
+  eventId,
+  onBack,
+  onPickApp,
+  onOpenFile,
+  onPickFileApp,
+  onChangeDefault,
+}: {
+  eventId: string;
+  onBack: () => void;
+  onPickApp: (app: CapableEventApp, event: { id: string; type: string; sequence: number }) => void;
+  onOpenFile: (answer: FileAnswer) => void;
+  onPickFileApp: (app: CapableApp, file: { path: string; mime: string }) => void;
+  onChangeDefault: (type: string) => void;
+}) {
   const [event, setEvent] = useState<EventFullView | null>(null);
+  const [answer, setAnswer] = useState<EventAnswer | null>(null);
+  const [answerError, setAnswerError] = useState<string | null>(null);
+  const [fileWithOpen, setFileWithOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
 
@@ -34,6 +54,18 @@ export function EventDetail({ eventId, onBack }: { eventId: string; onBack: () =
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, [load]);
+
+  // What Open does for this event and what Open with lists — asked once per event.
+  useEffect(() => {
+    let current = true;
+    associationsClient.event(eventId).then(
+      (a) => current && (setAnswer(a), setAnswerError(null)),
+      (err: Error) => current && setAnswerError(err.message),
+    );
+    return () => {
+      current = false;
+    };
+  }, [eventId]);
 
   useEffect(() => {
     const unsubscribe = subscribeEventStream((msg) => {
@@ -118,13 +150,103 @@ export function EventDetail({ eventId, onBack }: { eventId: string; onBack: () =
           </div>
         )}
 
-        <div className="mb-4 flex items-center gap-2 rounded-lg border border-sky-400/25 bg-sky-400/10 px-3 py-2 text-xs text-sky-200">
-          <Inbox size={14} className="shrink-0" />
-          <span>
-            No UI handler is registered for <span className="font-mono">{event.type}</span> — showing the generic
-            event view.
-          </span>
-        </div>
+        {answerError && (
+          <div className="mb-4 flex items-center gap-2 rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-xs text-amber-100" data-testid="event-answer-error">
+            <AlertTriangle size={14} className="shrink-0" />
+            <span className="flex-1">Could not look up the apps that can handle this event: {answerError}</span>
+          </div>
+        )}
+        {answer && !answer.open && (
+          <div className="mb-4 flex items-center gap-2 rounded-lg border border-sky-400/25 bg-sky-400/10 px-3 py-2 text-xs text-sky-200" data-testid="event-opened-here">
+            <Inbox size={14} className="shrink-0" />
+            <span className="flex-1">
+              Opened here because nothing is set for <span className="font-mono">{event.type}</span>.
+            </span>
+            <button type="button" onClick={() => onChangeDefault(event.type)} className="shrink-0 rounded bg-white/10 px-2 py-1 text-[11px] text-white hover:bg-white/20">
+              Set a default…
+            </button>
+          </div>
+        )}
+
+        {answer && (
+          <>
+            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-white/50">Open with</div>
+            <div className="mb-4 overflow-hidden rounded-lg border border-white/10 bg-white/[0.02]" data-testid="event-open-with-list">
+              {answer.file && "answer" in answer.file && (
+                <div className="border-t border-white/5 px-3 py-2.5 first:border-t-0" data-testid="event-file-row">
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/5 text-white/70">
+                      <AppIcon name={answer.file.answer.open?.icon ?? "Folder"} size={15} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-white/90">Open the file</div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-white/40">
+                        {answer.file.path} → {answer.file.answer.open?.label ?? "Files"}
+                      </div>
+                    </div>
+                    <button type="button" data-testid="event-open-file" onClick={() => onOpenFile((answer.file as { answer: FileAnswer }).answer)} className="rounded bg-white/10 px-2 py-1 text-[11px] hover:bg-white/20">
+                      Open
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="event-open-file-with"
+                      onClick={() => setFileWithOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded bg-white/10 px-2 py-1 text-[11px] hover:bg-white/20"
+                    >
+                      Open the file with… <ChevronDown size={10} />
+                    </button>
+                  </div>
+                  {fileWithOpen && (
+                    <div className="mt-2 flex flex-wrap gap-1.5 pl-10" data-testid="event-file-with-list">
+                      {answer.file.answer.capable.length === 0 && <span className="text-[11px] text-white/35">No app declared this file</span>}
+                      {answer.file.answer.capable.map((app) => (
+                        <button
+                          key={app.appId}
+                          type="button"
+                          data-testid="event-file-with-app"
+                          data-app={app.appId}
+                          onClick={() => onPickFileApp(app, (answer.file as { answer: FileAnswer }).answer)}
+                          className="inline-flex items-center gap-1.5 rounded bg-white/10 px-2 py-1 text-[11px] hover:bg-white/20"
+                        >
+                          <AppIcon name={app.icon} size={12} /> {app.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {answer.file && "error" in answer.file && (
+                <div className="flex items-center gap-2 border-t border-white/5 px-3 py-2.5 text-[11px] text-amber-200 first:border-t-0" data-testid="event-file-error">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span className="flex-1">
+                    The file this event refers to, <span className="font-mono">{answer.file.path}</span>, could not be opened: {answer.file.error}
+                  </span>
+                </div>
+              )}
+              {answer.fileProblem && (
+                <div className="flex items-center gap-2 border-t border-white/5 px-3 py-2.5 text-[11px] text-amber-200 first:border-t-0" data-testid="event-file-problem">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span className="flex-1">{answer.fileProblem}</span>
+                </div>
+              )}
+              {answer.capable.map((app) => (
+                <div key={app.appId} className="flex items-center gap-3 border-t border-white/5 px-3 py-2.5 first:border-t-0" data-testid="event-open-with-row" data-app={app.appId}>
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/10 text-violet-200">
+                    <AppIcon name={app.icon} size={15} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-white/90">{app.name}</div>
+                    <div className="mt-0.5 truncate text-[11px] text-white/40">{app.description ?? app.label}</div>
+                  </div>
+                  <button type="button" data-testid="event-open-with-open" onClick={() => onPickApp(app, answer.event)} className="rounded bg-white/10 px-2 py-1 text-[11px] hover:bg-white/20">
+                    Open
+                  </button>
+                </div>
+              ))}
+              {answer.capable.length === 0 && !answer.file && <div className="p-3 text-[11px] text-white/35">No installed app handles this event.</div>}
+            </div>
+          </>
+        )}
 
         <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-white/50">Payload</div>
         <div className="mb-4 overflow-hidden rounded-lg border border-white/10 bg-white/[0.02]">

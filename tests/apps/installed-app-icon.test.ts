@@ -19,6 +19,10 @@ import { join } from "path";
 import { mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
 import { installItem, installItemApp, listInstalledManifests, readApp } from "../../src/lib/apps/store";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+
+/** The user's own marketplace (071: `user-marketplaces/<id>/`, a git repo). */
+const ownMarketplace = (dir: string) => (existsSync(join(dir, "user-marketplaces", "own", ".git")) ? join(dir, "user-marketplaces", "own") : makeMarketplace(dir, "own"));
 
 /** An item installed the way 035 installs one: content wherever its marketplace
  *  put it, plus ONE symlink at system/<id>. `catalogIcon`/`manifestIcon` are the
@@ -28,7 +32,7 @@ function installFixture(
   opts: { id: string; name: string; marketplaceId?: string; catalogIcon?: string; manifestIcon?: string },
 ): void {
   const local = !opts.marketplaceId;
-  const cloneDir = local ? join(dir, "user-apps") : join(dir, "marketplace", opts.marketplaceId!);
+  const cloneDir = local ? ownMarketplace(dir) : join(dir, "marketplace", opts.marketplaceId!);
   const itemDir = join(cloneDir, "items", opts.id);
   mkdirSync(join(itemDir, "app"), { recursive: true });
   writeFileSync(join(itemDir, "app", "index.html"), "<!doctype html><title>x</title>");
@@ -40,7 +44,7 @@ function installFixture(
     join(cloneDir, "marketplace.json"),
     JSON.stringify(
       {
-        id: opts.marketplaceId ?? "user-apps",
+        id: opts.marketplaceId ?? "own",
         name: opts.marketplaceId ?? "my-marketplace",
         version: "1.0.0",
         items: [
@@ -77,7 +81,7 @@ test("a restart rehydrates the catalog icon, not the guess baked into app.json",
     expect(app).toBeTruthy();
     expect(app!.icon).toBe("TrendingUp");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -93,7 +97,7 @@ test("install and the next boot agree on the icon for a remote marketplace item"
     // What the next boot resolves. These must not disagree.
     expect((await readApp("workflows"))!.icon).toBe("Workflow");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -103,15 +107,16 @@ test("an item whose catalog entry declares no icon still falls back to its own a
     installFixture(dir, { id: "gadget", name: "Gadget", marketplaceId: "acme", manifestIcon: "Wrench" });
     expect((await readApp("gadget"))!.icon).toBe("Wrench");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("installItem persists a DECLARED icon and never a guessed one", async () => {
   const { dir, cleanup } = useTestDataDir("app-icon-install-item");
+  const own = ownMarketplace(dir);
   try {
     await installItem({ name: "Guessy", id: "guessy", files: { "app/index.html": "<p>hi</p>" } });
-    const guessed = JSON.parse(readFileSync(join(dir, "user-apps", "items", "guessy", "app", "app.json"), "utf8")) as Record<string, unknown>;
+    const guessed = JSON.parse(readFileSync(join(own, "items", "guessy", "app", "app.json"), "utf8")) as Record<string, unknown>;
     // A guess is a render-time fallback, not a durable declaration: persisting it
     // is what shadowed the catalog icon for both reported items.
     expect(guessed.icon).toBeUndefined();
@@ -119,29 +124,30 @@ test("installItem persists a DECLARED icon and never a guessed one", async () =>
     expect((await readApp("guessy"))!.icon).toBe("Puzzle");
 
     await installItem({ name: "Declared", id: "declared", icon: "Rocket", files: { "app/index.html": "<p>hi</p>" } });
-    const declared = JSON.parse(readFileSync(join(dir, "user-apps", "items", "declared", "app", "app.json"), "utf8")) as Record<string, unknown>;
+    const declared = JSON.parse(readFileSync(join(own, "items", "declared", "app", "app.json"), "utf8")) as Record<string, unknown>;
     expect(declared.icon).toBe("Rocket");
     expect((await readApp("declared"))!.icon).toBe("Rocket");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("rebuilding an installed item with a new icon updates its catalog entry", async () => {
   const { dir, cleanup } = useTestDataDir("app-icon-rebuild");
+  const own = ownMarketplace(dir);
   try {
     installFixture(dir, { id: "money", name: "Money", catalogIcon: "Puzzle", manifestIcon: "Puzzle" });
     // app_build for an already-installed item, declaring a different icon. The
     // catalog is the record the desktop resolves from, so it has to follow.
     await installItem({ name: "Money", id: "money", icon: "TrendingUp", files: { "app/index.html": "<p>v2</p>" } });
 
-    const catalog = JSON.parse(readFileSync(join(dir, "user-apps", "marketplace.json"), "utf8")) as {
+    const catalog = JSON.parse(readFileSync(join(own, "marketplace.json"), "utf8")) as {
       items: { id: string; app?: { icon?: string } }[];
     };
     expect(catalog.items.find((i) => i.id === "money")?.app?.icon).toBe("TrendingUp");
     expect((await readApp("money"))!.icon).toBe("TrendingUp");
-    expect(existsSync(join(dir, "user-apps", "items", "money", "app", "index.html"))).toBe(true);
+    expect(existsSync(join(own, "items", "money", "app", "index.html"))).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -140,6 +140,10 @@ The two BOS roles are:
 
 > Users without either role can still authenticate with Keycloak but will be treated as regular (non-admin) BOS users.
 
+> **Role changes take effect at the next sign-in.** The bastion reads a user's roles from the token Keycloak issues
+> when they sign in; it has no admin access to Keycloak to ask again. A user whose `bos-admin` role you remove keeps
+> admin access until their bastion session ends (they sign out, or 8 hours idle) and they sign in again.
+
 ### Step 6 — Log in
 
 Visit `http://localhost` (or your `PUBLIC_URL`). The bastion redirects to Keycloak's login page. After a successful login, Keycloak redirects back to the bastion with a token, the bastion provisions the user's container on first visit, and the user lands on their BOS desktop.
@@ -285,6 +289,14 @@ The bastion cannot reach Keycloak at `KEYCLOAK_ISSUER`. Check:
 ### Admin portal shows "User management is handled by Keycloak"
 
 This is expected behaviour in Keycloak mode. The bastion cannot create or delete Keycloak users — use the Keycloak admin console instead.
+
+### Cutting a user off at once
+
+Disabling or deleting a user in Keycloak stops their *next* sign-in, but a bastion session they already hold lasts
+until it ends. To end it now, also remove their entry from `keycloak-users.json` in the bastion's data volume
+(`docker compose exec bastion vi /data/keycloak-users.json`, or any editor): their very next request is signed out and
+no container is started for them. Keep the file valid JSON — a file the bastion cannot read makes every request fail
+with an error naming it until it is repaired.
 
 ---
 

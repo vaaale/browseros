@@ -1,17 +1,27 @@
 import "server-only";
 import * as vfs from "@/os/vfs";
 import { agentEmbeddingsFile } from "./paths";
-import { getProviderConfig, resolveEmbeddingConfig } from "@/lib/agent/provider";
-import { embed } from "@/lib/agent/llm";
+import {
+  embedTexts,
+  resolveEmbeddingEndpoint,
+  EmbeddingsNotConfiguredError,
+  EmbeddingsRequestError,
+} from "@/lib/agent/embeddings";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { logger } from "@/lib/logging";
 
 // Per-agent embedding cache (028-memory-curation-retrieval, T3, ADR-3). Dense
-// vectors are expensive to compute and cheap to cache — this wraps the
-// provider-agnostic `embed()` call with a sidecar JSON file keyed by the
+// vectors are expensive to compute and cheap to cache — this wraps BOS's one
+// embeddings call (`embedTexts`, 065) with a sidecar JSON file keyed by the
 // entry's content-hash id (topics.ts's hashId). Because the id IS a hash of
 // the entry's clean text, recompute-on-text-change (FR-013) falls out by
 // construction: unchanged text -> same id -> cache hit; changed text -> new
 // id -> miss -> recompute. Never inlined into a topic .md (would pollute the
 // human-readable file and count toward its budget).
+
+/** Memory search's bound per request (028 FR-016): an unreachable or
+ *  non-embedding endpoint must degrade the search, not hang it. */
+const MEMORY_EMBEDDING_TIMEOUT_MS = 8_000;
 
 interface CachedEmbedding {
   model: string;
@@ -28,22 +38,31 @@ function emptyCache(): EmbeddingCacheFile {
   return { model: "", entries: {} };
 }
 
+/** The agent's embedding cache — empty when there is none. A pure cache: a
+ *  damaged one is discarded and rebuilt (re-embedding costs calls, never
+ *  data), but logged so a recurring cause is visible. */
 async function readCache(agentId: string): Promise<EmbeddingCacheFile> {
+  let raw: string;
   try {
-    const raw = await vfs.readText(agentEmbeddingsFile(agentId));
-    const parsed = JSON.parse(raw) as Partial<EmbeddingCacheFile>;
-    return { model: parsed.model ?? "", entries: parsed.entries ?? {} };
-  } catch {
+    raw = await vfs.readText(agentEmbeddingsFile(agentId));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return emptyCache();
+    throw err;
+  }
+  const parsed = parseJsonOrUndefined(raw) as Partial<EmbeddingCacheFile> | null | undefined;
+  if (!parsed || typeof parsed !== "object") {
+    logger().warn("memory.embeddings", `embedding cache for ${agentId} is damaged — rebuilding it`, { bytes: raw.length });
     return emptyCache();
   }
+  return { model: parsed.model ?? "", entries: parsed.entries ?? {} };
 }
 
 async function writeCache(agentId: string, cache: EmbeddingCacheFile): Promise<void> {
   await vfs.writeText(agentEmbeddingsFile(agentId), JSON.stringify(cache));
 }
 
-// Per-agent write serialization so a burst of cold-cache embeds during one
-// search (bounded to top-K, see search.ts) doesn't clobber concurrent writes.
+// Per-agent write serialization, so two searches' cache writes (and a prune)
+// don't clobber each other.
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(agentId) ?? Promise.resolve();
@@ -52,41 +71,75 @@ function withLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Resolve (from cache, or by computing) the embedding for one topic entry.
- *  Returns `null` — never throws — when embeddings are disabled or the
- *  provider can't serve them; callers (search.ts) drop the dense term for
- *  this candidate and renormalize (FR-016). A cached vector computed under a
- *  since-changed embedding MODEL is treated as a miss and recomputed. */
-export async function getEmbedding(agentId: string, entry: { id: string; text: string }): Promise<number[] | null> {
-  const c = await getProviderConfig();
-  const resolved = resolveEmbeddingConfig(c);
-  const model = resolved.model;
-  if (!resolved.enabled || !model) return null;
+/** The dense vectors one search needs: the query's, and each candidate
+ *  entry's — from the cache, or computed. The query and every cache miss go in
+ *  ONE call to the one embeddings function (065 FR-003): one request on the
+ *  one-model host (G-5) where there used to be eleven concurrent ones. A cached
+ *  vector computed under a since-changed embedding MODEL is a miss.
+ *
+ *  `null` is memory's degradation DECISION (028 FR-016), made here, on the
+ *  typed errors: not configured → `null`, silently (embeddings are simply
+ *  off); the request failed → `null`, with the warning and its cause; and
+ *  anything else — a cache that cannot be read or written — propagates. The
+ *  8 s bound is memory's own: a search must not hang on a dead endpoint. */
+export async function denseVectors(
+  agentId: string,
+  query: string,
+  entries: readonly { id: string; text: string }[],
+): Promise<{ query: number[]; entries: Map<string, number[]> } | null> {
+  let model: string;
+  try {
+    model = (await resolveEmbeddingEndpoint()).model;
+  } catch (err) {
+    if (err instanceof EmbeddingsNotConfiguredError) return null;
+    throw err;
+  }
 
   const cache = await readCache(agentId);
-  const cached = cache.entries[entry.id];
-  if (cached && cached.model === model) return cached.vector;
+  const vectors = new Map<string, number[]>();
+  const misses: { id: string; text: string }[] = [];
+  for (const e of entries) {
+    const cached = cache.entries[e.id];
+    if (cached && cached.model === model) vectors.set(e.id, cached.vector);
+    else if (!misses.some((m) => m.id === e.id)) misses.push(e);
+  }
 
-  const vector = await embed(resolved, entry.text);
-  if (!vector) return null;
+  let result;
+  try {
+    result = await embedTexts([query, ...misses.map((m) => m.text)], {
+      caller: `memory:${agentId}`,
+      timeoutMs: MEMORY_EMBEDDING_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (err instanceof EmbeddingsNotConfiguredError) return null;
+    if (err instanceof EmbeddingsRequestError) {
+      logger().warn("memory.embeddings", "embedding request failed — search degrades to keyword + recency + importance", {
+        agentId,
+        model,
+        kind: err.kind,
+        error: err.message,
+      });
+      return null;
+    }
+    throw err;
+  }
+  const [queryVector, ...fresh] = result.vectors;
+  // The model changed between the cache read and the call: the hits are
+  // another model's vectors, so only what this call computed counts.
+  if (result.model !== model) vectors.clear();
 
-  await withLock(agentId, async () => {
-    const fresh = await readCache(agentId);
-    fresh.model = model;
-    fresh.entries[entry.id] = { model, dim: vector.length, vector };
-    await writeCache(agentId, fresh);
-  });
-  return vector;
-}
-
-/** Embed a search query. Same degradation contract as getEmbedding, but never
- *  cached (queries are one-shot; only entry text is durable content worth
- *  persisting a vector for). */
-export async function embedQuery(text: string): Promise<number[] | null> {
-  const c = await getProviderConfig();
-  const resolved = resolveEmbeddingConfig(c);
-  if (!resolved.enabled || !resolved.model) return null;
-  return embed(resolved, text);
+  if (misses.length > 0) {
+    await withLock(agentId, async () => {
+      const current = await readCache(agentId);
+      current.model = result.model;
+      misses.forEach((m, i) => {
+        current.entries[m.id] = { model: result.model, dim: fresh[i].length, vector: fresh[i] };
+      });
+      await writeCache(agentId, current);
+    });
+  }
+  misses.forEach((m, i) => vectors.set(m.id, fresh[i]));
+  return { query: queryVector, entries: vectors };
 }
 
 /** Drop cached vectors for ids no longer present in any current topic entry

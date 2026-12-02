@@ -56,7 +56,7 @@ async function openAssistant(page: Page): Promise<void> {
   if (await skip.isVisible().catch(() => false)) await skip.click().catch(() => {});
   await page.getByTestId("dock-chat").click();
   await expect(page.getByTestId("window-chat")).toBeVisible({ timeout: 20000 });
-  await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
+  await expect(page.getByTestId("window-chat").getByTestId("chat-textarea")).toBeVisible({ timeout: 15000 });
 }
 
 async function newConversation(page: Page): Promise<void> {
@@ -102,8 +102,8 @@ async function activeRunId(page: Page, convId: string): Promise<string | null> {
 /** Start a run and wait until it is parked mid-flight: the tool result is
  *  persisted and the run is still live. */
 async function startAndPark(page: Page, task: string): Promise<string> {
-  await page.getByTestId("chat-textarea").fill(task);
-  await page.getByTestId("chat-send-button").click();
+  await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(task);
+  await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
   const convId = await activeConversationId(page);
   expect(convId).toBeTruthy();
   await expect.poll(async () => (await persisted(page, convId)).at(-1)?.role, { timeout: 60000 }).toBe("tool");

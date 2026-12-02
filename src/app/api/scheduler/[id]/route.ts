@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readJsonBody } from "@/lib/http/json-body";
 import { logger } from "@/lib/logging";
 import {
   deleteJob,
@@ -44,12 +45,9 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  let body: Record<string, unknown>;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<Record<string, unknown>>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body: Record<string, unknown> = bodyResult.body;
   const updates: UpdateJobInput = {};
   if (typeof body.name === "string") updates.name = body.name;
   if (typeof body.deleteAfterExecution === "boolean") {
@@ -102,12 +100,9 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  let body: Record<string, unknown>;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
+  const bodyResult = await readJsonBody<Record<string, unknown>>(req);
+  if (!bodyResult.ok) return NextResponse.json({ error: bodyResult.error }, { status: 400 });
+  const body: Record<string, unknown> = bodyResult.body;
   const action = String(body.action ?? "");
   if (action === "pause") {
     const job = await pauseJob(id);

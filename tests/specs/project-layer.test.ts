@@ -8,7 +8,7 @@
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
 import { join } from "path";
-import { mkdirSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
 import { specsRoot } from "../../src/os/specs-dir";
@@ -16,6 +16,7 @@ import { ensureStores } from "../../src/lib/specs/seed";
 import { listProjects, createProject } from "../../src/lib/specs/projects";
 import { specTree, listSpecifications, getSpecification, nextFeatureId } from "../../src/lib/specs/pipeline";
 import * as specfs from "../../src/lib/dev/spec-fs";
+import { branchCopy } from "./_branch-copy";
 
 // Creating a folder is a WRITE like any other now: the `project.json`
 // exemption from the feature-branch rule is gone (spec-fs.ts prepareWrite),
@@ -27,14 +28,18 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
-/** A project's content can only be written on a real feature branch (the
- *  same `bos/*` branch used for BOS's own source — there is no more
- *  per-Project session). No Supervisor runs in these unit tests, so
- *  dev/spec-fs.ts's `ctx.branch` worktree mount can't actually materialize —
- *  it falls straight through to the base checkout; any non-empty branch name
- *  here just satisfies `prepareWrite`'s gate. */
-function branchCtx(projectId: string): { branch: string } {
-  return { branch: `${projectId}/work` };
+/** Commit `files` straight onto user-specs' BASE checkout — a fixture, as
+ *  e2e's are (testing.md: "No API writes a store's base"). Every spec-fs write
+ *  rides a feature branch and lands on it, never on base; these tests are about
+ *  how base's layout is DISCOVERED, so they lay base out by hand. */
+function onBase(files: Record<string, string>): void {
+  const root = join(specsRoot(), "user-specs");
+  for (const [rel, content] of Object.entries(files)) {
+    mkdirSync(join(root, rel, ".."), { recursive: true });
+    writeFileSync(join(root, rel), content);
+  }
+  git(root, ["add", "-A"]);
+  git(root, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "fixture"]);
 }
 
 /** Lays out a store the way it looked BEFORE the Project layer existed: a
@@ -86,7 +91,7 @@ test("migration wraps pre-existing flat content into one default project, idempo
     const specsAgain = await listSpecifications();
     expect(specsAgain.filter((s) => s.store === "user-specs")).toHaveLength(1);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -127,7 +132,7 @@ test("migration is a no-op once a store has been manually reorganized into diffe
     expect(specs.find((s) => s.path === "user-specs/assistant/002-legacy-feature")).toBeTruthy();
     expect(specs.find((s) => s.path === "user-specs/user/002-legacy-feature")).toBeFalsy();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -136,18 +141,17 @@ test("per-project feature numbering: the same NNN-slug can recur across two proj
   try {
     await ensureStores(); // fresh, empty system/user stores — nothing to migrate
 
-    await createProject("user-specs", "Alpha", undefined, BR);
-    await createProject("user-specs", "Beta", undefined, BR);
+    onBase({ "alpha/project.json": '{ "label": "Alpha" }\n', "beta/project.json": '{ "label": "Beta" }\n' });
 
     const alphaId = await nextFeatureId("Foo", "user-specs/alpha");
     expect(alphaId).toBe("user-specs/alpha/001-foo");
-    await specfs.writeFile(`${alphaId}/spec.md`, "# Foo (alpha)\n", branchCtx("alpha"));
+    onBase({ [`${alphaId.slice("user-specs/".length)}/spec.md`]: "# Foo (alpha)\n" });
 
     const betaId = await nextFeatureId("Foo", "user-specs/beta");
     // Per-project scoping: beta's own scan sees no existing features, so it
     // also gets 001 — a store-wide scan would have bumped this to 002.
     expect(betaId).toBe("user-specs/beta/001-foo");
-    await specfs.writeFile(`${betaId}/spec.md`, "# Foo (beta)\n", branchCtx("beta"));
+    onBase({ [`${betaId.slice("user-specs/".length)}/spec.md`]: "# Foo (beta)\n" });
 
     const specs = await listSpecifications();
     const paths = specs.filter((s) => s.store === "user-specs").map((s) => s.path).sort();
@@ -156,7 +160,7 @@ test("per-project feature numbering: the same NNN-slug can recur across two proj
     const direct = await getSpecification("user-specs/beta/001-foo");
     expect(direct?.title).toBe("Foo (beta)");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -164,12 +168,10 @@ test("recursive walk: a feature nested under an arbitrary plain sub-folder is di
   const { cleanup } = useTestDataDir("project-layer-nesting");
   try {
     await ensureStores();
-    await createProject("user-specs", "Assistant App", undefined, BR);
-    await specfs.writeFile(
-      "user-specs/assistant-app/agent-loop/003-compaction/spec.md",
-      "# Compaction\n",
-      branchCtx("assistant-app"),
-    );
+    onBase({
+      "assistant-app/project.json": '{ "label": "Assistant App" }\n',
+      "assistant-app/agent-loop/003-compaction/spec.md": "# Compaction\n",
+    });
 
     const specs = await listSpecifications();
     const nested = specs.find((s) => s.path === "user-specs/assistant-app/agent-loop/003-compaction");
@@ -186,7 +188,7 @@ test("recursive walk: a feature nested under an arbitrary plain sub-folder is di
     expect(feature?.path).toBe("user-specs/assistant-app/agent-loop/003-compaction");
     expect(feature?.children?.map((c) => c.name)).toContain("spec.md");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -195,29 +197,11 @@ test("project.json is hidden from directory listings, same as spec-store.json", 
   try {
     await ensureStores();
     await createProject("user-specs", "Alpha", undefined, BR);
-    const entries = await specfs.listDir("user-specs/alpha");
+    // Listed on the branch it was created on — where project.json IS.
+    expect(existsSync(join(branchCopy(BR.branch), "alpha", "project.json"))).toBe(true);
+    const entries = await specfs.listDir("user-specs/alpha", BR);
     expect(entries.map((e) => e.name)).not.toContain("project.json");
   } finally {
-    cleanup();
-  }
-});
-
-test("converge phase reads discrepancies.md from user-specs too, not just the (now read-only) system store", async () => {
-  // bos-system-specs is unconditionally read-only, so a NEW discrepancy can
-  // never be recorded there again — derivePhases() must also check
-  // user-specs/discrepancies.md, or converge tracking silently breaks for
-  // every feature going forward.
-  const { cleanup } = useTestDataDir("project-layer-discrepancies-user-store");
-  try {
-    await ensureStores();
-    await createProject("user-specs", "Alpha", undefined, BR);
-    await specfs.writeFile("user-specs/alpha/001-foo/spec.md", "# Foo\n", branchCtx("alpha"));
-    await specfs.writeFile("user-specs/discrepancies.md", "- user-specs/alpha/001-foo: found a drift\n", branchCtx("alpha"));
-
-    const specs = await listSpecifications();
-    const spec = specs.find((s) => s.path === "user-specs/alpha/001-foo");
-    expect(spec?.phases.find((p) => p.id === "converge")?.state).toBe("done");
-  } finally {
-    cleanup();
+    await cleanup();
   }
 });

@@ -14,11 +14,13 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 import { listCatalog } from "../../src/lib/marketplace/client";
 
-/** The user's own marketplace, carrying a curated method-only entry. */
+/** The user's own marketplace (071: user-marketplaces/own), carrying a curated
+ *  method-only entry. */
 function layOutMethodOnlyItem(dataDir: string): string {
-  const root = join(dataDir, "user-apps");
+  const root = makeMarketplace(dataDir, "own");
   const item = join(root, "items", "openspec");
   mkdirSync(join(item, "method"), { recursive: true });
   writeFileSync(join(item, "method", "method.json"), JSON.stringify({
@@ -38,7 +40,7 @@ function layOutMethodOnlyItem(dataDir: string): string {
   writeFileSync(join(item, "spec", "spec.md"), "# OpenSpec pack\n");
 
   const manifest = {
-    id: "user-apps", name: "My Apps", version: "1.0.0", description: "mine",
+    id: "own", name: "My Apps", version: "1.0.0", description: "mine",
     items: [{
       id: "openspec",
       name: "OpenSpec",
@@ -59,7 +61,7 @@ test("a method-only entry survives the reconcile with its declaration intact", a
     // lesson of this feature family is that testing a helper the product does
     // not call proves nothing about the product.
     const catalog = await listCatalog();
-    const local = catalog.find((m) => m.id === "user-apps");
+    const local = catalog.find((m) => m.id === "own");
     const entry = local?.items.find((i) => i.id === "openspec");
     expect(entry, "the entry must not be pruned — a method IS an installable facet").toBeDefined();
     expect(entry!.method, "the method block is what the Install button is gated on (045 FR-012a)")
@@ -76,7 +78,7 @@ test("a method-only entry survives the reconcile with its declaration intact", a
     expect(written?.method, "a rewrite must not delete it from the user's repo").toBeDefined();
     expect(written?.name).toBe("OpenSpec");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -93,13 +95,13 @@ test("installing a method-ONLY item creates its item link and registers the pack
     const { installMarketplaceItem } = await import("../../src/lib/marketplace/client");
     const { listInstalledItems } = await import("../../src/system/items/installed");
 
-    await installMarketplaceItem("user-apps", "openspec");
+    await installMarketplaceItem("own", "openspec");
 
     // 035: installing IS the symlink. Without it nothing downstream can find
     // the pack, and the Marketplace cannot mark the item installed.
     expect(existsSync(join(dir, "system", "openspec")), "the item link is the install").toBe(true);
     expect((await listInstalledItems()).map((i) => i.id), "and the UI reads installed state from this").toContain("openspec");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

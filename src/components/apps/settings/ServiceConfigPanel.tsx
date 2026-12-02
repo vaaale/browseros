@@ -1,10 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { responseError } from "@/lib/http/response-error";
 
 interface ConfigFileView {
   name: string;
   values: Record<string, unknown>;
+  /** For each secret of this file: is a value stored? Its value is answered blank. */
+  secretsSet: Record<string, boolean>;
 }
 
 interface ConfigResponse {
@@ -12,7 +15,12 @@ interface ConfigResponse {
   runtime: { port: number; host: string } | null;
   readOnly: boolean;
   configSchema: Record<string, unknown> | null;
+  /** The keys of `<id>.json` the service declares secret (its manifest's `secretFields`). */
+  secretFields: string[];
 }
+
+/** A save's outcome: null when stored, else why not. */
+type PatchResult = string | null;
 
 interface SchemaProperty {
   type: string;
@@ -30,6 +38,9 @@ export interface ServiceConfigPanelProps {
 
 export function ServiceConfigPanel({ serviceId }: ServiceConfigPanelProps) {
   const [data, setData] = useState<ConfigResponse | null>(null);
+  // Why the configuration could not be loaded — the server's reason (a damaged
+  // config file names itself), never a bare "failed".
+  const [loadError, setLoadError] = useState<string | null>(null);
   // From manifest.settingsRegistration.configApp, if the service declares one (T028).
   const [configApp, setConfigApp] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
@@ -41,15 +52,23 @@ export function ServiceConfigPanel({ serviceId }: ServiceConfigPanelProps) {
         fetch(`/api/services/${encodeURIComponent(serviceId)}/config`),
         fetch(`/api/services/${encodeURIComponent(serviceId)}`),
       ]);
-      setData(configRes.ok ? ((await configRes.json()) as ConfigResponse) : null);
+      if (!configRes.ok) {
+        setData(null);
+        setLoadError(await responseError(configRes));
+        return;
+      }
+      setData((await configRes.json()) as ConfigResponse);
+      setLoadError(null);
       if (serviceRes.ok) {
         const { service } = (await serviceRes.json()) as {
           service?: { manifest?: { settingsRegistration?: { configApp?: string } } };
         };
         setConfigApp(service?.manifest?.settingsRegistration?.configApp);
       }
-    } catch {
+    } catch (err) {
+      // The request itself failed (BOS unreachable): said, with its cause.
       setData(null);
+      setLoadError((err as Error).message);
     } finally {
       setLoading(false);
     }
@@ -60,19 +79,27 @@ export function ServiceConfigPanel({ serviceId }: ServiceConfigPanelProps) {
     return () => clearTimeout(id);
   }, [load]);
 
+  // A save that did not land must reach the screen: the field already shows
+  // the new value, so its failure is the only sign it was not stored.
   const patchFile = useCallback(
-    async (file: string, patch: Record<string, unknown>) => {
-      await fetch(`/api/services/${encodeURIComponent(serviceId)}/config`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file, patch }),
-      }).catch(() => undefined);
+    async (file: string, patch: Record<string, unknown>): Promise<PatchResult> => {
+      let res: Response;
+      try {
+        res = await fetch(`/api/services/${encodeURIComponent(serviceId)}/config`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file, patch }),
+        });
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return res.ok ? null : responseError(res);
     },
     [serviceId],
   );
 
   if (loading) return <p className="text-xs text-white/40">Loading configuration…</p>;
-  if (!data) return <p className="text-xs text-red-400">Failed to load configuration.</p>;
+  if (!data) return <p className="text-xs text-red-400">Failed to load configuration: {loadError}</p>;
 
   // A service can register its own self-contained HTML config UI
   // (manifest.settingsRegistration.configApp) instead of the generic
@@ -95,7 +122,7 @@ export function ServiceConfigPanel({ serviceId }: ServiceConfigPanelProps) {
 
       {data.readOnly && (
         <p className="rounded bg-yellow-500/10 px-3 py-2 text-xs text-yellow-300">
-          This service&apos;s config comes from a read-only marketplace source. Adopt it into user-apps to edit.
+          This service&apos;s config comes from a read-only marketplace source. Adopt it into one of your own marketplaces to edit.
         </p>
       )}
 
@@ -116,8 +143,9 @@ export function ServiceConfigPanel({ serviceId }: ServiceConfigPanelProps) {
             // service id (e.g. terminal.json for the "terminal" service);
             // any other files fall back to a generic auto-typed form.
             schema={file.name === serviceId ? data.configSchema : null}
+            secretFields={file.name === serviceId ? data.secretFields : []}
             readOnly={data.readOnly}
-            onPatch={(patch) => void patchFile(file.name, patch)}
+            onPatch={(patch) => patchFile(file.name, patch)}
           />
         ))
       )}
@@ -128,16 +156,19 @@ export function ServiceConfigPanel({ serviceId }: ServiceConfigPanelProps) {
 function ConfigFileForm({
   file,
   schema,
+  secretFields,
   readOnly,
   onPatch,
 }: {
   file: ConfigFileView;
   schema: Record<string, unknown> | null;
+  secretFields: string[];
   readOnly: boolean;
-  onPatch: (patch: Record<string, unknown>) => void;
+  onPatch: (patch: Record<string, unknown>) => Promise<PatchResult>;
 }) {
   const [values, setValues] = useState<Record<string, unknown>>(file.values);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   useEffect(() => {
@@ -154,8 +185,10 @@ function ConfigFileForm({
       const existing = timers.current[key];
       if (existing) clearTimeout(existing);
       timers.current[key] = setTimeout(() => {
-        onPatch({ [key]: value });
-        setSavedAt(Date.now());
+        void onPatch({ [key]: value }).then((error) => {
+          setSaveError(error);
+          if (error === null) setSavedAt(Date.now());
+        });
       }, debounceMs);
     },
     [onPatch, readOnly],
@@ -169,7 +202,11 @@ function ConfigFileForm({
     <div className="space-y-2 rounded-md border border-white/10 p-3">
       <div className="flex items-center justify-between">
         <h5 className="text-[11px] font-semibold uppercase tracking-wide text-white/40">{file.name}</h5>
-        {savedAt !== null && !readOnly && <span className="text-[10px] text-green-300/70">Saved</span>}
+        {saveError !== null ? (
+          <span className="text-[10px] text-red-400">Not saved: {saveError}</span>
+        ) : (
+          savedAt !== null && !readOnly && <span className="text-[10px] text-green-300/70">Saved</span>
+        )}
       </div>
 
       {Object.keys(properties).length === 0 && extraKeys.length === 0 && (
@@ -183,6 +220,7 @@ function ConfigFileForm({
           description={prop.description}
           value={values[key] ?? prop.default}
           prop={prop}
+          secret={secretFields.includes(key) ? { set: !!file.secretsSet?.[key] } : undefined}
           disabled={readOnly}
           onChange={(v, debounceMs) => commit(key, v, debounceMs)}
         />
@@ -194,6 +232,7 @@ function ConfigFileForm({
           label={key}
           value={values[key]}
           prop={inferProp(values[key])}
+          secret={secretFields.includes(key) ? { set: !!file.secretsSet?.[key] } : undefined}
           disabled={readOnly}
           onChange={(v, debounceMs) => commit(key, v, debounceMs)}
         />
@@ -213,6 +252,7 @@ function Field({
   description,
   value,
   prop,
+  secret,
   disabled,
   onChange,
 }: {
@@ -220,6 +260,9 @@ function Field({
   description?: string;
   value: unknown;
   prop: SchemaProperty;
+  /** A declared secret: answered blank, written only — as every secret field
+   *  in Settings (ConfigForm). A blank save keeps the stored value. */
+  secret?: { set: boolean };
   disabled: boolean;
   onChange: (value: unknown, debounceMs: number) => void;
 }) {
@@ -229,7 +272,19 @@ function Field({
         {label}
         {description && <span className="ml-1 text-white/30">— {description}</span>}
       </label>
-      {renderInput(prop, value, disabled, onChange)}
+      {secret ? (
+        <input
+          type="password"
+          autoComplete="new-password"
+          disabled={disabled}
+          className="w-full rounded bg-white/10 px-2 py-1 text-xs text-white outline-none disabled:opacity-50"
+          defaultValue=""
+          placeholder={secret.set ? "•••••••• (saved — type to replace)" : "not set"}
+          onChange={(e) => onChange(e.target.value, 500)}
+        />
+      ) : (
+        renderInput(prop, value, disabled, onChange)
+      )}
     </div>
   );
 }

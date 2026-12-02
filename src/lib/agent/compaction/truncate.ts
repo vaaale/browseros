@@ -1,7 +1,7 @@
 import type { ChatMessage } from "@/lib/assistant/messages";
 import { estimateChatTokens } from "./estimate";
 import { findKeepPairsCutIndex, findTailCutIndex, findToolGroups, protectedTurnMessageIds } from "./turns";
-import { computeLayer1Placeholders } from "./render";
+import { computeLayer1Placeholders, elideToolResult } from "./render";
 
 // Layer 3: the synchronous hard-limit fallback. Pure — split out of v2.ts so
 // it (and its pair-completeness/pinned-turn-awareness invariants) can be unit
@@ -114,7 +114,7 @@ export function forceClearAll(
     const ph = placeholders.get(m.id);
     if (ph === undefined) return m;
     cleared++;
-    return { ...m, content: ph };
+    return elideToolResult(m, ph);
   });
   return { messages: out, cleared };
 }

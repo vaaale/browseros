@@ -20,27 +20,29 @@ function makeReq(scopeHeader?: string): NextRequest {
 }
 
 test.describe("auth-scope", () => {
-  test("multiUserMode reflects BOS_PUBLIC_PORT presence", () => {
-    const original = process.env.BOS_PUBLIC_PORT;
+  test("multiUserMode reflects the bastion's flag, not the Supervisor's port", () => {
+    // A local Supervisor sets BOS_PUBLIC_PORT too (run-dev-supervisor.sh);
+    // see tests/services/behind-bastion.test.ts.
+    const original = process.env.BOS_BASTION;
     try {
-      delete process.env.BOS_PUBLIC_PORT;
+      delete process.env.BOS_BASTION;
       expect(multiUserMode()).toBe(false);
-      process.env.BOS_PUBLIC_PORT = "8090";
+      process.env.BOS_BASTION = "1";
       expect(multiUserMode()).toBe(true);
     } finally {
-      if (original === undefined) delete process.env.BOS_PUBLIC_PORT;
-      else process.env.BOS_PUBLIC_PORT = original;
+      if (original === undefined) delete process.env.BOS_BASTION;
+      else process.env.BOS_BASTION = original;
     }
   });
 
-  test.describe("behind a Supervisor/Bastion (BOS_PUBLIC_PORT set)", () => {
-    const original = process.env.BOS_PUBLIC_PORT;
+  test.describe("behind Bastion (BOS_BASTION=1)", () => {
+    const original = process.env.BOS_BASTION;
     test.beforeEach(() => {
-      process.env.BOS_PUBLIC_PORT = "8090";
+      process.env.BOS_BASTION = "1";
     });
     test.afterEach(() => {
-      if (original === undefined) delete process.env.BOS_PUBLIC_PORT;
-      else process.env.BOS_PUBLIC_PORT = original;
+      if (original === undefined) delete process.env.BOS_BASTION;
+      else process.env.BOS_BASTION = original;
     });
 
     test("hasSessionScope is true only for scope === 'session'", () => {
@@ -60,14 +62,14 @@ test.describe("auth-scope", () => {
     });
   });
 
-  test.describe("standalone (no Supervisor/Bastion, BOS_PUBLIC_PORT unset)", () => {
-    const original = process.env.BOS_PUBLIC_PORT;
+  test.describe("not behind Bastion (standalone, or a local Supervisor)", () => {
+    const original = process.env.BOS_BASTION;
     test.beforeEach(() => {
-      delete process.env.BOS_PUBLIC_PORT;
+      delete process.env.BOS_BASTION;
     });
     test.afterEach(() => {
-      if (original === undefined) delete process.env.BOS_PUBLIC_PORT;
-      else process.env.BOS_PUBLIC_PORT = original;
+      if (original === undefined) delete process.env.BOS_BASTION;
+      else process.env.BOS_BASTION = original;
     });
 
     test("both checks are permissive — single local user, nothing to gate", () => {

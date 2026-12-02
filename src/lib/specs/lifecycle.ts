@@ -17,7 +17,9 @@
 // directions, so they are kept apart here by construction.
 
 import "server-only";
+import { listWritableMarketplaces, type WritableMarketplace } from "@/lib/marketplace/writable";
 import { listStores, type SpecStore } from "./stores";
+import { ITEM_STORE_PREFIX } from "./item-stores";
 import { bindingScopeOf, projectsAre, kindOf } from "./store-kind";
 import { createProject, renameProject, deleteProject, listProjects, projectUnitCount } from "./projects";
 import * as specfs from "@/lib/dev/spec-fs";
@@ -37,29 +39,24 @@ export interface ProjectRef {
   path: string;
   /** What this project IS here — so a caller can word its own message. */
   unit: "item" | "folder";
+  /** 079: why the governing method's runtime could not be installed into it
+   *  (e.g. the store's gate refused). Absent when there was nothing to say. */
+  runtimeNotInstalled?: string[];
 }
 
-/** The user's own marketplace, addressed as a store.
+/** One of the user's own marketplaces (071), addressed as a store.
  *
  *  `listStores()` yields `item-<id>` stores, one per item — it has never yielded
- *  a store for the marketplace REPO that holds them, because until the 049
- *  taxonomy nothing needed one. The "User Apps" heading in the tree is
- *  client-synthetic for the same reason.
- *
- *  So it is synthesised here rather than left unreachable, which would make
- *  "create a document-processing app" — the question this feature exists to
- *  answer — the one case the tool could not serve. `050` re-models this
- *  properly by making a marketplace a real store; this is the seam until then,
- *  and it is deliberately the ONLY place that special-cases the id. */
-const LOCAL_MARKETPLACE = "user-apps";
-
-function localMarketplaceStore(): SpecStore {
+ *  a store for the marketplace REPO that holds them, because nothing needed one
+ *  until a store had to stand for "where a new app goes". Each marketplace is
+ *  one: Build Studio's "New app in <m>" addresses it by its id. */
+function marketplaceStore(mk: WritableMarketplace): SpecStore {
   return {
-    id: LOCAL_MARKETPLACE,
-    root: "",
-    repoRoot: "",
+    id: mk.id,
+    root: mk.root,
+    repoRoot: mk.root,
     repoOffset: "",
-    label: "My Apps",
+    label: mk.label,
     owner: "marketplace",
     writable: true,
     requiresPromote: false,
@@ -72,11 +69,12 @@ function localMarketplaceStore(): SpecStore {
  *  against `listStores()` before dispatching here — and `listStores()` is
  *  exactly what does not yield the marketplace — so the door was shut on the one
  *  op this synthesis exists for: "New app" answered
- *  `Unknown spec store "user-apps"`. Build Studio's own comment claimed it
+ *  `Unknown spec store` for the user's marketplace. Build Studio's own comment claimed it
  *  "mirrors the single place lifecycle.ts synthesises the same store
  *  server-side"; there were two places, and only this one knew. */
 export async function resolveOpStore(storeId: string, branch?: string): Promise<SpecStore | undefined> {
-  if (storeId === LOCAL_MARKETPLACE) return localMarketplaceStore();
+  const own = (await listWritableMarketplaces()).find((m) => m.id === storeId && m.isRepo);
+  if (own) return marketplaceStore(own);
   // Base first, branch only on a miss — an app created ON the branch exists in
   // no base listing, and an op against it (binding its method, above all) would
   // otherwise be refused as an unknown store. Same order, and the same reason,
@@ -136,17 +134,26 @@ export async function createProjectIn(
     // Binding is createItemSpec's own, so this path and the agent's
     // (app_spec_create) cannot differ. It used to be done here afterwards,
     // which meant only the caller that remembered got a bound item.
+    // THIS marketplace: the heading the user chose. A branch tied to another
+    // one is refused, never silently written there (071).
+    // No body: the app's name becomes its spec's title — or, under a method
+    // whose work is in sections, there is no single spec to title (087).
     const { id, path } = await createItemSpec({
       name,
-      specBody: `# ${name.trim()}\n`,
       branch: opts.branch,
+      marketplaceId: storeId,
       ...(opts.workflow ? { workflow: opts.workflow } : {}),
     });
-    return { store: storeId, id, label: name.trim(), path, unit };
+    // 079: a new item under a method with a runtime gets it, as on any bind.
+    const notInstalled = await installOnCreate({ store: `${ITEM_STORE_PREFIX}${id}` }, opts.branch);
+    return { store: storeId, id, label: name.trim(), path, unit, ...notInstalled };
   }
 
   const project = await createProject(storeId, name, undefined, opts);
-  return { store: storeId, id: project.id, label: project.label, path: project.path, unit };
+  // 079: a Project created under a store bound to a method with a runtime
+  // gets its own, in the same branch as the Project itself.
+  const notInstalled = await installOnCreate({ store: storeId, project: project.id }, opts.branch);
+  return { store: storeId, id: project.id, label: project.label, path: project.path, unit, ...notInstalled };
 }
 
 export async function renameProjectIn(
@@ -175,10 +182,12 @@ export async function renameProjectIn(
 export async function describeProjectDeletion(
   storeId: string,
   projectId: string,
+  ctx: LifecycleCtx = {},
 ): Promise<{ label: string; units: number; unit: "item" | "folder" }> {
   const store = await storeOrThrow(storeId);
   const unit = assertHasProjects(store);
-  const project = (await listProjects(storeId)).find((p) => p.id === projectId);
+  // On the branch the delete will run on: the Project may exist only there.
+  const project = (await listProjects(storeId, ctx)).find((p) => p.id === projectId);
   if (!project && unit === "folder") throw new Error(`Store "${storeId}" has no project "${projectId}".`);
 
   const { methodForStore } = await import("./pipeline");
@@ -187,7 +196,7 @@ export async function describeProjectDeletion(
   // and reported 0 tells the user "this removes 0 units", and they confirm
   // deleting thirty specs believing the folder is empty. A swallowed error that
   // yields a PLAUSIBLE value is worse than one that yields a crash.
-  const units = await projectUnitCount(storeId, projectId, descriptor);
+  const units = await projectUnitCount(storeId, projectId, descriptor, ctx);
   return { label: project?.label ?? projectId, units, unit };
 }
 
@@ -235,7 +244,7 @@ export interface DirDeletion {
  *
  *  NORMALISED first, then required to name something below the store root.
  *  Both halves matter for a recursive delete: `"user-specs/."` has a non-empty
- *  relative part and resolves to the store ROOT, and `prepareWrite`'s "writes
+ *  relative part and resolves to the store ROOT, and `prepareStoreWrite`'s (branch-route.ts) "writes
  *  must target a file inside a Project" — the only thing that catches it today
  *  — does not apply to item-owned stores at all, so one mis-sent path would
  *  take an item's whole spec facet with it. */
@@ -303,17 +312,22 @@ export async function describeDirDeletion(fullPath: string, ctx: LifecycleCtx = 
  *  API is a parameter, not a confirmation. The unconfirmed-request guard lives
  *  at the route, where the request arrives (FR-008).
  *
- *  The frozen-section gate is applied HERE rather than only at the route. The
- *  file DELETE handler applies it at the route and that is where the rule has
- *  been re-forgotten once already; a destructive op that enforces its own gate
- *  cannot be reached around by a second caller. */
+ *  The frozen-section gate is spec-fs's own (081 D2): every write, by every
+ *  caller, passes it — a gate applied per caller had been re-forgotten twice. */
 export async function deleteDirIn(fullPath: string, ctx: LifecycleCtx = {}): Promise<void> {
   const { store, rel } = await resolveFolderOp(fullPath, ctx.branch);
   if (!store.writable) throw new Error(`Store "${store.id}" is read-only.`);
-  const { assertEditablePath } = await import("./pipeline");
-  await assertEditablePath(`${store.id}/${rel}`);
   // Already recursive (fs.rm { recursive: true }) and already commits on save,
   // behind the same branch/writability gate as any write — one implementation,
   // not a second removal path.
   await specfs.remove(`${store.id}/${rel}`, ctx);
+}
+
+/** The bind hook for something just created (079 FR-004). A home it could
+ *  not install into is returned with why, for the caller to show — the
+ *  creation itself succeeded and is not undone. */
+async function installOnCreate(home: { store: string; project?: string }, branch?: string): Promise<{ runtimeNotInstalled?: string[] }> {
+  const { bindingChanged } = await import("./method/binding");
+  const { skipped } = await bindingChanged(home, branch);
+  return skipped.length ? { runtimeNotInstalled: skipped.map((s) => s.why) } : {};
 }

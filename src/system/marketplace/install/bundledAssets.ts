@@ -3,9 +3,17 @@ import { promises as fs } from "fs";
 import path from "path";
 import { createHash } from "crypto";
 import { dataDir } from "@/os/data-dir";
-import { PROVENANCE_FILE, isAssetBookkeeping } from "@/os/asset-bookkeeping";
+import { AGENT_PERMISSIONS_FILE, PROVENANCE_FILE, isAssetBookkeeping } from "@/os/asset-bookkeeping";
 import { listInstalledItems, itemLinkPath } from "@/system/items/installed";
 import { logger } from "@/lib/logging";
+import { readJsonFile } from "@/os/json-file";
+import { writeFileAtomic } from "@/os/atomic-write";
+import { orAbsent } from "@/os/path-exists";
+import { parseFrontmatter, asString } from "@/lib/agent/subagents/markdown";
+import { removeAgentPermissions } from "@/lib/agent/subagents/permissions-file";
+import { pruneDanglingItemSkillLinks, skillLinkTarget } from "./item-skill-links.mjs";
+
+export { skillLinkTarget };
 
 const COMPONENT = "marketplace.bundled-assets";
 
@@ -18,18 +26,20 @@ const COMPONENT = "marketplace.bundled-assets";
  * marketplace clone, where `git pull` updates them in place, and uninstalling
  * the item removes the links (see uninstallItemLink's sweep). The link is
  * relative so it survives a branch data clone, and it goes through the ITEM
- * link, not into the clone directly, so a missed cleanup dangles harmlessly
- * (the skill disappears from listings) instead of keeping dead content alive.
+ * link, not into the clone directly. Refresh removes links to retired skills;
+ * Supervisor startup does the same before a dangling link can stop the build.
  * The original copy design existed to protect local edits (Settings, the
  * reflective optimizer) from `git pull` — under the symlink model those skills
  * are read-only instead, and local mutability applies only to copied skills.
  *
  * Everything else keeps the COPY contract:
  *   - AGENTS, which remain locally mutable by design;
- *   - skills whose source is NOT an installed item — BOS's own seed/skills/ and
- *     a built-in method pack (spec-kit) whose root is in the SOURCE TREE, which
- *     no data/ symlink may point into: data/ is shared across versions and
- *     outlives any one worktree.
+ *   - skills whose source is NOT an installed item — BOS's own seed/skills/,
+ *     which no data/ symlink may point into: data/ is shared across versions
+ *     and outlives any one worktree.
+ *
+ * A method pack's skills are neither (073): they are read in place from the
+ * pack and never enter data/skills/ — see removeMethodSkillsFromLibrary.
  *
  * A pre-symlink deployment migrates through the normal reconcile pass: an
  * installed COPY whose provenance hash still matches (untouched) is replaced by
@@ -50,9 +60,11 @@ const COMPONENT = "marketplace.bundled-assets";
  * USER changed it, and nothing else:
  *
  *   - the hash EXCLUDES BOS's own bookkeeping in the same directory
- *     (`@/os/asset-bookkeeping`), and `restampInstalledAsset` re-records it when
- *     BOS deliberately rewrites an installed copy. Without those, BOS's own
- *     migration markers reported themselves as the user's edits, every boot;
+ *     (`@/os/asset-bookkeeping`), and BOS never rewrites an item's copy (the
+ *     legacy-allowlist backfill skips them). Without those, BOS's own migration
+ *     markers reported themselves as the user's edits, every boot — and a
+ *     re-stamp after a rewrite would have recorded an edit the user had made
+ *     before it as BOS's own, which an uninstall then deletes;
  *   - a declined update is RECORDED, because a prompt the user cannot answer
  *     permanently is worse than no prompt at all.
  */
@@ -76,6 +88,12 @@ export interface SeedBundledAssetsResult {
   installed: { kind: BundledAssetKind; id: string }[];
   replaced: { kind: BundledAssetKind; id: string }[];
   conflicts: BundledAssetConflict[];
+  /** Copies of agents the item no longer ships, removed with their overlay
+   *  (068 A-2) — "removed from its item" by the uninstall's own rule. */
+  removed: { kind: BundledAssetKind; id: string }[];
+  /** Copies of agents the item no longer ships that the user EDITED: kept
+   *  (057 FR-018), their permission overlay removed (068 C-3). */
+  kept: { kind: BundledAssetKind; id: string }[];
   /** Why seeding could not finish, when it could not.
    *
    *  This function deliberately does not throw — an item's app and service facets
@@ -127,6 +145,10 @@ const sourceRootFor = (itemPath: string, kind: BundledAssetKind) =>
  * content is what reported an untouched installed agent as "edited since it was
  * installed" on every boot.
  */
+/** The content hash BOS records in an asset's provenance — exported so the
+ *  one notion of "untouched" can be computed by anyone who must compare to it. */
+export const assetContentHash = (dir: string): Promise<string> => hashDirectory(dir);
+
 async function hashDirectory(dir: string): Promise<string> {
   const files: string[] = [];
   const walk = async (current: string): Promise<void> => {
@@ -160,31 +182,22 @@ async function hashDirectory(dir: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/** The copy's provenance, or null when BOS has no record of it (no file). A
+ *  file that cannot be read or parsed is thrown, naming it: reading it as "no
+ *  record" made BOS's own copy look like the user's (unknown provenance). */
 async function readProvenance(assetDir: string): Promise<Provenance | null> {
-  try {
-    const raw = await fs.readFile(path.join(assetDir, PROVENANCE_FILE), "utf8");
-    const parsed = JSON.parse(raw) as Provenance;
-    // Either record makes the file meaningful: `contentHash` says what BOS
-    // installed, `declined` says the user already answered for what is here.
-    return typeof parsed?.contentHash === "string" || parsed?.declined ? parsed : null;
-  } catch {
-    return null;
-  }
+  const file = path.join(assetDir, PROVENANCE_FILE);
+  const parsed = (await readJsonFile(file)) as Provenance | undefined | null;
+  if (parsed === undefined) return null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} is damaged (not an object)`);
+  // Either record makes the file meaningful: `contentHash` says what BOS
+  // installed, `declined` says the user already answered for what is here.
+  return typeof parsed.contentHash === "string" || parsed.declined ? parsed : null;
 }
 
+/** Replaced, never rewritten in place: a DataFS clone shares it by hardlink. */
 async function writeProvenance(assetDir: string, provenance: Provenance): Promise<void> {
-  await fs.writeFile(path.join(assetDir, PROVENANCE_FILE), JSON.stringify(provenance, null, 2) + "\n", "utf8");
-}
-
-/**
- * The relative target for a skill symlink: `../system/<itemId>/<relInsideItem>`.
- * From `data/skills/<id>` that resolves through the item link — for a bundled
- * skill `relInsideItem` is `skills/<id>`; for a skill-FACET item (SKILL.md at
- * the item root, superpowers-style) it is `""` and the target is the item link
- * itself.
- */
-export function skillLinkTarget(itemId: string, relInsideItem: string): string {
-  return path.join("..", "system", itemId, relInsideItem);
+  await writeFileAtomic(path.join(assetDir, PROVENANCE_FILE), JSON.stringify(provenance, null, 2) + "\n");
 }
 
 /** Replace whatever sits at destPath with a relative symlink. `fs.rm` does not
@@ -203,15 +216,9 @@ async function linkAsset(destPath: string, target: string): Promise<void> {
  * logic is the safe fallback.
  */
 async function itemLinkResolvesTo(itemId: string, itemPath: string, root?: string): Promise<boolean> {
-  try {
-    const [linkReal, itemReal] = await Promise.all([
-      fs.realpath(itemLinkPath(itemId, root)),
-      fs.realpath(itemPath),
-    ]);
-    return linkReal === itemReal;
-  } catch {
-    return false;
-  }
+  // No link, or a dangling one (ENOENT): it resolves to nothing.
+  const [linkReal, itemReal] = await Promise.all([orAbsent(fs.realpath(itemLinkPath(itemId, root))), orAbsent(fs.realpath(itemPath))]);
+  return linkReal !== undefined && linkReal === itemReal;
 }
 
 /**
@@ -226,12 +233,13 @@ async function itemLinkResolvesTo(itemId: string, itemPath: string, root?: strin
 export async function removeItemSkillLinks(itemId: string, root?: string): Promise<void> {
   const skillsRoot = destRootFor("skill", root);
   const prefix = path.join("..", "system", itemId);
-  const entries = await fs.readdir(skillsRoot, { withFileTypes: true }).catch(() => [] as import("node:fs").Dirent[]);
+  const entries = (await orAbsent(fs.readdir(skillsRoot, { withFileTypes: true }))) ?? [];
   for (const entry of entries) {
     if (!entry.isSymbolicLink()) continue;
     const linkPath = path.join(skillsRoot, entry.name);
-    const target = await fs.readlink(linkPath).catch(() => null);
-    if (target === null) continue;
+    // Gone since the listing: nothing left to remove.
+    const target = await orAbsent(fs.readlink(linkPath));
+    if (target === undefined) continue;
     const normalised = path.normalize(target);
     if (normalised === prefix || normalised.startsWith(prefix + path.sep)) {
       await fs.rm(linkPath, { force: true });
@@ -251,7 +259,7 @@ export async function removeItemSkillLinks(itemId: string, root?: string): Promi
  */
 export async function installSkillFacetLink(itemId: string, root?: string): Promise<void> {
   const destPath = path.join(destRootFor("skill", root), itemId);
-  const destStat = await fs.lstat(destPath).catch(() => null);
+  const destStat = await orAbsent(fs.lstat(destPath));
   if (destStat && !destStat.isSymbolicLink()) {
     throw new Error(
       `A local skill "${itemId}" already exists in data/skills/ — archive or remove it before installing this item's skill.`,
@@ -260,33 +268,111 @@ export async function installSkillFacetLink(itemId: string, root?: string): Prom
   await linkAsset(destPath, skillLinkTarget(itemId, ""));
 }
 
-/** Copy one asset directory into place and stamp its provenance. */
+/** Copy one asset directory into place and stamp its provenance.
+ *
+ *  The item's content is replaced — every entry of the copy goes — but the
+ *  user's permission overlay stays (068 ADR-5, A-3): it is the user's, not the
+ *  item's, so neither an update nor a conflict's "replace" (adopt the item's
+ *  CONTENT) may delete it. A crash between the removal and the copy leaves a
+ *  half-copied definition beside the overlay and the old provenance; the next
+ *  pass reports it diverged, and the overlay survives either way. */
 async function copyAsset(sourcePath: string, destPath: string, itemId: string, version?: string): Promise<void> {
-  await fs.rm(destPath, { recursive: true, force: true });
+  const dest = await orAbsent(fs.lstat(destPath));
+  if (dest?.isDirectory()) {
+    for (const entry of await fs.readdir(destPath)) {
+      if (entry !== AGENT_PERMISSIONS_FILE) await fs.rm(path.join(destPath, entry), { recursive: true, force: true });
+    }
+  } else if (dest) {
+    // A link or a file where the copy goes: not a copy of ours to keep anything of.
+    await fs.rm(destPath, { recursive: true, force: true });
+  }
   await fs.mkdir(path.dirname(destPath), { recursive: true });
   await fs.cp(sourcePath, destPath, { recursive: true });
   await writeProvenance(destPath, { itemId, version, contentHash: await hashDirectory(sourcePath) });
 }
 
-/**
- * Re-record the content hash of an installed asset that BOS ITSELF just
- * rewrote.
+/** One agent copy an item brought (057 design §3.9).
  *
- * The provenance hash answers one question — "has anyone changed this since BOS
- * put it here?" — and its whole value is that a `yes` means the USER. When BOS
- * edits an installed copy for its own reasons (a one-time migration that
- * backfills a tool allowlist, say), leaving the old hash in place makes BOS's
- * own write indistinguishable from the user's, and the next reconciliation pass
- * asks the user to arbitrate a change they never made.
- *
- * A no-op for anything BOS did not install: an asset with no provenance, or one
- * whose local copy the user has already claimed by declining an update, is not
- * ours to re-stamp.
- */
-export async function restampInstalledAsset(assetDir: string): Promise<void> {
-  const provenance = await readProvenance(assetDir);
-  if (!provenance || typeof provenance.contentHash !== "string" || provenance.declined) return;
-  await writeProvenance(assetDir, { ...provenance, contentHash: await hashDirectory(assetDir) });
+ *  Which item an agent belongs to is BOS's own record — its provenance's
+ *  `contentHash`, written when BOS copied it — never the agent's claim. A
+ *  user's own agent that met an item's of the same id and kept it has
+ *  `declined` but no `contentHash`, so it is never the item's. An item copy
+ *  edited and then kept against an update has both: still the item's, and
+ *  edited. */
+export interface ItemAgentCopy {
+  id: string;
+  itemId: string;
+  /** The user changed it: a decline is recorded, or its content is not what
+   *  BOS copied (BOS's bookkeeping files are not counted). */
+  edited: boolean;
+  dir: string;
+}
+
+/** The agent copies items brought into data/agents — of one item, or of all.
+ *  `edited: false` skips hashing when the caller does not need it. A copy
+ *  whose provenance cannot be read is left out (logged): it is not provably
+ *  the item's, so nothing removes it and nothing labels it. */
+export async function itemAgentCopies(itemId?: string, opts: { edited?: boolean; root?: string } = {}): Promise<ItemAgentCopy[]> {
+  // The data root seeding targets — a feature branch's clone included (068
+  // A-4): read from dataDir() alone, a prune into a branch clone would judge
+  // base's copies.
+  const root = destRootFor("agent", opts.root);
+  const entries = (await orAbsent(fs.readdir(root, { withFileTypes: true }))) ?? [];
+  const copies: ItemAgentCopy[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const dir = path.join(root, entry.name);
+    let provenance: Provenance | null;
+    try {
+      provenance = await readProvenance(dir);
+    } catch (err) {
+      logger().error(COMPONENT, `could not tell whether agent ${entry.name} is an item's`, err);
+      continue;
+    }
+    if (!provenance || typeof provenance.contentHash !== "string") continue;
+    if (itemId !== undefined && provenance.itemId !== itemId) continue;
+    const edited = opts.edited === false ? false : !!provenance.declined || (await hashDirectory(dir)) !== provenance.contentHash;
+    copies.push({ id: entry.name, itemId: provenance.itemId, edited, dir });
+  }
+  return copies;
+}
+
+/** Uninstall's half for agents (057 FR-018), and an update's for an agent the
+ *  item no longer ships (068 A-2) — one rule, so "removed with its item" and
+ *  "removed from its item" cannot differ: every copy of the item the user never
+ *  edited goes, with its permission overlay; an edited one is kept — still
+ *  visibility `item`, hidden and never delegated (Q-8) — and its overlay
+ *  removed: what the user ALLOWED goes with the item (068 C-3). `only` narrows
+ *  it to some of the item's agents; `root`, to a branch's data clone. A
+ *  failure to remove either propagates: an irreversible step reaches its
+ *  caller (AGENTS.md §1.2). */
+async function pruneItemAgentCopies(
+  itemId: string,
+  opts: { only?: (agentId: string) => boolean; root?: string },
+): Promise<{ removed: string[]; kept: { id: string; name: string }[] }> {
+  const removed: string[] = [];
+  const kept: { id: string; name: string }[] = [];
+  for (const copy of await itemAgentCopies(itemId, { root: opts.root })) {
+    if (opts.only && !opts.only(copy.id)) continue;
+    if (!copy.edited) {
+      await fs.rm(copy.dir, { recursive: true, force: true });
+      removed.push(copy.id);
+      continue;
+    }
+    await removeAgentPermissions(copy.dir);
+    const src = await orAbsent(fs.readFile(path.join(copy.dir, "AGENT.md"), "utf8"));
+    const name = src === undefined ? undefined : asString(parseFrontmatter(src).meta.name);
+    kept.push({ id: copy.id, name: name || copy.id });
+  }
+  return { removed, kept };
+}
+
+/** The uninstall's call: every copy of the item, the edited ones returned. */
+export async function removeItemAgentCopies(
+  itemId: string,
+  opts: { only?: (agentId: string) => boolean; root?: string } = {},
+): Promise<{ id: string; name: string }[]> {
+  return (await pruneItemAgentCopies(itemId, opts)).kept;
 }
 
 /**
@@ -360,14 +446,29 @@ async function seedOneKind(
   try {
     entries = await fs.readdir(sourceRoot, { withFileTypes: true });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    entries = [];
+  }
+
+  // An agent the item no longer ships goes the way an uninstall takes it (068
+  // A-2): its untouched copy removed, an edited one kept and its overlay
+  // removed. Judged only once the item's agents/ was READ — a missing one is
+  // "ships none"; any other failure threw above, before anything is pruned.
+  if (kind === "agent") {
+    const shipped = new Set(entries.filter((e) => e.isDirectory()).map((e) => e.name));
+    const pruned = await pruneItemAgentCopies(itemId, { only: (id) => !shipped.has(id), root });
+    result.removed.push(...pruned.removed.map((id) => ({ kind, id })));
+    result.kept.push(...pruned.kept.map((a) => ({ kind, id: a.id })));
   }
 
   // Skills of an INSTALLED item are symlinked through the item link; agents,
   // and skills of a non-installed pack root (built-in spec-kit), keep the
   // copy-with-provenance contract — see the module header.
   const linkMode = kind === "skill" && (await itemLinkResolvesTo(itemId, linkBase, root));
+  if (linkMode) {
+    const removed = await pruneDanglingItemSkillLinks(root ?? dataDir(), itemId);
+    result.removed.push(...removed.map((id) => ({ kind, id })));
+  }
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -380,7 +481,7 @@ async function seedOneKind(
     // what made a pack's target wrong even where link mode was reachable.
     const target = skillLinkTarget(itemId, path.relative(linkBase, sourcePath));
 
-    const destStat = await fs.lstat(destPath).catch(() => null);
+    const destStat = await orAbsent(fs.lstat(destPath));
 
     if (destStat?.isSymbolicLink()) {
       // Symlinks are the ITEM install's representation — they carry no
@@ -389,16 +490,14 @@ async function seedOneKind(
       // otherwise raise a bogus "unknown-provenance" conflict on every
       // reconcile pass, forever.
       if (!linkMode) continue; // owned by an item install; a copying seeder must not fight it
-      const currentTarget = await fs.readlink(destPath).catch(() => null);
+      const currentTarget = await orAbsent(fs.readlink(destPath));
       if (currentTarget === target) continue;
       // A different link text that still resolves to this item's skill (e.g.
       // an absolute path from an older write) is normalised; a link into
       // anything else is not ours to rewrite.
-      const [resolved, sourceReal] = await Promise.all([
-        fs.realpath(destPath).catch(() => null),
-        fs.realpath(sourcePath).catch(() => null),
-      ]);
-      if (resolved !== null && resolved === sourceReal) {
+      // A dangling link resolves to nothing (ENOENT).
+      const [resolved, sourceReal] = await Promise.all([orAbsent(fs.realpath(destPath)), orAbsent(fs.realpath(sourcePath))]);
+      if (resolved !== undefined && resolved === sourceReal) {
         await linkAsset(destPath, target);
         result.replaced.push({ kind, id });
       } else {
@@ -470,10 +569,11 @@ export async function seedItemBundledAssets(
    *  (lib/devharness/branch-data-root.ts). Omitted = the live root. */
   root?: string,
 ): Promise<SeedBundledAssetsResult> {
-  const result: SeedBundledAssetsResult = { installed: [], replaced: [], conflicts: [], failures: [] };
+  const result: SeedBundledAssetsResult = { installed: [], replaced: [], conflicts: [], removed: [], kept: [], failures: [] };
   try {
     await seedOneKind(itemPath, itemId, "agent", version, result, root);
     await seedOneKind(itemPath, itemId, "skill", version, result, root);
+    await dropSettledConflicts([...result.installed, ...result.replaced, ...result.removed], root);
   } catch (err) {
     // Best-effort: keep whatever was seeded before the failure — but SAY so, in
     // the RESULT and not only in the log. A log line is not observable by the
@@ -482,12 +582,13 @@ export async function seedItemBundledAssets(
     logger().warn(COMPONENT, "seed.failed", { itemId, itemPath, error: (err as Error).message });
   }
   if (result.conflicts.length) await recordPendingConflicts(result.conflicts, root);
-  if (result.installed.length || result.replaced.length || result.conflicts.length) {
+  if (result.installed.length || result.replaced.length || result.conflicts.length || result.removed.length) {
     logger().info(COMPONENT, "seed.applied", {
       itemId,
       installed: result.installed.map((a) => `${a.kind}:${a.id}`),
       replaced: result.replaced.map((a) => `${a.kind}:${a.id}`),
       conflicts: result.conflicts.map((c) => `${c.kind}:${c.id}`),
+      removed: result.removed.map((a) => `${a.kind}:${a.id}`),
     });
   }
   return result;
@@ -533,11 +634,7 @@ async function reconcileOnce(): Promise<void> {
         logger().error(COMPONENT, "reconcile.item.incomplete", undefined, { itemId: item.id, failures: r.failures });
       }
     } catch (err) {
-      logger().error(COMPONENT, "reconcile.item.failed", undefined, {
-        itemId: item.id,
-        itemPath: item.itemPath,
-        error: (err as Error).message,
-      });
+      logger().error(COMPONENT, "reconcile.item.failed", err, { itemId: item.id, itemPath: item.itemPath });
     }
   }
 }
@@ -573,18 +670,20 @@ export async function reconcileInstalledItemAssets(): Promise<void> {
  *  ask the user about assets base does not have. */
 const pendingFile = (root?: string) => path.join(root ?? dataDir(), "system", "bundled-asset-conflicts.json");
 
+/** The queue, or [] when there is none. A damaged one is thrown, naming the
+ *  file: read as "nothing pending", the next conflict recorded over it would
+ *  wipe every decision still waiting. */
 async function readPending(root?: string): Promise<BundledAssetConflict[]> {
-  try {
-    const parsed = JSON.parse(await fs.readFile(pendingFile(root), "utf8"));
-    return Array.isArray(parsed) ? (parsed as BundledAssetConflict[]) : [];
-  } catch {
-    return [];
-  }
+  const file = pendingFile(root);
+  const parsed = await readJsonFile(file);
+  if (parsed === undefined) return [];
+  if (!Array.isArray(parsed)) throw new Error(`${file} is damaged (not a list of conflicts)`);
+  return parsed as BundledAssetConflict[];
 }
 
+/** Replaced, never rewritten in place: a DataFS clone shares it by hardlink. */
 async function writePending(conflicts: BundledAssetConflict[], root?: string): Promise<void> {
-  await fs.mkdir(path.dirname(pendingFile(root)), { recursive: true });
-  await fs.writeFile(pendingFile(root), JSON.stringify(conflicts, null, 2) + "\n", "utf8");
+  await writeFileAtomic(pendingFile(root), JSON.stringify(conflicts, null, 2) + "\n");
 }
 
 const sameAsset = (a: BundledAssetConflict, b: BundledAssetConflict) => a.kind === b.kind && a.id === b.id;
@@ -610,6 +709,18 @@ async function recordPendingConflicts(conflicts: BundledAssetConflict[], root?: 
   }
 }
 
+/** Drop the queued conflicts a seed has just settled by itself — the asset was
+ *  installed, replaced or removed after all (the user undid their edit; an
+ *  older BOS queued one over a permission overlay it counted as content, 068).
+ *  Left queued, Settings asked a question that no longer existed, and its
+ *  "replace" re-copied over the current version. */
+async function dropSettledConflicts(settled: { kind: BundledAssetKind; id: string }[], root?: string): Promise<void> {
+  if (!settled.length) return;
+  const pending = await readPending(root);
+  const left = pending.filter((c) => !settled.some((a) => a.kind === c.kind && a.id === c.id));
+  if (left.length !== pending.length) await writePending(left, root);
+}
+
 /** Conflicts awaiting a keep-vs-replace decision. */
 export async function listPendingBundledAssetConflicts(): Promise<BundledAssetConflict[]> {
   return readPending();
@@ -629,71 +740,49 @@ export async function resolvePendingBundledAssetConflict(
   return { resolved: true };
 }
 
-/**
- * Seed ONLY the skills bundled with a method pack (046 T002 / FR-008b).
+/** Take method-pack skills out of the skill library (073 FR-003). Before 073
+ *  every pack's skills were linked (an installed pack) or copied with
+ *  provenance (the built-in one) into `data/skills/`; they are now read in
+ *  place from the pack. This removes what earlier BOS put there:
  *
- * A narrow, kind-scoped entry point over the same `seedOneKind` +
- * `recordPendingConflicts` machinery a real marketplace item goes through, so
- * a pack's skill reconciles by the identical provenance contract: replaced
- * when untouched, reported as a conflict when diverged.
+ *  - a symlink whose text is under `../system/<packId>/` — BOS made it, nothing
+ *    of the user's is in it;
+ *  - a real directory whose provenance names a pack and whose content still
+ *    hashes to what BOS copied.
  *
- * DELIBERATELY NOT `seedItemBundledAssets`. That seeds BOTH kinds, so it would
- * copy the pack's `agents/` into `data/agents/` — resurrecting exactly the
- * copies 046 T007 archives, and writing into a root that 045 FR-001b reserves
- * for BOS's own seed. Agents are DISCOVERED from the pack root in place;
- * skills go through the seeder.
- *
- * WHICH REPRESENTATION a skill gets is decided by `packLinkRoot`, not by being
- * a pack: an INSTALLED pack is an item like any other, so its skills are
- * symlinked through `data/system/<id>` (035 — install copies nothing), and only
- * the built-in pack, which is not an item, keeps copy-with-provenance. Packs
- * used to be copied unconditionally, and not by decision: the link check was
- * handed the pack root while `data/system/<id>` points at the ITEM, so it could
- * never be true. Both costs of a copy were then paid for real — a pack skill
- * deleted upstream lingered as an unexplained stale skill, and 36 copies
- * outlived the uninstall that took every symlinked skill with it.
- *
- * `sourceRoot` is the pack's own directory — `sourceRootFor` pluralises the
- * kind, so the pack must keep its skills under `skills/`, not `skill/`. A
- * singular directory makes this a SILENT no-op, because the readdir below
- * catches to `[]`.
- */
-/** The ITEM root a pack's skills should link through, or undefined when this
- *  pack is not an installed item at all.
- *
- *  A pack reaches us as its own root — usually `<item>/method`, the method
- *  facet — while `data/system/<id>` points at the ITEM. Both shapes are tried,
- *  nearest first, and neither matching is the built-in pack's normal state: it
- *  lives in the checkout under `seed/method-packs/`, no item link exists for
- *  it, and copy-with-provenance stays correct because `data/` is shared across
- *  code versions and must never link into one version's source tree. */
-async function packLinkRoot(packPath: string, packId: string, root?: string): Promise<string | undefined> {
-  for (const candidate of [packPath, path.dirname(packPath)]) {
-    if (await itemLinkResolvesTo(packId, candidate, root)) return candidate;
+ *  A copy whose content changed is the USER's: it is kept, as an ordinary
+ *  library skill, and its id returned so the caller can say so. Queued
+ *  keep-or-replace conflicts for the removed skills are dropped — the question
+ *  no longer exists. */
+export async function removeMethodSkillsFromLibrary(packIds: string[], root?: string): Promise<string[]> {
+  const skillsRoot = destRootFor("skill", root);
+  const packs = new Set(packIds);
+  const removed: { kind: BundledAssetKind; id: string }[] = [];
+  const kept: string[] = [];
+  const entries = (await orAbsent(fs.readdir(skillsRoot, { withFileTypes: true }))) ?? [];
+  for (const entry of entries) {
+    const assetPath = path.join(skillsRoot, entry.name);
+    if (entry.isSymbolicLink()) {
+      const target = await orAbsent(fs.readlink(assetPath));
+      if (target === undefined) continue;
+      const parts = path.normalize(target).split(path.sep);
+      if (parts[0] === ".." && parts[1] === "system" && packs.has(parts[2]) && parts[3] === "method") {
+        await fs.rm(assetPath, { force: true });
+        removed.push({ kind: "skill", id: entry.name });
+      }
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
+    const provenance = await readProvenance(assetPath);
+    if (!provenance || !packs.has(provenance.itemId)) continue;
+    if (provenance.contentHash && (await hashDirectory(assetPath)) === provenance.contentHash) {
+      await fs.rm(assetPath, { recursive: true, force: true });
+      removed.push({ kind: "skill", id: entry.name });
+    } else {
+      kept.push(entry.name);
+    }
   }
-  return undefined;
-}
-
-export async function seedPackBundledSkills(
-  packPath: string,
-  packId: string,
-  version?: string,
-  root?: string,
-): Promise<SeedBundledAssetsResult> {
-  const result: SeedBundledAssetsResult = { installed: [], replaced: [], conflicts: [], failures: [] };
-  try {
-    await seedOneKind(packPath, packId, "skill", version, result, root, await packLinkRoot(packPath, packId, root));
-  } catch (err) {
-    logger().warn(COMPONENT, "pack.skills.seed.failed", { packId, packPath, error: (err as Error).message });
-  }
-  if (result.conflicts.length) await recordPendingConflicts(result.conflicts, root);
-  if (result.installed.length || result.replaced.length || result.conflicts.length) {
-    logger().info(COMPONENT, "pack.skills.seeded", {
-      packId,
-      installed: result.installed.length,
-      replaced: result.replaced.length,
-      conflicts: result.conflicts.length,
-    });
-  }
-  return result;
+  await dropSettledConflicts(removed, root);
+  if (removed.length) logger().info(COMPONENT, "pack.skills.removed-from-library", { removed: removed.map((r) => r.id), kept });
+  return kept;
 }

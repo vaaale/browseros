@@ -1,6 +1,11 @@
 import "./_stub-server-only";
 import { join } from "path";
 import { mkdirSync, rmSync } from "fs";
+import { logger } from "../../src/lib/logging/server-logger";
+import { _resetStartedPluginsForTests } from "../../src/lib/plugins/registry";
+import { _forgetStoreForTests } from "../../src/lib/events/store";
+import { __resetMethodsForTest } from "../../src/lib/specs/method/registry";
+import { pinDataDir } from "../_pin-data-dir";
 
 const TMP_ROOT = join(__dirname, ".tmp");
 
@@ -33,37 +38,74 @@ let counter = 0;
  *  projects (alpha, alpha-2, … alpha-37: one suffix per leaked run) and an
  *  `alpha/001-foo/renamed.md` accumulated in a real deployment's user-specs
  *  and bos-system-specs, auto-committed by the store's own sweep. */
-export function useTestDataDir(label: string): { dir: string; cleanup: () => void } {
+/** Let go of everything that memoised the data dir a test pinned — called by
+ *  every fixture that pins one, at cleanup. A plugin's initialize() started
+ *  against it no longer counts as started; the event store, which memoises
+ *  `<dataDir>/events` at first use, is forgotten, or the next event in this
+ *  worker recreates the removed directory (tests/events/fixture-cleanup.test.ts).
+ *  The method registry is emptied: what it holds — the built-in, the packs
+ *  installed under that dir, the user's forks — came from that dir, and a fork
+ *  left registered makes the next test on this worker refuse to fork the same
+ *  id (tests/specs/workflows-api.test.ts's drift test, after its fork test). */
+export function releaseDataDir(): void {
+  _resetStartedPluginsForTests();
+  _forgetStoreForTests();
+  __resetMethodsForTest();
+}
+
+export function useTestDataDir(label: string): { dir: string; sibling: (name: string) => string; cleanup: () => Promise<void> } {
   const dir = join(TMP_ROOT, `${label}-${process.pid}-${++counter}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const previousDataDir = process.env.BOS_DATA_DIR;
-  const previousCanonicalData = process.env.BOS_CANONICAL_DATA;
-  const previousSpecsRoot = process.env.BOS_SPECS_ROOT;
-  process.env.BOS_DATA_DIR = dir;
-  process.env.BOS_CANONICAL_DATA = dir;
-  // Set, not deleted: deleting would fall back to dataDir()/specs, which is
-  // the same path — but only while nothing re-reads the ambient value. An
-  // explicit override is what actually pins it.
-  process.env.BOS_SPECS_ROOT = join(dir, "specs");
+  // All three, through the one pin (tests/_pin-data-dir.ts). BOS_SPECS_ROOT is
+  // SET, not deleted: deleting would fall back to dataDir()/specs, the same
+  // path — but only while nothing re-reads the ambient value.
+  const unpin = pinDataDir(dir);
+  const siblings: string[] = [];
   return {
     dir,
+    /** A directory BESIDE the data dir — `<dir>-<name>`, as a preview's data
+     *  clone sits beside canonical data — which `cleanup` removes with it.
+     *  Made by hand, five branch-data-root tests and three others left one per
+     *  run in the checkout (tests/test-scratch.test.ts). Not created: a test
+     *  that needs it empty or absent says so itself. */
+    sibling: (name: string) => {
+      const path = `${dir}-${name}`;
+      siblings.push(path);
+      return path;
+    },
+    /** Restores the variables at once — synchronously, so a cleanup nobody
+     *  awaits cannot restore over the next test's — and removes the directory
+     *  once the logger has settled: a write it is making into this directory
+     *  would otherwise race the removal (ENOENT) or recreate it. Resolves when
+     *  the directory is gone. What was started against this directory — a
+     *  plugin's initialize() — no longer counts as started in the next
+     *  (`releaseDataDir`). */
     cleanup: () => {
-      rmSync(dir, { recursive: true, force: true });
-      if (previousDataDir === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previousDataDir;
-      if (previousCanonicalData === undefined) delete process.env.BOS_CANONICAL_DATA;
-      else process.env.BOS_CANONICAL_DATA = previousCanonicalData;
-      if (previousSpecsRoot === undefined) delete process.env.BOS_SPECS_ROOT;
-      else process.env.BOS_SPECS_ROOT = previousSpecsRoot;
+      releaseDataDir();
+      unpin();
+      return removeAfterLogs([dir, ...siblings]);
     },
   };
+}
+
+/** THE way a test sandbox removes its directories: once the logger has
+ *  settled. A write it is making into one would otherwise race the removal
+ *  (ENOENT) or recreate the directory after it (a scratch leftover). Every
+ *  sandbox helper tears down through this — the self-heal root once had its
+ *  own copy of this teardown without the wait. */
+export function removeAfterLogs(paths: string[]): Promise<void> {
+  return logger()
+    .flush()
+    .then(() => {
+      for (const path of paths) rmSync(path, { recursive: true, force: true });
+    });
 }
 
 /** Reset the hot-reload-safe globalThis singletons between tests so state
  *  (registered services, worker refs, restart counts, registered service
  *  tools) never leaks across tests that exercise the module-level
- *  serviceRegistry()/serviceManager()/serviceToolBridge(). Safe to reset the
+ *  serviceRegistry()/serviceManager()/toolBridge(). Safe to reset the
  *  bridge too: any `new ServiceManager()` constructed afterwards re-wires its
  *  dispatcher (039-service-tool-exposure).
  *

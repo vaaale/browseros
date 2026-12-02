@@ -62,7 +62,7 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const SOURCE_TREES: ReadonlyArray<{ dir: string; extensions: string[] }> = [
   { dir: "src", extensions: [".ts", ".tsx"] },
   { dir: path.join("bastion", "src"), extensions: [".ts"] },
-  { dir: path.join("tools", "supervisor"), extensions: [".mjs"] },
+  { dir: path.join("tools", "supervisor"), extensions: [".mjs", ".cjs"] },
 ];
 
 /** Generated at predev/prebuild by tools/gen-apps.mjs; gitignored, not authored. */

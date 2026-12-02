@@ -11,7 +11,8 @@
 // answers a live API call on its bound port.
 //
 // Run it from a preview worktree whose data clone has the item installed
-// (data/user-apps is the Supervisor's symlink into the branch data clone):
+// (data/user-marketplaces/<m> is the Supervisor's symlink into the branch data
+// clone):
 //
 //   npm run build            # the Supervisor's preview flow always builds first
 //   npx playwright test e2e/follow-the-money.spec.ts
@@ -34,18 +35,25 @@ async function exists(p: string): Promise<boolean> {
   return fs.access(p).then(() => true).catch(() => false);
 }
 
-/** The preview's BOS_DATA_DIR. In a preview worktree, `data/user-apps` is a
- *  symlink into the branch's data clone (preview.mjs linkUserAppsIntoWorktree)
- *  — its parent IS the clone. On a plain checkout it's a real directory and
- *  the data dir is just `<root>/data`. */
+/** The preview's BOS_DATA_DIR. In a preview worktree, the branch's
+ *  marketplace `data/user-marketplaces/<m>` is a symlink into the branch's data
+ *  clone (preview.mjs linkMarketplaceIntoWorktree), `<clone>/user-marketplaces/<m>`
+ *  — two levels up IS the clone. Only such a link counts: on a plain checkout a
+ *  marketplace can be a link too, to a checkout of the user's own. Otherwise the
+ *  data dir is just `<root>/data`. */
 async function resolveDataDir(): Promise<string> {
   if (process.env.BOS_PREVIEW_DATA_DIR) return process.env.BOS_PREVIEW_DATA_DIR;
-  try {
-    const link = await fs.readlink(path.join(ROOT, "data", "user-apps"));
-    return path.dirname(link);
-  } catch {
-    return path.join(ROOT, "data");
+  const base = path.join(ROOT, "data", "user-marketplaces");
+  const entries = await fs.readdir(base, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+  for (const e of entries) {
+    if (!e.isSymbolicLink()) continue;
+    const target = await fs.readlink(path.join(base, e.name));
+    if (path.basename(path.dirname(target)) === "user-marketplaces") return path.dirname(path.dirname(target));
   }
+  return path.join(ROOT, "data");
 }
 
 async function freePort(): Promise<number> {

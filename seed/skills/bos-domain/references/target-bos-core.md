@@ -18,7 +18,7 @@ This is always `dev_delegate`, never `agent_delegate`. `dev_delegate` unconditio
 
 You may use `bos_source_list`/`bos_source_search`/`bos_source_read` and `dev_git_status` for READ-ONLY recon to write a grounded delegation brief (e.g. to name the likely files, or to check whether a branch/worktree already has pending changes) — never to edit anything yourself. Your `file_*` tools do not reach `src/` at all (VFS-only: `/Specs`, `/Docs`, `/Methods/<id>/templates`, user sandbox).
 
-Note: this worktree's `data/user-apps` is a real, branch-coupled path (not a throwaway snapshot), so it's now safe if a task happens to touch it. That does NOT make it a shortcut, though — if the task also involves a marketplace item, keep that a separate delegation via `target-marketplace-item.md` (`agent_delegate`+`app_install`/`app_build`); there is no tool that installs/symlinks an item the Developer wrote there directly.
+Note: a marketplace branch's worktree has `data/user-marketplaces/<marketplace>` as a real, branch-coupled path (not a throwaway snapshot), so it's now safe if a task happens to touch it. That does NOT make it a shortcut, though — if the task also involves a marketplace item, keep that a separate delegation via `target-marketplace-item.md` (`agent_delegate`+`app_install`/`app_build`); there is no tool that installs/symlinks an item the Developer wrote there directly.
 
 ## Problem reports on an existing BOS-core change
 
@@ -27,5 +27,5 @@ Relay immediately: `dev_delegate` with the user's report near-verbatim, plus wha
 ## After the Developer reports back
 
 - Relay exactly what changed and how to test it.
-- Run `analyze`/`converge` (see those references) only if the user wants a spec/architecture consistency check, or to record drift in `bos-system-specs/discrepancies.md`.
+- Run `analyze`/`converge` (the method's own steps) only if the user wants a spec/architecture consistency check, or to add tasks for what the spec promises and the code does not yet do.
 - Ensure docs under `docs/usage`/`docs/dev` were updated as part of the change (the Developer's job, per the delegation brief) — flag it if they weren't. These two trees are for BOS itself ONLY. If the change MOVED a feature out of BOS core into a marketplace item, the update is a DELETION here — the item carries its own docs inside itself now (see `target-marketplace-item.md` § "The `docs/` facet") and the Docs app renders both trees merged, so leaving the core pages behind shows the user two versions of the same documentation with no way to tell which is live.

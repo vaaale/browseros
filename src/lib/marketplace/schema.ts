@@ -4,6 +4,9 @@
 // in data/config/marketplaces.json. Framework-free (no server-only) so it is
 // unit-testable and safe to import anywhere.
 
+import { isSafeItemId } from "@/os/item-id";
+import { parseUrlOrNull } from "@/lib/safe-parse";
+
 export interface MarketplaceItemApp {
   /** Path (relative to the marketplace repo root) to the app directory (iframe)
    *  or plugin directory (plugin-served). */
@@ -11,7 +14,7 @@ export interface MarketplaceItemApp {
   /**
    * "iframe" — files served from the filesystem via /apps/<id>/.
    * "plugin-served" — app served via the plugin's own route at /api/plugin/<id>/app;
-   *   no files are copied to user-apps.
+   *   no files are copied anywhere.
    */
   runtime: "iframe" | "plugin-served";
   version: string;
@@ -87,7 +90,7 @@ export interface MarketplaceItemMethod {
   /** Selectable modules, surfaced at install so the user picks before anything
    *  registers (048 FR-006). Summary only — the full ModuleSpec lives in the
    *  pack's method.json; this is what the CATALOG needs to render a choice. */
-  modules?: Array<{ id: string; label?: string; default?: boolean; requiresConfig?: boolean }>;
+  modules?: Array<{ id: string; label?: string; description?: string; default?: boolean; required?: boolean; requiresConfig?: boolean }>;
 }
 
 export interface MarketplaceManifest {
@@ -106,8 +109,6 @@ export interface RegisteredMarketplace {
   addedAt: string;
   lastSynced: string | null;
 }
-
-const ID_RE = /^[a-zA-Z0-9._-]+$/;
 
 /** True iff `p` is a non-empty repo-relative path that cannot escape the repo.
  *  Exported because it is the ONE path-containment policy for untrusted
@@ -128,7 +129,7 @@ export function relPathOk(p: unknown): p is string {
 export function validateManifest(raw: unknown): MarketplaceManifest {
   if (!raw || typeof raw !== "object") throw new Error("marketplace.json is not an object");
   const m = raw as Record<string, unknown>;
-  if (typeof m.id !== "string" || !ID_RE.test(m.id)) throw new Error("marketplace.json: invalid `id`");
+  if (typeof m.id !== "string" || !isSafeItemId(m.id)) throw new Error(`marketplace.json: invalid \`id\` ${JSON.stringify(m.id)}`);
   if (typeof m.name !== "string" || !m.name.trim()) throw new Error("marketplace.json: missing `name`");
   if (typeof m.version !== "string") throw new Error("marketplace.json: missing `version`");
   if (!Array.isArray(m.items)) throw new Error("marketplace.json: `items` must be an array");
@@ -136,7 +137,7 @@ export function validateManifest(raw: unknown): MarketplaceManifest {
   const items: MarketplaceItem[] = m.items.map((it, i) => {
     if (!it || typeof it !== "object") throw new Error(`item ${i}: not an object`);
     const o = it as Record<string, unknown>;
-    if (typeof o.id !== "string" || !ID_RE.test(o.id)) throw new Error(`item ${i}: invalid \`id\``);
+    if (typeof o.id !== "string" || !isSafeItemId(o.id)) throw new Error(`item ${i}: invalid \`id\` ${JSON.stringify(o.id)}`);
     if (typeof o.name !== "string" || !o.name.trim()) throw new Error(`item ${o.id}: missing \`name\``);
 
     let app: MarketplaceItemApp | undefined;
@@ -217,7 +218,9 @@ export function validateManifest(raw: unknown): MarketplaceManifest {
                 .map((x) => ({
                   id: x.id as string,
                   ...(typeof x.label === "string" ? { label: x.label } : {}),
+                  ...(typeof x.description === "string" ? { description: x.description } : {}),
                   ...(typeof x.default === "boolean" ? { default: x.default } : {}),
+                  ...(typeof x.required === "boolean" ? { required: x.required } : {}),
                   ...(typeof x.requiresConfig === "boolean" ? { requiresConfig: x.requiresConfig } : {}),
                 })),
             }
@@ -262,6 +265,19 @@ export function validateManifest(raw: unknown): MarketplaceManifest {
 export function validateMarketplaceUrl(url: string, opts?: { allowLocal?: boolean }): string {
   const u = (url ?? "").trim();
   if (!u) throw new Error("marketplace URL is required");
+  // Credentials in the URL (`https://user:token@host/…`) would be stored in
+  // plain text in marketplaces.json, logged, and sent to every browser by GET
+  // /api/marketplace — refused in every mode, before anything runs, and never
+  // repeated in the message. (The scp-like `git@host:path` is an ssh user,
+  // not a credential, and is not a URL to the parser.)
+  const parsed = parseUrlOrNull(u);
+  if (parsed && (parsed.username || parsed.password)) {
+    throw new Error(
+      `Refused marketplace URL ${parsed.protocol}//…@${parsed.host}${parsed.pathname}: it carries credentials, which BOS would ` +
+      `store in plain text and show in the Marketplace. Use the repository's public URL — private marketplaces are not ` +
+      `supported yet; they will come through git remotes, which keep credentials out of the URL.`,
+    );
+  }
   if (/^https:\/\/[^\s]+$/i.test(u)) return u;
   if (/^git@[^\s:]+:[^\s]+$/.test(u)) return u; // scp-like ssh
   if (opts?.allowLocal && (/^file:\/\//i.test(u) || u.startsWith("/"))) return u;

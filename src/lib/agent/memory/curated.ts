@@ -2,6 +2,7 @@ import "server-only";
 import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
+import { writeFileAtomic } from "@/os/atomic-write";
 
 // Curated, bounded, file-backed memory — the always-injected core (specs/002-memory/spec.md).
 // Two surfaces:
@@ -11,7 +12,8 @@ import { dataDir } from "@/os/data-dir";
 // has a character budget (model-independent); writes that would overflow are
 // rejected so the agent must consolidate rather than grow without bound.
 
-const DIR = path.join(dataDir(), "memory");
+// Resolved per call — never at module load (see bos-lint/no-module-scope-data-path).
+const memoryDir = () => path.join(dataDir(), "memory");
 const DELIM = "\n§\n";
 
 export type MemoryTarget = "user" | "memory";
@@ -55,7 +57,7 @@ function scanThreat(content: string): string | null {
 }
 
 function fileFor(target: MemoryTarget): string {
-  return path.join(DIR, FILES[target]);
+  return path.join(memoryDir(), FILES[target]);
 }
 
 function parse(raw: string): string[] {
@@ -71,20 +73,23 @@ function parse(raw: string): string[] {
   return out;
 }
 
+/** No file yet: no entries. A file that exists but cannot be read THROWS —
+ *  every write here is read-modify-write, so "unreadable" reported as "empty"
+ *  would let the next memory_save replace the whole file with one entry. */
 async function readEntries(target: MemoryTarget): Promise<string[]> {
+  let raw: string;
   try {
-    return parse(await fs.readFile(fileFor(target), "utf8"));
-  } catch {
-    return [];
+    raw = await fs.readFile(fileFor(target), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`could not read memory file ${FILES[target]}: ${(err as Error).message}`, { cause: err });
   }
+  return parse(raw);
 }
 
 async function writeEntries(target: MemoryTarget, entries: string[]): Promise<void> {
-  await fs.mkdir(DIR, { recursive: true });
-  const dest = fileFor(target);
-  const tmp = path.join(DIR, `.${FILES[target]}.${process.pid}.${Date.now()}.tmp`);
-  await fs.writeFile(tmp, entries.join(DELIM), "utf8");
-  await fs.rename(tmp, dest);
+  await fs.mkdir(memoryDir(), { recursive: true });
+  await writeFileAtomic(fileFor(target), entries.join(DELIM));
 }
 
 function charCount(entries: string[]): number {

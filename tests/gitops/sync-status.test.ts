@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { _getRepoPath } from "../../src/lib/gitops/sync-status";
+import { mountCachePath } from "../../src/lib/gitops/mount-manager";
 import type { SyncStatus } from "../../src/lib/gitops/sync-status";
 
 test.describe("SyncStatus interface shape", () => {
@@ -83,10 +84,11 @@ test.describe("SyncStatus interface shape", () => {
 });
 
 test.describe("_getRepoPath", () => {
-  test("returns a path containing .git-cache and the remote name", () => {
-    const repoPath = _getRepoPath("my-repo");
-    expect(repoPath).toContain(".git-cache");
-    expect(repoPath).toContain("my-repo");
+  // The mount's own repository — where the mount tool clones it. This test
+  // used to pin `.git-cache/<remoteName>`, a directory nothing ever created
+  // (sync-status-behaviour.test.ts).
+  test("is the mounted repository's own path", () => {
+    expect(_getRepoPath("my-repo")).toBe(mountCachePath("my-repo"));
   });
 
   test("returns different paths for different remote names", () => {

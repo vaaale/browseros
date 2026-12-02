@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { mcpAppsFor, outputBodyMode, detectOutputMode } from "../../src/components/agent/v2/ToolCardSummary";
 import type { ToolCardData } from "../../src/components/agent/v2/ToolCallCard";
-import { encodeMcpUi } from "../../src/lib/mcp/ui";
+import type { McpUiPayload } from "../../src/lib/mcp/ui";
 
 // An MCP app belongs to the assistant's MESSAGE, rendered inline in the main
 // output exactly like an image attachment — not to the tool-call chain.
@@ -26,17 +26,20 @@ import { encodeMcpUi } from "../../src/lib/mcp/ui";
 //
 //     npm run test:unit -- tests/components/mcp-app-placement.test.ts
 
-const APP_RESULT = encodeMcpUi({
+const APP_RESULT = {
   resource: { server: "demo", uri: "ui://demo/board.html" },
   text: "10 incidents, 7 still active.",
   structured: { count: 10 },
   tool: "get-police-incidents",
-});
-const INLINE_APP = encodeMcpUi({ html: "<h1>inline</h1>", text: "summary" });
+};
+const INLINE_APP = { html: "<h1>inline</h1>", text: "summary" };
 const PLAIN_JSON = `{"rows":[{"id":"1"}]}`;
 
-function card(callId: string, result?: string, status: ToolCardData["status"] = "done"): ToolCardData {
-  return { callId, name: "mcp_tool_call", args: "{}", status, ...(result === undefined ? {} : { result }) };
+function card(callId: string, result?: string | McpUiPayload, status: ToolCardData["status"] = "done"): ToolCardData {
+  return {
+    callId, name: "mcp_tool_call", args: "{}", status,
+    ...(typeof result === "string" ? { result } : result ? { result: result.text, mcpUi: result } : {}),
+  };
 }
 
 test.describe("an MCP app belongs to the message, not the tool card", () => {
@@ -61,6 +64,13 @@ test.describe("an MCP app belongs to the message, not the tool card", () => {
     expect(mcpAppsFor([])).toEqual([]);
   });
 
+  test("ordinary tool output stays text even when it resembles an app", () => {
+    const result = `MCP-UI{"html":"<p>Example document</p>"}`;
+    const fileRead = { ...card("file", result), name: "file_read" };
+    expect(mcpAppsFor([fileRead, card("mcp", result)])).toEqual([]);
+    expect(outputBodyMode(result)).toBe("markdown");
+  });
+
   test("a still-running call contributes no app", () => {
     // The result arrives with the terminal event; framing a half-finished call
     // would mount an app against a payload that does not exist yet.
@@ -75,13 +85,13 @@ test.describe("an MCP app belongs to the message, not the tool card", () => {
     // The card is the TRACE of the call. Rendering the app there as well would
     // put two live App instances on one window: two `ui/initialize` handshakes
     // with independent JSON-RPC id counters.
-    expect(outputBodyMode(APP_RESULT)).toBe("app-summary");
-    expect(outputBodyMode(INLINE_APP)).toBe("app-summary");
+    expect(outputBodyMode(APP_RESULT.text, APP_RESULT)).toBe("app-summary");
+    expect(outputBodyMode(INLINE_APP.text, INLINE_APP)).toBe("app-summary");
   });
 
   test("every other output mode is unchanged", () => {
     expect(outputBodyMode(PLAIN_JSON)).toBe("json");
     expect(outputBodyMode("just prose")).toBe("markdown");
-    expect(detectOutputMode(APP_RESULT)).toBe("mcp-ui");
+    expect(detectOutputMode(APP_RESULT.text, APP_RESULT)).toBe("mcp-ui");
   });
 });

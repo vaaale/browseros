@@ -1,9 +1,8 @@
 import "server-only";
-import path from "path";
 import { listStores } from "@/lib/specs/stores";
-import { dataDir } from "@/os/data-dir";
 import { hasGitDir, resolveMainWorktreeRoot } from "./git-ops";
-import { ensureRepo } from "@/lib/gitfs/store";
+import { listWritableMarketplaces, WRITABLE_DIR } from "@/lib/marketplace/writable";
+import { gitLogger } from "./logging";
 
 // Central registry of the GitFS instances configured in BOS. Any git-backed
 // content root that supports external remotes is discovered here, so the
@@ -30,10 +29,32 @@ export interface GitFsInstance {
   root: string;
 }
 
+/** What discovery found — and, separately, which content roots it could NOT
+ *  look at and why. The two used to be one list: a root that failed to open was
+ *  dropped as "fine", which made a broken repository indistinguishable from one
+ *  that does not exist. */
+interface Discovery {
+  instances: GitFsInstance[];
+  failures: Array<{ source: string; message: string }>;
+}
+
 /** Discover the GitFS instances currently configured in BOS. Ordered spec
- *  stores → installed apps → BrowserOS source. Never throws. */
+ *  stores → installed apps → BrowserOS source. A content root that cannot be
+ *  opened is LOGGED with its cause and left out, so one broken repository does
+ *  not take down every listing (the Repositories page, the branch dropdown). A
+ *  caller asking for ONE instance by id gets the failure instead — see
+ *  getGitFsInstance. */
 export async function getAvailableGitFsInstances(): Promise<GitFsInstance[]> {
+  const { instances, failures } = await discoverGitFsInstances();
+  for (const f of failures) {
+    gitLogger().error({ op: "gitfs.discover", success: false, error: { code: "GITFS_DISCOVERY_FAILED", message: `${f.source}: ${f.message}` } });
+  }
+  return instances;
+}
+
+async function discoverGitFsInstances(): Promise<Discovery> {
   const instances: GitFsInstance[] = [];
+  const failures: Discovery["failures"] = [];
 
   // Spec stores. The git repo backing a store is `repoRoot`, NOT `root`: a
   // registered project repository keeps its specs in a SUBDIRECTORY of its repo
@@ -46,11 +67,10 @@ export async function getAvailableGitFsInstances(): Promise<GitFsInstance[]> {
   //
   // An item-owned store (owner: "item") must still be excluded, and now only
   // this explicit check does it: it is rooted at a bare subdirectory of the
-  // shared user-apps repo (item-stores.ts), whose `repoRoot` genuinely does
-  // have a `.git` — ensureRepo below guarantees it. Admitted here, each
-  // installed item would offer a remote add/push/pull that acts on the WHOLE
-  // user-apps repo (already listed once, under its own id) while the UI
-  // presents it as scoped to that one item's spec.
+  // marketplace repo it lives in (item-stores.ts), whose `repoRoot` genuinely
+  // does have a `.git`. Admitted here, each installed item would offer a remote
+  // add/push/pull that acts on the WHOLE marketplace repo (already listed once,
+  // under its own id) while the UI presents it as scoped to that one item's spec.
   try {
     for (const store of await listStores()) {
       if (store.owner === "item") continue;
@@ -62,23 +82,23 @@ export async function getAvailableGitFsInstances(): Promise<GitFsInstance[]> {
         root: store.repoRoot,
       });
     }
-  } catch {
-    // No spec stores discovered — fine.
+  } catch (e) {
+    // NOT "no spec stores": listStores answers an absent specs root with [] on
+    // its own. Reaching here means the stores could not be read.
+    failures.push({ source: "spec stores", message: (e as Error).message });
   }
 
-  // User apps GitFS (002-service-daemons) — the user's own local marketplace
-  // AND the install target for every item, apps included (there is no separate
-  // apps repo). Same concept as a spec store: BOS never populates or deletes
-  // from it, only ensures it's a git repo (a no-op if the user already cloned
-  // their own remote there).
+  // The user's own marketplaces (071) — every one a repository of its own, its
+  // folder name its id (which is also what remote configs are tagged with).
+  // Found by scanning, never created here: BOS creates a marketplace only when
+  // the user adds one (Settings → Repositories, setup).
   try {
-    const userApps = path.join(dataDir(), "user-apps");
-    await ensureRepo(userApps);
-    if (await hasGitDir(userApps)) {
-      instances.push({ id: "user-apps", label: "User Apps", vfsPath: "/user-apps", root: userApps });
+    for (const mk of await listWritableMarketplaces()) {
+      if (!mk.isRepo) continue;
+      instances.push({ id: mk.id, label: mk.label, vfsPath: `/${WRITABLE_DIR}/${mk.id}`, root: mk.root });
     }
-  } catch {
-    // user-apps dir absent or not a repo — fine.
+  } catch (e) {
+    failures.push({ source: "the user's marketplaces", message: (e as Error).message });
   }
 
   // BrowserOS source repo. NOT simply process.cwd() — under the Supervisor,
@@ -92,7 +112,7 @@ export async function getAvailableGitFsInstances(): Promise<GitFsInstance[]> {
     instances.push({ id: SOURCE_FS_ID, label: "BrowserOS Source", vfsPath: "/", root: src });
   }
 
-  return instances;
+  return { instances, failures };
 }
 
 let cachedSourceRepoRoot: string | undefined;
@@ -110,5 +130,13 @@ export async function getSourceRepoRoot(): Promise<string> {
 
 /** Look up a single GitFS instance by id. */
 export async function getGitFsInstance(id: string): Promise<GitFsInstance | undefined> {
-  return (await getAvailableGitFsInstances()).find((i) => i.id === id);
+  const { instances, failures } = await discoverGitFsInstances();
+  const hit = instances.find((i) => i.id === id);
+  if (hit) return hit;
+  // Not found is only an answer when discovery saw everything. Otherwise the
+  // instance may be exactly the root that failed to open.
+  if (failures.length) {
+    throw new Error(`could not look up repository '${id}' — ${failures.map((f) => `${f.source}: ${f.message}`).join("; ")}`);
+  }
+  return undefined;
 }

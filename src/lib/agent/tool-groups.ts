@@ -15,7 +15,7 @@
 // resolve is a bug to surface, not a thing to bucket — see `resolveGroup` and
 // `groupById`, neither of which invents anything.
 
-export type ToolGroupOrigin = "builtin" | "service";
+export type ToolGroupOrigin = "builtin" | "service" | "item";
 
 export interface ToolGroup {
   /** Stable slug. The join key for capabilities, overrides and declarations. */

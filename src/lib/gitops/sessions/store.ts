@@ -14,6 +14,9 @@ import {
   mergeTreeConflicts,
   makeError,
   gitIdentityEnv,
+  getCurrentBranch,
+  hasUncommittedChanges,
+  isMergeConflict,
 } from "../git-ops";
 import {
   CONFLICT_ESCALATED_EVENT,
@@ -433,6 +436,9 @@ export async function recordResolution(
 ): Promise<ConflictSession> {
   const session = await getSession(id);
   if (!session) throw new Error(`unknown conflict session "${id}"`);
+  if (session.completion.stagedOnly && (isTerminalStatus(session.status) || !session.snapshot.files.includes(rel))) {
+    throw new Error(`"${rel}" is not an open conflict in session ${id}.`);
+  }
   let file = session.files.find((f) => f.path === rel);
   if (!file) {
     file = { path: rel, binary: false, marker: "modify/modify" };
@@ -448,7 +454,7 @@ export async function recordResolution(
   file.resolvedBy = by;
   file.waived = false;
 
-  if (session.workContext.mode === "working-tree") {
+  if (session.workContext.mode === "working-tree" && !session.completion.stagedOnly) {
     const abs = path.join(session.workContext.repoPath, rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, content, "utf8");
@@ -833,7 +839,7 @@ export async function abandonSession(id: string, reason = "abandoned by the user
  *  branch, and this puts that branch back where it started. */
 async function rollback(session: ConflictSession): Promise<void> {
   const { repoPath, mode } = session.workContext;
-  if (mode !== "working-tree") return; // plumbing never touched a tree
+  if (mode !== "working-tree" || session.completion.stagedOnly) return; // no eager writes to undo
   const release = await gitLock().acquire(repoPath, `${OP}.rollback`);
   try {
     await runGitCommand(["merge", "--abort"], { cwd: repoPath });
@@ -867,17 +873,25 @@ async function runCompletion(session: ConflictSession): Promise<void> {
 
   const repoPath = workContext.repoPath;
   const release = await gitLock().acquire(repoPath, `${OP}.complete`);
+  let stagedMergeStarted = false;
   try {
-    const alreadyMerged = await isCleanAndMerged(session);
+    if (completion.stagedOnly) {
+      const head = await runGitCommand(["rev-parse", "HEAD"], { cwd: repoPath });
+      if (head.exitCode !== 0 || head.stdout.trim() !== session.snapshot.ours ||
+          await getCurrentBranch(repoPath) !== workContext.oursRef || await hasUncommittedChanges(repoPath)) {
+        throw makeError("STALE_CONFLICT", "The local checkout changed while the agent worked. Preserve your edits and retry the pull.");
+      }
+    }
+    const alreadyMerged = !completion.stagedOnly && await isCleanAndMerged(session);
     if (!alreadyMerged) {
-      await runGitCommand(["merge", "--abort"], { cwd: repoPath });
+      if (!completion.stagedOnly) await runGitCommand(["merge", "--abort"], { cwd: repoPath });
       // Undo our OWN eager writes before re-running the merge. `conflict_write`
       // puts the resolved content straight into the live tree (so the user can
       // see it), but git refuses to merge over locally-modified paths. The
       // resolutions live durably on the session, so restoring these paths to
       // HEAD loses nothing — they are re-applied below, after the merge.
       for (const file of session.files) {
-        if (file.resolvedContent === undefined) continue;
+        if (completion.stagedOnly || file.resolvedContent === undefined) continue;
         const restore = await runGitCommand(["checkout", "HEAD", "--", file.path], { cwd: repoPath });
         if (restore.exitCode !== 0) {
           // Not at HEAD (we created it) — just remove it.
@@ -885,26 +899,35 @@ async function runCompletion(session: ConflictSession): Promise<void> {
         }
       }
 
-      const args =
+      const args = completion.stagedOnly
+        ? ["merge", "--no-commit", "--no-ff", "--no-overwrite-ignore", session.snapshot.theirs]
+        :
         completion.strategy === "merge"
           ? ["merge", "--no-commit", "--no-ff", workContext.theirsRef]
           : ["merge", "--squash", workContext.theirsRef];
       // A non-zero exit here is the EXPECTED case: it means the merge
       // conflicted, which is exactly why we are in a resolution session. The
       // resolutions overwrite the conflicted paths next.
-      await runGitCommand(args, { cwd: repoPath, env: await gitIdentityEnv(repoPath) });
+      const merge = await runGitCommand(args, { cwd: repoPath, env: await gitIdentityEnv(repoPath) });
+      if (completion.stagedOnly) {
+        const marker = await runGitCommand(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], { cwd: repoPath });
+        stagedMergeStarted = marker.exitCode === 0;
+        if (!stagedMergeStarted || (merge.exitCode !== 0 && !isMergeConflict(merge))) {
+          throw makeError("GIT_MERGE_FAILED", merge.stderr || merge.stdout || "no merge was started");
+        }
+      }
 
       for (const file of session.files) {
         if (file.resolvedContent === undefined) continue;
         const abs = path.join(repoPath, file.path);
         await fs.mkdir(path.dirname(abs), { recursive: true });
-        await fs.writeFile(abs, file.resolvedContent, "utf8");
+        await writeFileAtomic(abs, file.resolvedContent);
         const add = await runGitCommand(["add", "--", file.path], { cwd: repoPath });
         if (add.exitCode !== 0) throw makeError("GIT_ADD_FAILED", add.stderr);
       }
 
       const staged = await runGitCommand(["diff", "--cached", "--quiet"], { cwd: repoPath });
-      if (staged.exitCode !== 0) {
+      if (completion.stagedOnly || staged.exitCode !== 0) {
         const commit = await runGitCommand(
           ["commit", "-m", `Merge ${workContext.theirsRef} (conflict resolution ${session.id})`],
           { cwd: repoPath, env: await gitIdentityEnv(repoPath) },
@@ -917,6 +940,12 @@ async function runCompletion(session: ConflictSession): Promise<void> {
         throw makeError("MERGE_INCOMPLETE", `files are still conflicted after applying resolutions: ${stillConflicted.stdout.trim()}`);
       }
     }
+  } catch (err) {
+    if (stagedMergeStarted) {
+      const aborted = await runGitCommand(["merge", "--abort"], { cwd: repoPath });
+      if (aborted.exitCode !== 0) throw makeError("GIT_MERGE_ABORT_FAILED", `${(err as Error).message}\nMerge abort failed: ${aborted.stderr}`);
+    }
+    throw err;
   } finally {
     await release();
   }

@@ -1,16 +1,17 @@
 import "server-only";
-import { spawn } from "node:child_process";
-import { statSync, mkdirSync } from "node:fs";
+import { start } from "@/lib/process";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { statSync } from "node:fs";
 import path from "node:path";
 import { connectMcpClient, extractText } from "@/lib/mcp/client";
-import { getHarnessConfig, harnessCredentialEnv, type HarnessConfig } from "@/lib/devharness/harness-config";
+import { getHarnessConfig, harnessProcessEnv, type HarnessConfig } from "@/lib/devharness/harness-config";
 import { getOpenCodeProviderEnv } from "@/lib/devharness/generate-config";
 import { supervisorEnabled, supervisorBegin, supervisorBuild } from "@/lib/devharness/supervisor";
 import { stageAll } from "@/lib/system/git";
-import { dataDir } from "@/os/data-dir";
 import { logger } from "@/lib/logging/server-logger";
 import { TranscriptionWriter } from "./transcript";
 import { registerRun, unregisterRun } from "./run-registry";
+import { contentOnlyWorkDir } from "./content-workspace";
 import type { McpServerConfig } from "@/lib/mcp/types";
 import type { Agent, AgentRunResult, AgentRunUsage, SubAgentEvent } from "./types";
 
@@ -97,10 +98,10 @@ function withHarnessModel(agent: Agent, harness: HarnessConfig): Agent {
 }
 
 function envForCwd(cwd: string): NodeJS.ProcessEnv {
-  // harnessCredentialEnv() sets HOME to the harness home when the user has
+  // harnessProcessEnv() sets HOME to the harness home when the user has
   // provisioned Claude/OpenCode credentials, so the headless CLIs authenticate
   // without an interactive login (essential in container deployments).
-  return { ...process.env, PWD: cwd, ...harnessCredentialEnv() };
+  return { ...harnessProcessEnv(), PWD: cwd };
 }
 
 /**
@@ -257,21 +258,6 @@ export function projectNote(opts: {
   );
 }
 
-/** Where a `contentOnly` run works: its own directory under `dataDir()`, never
- *  BOS's checkout. Exported so the "outside the source tree" property is pinned
- *  rather than assumed — that property is the whole point, and when it was
- *  absent the symptom appeared somewhere else entirely (a blocked build of an
- *  unrelated preview branch).
- *
- *  Created here, not by the CLI: spawning with a cwd that does not exist fails
- *  with a bare ENOENT that names nothing useful. Kept after the run — it holds
- *  whatever the agent produced, which is usually the item being installed. */
-export function contentOnlyWorkDir(runId: string): string {
-  const dir = path.join(dataDir(), "harness", "content", runId.replace(/[^a-zA-Z0-9._-]/g, "-"));
-  mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
 /** Exported for tests — the two predicates below decide whether a `contentOnly`
  *  delegation runs at all, and a wrong verdict is silent (see
  *  `referencesBosOwnDevDoc`), so they are pinned directly. */
@@ -423,6 +409,14 @@ function parseOpenCodeUsage(ev: { part?: { tokens?: unknown; usage?: unknown }; 
   );
 }
 
+/** What a CLI child's 'error' means for its run. Either the CLI could not be
+ *  started — most often it is not installed — or the process helper running it
+ *  died under it (spec 058), which says nothing about the CLI. */
+function cliFailure(cli: string, product: string, e: Error): string {
+  if ((e as NodeJS.ErrnoException).code === "ERR_PROCESS_HELPER") return `${cli} stopped: ${e.message}`;
+  return `${HARNESS_UNAVAILABLE} failed to spawn ${cli} (${e.message}). Is the ${product} installed and on PATH?`;
+}
+
 /** Exported for tests/self-heal/usage-surface.test.ts — the harness stream
  *  shapes are exactly the thing a CLI upgrade silently changes. */
 export const _harnessUsageInternals = { parseHarnessUsage, parseOpenCodeUsage };
@@ -454,7 +448,7 @@ async function runClaudeCli(
   if (agent.model) args.push("--model", agent.model);
 
   return new Promise<AgentRunResult>((resolve) => {
-    const child = spawn("claude", args, { cwd, env: envForCwd(cwd) });
+    const child = start("claude", args, { cwd, env: envForCwd(cwd) });
     const toolCalls: { tool: string; input: unknown }[] = [];
     let steps = 0;
     let resultText = "";
@@ -470,7 +464,7 @@ async function runClaudeCli(
     // so an abort takes the same end path a normal exit does.
     registerChild(ctx, agent, (signal) => {
       aborted = true;
-      try { child.kill(signal); } catch { /* already gone */ }
+      child.kill(signal); // false, not a throw, once the child is gone
     });
 
     const finish = (r: AgentRunResult) => {
@@ -481,7 +475,7 @@ async function runClaudeCli(
       void endCliTranscript(transcript, r, aborted).then(() => resolve(r));
     };
     const timer = setTimeout(() => {
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      child.kill("SIGTERM");
       finish({ ...base, output: resultText, steps, toolCalls, endedReason: "error", error: `Claude CLI timed out after ${timeoutMs}ms.`, ...(usage ? { usage } : {}) });
     }, timeoutMs);
 
@@ -493,8 +487,9 @@ async function runClaudeCli(
       for (const line of lines) {
         const s = line.trim();
         if (!s) continue;
-        let ev: StreamEvent;
-        try { ev = JSON.parse(s) as StreamEvent; } catch { continue; }
+        // A line that is not JSON is the CLI's own chatter, not an event.
+        const ev = parseJsonOrUndefined(s) as StreamEvent | undefined;
+        if (!ev) continue;
         if (ev.type === "assistant" && ev.message?.content) {
           for (const block of ev.message.content) {
             if (block.type === "tool_use") {
@@ -516,10 +511,10 @@ async function runClaudeCli(
         }
       }
     });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (c: string) => { stderr += c; });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (c: string) => { stderr += c; });
     child.on("error", (e) =>
-      finish({ ...base, output: "", endedReason: "error", error: `${HARNESS_UNAVAILABLE} failed to spawn claude (${e.message}). Is the Claude CLI installed and on PATH?` }),
+      finish({ ...base, output: "", endedReason: "error", error: cliFailure("claude", "Claude CLI", e) }),
     );
     child.on("close", async (code) => {
       // Deterministic backstop: stage everything the agent created/changed so
@@ -615,7 +610,7 @@ async function runOpenCodeCli(
     // EOF when stdin is a non-TTY pipe (Node's spawn default), which would hang the
     // harness forever. Closing stdin lets it proceed immediately. (Claude Code's
     // `claude -p` doesn't read stdin, so runClaudeCli doesn't need this.)
-    const child = spawn("opencode", args, { cwd, env: { ...envForCwd(cwd), ...providerEnv }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = start("opencode", args, { cwd, env: { ...envForCwd(cwd), ...providerEnv }, stdin: "ignore" });
     const toolCalls: { tool: string; input: unknown }[] = [];
     const seenCalls = new Set<string>();
     // Text parts arrive as cumulative updates keyed by part id; last-write-wins per
@@ -632,7 +627,7 @@ async function runOpenCodeCli(
     // Same abort handle as the Claude path (ADR-11).
     registerChild(ctx, agent, (signal) => {
       aborted = true;
-      try { child.kill(signal); } catch { /* already gone */ }
+      child.kill(signal); // false, not a throw, once the child is gone
     });
 
     const finalText = () => [...texts.values()].join("").trim();
@@ -644,7 +639,7 @@ async function runOpenCodeCli(
       void endCliTranscript(transcript, r, aborted).then(() => resolve(r));
     };
     const timer = setTimeout(() => {
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      child.kill("SIGTERM");
       finish({ ...base, output: finalText(), steps, toolCalls, endedReason: "error", error: `OpenCode CLI timed out after ${timeoutMs}ms.`, ...(usage ? { usage } : {}) });
     }, timeoutMs);
 
@@ -656,8 +651,8 @@ async function runOpenCodeCli(
       for (const line of lines) {
         const s = line.trim();
         if (!s) continue;
-        let ev: OcEvent;
-        try { ev = JSON.parse(s) as OcEvent; } catch { continue; }
+        const ev = parseJsonOrUndefined(s) as OcEvent | undefined;
+        if (!ev) continue;
         const part = ev.part;
         if (ev.type === "tool_use" && part) {
           // A tool part is emitted on each state change; count/stream each callID once.
@@ -680,10 +675,10 @@ async function runOpenCodeCli(
         usage = parseOpenCodeUsage(ev) ?? usage;
       }
     });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (c: string) => { stderr += c; });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (c: string) => { stderr += c; });
     child.on("error", (e) =>
-      finish({ ...base, output: "", endedReason: "error", error: `${HARNESS_UNAVAILABLE} failed to spawn opencode (${e.message}). Is the OpenCode CLI installed and on PATH?` }),
+      finish({ ...base, output: "", endedReason: "error", error: cliFailure("opencode", "OpenCode CLI", e) }),
     );
     child.on("close", async (code) => {
       // Same unconditional staging backstop as the Claude path.

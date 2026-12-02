@@ -14,12 +14,11 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { readFileSync, writeFileSync, rmSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
+import { freshModule } from "../services/_fresh-module";
 
-/* eslint-disable @typescript-eslint/no-require-imports */
 const AGENT_STORE = "../../src/lib/agent/subagents/store";
 function agentStore(): typeof import("../../src/lib/agent/subagents/store") {
-  delete require.cache[require.resolve(AGENT_STORE)];
-  return require(AGENT_STORE) as typeof import("../../src/lib/agent/subagents/store");
+  return freshModule(require.resolve(AGENT_STORE));
 }
 
 const MARKER = ".reviewer-mode1-tools-backfilled";
@@ -36,7 +35,7 @@ test("a fresh seed ships the reviewer with the query tools", async () => {
     const src = readFileSync(join(dir, "agents", "conversation-reviewer", "AGENT.md"), "utf8");
     for (const id of NEW_IDS) expect(toolsLine(src), `seeded reviewer should allow ${id}`).toContain(id);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -68,6 +67,6 @@ test("a pre-existing reviewer is backfilled, and the marker makes it once-only",
     await agentStore().listSubAgents();
     expect(toolsLine(readFileSync(file, "utf8")), "a removed tool must stay removed").not.toContain("conversation_query");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

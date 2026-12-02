@@ -159,10 +159,14 @@ export interface BranchFacts {
   /** Every branch the Supervisor knows, or undefined when not running under it
    *  (in which case "the branch is gone" is unknowable and the sweep skips). */
   listBranches: () => Promise<string[] | undefined>;
-  /** Head SHA of a local branch; undefined when the ref no longer exists. */
-  branchHeadSha: (branch: string) => Promise<string | undefined>;
-  /** Is `sha` an ancestor of the base branch — i.e. was it merged? */
-  isAncestorOfBase: (sha: string) => Promise<boolean>;
+  /** Head SHA of a local branch; undefined when the ref no longer exists.
+   *  `repo` is the repository the fix is committed in — BOS's own when absent
+   *  (see fixRepoOf). */
+  branchHeadSha: (branch: string, repo?: string) => Promise<string | undefined>;
+  /** Is `sha` an ancestor of base in `repo` — i.e. was it merged? BOS's base is
+   *  the Supervisor's; a marketplace's is its checked-out branch, the one a
+   *  promote merges the coupled branch into. */
+  isAncestorOfBase: (sha: string, repo?: string) => Promise<boolean>;
 }
 
 const DEFAULT_BRANCH_FACTS: BranchFacts = {
@@ -174,22 +178,44 @@ const DEFAULT_BRANCH_FACTS: BranchFacts = {
     if (!Array.isArray(branches)) return undefined;
     return branches.filter((b): b is string => typeof b === "string");
   },
-  branchHeadSha: async (branch) => {
+  branchHeadSha: async (branch, repo) => {
     const { branchHeadSha } = await import("@/lib/system/git");
-    return branchHeadSha(branch);
+    return branchHeadSha(branch, repo);
   },
-  isAncestorOfBase: async (sha) => {
+  isAncestorOfBase: async (sha, repo) => {
     const [{ supervisorBranches }, { isAncestorOf }] = await Promise.all([
       import("@/lib/devharness/supervisor"),
       import("@/lib/system/git"),
     ]);
-    const res = await supervisorBranches().catch(() => null);
-    const base = typeof res?.base === "string" && res.base ? res.base : "main";
+    if (repo) return isAncestorOf(sha, "HEAD", repo);
+    // Never a guessed "main": settling a case on the wrong base claims a
+    // promote (or a discard) that did not happen.
+    const base = (await supervisorBranches())?.base;
+    if (typeof base !== "string" || !base) {
+      throw new Error(`the Supervisor did not say which branch is base, so whether ${sha} was merged is unknown`);
+    }
     return isAncestorOf(sha, base);
   },
 };
 
 let branchFacts: BranchFacts = DEFAULT_BRANCH_FACTS;
+
+/**
+ * The repository a case's fix is committed in (071). An app fix's is its
+ * marketplace's: the Supervisor couples that repository to the branch and
+ * promote merges it there, while BOS's own ref for the branch never moves — so
+ * BOS's history says nothing about whether an app fix was promoted.
+ *
+ * `undefined` is BOS's own repository. `null` is an app fix whose marketplace
+ * is not (or no longer) one of the user's: where its commit lives is unknown.
+ */
+async function fixRepoOf(record: HealingCase): Promise<string | undefined | null> {
+  if (record.scopeClass !== "d-bis") return undefined;
+  if (!record.marketplaceId) return null;
+  const { listWritableMarketplaces } = await import("@/lib/marketplace/writable");
+  const marketplace = (await listWritableMarketplaces()).find((m) => m.id === record.marketplaceId);
+  return marketplace?.isRepo ? marketplace.root : null;
+}
 
 /** Tests only: override one or more branch facts. `null` restores the real
  *  implementations. */
@@ -399,12 +425,13 @@ async function resolveAppCase(record: HealingCase): Promise<ResolveOutcome> {
   const facts = await ownershipFacts();
   const owned = ownedItemFor(facts, record.appId, record.proposedSurface, record.context.appId, record.title);
   if (owned) {
-    if (record.scopeClass !== "d-bis" || record.appId !== owned.id) {
+    if (record.scopeClass !== "d-bis" || record.appId !== owned.id || record.marketplaceId !== owned.marketplaceId) {
       await updateCase(record.id, {
         scopeClass: "d-bis",
         ownership: "user-app",
         appId: owned.id,
-        note: `ownership confirmed server-side: "${owned.id}" resolves into data/user-apps/items/ — reclassified d-bis (fixable)`,
+        ...(owned.marketplaceId ? { marketplaceId: owned.marketplaceId } : {}),
+        note: `ownership confirmed server-side: "${owned.id}" lives in your marketplace ${owned.marketplaceId ?? "(unknown)"} — reclassified d-bis (fixable)`,
       });
     }
     return escalateCase(record.id);
@@ -415,7 +442,7 @@ async function resolveAppCase(record: HealingCase): Promise<ResolveOutcome> {
     scopeClass: "d",
     ownership: "marketplace",
     status: "notified",
-    note: "the app is not present in data/user-apps/items/ — notification only, no modification attempted",
+    note: "the app is not in any of your marketplaces — notification only, no modification attempted",
   });
   if (updated) {
     await emitSelfHeal(SELF_HEAL_EVENTS.appNotify, {
@@ -434,14 +461,12 @@ export function pipelineConversationId(caseId: string): string {
 }
 
 async function buildStudioAgentId(): Promise<string> {
-  try {
-    const { readNamespace } = await agentLayer();
-    const ns = await readNamespace("build-studio");
-    const id = typeof ns.agent === "string" ? ns.agent.trim() : "";
-    return id || BUILD_STUDIO_FALLBACK_AGENT;
-  } catch {
-    return BUILD_STUDIO_FALLBACK_AGENT;
-  }
+  // An absent settings file reads as {} — the fallback is for "not chosen",
+  // never for a settings file that could not be read.
+  const { readNamespace } = await agentLayer();
+  const ns = await readNamespace("build-studio");
+  const id = typeof ns.agent === "string" ? ns.agent.trim() : "";
+  return id || BUILD_STUDIO_FALLBACK_AGENT;
 }
 
 /**
@@ -469,6 +494,22 @@ export async function escalateCase(caseId: string): Promise<ResolveOutcome> {
     return { action: "queued-slow", caseId, position };
   }
 
+  // The slot is this case's now. Whatever stops the launch from here on must
+  // give it back and say why on the case — a throw that escaped would leave
+  // the slot held by a case nothing is running, blocking every later fix.
+  try {
+    return await escalateClaimed(caseId, record);
+  } catch (err) {
+    const error = `escalation failed: ${(err as Error).message}`;
+    logger().error(SELF_HEAL_LOG, "escalation failed", err, { caseId });
+    await clearInFlightSlot(caseId);
+    await updateCase(caseId, { status: "failed", error, note: error });
+    return { action: "skipped", caseId, reason: error };
+  }
+}
+
+/** escalateCase, from the moment the slot is claimed. */
+async function escalateClaimed(caseId: string, record: HealingCase): Promise<ResolveOutcome> {
   const cfg = await readSelfHealConfig();
   if (!cfg.autonomousImplement) {
     // Autonomy switched off: the case is diagnosed and escalation-worthy, but
@@ -482,9 +523,15 @@ export async function escalateCase(caseId: string): Promise<ResolveOutcome> {
     return { action: "awaiting-consent", caseId };
   }
 
-  const reportBody = record.reportPath ? await vfs.readText(record.reportPath).catch(() => "") : "";
+  // The report is the fix's user intent (C3); without it there is nothing to
+  // brief from, so a report that cannot be read fails the escalation.
+  const reportBody = record.reportPath ? await vfs.readText(record.reportPath) : "";
   const isCore = record.scopeClass === "e";
-  const featureBranch = isCore ? selfHealBranchFor(record.id) : undefined;
+  // 071: an APP fix rides a branch too — `app_build` refuses without one, and a
+  // headless run cannot ask for one. Scoped to the app and the marketplace it
+  // lives in, so the Supervisor couples that marketplace and nothing else.
+  const isApp = record.scopeClass === "d-bis";
+  const featureBranch = isCore || isApp ? selfHealBranchFor(record.id) : undefined;
   // BOS-specific on purpose (053 FR-002): a self-heal case edits BrowserOS's
   // own source, so only a `bos/` branch can be right here. The prefix is named
   // rather than defaulted — `isValidFeatureBranch` with no prefix now accepts a
@@ -494,6 +541,24 @@ export async function escalateCase(caseId: string): Promise<ResolveOutcome> {
     await clearInFlightSlot(caseId);
     await updateCase(caseId, { status: "failed", error, note: error });
     return { action: "skipped", caseId, reason: error };
+  }
+
+  if (isApp && featureBranch) {
+    // The SAME rules every branch's scope goes through (start-feature-branch's
+    // resolveBranchScope) — the item's marketplace is where it lives; a case
+    // whose recorded marketplace disagrees is refused, not obeyed. Only the
+    // scope is recorded: the ref is the Supervisor's to create, lazily, exactly
+    // as for a core case (FR-015b, below).
+    const { resolveBranchScope } = await import("@/lib/agent/start-feature-branch");
+    const resolved = await resolveBranchScope({ scope: "marketplace-item", itemId: record.appId, marketplaceId: record.marketplaceId });
+    if (!resolved.ok) {
+      const error = `cannot scope the app fix's branch: ${"error" in resolved ? resolved.error : "the app's marketplace is ambiguous"}`;
+      await clearInFlightSlot(caseId);
+      await updateCase(caseId, { status: "failed", error, note: error });
+      return { action: "skipped", caseId, reason: error };
+    }
+    const { setBranchScope } = await import("@/lib/specs/branch-scope");
+    await setBranchScope(featureBranch, resolved.scope);
   }
 
   const brief = buildAutonomousBrief({ record, cfg, reportBody, featureBranch });
@@ -528,8 +593,8 @@ export async function escalateCase(caseId: string): Promise<ResolveOutcome> {
     conversationId,
     ...(featureBranch ? { activeFeatureBranch: featureBranch } : {}),
     note: featureBranch
-      ? `escalated to the autonomous Build Studio pipeline on ${featureBranch}`
-      : "escalated to the autonomous Build Studio pipeline (app_build delivery)",
+      ? `escalated to the autonomous Build Studio pipeline on ${featureBranch}${isApp ? " (app_build delivery)" : ""}`
+      : "escalated to the autonomous Build Studio pipeline",
   });
   if (updated) {
     await emitSelfHeal(SELF_HEAL_EVENTS.caseEscalated, {
@@ -955,15 +1020,15 @@ export type CompleteFixOutcome =
 
 /** Ask the Supervisor whether this branch's preview is actually `ready`. */
 export async function previewStateFor(branch: string): Promise<string | undefined> {
-  try {
-    const { supervisorEnabled, supervisorState } = await import("@/lib/devharness/supervisor");
-    if (!supervisorEnabled()) return undefined;
-    const state = await supervisorState();
-    const previews = (state?.previews ?? []) as { branch?: string; state?: string }[];
-    return previews.find((p) => p.branch === branch)?.state;
-  } catch {
-    return undefined;
-  }
+  const { supervisorEnabled, supervisorState } = await import("@/lib/devharness/supervisor");
+  if (!supervisorEnabled()) return undefined;
+  const state = await supervisorState();
+  // The client answers null for a request that FAILED as well as for "not
+  // under a Supervisor" — and that was checked above. Here null is "could not
+  // ask", and reading it as "nothing to verify" reported fixes ready unverified.
+  if (!state) throw new Error(`the Supervisor did not answer, so the preview state of ${branch} is unknown`);
+  const previews = (state.previews ?? []) as { branch?: string; state?: string }[];
+  return previews.find((p) => p.branch === branch)?.state;
 }
 
 /**
@@ -992,7 +1057,11 @@ export async function completeFix(input: CompleteFixInput): Promise<CompleteFixO
     return { ok: false, error: "a branch (class e) or appId (class d-bis) is required" };
   }
 
-  if (branch && !input.skipPreviewCheck) {
+  // An app fix (d-bis) is delivered by app_build into the branch's coupled
+  // marketplace and nothing builds a BOS preview for it (071) — its branch's
+  // preview staying "not-built" is not a failed fix. app_build's own build and
+  // install are its check.
+  if (branch && !input.skipPreviewCheck && record.scopeClass !== "d-bis") {
     const state = await previewStateFor(branch);
     // `undefined` means BOS is not running under the Supervisor at all — there
     // is nothing to verify, so the agent's report stands. A KNOWN state that
@@ -1008,7 +1077,8 @@ export async function completeFix(input: CompleteFixInput): Promise<CompleteFixO
   // FR-038: record the branch head NOW, while the branch still exists — once
   // the user promotes or discards it the ref is gone, and this SHA's ancestry
   // against base is what the boot reconcile settles the case by.
-  const fixCommit = branch ? await branchFacts.branchHeadSha(branch).catch(() => undefined) : undefined;
+  const repo = branch ? await fixRepoOf(record) : null;
+  const fixCommit = branch && repo !== null ? await branchFacts.branchHeadSha(branch, repo) : undefined;
 
   const link = input.link ?? (branch ? `/?pane=self-heal&caseId=${record.id}` : undefined);
   const updated = await updateCase(input.caseId, {
@@ -1114,9 +1184,10 @@ export async function reconcileInFlightCases(): Promise<ReconcileSummary> {
   const cases = await listCases();
   for (const record of cases.filter((c) => c.status === "bs-pipeline")) {
     const branch = record.activeFeatureBranch;
-    if (!branch) {
-      // Class d-bis has no branch to interrogate; the run is gone, so the case
-      // is honestly failed rather than left holding the slot forever.
+    if (!branch || record.scopeClass === "d-bis") {
+      // An app fix has no preview to interrogate — its branch's stays
+      // "not-built" (071), which below would read as "still in progress" and
+      // hold the slot forever. The run is gone, so the case is honestly failed.
       await updateCase(record.id, {
         status: "failed",
         error: "the pipeline run did not survive a restart",
@@ -1172,7 +1243,8 @@ export async function reconcileInFlightCases(): Promise<ReconcileSummary> {
         if (branches.includes(branch)) continue; // still up for review — leave it alone
         // No recorded fixCommit means the merge is unprovable — `dismissed` is
         // the honest default; `resolved` is never claimed on a guess.
-        const promoted = record.fixCommit ? await branchFacts.isAncestorOfBase(record.fixCommit) : false;
+        const repo = await fixRepoOf(record);
+        const promoted = record.fixCommit && repo !== null ? await branchFacts.isAncestorOfBase(record.fixCommit, repo) : false;
         await settlePreviewReadyCase(
           record,
           promoted ? "promoted" : "discarded",

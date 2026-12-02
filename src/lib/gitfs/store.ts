@@ -1,9 +1,9 @@
 import "server-only";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
+import { execFile } from "@/lib/process";
 import path from "node:path";
 import { getGitIdentity } from "@/lib/config/store";
+import { pathExists } from "@/os/path-exists";
 
 // GitFS — a thin git layer over a content directory. It backs *versioned*,
 // user-authored, shareable content (apps today; workflows later), as opposed to
@@ -15,8 +15,6 @@ import { getGitIdentity } from "@/lib/config/store";
 // candidate branches/worktrees for preview/promote/discard via its own git calls
 // against the same root.
 
-const exec = promisify(execFile);
-
 // A local identity so commits never fail on a machine with no global git
 // config. Sourced from Settings → Versions (defaults to "BrowserOS" <bos@localhost>).
 async function identityArgs(): Promise<string[]> {
@@ -25,7 +23,7 @@ async function identityArgs(): Promise<string[]> {
 }
 
 async function git(root: string, args: string[]): Promise<string> {
-  const { stdout } = await exec("git", [...(await identityArgs()), ...args], {
+  const { stdout } = await execFile("git", [...(await identityArgs()), ...args], {
     cwd: root,
     timeout: 20_000,
     maxBuffer: 8 * 1024 * 1024,
@@ -38,12 +36,7 @@ async function git(root: string, args: string[]): Promise<string> {
 // dir would walk UP and find the enclosing BOS repo — we must never operate on
 // that. ensureRepo() must run before any git command in a fresh root.
 export async function ownsRepo(root: string): Promise<boolean> {
-  try {
-    await fs.access(path.join(root, ".git"));
-    return true;
-  } catch {
-    return false;
-  }
+  return pathExists(path.join(root, ".git"));
 }
 
 /** Ensure `root` exists and is a git repo with at least one commit. Idempotent. */
@@ -75,27 +68,52 @@ export async function commitAll(root: string, message: string): Promise<void> {
   } catch (err: unknown) {
     // A concurrent writer may have already committed our staged changes between
     // the status check and the commit — treat that as success, re-throw anything else.
-    const msg = String((err as { stderr?: string; stdout?: string; message?: string })?.stderr ?? (err as { message?: string })?.message ?? err);
-    if (!msg.includes("nothing to commit")) throw err;
+    if (!nothingToCommit(err)) throw err;
   }
+}
+
+/** git's answer for a commit with nothing staged — on STDOUT. Reading only
+ *  stderr (which is "" then) threw that race as a failure (spec 058 C-4). */
+function nothingToCommit(err: unknown): boolean {
+  const e = err as { code?: unknown; stdout?: unknown; stderr?: unknown };
+  return e.code === 1 && `${String(e.stdout ?? "")}\n${String(e.stderr ?? "")}`.includes("nothing to commit");
+}
+
+/** `root` is a directory inside its repo, so git finds that repo by walking up
+ *  — and finds the NEXT one up when this one was never initialised. In a
+ *  deployment that is the BOS checkout `data/` lives in, which ignores `data/`;
+ *  git then answered with "paths are ignored … Use -f", the wrong problem and a
+ *  remedy that must never be taken. A repository that ignores `root` is not
+ *  its owner. */
+async function assertOwnedByEnclosingRepo(root: string): Promise<void> {
+  try {
+    await execFile("git", ["check-ignore", "-q", "."], { cwd: root, timeout: 20_000 });
+  } catch (err) {
+    // check-ignore exits 1 for "not ignored" — the expected answer.
+    if ((err as { code?: unknown }).code === 1) return;
+    throw err;
+  }
+  throw new Error(
+    `${root} is not inside its own git repository: the nearest one up ignores it, so that repository was never initialised.`,
+  );
 }
 
 /** Stage and commit only the subtree at `root`, which is a directory INSIDE an
  *  already-initialized repo (e.g. one item's `spec/` folder inside the shared
- *  `user-apps` repo) rather than a repo root itself. Unlike `commitAll`, this
+ *  marketplace repo) rather than a repo root itself. Unlike `commitAll`, this
  *  never calls `ensureRepo` — doing so on a bare subdirectory would `git init`
  *  a stray nested repo there — and it pathspec-scopes both the add and the
  *  commit to `.` so a save inside one item never sweeps in another item's
  *  unrelated unstaged changes elsewhere in the same shared repo. */
 export async function commitScoped(root: string, message: string): Promise<void> {
+  await assertOwnedByEnclosingRepo(root);
   await git(root, ["add", "-A", "."]);
   const dirty = await git(root, ["status", "--porcelain", "."]);
   if (!dirty) return;
   try {
     await git(root, ["commit", "-q", "-m", message, "--", "."]);
   } catch (err: unknown) {
-    const msg = String((err as { stderr?: string; stdout?: string; message?: string })?.stderr ?? (err as { message?: string })?.message ?? err);
-    if (!msg.includes("nothing to commit")) throw err;
+    if (!nothingToCommit(err)) throw err;
   }
 }
 
@@ -107,7 +125,7 @@ export async function history(
   opts: { all?: boolean } = {},
 ): Promise<{ hash: string; date: string; message: string }[]> {
   // `root` must be the owning REPO root (SpecStore.repoRoot), not a content
-  // root: an item-owned store's content lives in a subdirectory of user-apps
+  // root: an item-owned store's content lives in a subdirectory of its marketplace
   // and has no `.git` of its own. This used to be guarded by `ownsRepo(root)`
   // returning [] — which turned "you passed the wrong root" into "this file
   // has no history", indistinguishable from a genuinely new file, and hid the

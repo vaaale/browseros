@@ -14,7 +14,8 @@
 // user-specs' method regardless of what the store was actually bound to.
 
 import { useCallback, useEffect, useState } from "react";
-import type { MethodSummary } from "@/lib/specs/method/types";
+import { canBindTo, type MethodSummary } from "@/lib/specs/method/types";
+import type { StoreKind } from "@/lib/specs/store-kind";
 
 interface PreflightResponse {
   report?: { wouldOrphan: boolean; orphaned: string[]; orphanedOnBranch: string[]; gained: string[] };
@@ -25,34 +26,44 @@ interface PreflightResponse {
 
 export function MethodPicker({
   storeId,
+  storeKind,
   projectId,
   current,
   inherited,
   writable,
-  branch,
+  conversationId,
   onChanged,
 }: {
   storeId: string;
+  /** Offers only the methods that can be bound to this kind of store (083). */
+  storeKind?: StoreKind;
   /** Bind this Project rather than the whole store. */
   projectId?: string;
   current?: string;
   /** True when `current` is inherited rather than declared at this level. */
   inherited?: boolean;
   writable: boolean;
-  branch?: string;
+  /** The window's conversation: the server binds on ITS active branch (005
+   *  FR-012) — a request never names the branch it writes on. */
+  conversationId?: string;
   onChanged: () => void;
 }) {
   const [methods, setMethods] = useState<MethodSummary[]>([]);
   const [pending, setPending] = useState<string>("");
   const [preview, setPreview] = useState<PreflightResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!writable) return;
     fetch("/api/methods")
-      .then((r) => r.json())
-      .then((d) => setMethods(d.methods ?? []))
-      .catch(() => setMethods([]));
+      .then(async (r) => {
+        const d = (await r.json()) as { methods?: MethodSummary[]; error?: string };
+        if (!r.ok) throw new Error(d.error ?? `HTTP ${r.status}`);
+        setMethods(d.methods ?? []);
+        setListError(null);
+      })
+      .catch((err: Error) => setListError(`Could not list methods: ${err.message}`));
   }, [writable]);
 
   const propose = useCallback(
@@ -85,7 +96,7 @@ export function MethodPicker({
         const r = await fetch("/api/specs", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ op: "set-method", store: storeId, project: projectId, method: pending, branch, force }),
+          body: JSON.stringify({ op: "set-method", store: storeId, project: projectId, method: pending, conversationId, force }),
         });
         const d = (await r.json()) as { error?: string };
         if (!r.ok) {
@@ -99,12 +110,16 @@ export function MethodPicker({
         setBusy(false);
       }
     },
-    [branch, onChanged, pending, projectId, storeId],
+    [conversationId, onChanged, pending, projectId, storeId],
   );
 
   // A read-only store has no choice to offer. Rendering a disabled control
   // would imply the binding is changeable and merely blocked right now.
-  if (!writable || methods.length <= 1) return null;
+  if (!writable) return null;
+  if (listError) return <span title={listError} className="text-[10px] text-rose-300">method list failed</span>;
+  // Only where each method can run (083) — and the one in force, whatever it is.
+  const offered = methods.filter((m) => m.id === current || !storeKind || canBindTo(m, storeKind));
+  if (offered.length <= 1) return null;
 
   const orphans = (preview?.report?.orphaned.length ?? 0) + (preview?.report?.orphanedOnBranch.length ?? 0);
 
@@ -128,7 +143,7 @@ export function MethodPicker({
               : "Spec method for this store"
         }
       >
-        {methods.map((m) => (
+        {offered.map((m) => (
           <option key={m.id} value={m.id}>
             {m.label}
             {m.builtin ? " (built in)" : ""}

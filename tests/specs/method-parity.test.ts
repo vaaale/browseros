@@ -30,6 +30,7 @@ import { join } from "path";
 import { mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "fs";
 import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
 import { specsRoot } from "../../src/os/specs-dir";
 import { ensureStores } from "../../src/lib/specs/seed";
 import { listSpecifications } from "../../src/lib/specs/pipeline";
@@ -73,7 +74,7 @@ const FEATURES: Array<{ id: string; files: Record<string, string>; note: string 
   // reports vacuously-true "all done" and flips this to `done` (tasks.md T004).
   // 9 live features have a tasks.md in exactly this shape.
   { id: "004-tasks-unparseable", note: "tasks done, implement na — the total>0 guard", files: { "spec.md": "# T\n", "plan.md": "# P\n", "tasks.md": "# Tasks\n\nProse only, no checklist items.\n" } },
-  { id: "005-tasks-none-done", note: "implement na — done === 0 is na, not pending", files: { "spec.md": "# T\n", "plan.md": "# P\n", "tasks.md": tasksBody(4, 0) } },
+  { id: "005-tasks-none-done", note: "implement pending — tasks exist, none done (upstream's rule since 091)", files: { "spec.md": "# T\n", "plan.md": "# P\n", "tasks.md": tasksBody(4, 0) } },
   { id: "006-tasks-partial", note: "implement pending", files: { "spec.md": "# T\n", "plan.md": "# P\n", "tasks.md": tasksBody(4, 2) } },
   { id: "007-tasks-all-done", note: "implement done", files: { "spec.md": "# T\n", "plan.md": "# P\n", "tasks.md": tasksBody(4, 4) } },
   // test keys on CONTENT, not on the file listing (pipeline.ts:111-113 reads
@@ -87,7 +88,10 @@ const FEATURES: Array<{ id: string; files: Record<string, string>; note: string 
   // features carry a design.md; re-ranking it changes Specification.artifacts[],
   // which SC-001 requires be identical (tasks.md T006).
   { id: "011-artifact-order", note: "the 99 -> localeCompare tail", files: { "spec.md": "# T\n", "plan.md": "# P\n", "tasks.md": tasksBody(2, 1), "research.md": "# R\n", "data-model.md": "# D\n", "quickstart.md": "# Q\n", "design.md": "# Design\n", "test-results.md": "# Results\n\n**Status**: PASSED\n", "zzz-extra.md": "# Z\n" } },
-  { id: "012-converge", note: "converge done — id appears in discrepancies.md", files: { "spec.md": "# T\n" } },
+  { id: "012-converge", note: "converge na — upstream's converge appends tasks and reads no discrepancies.md (091 D3)", files: { "spec.md": "# T\n" } },
+  // BOS's steps (091): each done by its role's artifact, n/a without it — and
+  // review owed only once a design exists.
+  { id: "015-bos-steps", note: "ui-design, design and review done; checklist done", files: { "spec.md": "# T\n", "mockup.html": "<html></html>\n", "design.md": "# Design\n", "review.md": "# Review\n", "checklists/ux.md": "- [ ] CHK001\n" } },
 ];
 
 /** Builds the corpus and returns the normalized snapshot. */
@@ -142,19 +146,25 @@ async function buildAndSnapshot(dataDir: string): Promise<unknown> {
   // way `specify: pending` and `clarify: na` appear at all. constitutionRoot
   // (FR-006b) exists because per-store constitution resolution would flip
   // these `done -> pending`; a corpus without them cannot see that regression.
-  const items = join(dataDir, "user-apps", "items");
+  // 071: an item lives in one of the user's marketplaces, user-marketplaces/<id>.
+  const marketplace = makeMarketplace(dataDir, "own");
+  const items = join(marketplace, "items");
   const systemDir = join(dataDir, "system");
   mkdirSync(systemDir, { recursive: true });
+  // 092: an app's data decides its shape. `spec/` holding spec.md is ONE spec
+  // (another method's app, an older fork's); otherwise the app is a project of
+  // numbered features (`specs/NNN-…/`) — and one with no feature yet, like
+  // item-without-spec, lists no unit, as an empty Project does.
   for (const [id, files] of Object.entries<Record<string, string>>({
-    "item-with-spec": { "spec.md": "# Item spec\n", "plan.md": "# Plan\n" },
-    "item-without-spec": { "notes.md": "# no spec.md here\n" },
+    "item-with-spec": { "spec/spec.md": "# Item spec\n", "spec/plan.md": "# Plan\n" },
+    "item-without-spec": { "spec/notes.md": "# no spec.md here\n" },
+    "item-project": { "specs/spec-store.json": "{}\n", "specs/001-board/spec.md": "# Board\n", "specs/001-board/plan.md": "# Plan\n", "specs/002-scores/spec.md": "# Scores\n" },
   })) {
-    for (const [name, body] of Object.entries(files)) write(items, `${id}/spec/${name}`, body);
+    for (const [name, body] of Object.entries(files)) write(items, `${id}/${name}`, body);
     symlinkSync(join(items, id), join(systemDir, id));
   }
-  git(join(dataDir, "user-apps"), ["init", "-q"]);
-  git(join(dataDir, "user-apps"), ["add", "-A"]);
-  git(join(dataDir, "user-apps"), ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "items"]);
+  git(marketplace, ["add", "-A"]);
+  git(marketplace, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "items"]);
 
   return normalize(await listSpecifications());
 }
@@ -201,7 +211,7 @@ test("spec-kit phase/artifact output is unchanged by the method layer (SC-001)",
     // semantic regression.
     expect(actual).toEqual(expected);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -224,7 +234,7 @@ test("no phase resolves to `blocked` under spec-kit (SC-001, tasks.md ordering r
       .filter((p) => (p.state as string) === "blocked");
     expect(offenders, `phases resolved to \`blocked\`:\n${offenders.map((o) => `  ${o.path} → ${o.id}`).join("\n")}`).toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -245,7 +255,7 @@ test("an unfilled constitution template resolves `pending`, not `done`", async (
     const states = new Set((await listSpecifications()).map((s) => s.phases.find((p) => p.id === "constitution")?.state));
     expect([...states], "a placeholder constitution must read `pending` for every store").toEqual(["pending"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -260,13 +270,20 @@ test("the corpus actually exercises every phase state (guards the guard)", async
     const seen = new Set(specs.flatMap((s) => s.phases.map((p) => `${p.id}:${p.state}`)));
 
     for (const required of [
-      "specify:done", "specify:pending",   // pending only reachable via an item store
-      "clarify:done", "clarify:pending", "clarify:na",
+      // `specify:pending` and `clarify:na` were reachable only through an app
+      // with no spec.md; since 092 that app is a project with no feature yet,
+      // and lists no unit.
+      "specify:done",
+      "clarify:done", "clarify:pending",
       "plan:done", "plan:pending",
       "tasks:done", "tasks:pending", "tasks:na",
       "implement:done", "implement:pending", "implement:na",
       "test:done", "test:pending", "test:na",
-      "converge:done", "converge:na",
+      "converge:na",                       // manual: upstream's converge (091 D3)
+      "checklist:done", "checklist:na",
+      "ui-design:done", "ui-design:na",
+      "design:done", "design:na",
+      "review:done", "review:pending", "review:na",
       // `done` specifically: it is what proves the cross-store constitution
       // read still resolves for EVERY store, item stores included (FR-006b).
       "constitution:done",
@@ -278,6 +295,6 @@ test("the corpus actually exercises every phase state (guards the guard)", async
     // nothing about listSpecifications:333-339.
     expect(specs.some((s) => s.branch), "corpus has no draft-branch specification").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

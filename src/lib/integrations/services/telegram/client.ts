@@ -1,6 +1,7 @@
 import "server-only";
 import { IntegrationAuthError, IntegrationError } from "../../errors";
 import { applyRetryAfter, waitIfBlocked } from "./rate-limiter";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // Thin fetch wrapper for the Telegram Bot API. Handles:
 //   - Base URL construction (https://api.telegram.org/bot<token>/<method>).
@@ -47,15 +48,13 @@ function toIntegrationError(res: TelegramApiResponse<unknown>, method: string): 
 
 async function parseResponse<T>(res: Response, method: string): Promise<TelegramApiResponse<T>> {
   const text = await res.text();
-  try {
-    return JSON.parse(text) as TelegramApiResponse<T>;
-  } catch {
-    throw new IntegrationError(
-      "telegram_bad_response",
-      `${method}: non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`,
-      { integrationId: "telegram" },
-    );
-  }
+  const parsed = parseJsonOrUndefined(text);
+  if (parsed !== undefined) return parsed as TelegramApiResponse<T>;
+  throw new IntegrationError(
+    "telegram_bad_response",
+    `${method}: non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`,
+    { integrationId: "telegram" },
+  );
 }
 
 /**

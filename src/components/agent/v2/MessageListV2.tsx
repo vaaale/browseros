@@ -2,11 +2,13 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Brain, ChevronDown, ChevronRight, CornerDownRight, Pencil, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from "lucide-react";
-import type { ChatMessage, Attachment } from "@/lib/assistant/messages";
-import { lastUserIndex, buildRetryPrompt, attachmentSrc } from "@/lib/assistant/messages";
+import { Brain, ChevronDown, ChevronRight, CornerDownRight, LoaderCircle, Pencil, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from "lucide-react";
+import type { ChatMessage } from "@/lib/assistant/messages";
+import { lastUserIndex, attachmentSrc } from "@/lib/assistant/messages";
 import { useChatState, setEditing, type ToolCallView } from "@/lib/assistant/client/chat-store";
-import { sendFeedback, sendMessage, deleteLastTurn } from "@/lib/assistant/client/run-client";
+import { sendFeedback, regenerateReply, deleteLastTurn, deleteReplyVersion, retryAfterError } from "@/lib/assistant/client/run-client";
+import { replyRange, viewOf, type TurnVersions } from "@/lib/assistant/alternatives";
+import { ReplyVersions, hasSwitch } from "./ReplyVersions";
 import { registerCard, toggleCard, useCardOpen, useCardScope } from "@/lib/agent/card-collapse";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ToolCallCard, type ToolCardData } from "./ToolCallCard";
@@ -17,6 +19,7 @@ import { shouldStickScroll } from "./stick-to-bottom";
 
 const THINK_OPEN = "<think>";
 const THINK_CLOSE = "</think>";
+const RATE_LATER = "A reply is running — rate it when it finishes";
 
 function splitReasoning(content: string): { reasoning: string; answer: string; live: boolean } {
   const start = content.indexOf(THINK_OPEN);
@@ -61,25 +64,39 @@ function ReasoningBlock({ id, reasoning, live }: { id: string; reasoning: string
   );
 }
 
+/** A hook set is preparing the run (067 FR-002, mockup screen 2): drawn between
+ *  Send and the first delta, so a run that prepares for minutes does not look
+ *  stuck. ReasoningBlock's header row, with a spinner — there is nothing to
+ *  open. Stop is the composer's. */
+function PreparingRow({ text }: { text?: string }) {
+  return (
+    <div className="rounded-lg border border-white/10 bg-white/[0.02]">
+      <div data-testid="turn-preparing" className="flex w-full select-none items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-white/55">
+        <LoaderCircle size={13} className="shrink-0 animate-spin text-violet-300" aria-hidden />
+        {text ? `Preparing… ${text}` : "Preparing…"}
+      </div>
+    </div>
+  );
+}
+
 /** Tool-card data for an assistant message's calls: persisted transcript merged
  *  with the live run projection (status/progress before the result lands). */
 function cardsFor(
   message: ChatMessage,
-  resultsByCall: Map<string, string>,
-  attachmentsByCall: Map<string, Attachment[]>,
+  resultsByCall: Map<string, ChatMessage>,
   live: Record<string, ToolCallView>,
 ): ToolCardData[] {
   return (message.toolCalls ?? []).map((tc) => {
     const l = live[tc.id];
     const persisted = resultsByCall.get(tc.id);
-    const attachments = attachmentsByCall.get(tc.id);
     return {
       callId: tc.id,
       name: tc.function.name,
       args: l?.args ?? tc.function.arguments,
       status: l?.status ?? (persisted !== undefined ? "done" : "running"),
-      result: l?.result ?? persisted,
-      ...(attachments?.length ? { attachments } : {}),
+      result: l?.result ?? persisted?.content,
+      attachments: persisted?.attachments,
+      mcpUi: persisted?.mcpUi,
       progress: l?.progress,
     };
   });
@@ -103,20 +120,22 @@ const AssistantTurn = memo(function AssistantTurn({
   running,
   lastUserMessage,
   resultsByCall,
-  attachmentsByCall,
   conversationId,
   agentId,
   isLast,
+  versions,
 }: {
   message: ChatMessage;
   toolCalls: Record<string, ToolCallView>;
   running: boolean;
   lastUserMessage: ChatMessage | undefined;
-  resultsByCall: Map<string, string>;
-  attachmentsByCall: Map<string, Attachment[]>;
+  resultsByCall: Map<string, ChatMessage>;
   conversationId: string;
   agentId: string;
   isLast: boolean;
+  /** The kept versions of the reply this message ends (064), when it hosts
+   *  them: the reply's last assistant message. */
+  versions?: TurnVersions;
 }) {
   // Prefer the explicit reasoning field (set when the model uses reasoning_delta
   // events). Fall back to extracting <think> tags from content for models that
@@ -125,7 +144,7 @@ const AssistantTurn = memo(function AssistantTurn({
   const reasoning = message.reasoning ?? fromContent.reasoning;
   const answer = message.reasoning ? (message.content ?? "") : fromContent.answer;
   const live = message.reasoning ? false : fromContent.live;
-  const cards = cardsFor(message, resultsByCall, attachmentsByCall, toolCalls);
+  const cards = cardsFor(message, resultsByCall, toolCalls);
   // An MCP app is this turn's ANSWER, so it renders inline in the message body
   // — the same treatment an image attachment gets — above the tool chain that
   // fetched it. Not inside a tool card: in the card's Output section the frame
@@ -136,11 +155,42 @@ const AssistantTurn = memo(function AssistantTurn({
   // reasoning as the MCP app above (toolImagesFor).
   const images = toolImagesFor(cards);
   const rating = message.feedback?.rating;
+  // The switch belongs to the LAST TURN (C-1) — not to "the last assistant
+  // message", which is the previous turn's when the last one has no reply yet.
+  const lastTurn = !!versions && versions.turnId === lastUserMessage?.id;
 
   const handleRegenerate = () => {
     if (running || !lastUserMessage) return;
-    void sendMessage(conversationId, agentId, lastUserMessage.content ?? "", { editOfMessageId: lastUserMessage.id });
+    void regenerateReply(conversationId, agentId, lastUserMessage.id);
   };
+  // Ratings wait until the reply has finished: the run saves the whole
+  // transcript at every step, so a rating written meanwhile would be
+  // overwritten — the server refuses it (409) and these stay disabled
+  // (055 D-4). A rating belongs to the version it was given on (064).
+  const ratingButtons = (
+    <>
+      <button
+        type="button"
+        aria-label="Good response"
+        disabled={running}
+        title={running ? RATE_LATER : undefined}
+        onClick={() => void sendFeedback(conversationId, message.id, "up")}
+        className={`rounded p-1 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent ${rating === "up" ? "text-emerald-400" : "text-white/35 hover:text-white/70"}`}
+      >
+        <ThumbsUp size={13} />
+      </button>
+      <button
+        type="button"
+        aria-label="Poor response"
+        disabled={running}
+        title={running ? RATE_LATER : undefined}
+        onClick={() => void sendFeedback(conversationId, message.id, "down")}
+        className={`rounded p-1 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent ${rating === "down" ? "text-rose-400" : "text-white/35 hover:text-white/70"}`}
+      >
+        <ThumbsDown size={13} />
+      </button>
+    </>
+  );
   return (
     <div className="group" data-testid="assistant-message">
       <ReasoningBlock id={message.id} reasoning={reasoning} live={live} />
@@ -164,24 +214,44 @@ const AssistantTurn = memo(function AssistantTurn({
       {cards.map((c) => (
         <ToolCallCard key={c.callId} call={c} />
       ))}
-      {answer.trim() && (
+      {hasSwitch(versions) ? (
+        // 064: the reply has kept versions. On the last turn the switch stays
+        // visible (mockup 2); the rest of the row keeps today's hover. On an
+        // older turn the whole row is hover-only, the count frozen (mockup 4).
+        <div className={`mt-0.5 flex items-center gap-1 ${lastTurn ? "" : "opacity-0 transition-opacity group-hover:opacity-100"}`}>
+          <ReplyVersions view={versions} conversationId={conversationId} isLastTurn={lastTurn} running={running} />
+          {answer.trim() && (
+            <span className={`flex items-center gap-1 ${lastTurn ? "opacity-0 transition-opacity group-hover:opacity-100" : ""}`}>
+              {ratingButtons}
+              {lastTurn && isLast && !running && (
+                <button
+                  type="button"
+                  aria-label="Regenerate response"
+                  title="Regenerate — this version is kept"
+                  onClick={handleRegenerate}
+                  className="rounded p-1 text-white/35 hover:bg-white/10 hover:text-white/70"
+                >
+                  <RotateCcw size={13} />
+                </button>
+              )}
+              {lastTurn && !running && versions.activeIndex !== null && versions.versions.length >= 2 && (
+                <button
+                  type="button"
+                  aria-label="Delete this version"
+                  data-testid="delete-version"
+                  title="Delete this version (the others stay)"
+                  onClick={() => void deleteReplyVersion(conversationId, versions.turnId, versions.versions[versions.activeIndex!].id)}
+                  className="rounded p-1 text-white/35 hover:bg-rose-500/20 hover:text-rose-300"
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
+            </span>
+          )}
+        </div>
+      ) : answer.trim() && (
         <div className="mt-0.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-          <button
-            type="button"
-            aria-label="Good response"
-            onClick={() => void sendFeedback(conversationId, message.id, "up")}
-            className={`rounded p-1 hover:bg-white/10 ${rating === "up" ? "text-emerald-400" : "text-white/35 hover:text-white/70"}`}
-          >
-            <ThumbsUp size={13} />
-          </button>
-          <button
-            type="button"
-            aria-label="Poor response"
-            onClick={() => void sendFeedback(conversationId, message.id, "down")}
-            className={`rounded p-1 hover:bg-white/10 ${rating === "down" ? "text-rose-400" : "text-white/35 hover:text-white/70"}`}
-          >
-            <ThumbsDown size={13} />
-          </button>
+          {ratingButtons}
           {isLast && !running && (
             <button
               type="button"
@@ -203,10 +273,10 @@ const AssistantTurn = memo(function AssistantTurn({
     prev.running !== next.running ||
     prev.lastUserMessage !== next.lastUserMessage ||
     prev.resultsByCall !== next.resultsByCall ||
-    prev.attachmentsByCall !== next.attachmentsByCall ||
     prev.conversationId !== next.conversationId ||
     prev.agentId !== next.agentId ||
-    prev.isLast !== next.isLast
+    prev.isLast !== next.isLast ||
+    prev.versions !== next.versions
   ) {
     return false;
   }
@@ -216,40 +286,41 @@ const AssistantTurn = memo(function AssistantTurn({
 });
 
 /** Error card for a failed model turn (message.error). Shows the provider error
- *  and — while it's the last message and no run is active — a Retry (edit-resubmit
- *  the last user turn with a summary of the failed attempt) and a Cancel that
- *  just dismisses the card. */
+ *  and — while it's the last message and no run is active — a Retry and a
+ *  Cancel that just dismisses the card. Retry regenerates when the turn has
+ *  kept versions (064 C-7) and is otherwise an edit-resubmit of the last user
+ *  turn with a summary of the failed attempt (retryAfterError). */
 const ErrorCard = memo(function ErrorCard({
   message,
-  messages,
   conversationId,
   agentId,
   isLast,
   running,
+  versions,
 }: {
   message: ChatMessage;
-  messages: ChatMessage[];
   conversationId: string;
   agentId: string;
   isLast: boolean;
   running: boolean;
+  /** The last turn's kept versions, when this card is its current reply (064
+   *  C-8): `‹ – / n ›` beside Retry; an arrow brings a version back and the
+   *  card goes (C-4). */
+  versions?: TurnVersions;
 }) {
   const [dismissed, setDismissed] = useState(false);
   if (dismissed) return null;
   const handleRetry = () => {
     if (running) return;
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
-    if (!lastUser) return;
-    void sendMessage(conversationId, agentId, buildRetryPrompt(messages, message.content ?? ""), {
-      editOfMessageId: lastUser.id,
-    });
+    void retryAfterError(conversationId, agentId, message.content ?? "");
   };
   return (
     <div className="my-1 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs" data-testid="error-card">
       <div className="mb-1 font-medium text-rose-100">The model returned an error</div>
       <div className="mb-2 max-h-40 overflow-auto whitespace-pre-wrap break-words text-rose-200/90">{message.content}</div>
       {isLast && !running && (
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {hasSwitch(versions) && <ReplyVersions view={versions} conversationId={conversationId} isLastTurn running={running} />}
           <button
             type="button"
             onClick={handleRetry}
@@ -297,21 +368,9 @@ export function MessageListV2({
   };
 
   const resultsByCall = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, ChatMessage>();
     for (const m of state.messages) {
-      if (m.role === "tool" && m.toolCallId) map.set(m.toolCallId, m.content ?? "");
-    }
-    return map;
-  }, [state.messages]);
-
-  // Images/files a tool returned, keyed the same way its text result is. Built
-  // once per message-list change rather than per turn: a tool message belongs
-  // to an assistant turn only by `toolCallId`, so finding them any other way
-  // means re-scanning the whole transcript inside every rendered turn.
-  const attachmentsByCall = useMemo(() => {
-    const map = new Map<string, Attachment[]>();
-    for (const m of state.messages) {
-      if (m.role === "tool" && m.toolCallId && m.attachments?.length) map.set(m.toolCallId, m.attachments);
+      if (m.role === "tool" && m.toolCallId) map.set(m.toolCallId, m);
     }
     return map;
   }, [state.messages]);
@@ -328,7 +387,36 @@ export function MessageListV2({
     () => [...state.messages].reverse().find((m) => m.role === "user"),
     [state.messages],
   );
+
+  // 064: each turn's kept versions, drawn on the message that HOSTS them — the
+  // reply's last assistant message (the one carrying Regenerate), or its error
+  // card when it ended in one (C-8). The last turn's are drawn in a row of
+  // their own below the transcript instead while a reply is being written
+  // (mockup 3: the newest version is the one streaming) or when its reply is
+  // empty — a regenerate stopped with nothing kept (design Q-2).
+  const versionViews = useMemo(
+    () => viewOf(state.messages, state.alternatives, { running: state.running }),
+    [state.messages, state.alternatives, state.running],
+  );
+  const { versionsByHost, versionsBelow } = useMemo(() => {
+    const byHost = new Map<string, TurnVersions>();
+    let below: TurnVersions | undefined;
+    for (const view of Object.values(versionViews)) {
+      const range = replyRange(state.messages, view.turnId);
+      if (!range) continue;
+      const reply = state.messages.slice(range.start, range.end);
+      const isLastTurn = view.turnId === lastUserMessage?.id;
+      if (isLastTurn && (state.running || reply.length === 0)) {
+        below = view;
+        continue;
+      }
+      const host = reply.at(-1)?.error ? reply.at(-1) : [...reply].reverse().find((m) => m.role === "assistant");
+      if (host) byHost.set(host.id, view);
+    }
+    return { versionsByHost: byHost, versionsBelow: below };
+  }, [versionViews, state.messages, state.running, lastUserMessage]);
   const liveStream = state.running && (state.streamText || state.streamReasoning);
+  const preparing = state.running ? state.preparing : undefined;
   const liveSplit = liveStream ? splitReasoning(state.streamText) : undefined;
 
   // Virtualized: a long-running conversation can accumulate thousands of
@@ -362,7 +450,7 @@ export function MessageListV2({
     // stream text, elicitation cards) that scrollToIndex alone can't see.
     if (state.messages.length > 0) rowVirtualizer.scrollToIndex(state.messages.length - 1, { align: "end" });
     bottomRef.current?.scrollIntoView({ block: "end" });
-  }, [state.messages.length, state.streamText, state.streamReasoning, toolCallCount, totalSize, rowVirtualizer]);
+  }, [state.messages.length, state.streamText, state.streamReasoning, preparing, toolCallCount, totalSize, rowVirtualizer]);
 
   // This container's own height changes for reasons that have nothing to do
   // with new messages — most commonly, the input box below it (a flex
@@ -512,11 +600,11 @@ export function MessageListV2({
         return (
           <ErrorCard
             message={m}
-            messages={state.messages}
             conversationId={conversationId}
             agentId={agentId}
             isLast={i === state.messages.length - 1}
             running={state.running}
+            versions={versionsByHost.get(m.id)}
           />
         );
       }
@@ -527,10 +615,10 @@ export function MessageListV2({
           running={state.running}
           lastUserMessage={lastUserMessage}
           resultsByCall={resultsByCall}
-          attachmentsByCall={attachmentsByCall}
           conversationId={conversationId}
           agentId={agentId}
           isLast={i === lastAssistantIdx}
+          versions={versionsByHost.get(m.id)}
         />
       );
     }
@@ -563,14 +651,20 @@ export function MessageListV2({
       </div>
 
       <div className="flex flex-col gap-3">
-        {liveStream && (
+        {(liveStream || preparing) && (
           <div data-testid="live-stream">
+            {preparing && <PreparingRow text={preparing.text} />}
             <ReasoningBlock
               id={state.streamMessageId ?? "live"}
               reasoning={state.streamReasoning || liveSplit?.reasoning || ""}
               live
             />
             {(liveSplit?.answer ?? "").trim() && <ChatMarkdown content={liveSplit!.answer} />}
+          </div>
+        )}
+        {hasSwitch(versionsBelow) && (
+          <div className="flex items-center gap-1" data-testid="reply-versions-row">
+            <ReplyVersions view={versionsBelow} conversationId={conversationId} isLastTurn running={state.running} />
           </div>
         )}
         {/* Backstop for a failed run that did NOT persist an error message (e.g. the

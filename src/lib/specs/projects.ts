@@ -49,9 +49,14 @@ function slugify(name: string): string {
   );
 }
 
-async function readProjectManifest(storeId: string, projectId: string): Promise<ProjectManifest | null> {
+/** Where a lookup reads: `branch` reads that branch's copy of the store — a
+ *  Project created on a branch exists only there until it is promoted, so a
+ *  lifecycle op on the branch must look for it there (rename, delete, bind). */
+type ProjectCtx = { branch?: string };
+
+async function readProjectManifest(storeId: string, projectId: string, ctx?: ProjectCtx): Promise<ProjectManifest | null> {
   try {
-    const raw = await specfs.readFile(`${storeId}/${projectId}/${PROJECT_MANIFEST}`);
+    const raw = await specfs.readFile(`${storeId}/${projectId}/${PROJECT_MANIFEST}`, ctx);
     const m = JSON.parse(raw) as Record<string, unknown> & Partial<ProjectManifest>;
     const label = typeof m.label === "string" && m.label.trim() ? m.label.trim() : projectId;
     const description = typeof m.description === "string" && m.description.trim() ? m.description.trim() : undefined;
@@ -88,25 +93,25 @@ async function readProjectManifest(storeId: string, projectId: string): Promise<
 }
 
 /** Every Project directly under a store — top-level dirs owning a project.json. */
-export async function listProjects(storeId: string): Promise<Project[]> {
+export async function listProjects(storeId: string, ctx?: ProjectCtx): Promise<Project[]> {
   // A store whose directory does not exist yet lists as empty. Anything else is
   // a real failure and must not be reported as "this store has no projects".
-  const top = await specfs.listDir(storeId).catch((err: NodeJS.ErrnoException) => {
+  const top = await specfs.listDir(storeId, ctx).catch((err: NodeJS.ErrnoException) => {
     if (err?.code === "ENOENT") return [];
     throw err;
   });
   const out: Project[] = [];
   for (const e of top) {
     if (e.type !== "dir") continue;
-    const manifest = await readProjectManifest(storeId, e.name);
+    const manifest = await readProjectManifest(storeId, e.name, ctx);
     if (!manifest) continue; // no project.json => not a Project (legacy loose dir, or a plain folder that somehow ended up at store root)
     out.push({ id: e.name, store: storeId, path: `${storeId}/${e.name}`, ...manifest });
   }
   return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export async function getProject(storeId: string, projectId: string): Promise<Project | undefined> {
-  const manifest = await readProjectManifest(storeId, projectId);
+export async function getProject(storeId: string, projectId: string, ctx?: ProjectCtx): Promise<Project | undefined> {
+  const manifest = await readProjectManifest(storeId, projectId, ctx);
   if (!manifest) return undefined;
   return { id: projectId, store: storeId, path: `${storeId}/${projectId}`, ...manifest };
 }
@@ -122,7 +127,7 @@ export async function createProject(
    *  stores that are not branch-coupled) keep compiling. */
   ctx?: { branch?: string },
 ): Promise<Project> {
-  const existing = new Set((await listProjects(storeId)).map((p) => p.id));
+  const existing = new Set((await listProjects(storeId, ctx)).map((p) => p.id));
   const base = slugify(name);
   let id = base;
   let suffix = 2;
@@ -160,13 +165,13 @@ export async function renameProject(
   newName: string,
   ctx?: { branch?: string },
 ): Promise<Project> {
-  const existing = await getProject(storeId, projectId);
+  const existing = await getProject(storeId, projectId, ctx);
   if (!existing) throw new Error(`Store "${storeId}" has no Project "${projectId}".`);
 
   const label = newName.trim();
   if (!label) throw new Error("A project name is required.");
 
-  const taken = new Set((await listProjects(storeId)).map((p) => p.id));
+  const taken = new Set((await listProjects(storeId, ctx)).map((p) => p.id));
   taken.delete(projectId);
   let id = slugify(label);
   const base = id;
@@ -190,12 +195,12 @@ export async function renameProject(
 /** How many units a project holds — the number a delete confirmation must
  *  quote (FR-006). "Delete the empty folder I just made" and "delete 30 specs"
  *  are the same click otherwise. */
-export async function projectUnitCount(storeId: string, projectId: string, descriptor: MethodDescriptor): Promise<number> {
+export async function projectUnitCount(storeId: string, projectId: string, descriptor: MethodDescriptor, ctx?: ProjectCtx): Promise<number> {
   const { isLeafListing } = await import("./leaf");
   const walk = async (rel: string): Promise<number> => {
     // This count gates a destructive confirmation, so a failed read must NOT
     // become "nothing here". Only a missing directory counts as zero.
-    const entries = await specfs.listDir(`${storeId}/${rel}`).catch((err: NodeJS.ErrnoException) => {
+    const entries = await specfs.listDir(`${storeId}/${rel}`, ctx).catch((err: NodeJS.ErrnoException) => {
       if (err?.code === "ENOENT") return [];
       throw err;
     });
@@ -213,7 +218,7 @@ export async function projectUnitCount(storeId: string, projectId: string, descr
  *  CALLER's surface (a dialog, a tool's elicitation), and a boolean passed
  *  through an API is not a confirmation — it is a parameter an agent can set. */
 export async function deleteProject(storeId: string, projectId: string, ctx?: { branch?: string }): Promise<void> {
-  const existing = await getProject(storeId, projectId);
+  const existing = await getProject(storeId, projectId, ctx);
   if (!existing) throw new Error(`Store "${storeId}" has no Project "${projectId}".`);
   await specfs.remove(`${storeId}/${projectId}`, ctx);
 }

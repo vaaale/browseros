@@ -2,9 +2,12 @@
 
 import { useSyncExternalStore } from "react";
 import { fsClient } from "@/lib/os-client";
-import { sanitizeLoadedMessages, normalizeMessages, isStaleSnapshot } from "@/lib/agent/conversations-sanitize";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
 import { enqueuePerKey } from "@/lib/agent/write-queue";
+import { CHATS_DIR, conversationPath, newConversationId as newId } from "@/os/chats-dir";
+import { responseError } from "@/lib/http/response-error";
+import { readLocal, writeLocal } from "@/lib/browser-storage";
+import { isReasoningEffort, type ReasoningEffort } from "@/lib/agent/reasoning";
 
 /**
  * Conversations live as one JSON file per chat under the user's VFS at
@@ -23,6 +26,10 @@ export interface Conversation {
   createdAt: number;
   agentId: string;
   activeFeatureBranch?: string;
+  /** This conversation's reasoning effort, overriding the provider default
+   *  (065 FR-004). ABSENT is the "Use default" option — not a captured copy
+   *  of the default, so changing the default moves this conversation too. */
+  reasoningEffort?: ReasoningEffort;
   /** Archived conversations are hidden from default lists and read-only until
    *  unarchived. Missing = false — the flag is additive, no migration. */
   archived?: boolean;
@@ -32,18 +39,19 @@ interface State {
   conversations: Conversation[];
   activeByAgent: Record<string, string>;
   loaded: boolean;
+  /** The last load or save that failed, for the panel to show. Every change
+   *  here is applied to the screen first, so without this a failed save looks
+   *  exactly like a successful one until the next reload. */
+  error?: string;
 }
 
-export const CHATS_DIR = "/Documents/Chats";
+export { CHATS_DIR };
 const ACTIVE_KEY_PREFIX = "bos.activeConversation.";
 const DEFAULT_TITLE = "New conversation";
 const SERVER_SNAPSHOT: State = { conversations: [], activeByAgent: {}, loaded: false };
 
 const titleGenInFlight = new Set<string>();
 
-function newId(): string {
-  return "c-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-}
 
 function normalizeAgentId(agentId?: string): string | undefined {
   if (typeof agentId !== "string") return undefined;
@@ -57,7 +65,7 @@ function freshConversation(agentId: string): Conversation {
 }
 
 function chatPath(id: string): string {
-  return `${CHATS_DIR}/${id}.json`;
+  return conversationPath(id);
 }
 
 interface ConversationFile {
@@ -67,45 +75,67 @@ interface ConversationFile {
   agentId?: string;
   group?: string; // legacy field — read for migration, never written
   activeFeatureBranch?: string;
+  reasoningEffort?: ReasoningEffort;
   archived?: boolean;
   messages: unknown[];
 }
 
-async function readConversationFile(id: string): Promise<ConversationFile | null> {
-  try {
-    const content = await fsClient.read(chatPath(id));
-    const parsed = JSON.parse(content) as ConversationFile;
-    if (!parsed || typeof parsed !== "object") return null;
-    // Migration: old files stored a `group` field instead of (or in addition to)
-    // agentId. If agentId is missing, derive it from group: a non-default group
-    // (e.g. "build-studio") maps 1-to-1 to an agent id of the same name. The
-    // legacy default group ("assistant") maps to DEFAULT_AGENT_ID.
-    const rawAgentId = typeof parsed.agentId === "string" && parsed.agentId ? parsed.agentId : undefined;
-    const rawGroup = typeof parsed.group === "string" && parsed.group ? parsed.group : undefined;
-    const agentId = normalizeAgentId(rawAgentId)
-      ?? (rawGroup && rawGroup !== "assistant" ? rawGroup : undefined)
-      ?? DEFAULT_AGENT_ID;
-    return {
-      id: parsed.id ?? id,
-      title: typeof parsed.title === "string" ? parsed.title : "Conversation",
-      createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
-      agentId,
-      activeFeatureBranch: typeof parsed.activeFeatureBranch === "string" && parsed.activeFeatureBranch ? parsed.activeFeatureBranch : undefined,
-      archived: typeof parsed.archived === "boolean" ? parsed.archived : false,
-      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
-    };
-  } catch {
-    return null;
+/** A conversation file's metadata. Throws when it cannot be read or is not a
+ *  conversation — the list reports those rather than dropping them unseen. */
+async function readConversationFile(id: string): Promise<ConversationFile> {
+  const content = await fsClient.read(chatPath(id));
+  const parsed = JSON.parse(content) as ConversationFile;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${id}.json is not a conversation`);
   }
+  // Migration: old files stored a `group` field instead of (or in addition to)
+  // agentId. If agentId is missing, derive it from group: a non-default group
+  // (e.g. "build-studio") maps 1-to-1 to an agent id of the same name. The
+  // legacy default group ("assistant") maps to DEFAULT_AGENT_ID.
+  const rawAgentId = typeof parsed.agentId === "string" && parsed.agentId ? parsed.agentId : undefined;
+  const rawGroup = typeof parsed.group === "string" && parsed.group ? parsed.group : undefined;
+  const agentId = normalizeAgentId(rawAgentId)
+    ?? (rawGroup && rawGroup !== "assistant" ? rawGroup : undefined)
+    ?? DEFAULT_AGENT_ID;
+  return {
+    id: parsed.id ?? id,
+    title: typeof parsed.title === "string" ? parsed.title : "Conversation",
+    createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
+    agentId,
+    activeFeatureBranch: typeof parsed.activeFeatureBranch === "string" && parsed.activeFeatureBranch ? parsed.activeFeatureBranch : undefined,
+    // A value that is not a level is read as no override — and SAID SO by the
+    // selector falling back to "Use default", which is the truth about what
+    // the run will do: the server refuses to run a damaged one at all.
+    reasoningEffort: isReasoningEffort(parsed.reasoningEffort) ? parsed.reasoningEffort : undefined,
+    archived: typeof parsed.archived === "boolean" ? parsed.archived : false,
+    messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+  };
 }
 
-// Raw write — call only from inside an enqueuePerKey(<conversation id>) task.
-// Every read-modify-write of a conversation file must be a queued critical
-// section so concurrent writers (debounced saves, RUN_ERROR flush, rename/
-// agent/branch changes, a second mounted surface) cannot interleave. The
-// server side is crash-safe already (writeFileAtomic: temp + fsync + rename).
+// Raw write of a NEW conversation's file — call only from inside an
+// enqueuePerKey(<conversation id>) task. Nothing here rewrites an existing
+// conversation: metadata changes go through patchMeta (the server's queue),
+// and the agent loop is the only writer of messages. The server side is
+// crash-safe already (writeFileAtomic: temp + fsync + rename).
 async function writeConversationFile(file: ConversationFile): Promise<void> {
   await fsClient.write(chatPath(file.id), JSON.stringify(file, null, 2));
+}
+
+/** Persist a rename or an agent switch through the server's per-conversation
+ *  queue (PATCH /api/assistant/conversations/<id>). It used to be a
+ *  read-modify-write of the file from here, beside that queue: it raced the
+ *  agent loop's saves, and whenever its read failed it wrote the conversation
+ *  back with no messages. Queued on this page's chain too, so it lands after
+ *  this page's own create write for a brand-new conversation. */
+async function patchMeta(id: string, patch: { title?: string; agentId?: string }): Promise<void> {
+  await enqueuePerKey(id, async () => {
+    const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error(await responseError(res));
+  });
 }
 
 let state: State | null = null;
@@ -116,20 +146,26 @@ function notify(): void {
   for (const l of listeners) l();
 }
 
+// Storage the browser refuses (private mode, a full quota): the active
+// conversation is then simply not remembered across reloads.
 function readActiveId(agentId: string): string | null {
-  try {
-    return localStorage.getItem(ACTIVE_KEY_PREFIX + agentId);
-  } catch {
-    return null;
-  }
+  return readLocal(ACTIVE_KEY_PREFIX + agentId);
 }
 
 function persistActiveId(agentId: string, id: string): void {
-  try {
-    localStorage.setItem(ACTIVE_KEY_PREFIX + agentId, id);
-  } catch {
-    /* ignore */
-  }
+  writeLocal(ACTIVE_KEY_PREFIX + agentId, id);
+}
+
+/** Record a failed load or save for the panel (see State.error). */
+function reportStoreError(what: string, err: unknown): void {
+  console.error(`[BOS] ${what}`, err);
+  const error = `${what}: ${err instanceof Error ? err.message : String(err)}`;
+  setState({ ...(state ?? { conversations: [], activeByAgent: {}, loaded: true }), error });
+}
+
+/** Clear the reported error (the panel's dismiss). */
+export function dismissConversationStoreError(): void {
+  if (state?.error) setState({ ...state, error: undefined });
 }
 
 function resolveActiveByAgent(conversations: Conversation[]): Record<string, string> {
@@ -144,39 +180,52 @@ function resolveActiveByAgent(conversations: Conversation[]): Record<string, str
 }
 
 async function loadFromVfs(): Promise<void> {
-  let conversations: Conversation[] = [];
+  const conversations: Conversation[] = [];
+  let error: string | undefined;
   try {
-    await fsClient.mkdir(CHATS_DIR).catch(() => {});
+    await fsClient.mkdir(CHATS_DIR);
     const entries = await fsClient.list(CHATS_DIR);
     const files = entries.filter((e) => e.type === "file" && e.name.endsWith(".json"));
-    const loaded: (Conversation | null)[] = await Promise.all(
-      files.map(async (e): Promise<Conversation | null> => {
-        const id = e.name.replace(/\.json$/, "");
-        const file = await readConversationFile(id);
-        if (!file) return null;
-        return { id: file.id, title: file.title, createdAt: file.createdAt, agentId: file.agentId!, activeFeatureBranch: file.activeFeatureBranch, archived: file.archived };
-      }),
-    );
-    conversations = loaded.filter((c): c is Conversation => c !== null);
+    // Each file on its own: one that cannot be read must not hide the others,
+    // and is named in the error rather than dropped unseen.
+    const results = await Promise.allSettled(files.map((e) => readConversationFile(e.name.replace(/\.json$/, ""))));
+    const unreadable: string[] = [];
+    results.forEach((r, i) => {
+      if (r.status === "rejected") {
+        unreadable.push(`${files[i].name} (${(r.reason as Error).message})`);
+        return;
+      }
+      const file = r.value;
+      conversations.push({ id: file.id, title: file.title, createdAt: file.createdAt, agentId: file.agentId!, activeFeatureBranch: file.activeFeatureBranch, reasoningEffort: file.reasoningEffort, archived: file.archived });
+    });
     conversations.sort((a, b) => b.createdAt - a.createdAt);
-  } catch {
-    conversations = [];
+    if (unreadable.length) {
+      error = `${unreadable.length} conversation${unreadable.length === 1 ? "" : "s"} could not be read: ${unreadable.join(", ")}`;
+      console.error(`[BOS] ${error}`);
+    }
+  } catch (err) {
+    error = `Could not load conversations: ${(err as Error).message}`;
+    console.error("[BOS] Could not load conversations", err);
   }
 
-  // The default agent always has at least one conversation.
+  // The default agent always has at least one conversation — a NEW one, so
+  // seeding never touches a history that merely failed to load.
   if (!conversations.some((c) => c.agentId === DEFAULT_AGENT_ID)) {
     const seed = freshConversation(DEFAULT_AGENT_ID);
-    conversations = [seed, ...conversations];
+    conversations.unshift(seed);
     try {
       await enqueuePerKey(seed.id, () => writeConversationFile({ ...seed, messages: [] }));
-    } catch {
-      /* show the seed anyway; save retries on next mutation */
+    } catch (err) {
+      // Shown anyway, so the chat stays usable; the server creates the file
+      // with the first run's save.
+      console.error("[BOS] Could not save the new conversation", err);
+      error ??= `Could not save the new conversation: ${(err as Error).message}`;
     }
   }
 
   const activeByAgent = resolveActiveByAgent(conversations);
   for (const [agentId, id] of Object.entries(activeByAgent)) persistActiveId(agentId, id);
-  state = { conversations, activeByAgent, loaded: true };
+  state = { conversations, activeByAgent, loaded: true, ...(error ? { error } : {}) };
   notify();
 }
 
@@ -197,6 +246,17 @@ function get(): State {
 function setState(next: State): void {
   state = next;
   notify();
+}
+
+/** The conversation a composer's message goes to: this agent's active one once
+ *  the list has loaded, else a new one. Waiting for the load matters — a send
+ *  in the first moments after a chat opens found no active conversation yet
+ *  and silently started a NEW one, so a steer from a second window (049
+ *  FR-014), or a voice auto-submit, landed in an empty conversation instead of
+ *  the running one on screen. */
+export async function conversationForSend(agentId: string = DEFAULT_AGENT_ID): Promise<string> {
+  await ensureLoading();
+  return (state ?? get()).activeByAgent[agentId] ?? newConversation(agentId);
 }
 
 export async function newConversation(agentId: string = DEFAULT_AGENT_ID): Promise<string> {
@@ -223,7 +283,7 @@ export async function newConversation(agentId: string = DEFAULT_AGENT_ID): Promi
       await writeConversationFile(file);
     });
   } catch (err) {
-    console.error("Failed to persist new conversation", err);
+    reportStoreError("Could not save the new conversation", err);
   }
   return conv.id;
 }
@@ -264,9 +324,42 @@ export async function setConversationActiveFeatureBranch(id: string, branch: str
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ conversationId: id, branch: activeFeatureBranch ?? "" }),
     });
-    if (!res.ok) throw new Error(`PATCH /api/assistant/feature-branches failed: ${res.status}`);
+    if (!res.ok) throw new Error(await responseError(res));
   } catch (err) {
-    console.error("Failed to persist active feature branch change", err);
+    reportStoreError("Could not save the conversation's feature branch", err);
+  }
+}
+
+/** Set this conversation's reasoning effort, or clear it with `null` — the
+ *  "Use default" option, which stores NO override so the conversation keeps
+ *  following whatever the provider default is at the moment (065 FR-005).
+ *
+ *  Optimistic, then persisted through a dedicated endpoint that funnels into
+ *  conversation-store.ts's per-conversation queue — never a plain VFS write,
+ *  which would race the agent loop's own message saves (see
+ *  `setConversationActiveFeatureBranch` for the incident that motivated it). */
+export async function setConversationReasoningEffort(id: string, effort: ReasoningEffort | null): Promise<void> {
+  await ensureLoading();
+  const current = state ?? get();
+  const conv = current.conversations.find((c) => c.id === id);
+  if (!conv || (conv.reasoningEffort ?? null) === effort) return;
+  const next = effort
+    ? { ...conv, reasoningEffort: effort }
+    : (() => {
+        const rest = { ...conv };
+        delete rest.reasoningEffort;
+        return rest;
+      })();
+  setState({ ...current, conversations: current.conversations.map((c) => (c.id === id ? next : c)) });
+  try {
+    const res = await fetch(`/api/assistant/conversations/${encodeURIComponent(id)}/reasoning`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reasoningEffort: effort }),
+    });
+    if (!res.ok) throw new Error(await responseError(res));
+  } catch (err) {
+    reportStoreError("Could not save the conversation's reasoning effort", err);
   }
 }
 
@@ -296,9 +389,9 @@ export async function setConversationArchived(id: string, archived: boolean): Pr
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ archived }),
     });
-    if (!res.ok) throw new Error(`PATCH /api/assistant/conversations/${id}/archive failed: ${res.status}`);
+    if (!res.ok) throw new Error(await responseError(res));
   } catch (err) {
-    console.error("Failed to persist conversation archive change", err);
+    reportStoreError(archived ? "Could not archive the conversation" : "Could not unarchive the conversation", err);
   }
 }
 
@@ -359,12 +452,9 @@ export async function setConversationAgent(id: string, agentId: string): Promise
     conversations: current.conversations.map((c) => (c.id === id ? next : c)),
   });
   try {
-    await enqueuePerKey(id, async () => {
-      const file = (await readConversationFile(id)) ?? { ...next, messages: [] };
-      await writeConversationFile({ ...file, agentId });
-    });
+    await patchMeta(id, { agentId });
   } catch (err) {
-    console.error("Failed to persist conversation agent change", err);
+    reportStoreError("Could not save the conversation's agent", err);
   }
 }
 
@@ -426,11 +516,11 @@ export async function deleteConversation(id: string): Promise<void> {
 
   setState({ conversations, activeByAgent, loaded: true });
   try {
-    // Queued so a pending debounced save for this conversation settles first
-    // instead of racing the removal.
+    // Queued so this page's own pending write for the conversation settles
+    // first instead of racing the removal. (Removing a missing file succeeds.)
     await enqueuePerKey(id, () => fsClient.remove(chatPath(id)));
-  } catch {
-    /* file may not exist yet — ignore */
+  } catch (err) {
+    reportStoreError("Could not delete the conversation — it will be back after a reload", err);
   }
 }
 
@@ -444,48 +534,10 @@ export async function renameConversation(id: string, title: string): Promise<voi
     conversations: current.conversations.map((c) => (c.id === id ? next : c)),
   });
   try {
-    await enqueuePerKey(id, async () => {
-      const file = (await readConversationFile(id)) ?? { ...next, messages: [] };
-      await writeConversationFile({ ...file, title });
-    });
+    await patchMeta(id, { title });
   } catch (err) {
-    console.error("Failed to rename conversation file", err);
+    reportStoreError("Could not rename the conversation", err);
   }
-}
-
-/** Load the persisted messages for a conversation, sanitized so reopening it can
- *  never resume an in-flight turn (no uncommanded agent run) WITHOUT discarding
- *  history — an interrupted tail is closed with a settled note, not deleted. */
-export async function loadConversationMessages(id: string): Promise<unknown[]> {
-  const file = await readConversationFile(id);
-  return sanitizeLoadedMessages(file?.messages ?? []);
-}
-
-/** Persist the messages of a conversation, preserving its metadata. The whole
- *  read-modify-write runs as a queued critical section per conversation, and
- *  stale snapshots (an older debounced save arriving after a newer write) are
- *  skipped so they can never clobber fresher history. */
-export async function saveConversationMessages(id: string, messages: unknown[]): Promise<void> {
-  await enqueuePerKey(id, async () => {
-    const meta = state?.conversations.find((c) => c.id === id);
-    const existing = await readConversationFile(id);
-    if (messages.length === 0 && existing && existing.messages.length > 0) return;
-    if (existing && isStaleSnapshot(messages, existing.messages)) {
-      console.warn(`[BOS] skipped stale conversation write (${messages.length} < ${existing.messages.length} messages)`, id);
-      return;
-    }
-    const file: ConversationFile = {
-      id,
-      title: meta?.title ?? existing?.title ?? "Conversation",
-      createdAt: existing?.createdAt ?? meta?.createdAt ?? Date.now(),
-      agentId: meta?.agentId ?? existing?.agentId ?? DEFAULT_AGENT_ID,
-      activeFeatureBranch: meta?.activeFeatureBranch ?? existing?.activeFeatureBranch,
-      archived: meta?.archived ?? existing?.archived ?? false,
-      messages: normalizeMessages(messages),
-    };
-    await writeConversationFile(file);
-  });
-  void maybeGenerateTitleInBackground(id, messages);
 }
 
 interface AnyMessage {
@@ -532,15 +584,16 @@ export async function maybeGenerateTitleInBackground(id: string, messages: unkno
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ userMessage: userText, assistantMessage: assistantText }),
     });
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(await responseError(res));
     const data = (await res.json()) as { title?: string };
     const title = data.title?.trim();
     if (!title) return;
     const cur = state?.conversations.find((c) => c.id === id);
     if (!cur || cur.title !== DEFAULT_TITLE) return;
     await renameConversation(id, title);
-  } catch {
-    /* title generation is best-effort */
+  } catch (err) {
+    // Best-effort by design: the conversation keeps its default title.
+    console.warn(`[BOS] could not generate a title for ${id}`, err);
   } finally {
     titleGenInFlight.delete(id);
   }
@@ -570,6 +623,11 @@ export function useConversations(agentId: string = DEFAULT_AGENT_ID): {
     activeId: s.activeByAgent[agentId] ?? "",
     loaded: s.loaded,
   };
+}
+
+/** The last conversation load or save that failed, if it has not been dismissed. */
+export function useConversationStoreError(): string | undefined {
+  return useStoreState().error;
 }
 
 /** All conversations across agents + each agent's active id. */

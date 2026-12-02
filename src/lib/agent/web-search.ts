@@ -1,8 +1,8 @@
 import "server-only";
-import Anthropic from "@anthropic-ai/sdk";
-import OpenAI from "openai";
-import { getProviderConfig, DEFAULT_MAX_TOKENS, type ProviderConfig } from "@/lib/agent/provider";
-import { familyOf, normalizeApiBase } from "@/lib/agent/provider-meta";
+import { getProviderConfig } from "@/lib/agent/provider";
+import { familyOf } from "@/lib/agent/provider-meta";
+import { callModel } from "@/lib/agent/model-call";
+import { newMessageId } from "@/lib/assistant/messages";
 import { getConfigValue } from "@/lib/config/registry";
 
 export interface WebSearchInput {
@@ -31,11 +31,11 @@ export interface WebSearchOutput {
 }
 
 // Cap the upstream provider call so a stuck web-search request can't hang the
-// route (and, transitively, CopilotKit's sequential tool loop) for the SDK's
-// ~10-minute default. Derived from the configured Settings → Tools timeout,
-// kept 20 s under the client handler's budget (floor 30 s) so the server gives
-// up first and the client usually receives a structured error rather than
-// aborting the fetch.
+// tool call. Derived from the configured Settings → Tools timeout, kept 20 s
+// under the tool's own budget (floor 30 s) so the server gives up first and the
+// caller receives a structured error. A WHOLE-CALL deadline (spec 056 ADR-7):
+// the calls stream, and an SDK timeout only bounds the time to the response
+// headers, which a stream sends at once.
 async function providerTimeoutMs(): Promise<number> {
   // tools.toolCallTimeoutSec is clamped/defaulted (10..3600, default 600) by
   // the registry's load; the fallback here only guards a broken registry read.
@@ -95,18 +95,15 @@ export async function webSearch(input: WebSearchInput, runId?: string): Promise<
     throw new Error(`${config.provider} API key is required for native web search.`);
   }
 
-  return familyOf(config.provider) === "anthropic"
-    ? anthropicWebSearch(valid, config, runId)
-    : openaiWebSearch(valid, config, runId);
+  return familyOf(config.provider) === "anthropic" ? anthropicWebSearch(valid, runId) : openaiWebSearch(valid, runId);
 }
 
-async function anthropicWebSearch(valid: WebSearchInput, config: ProviderConfig, runId?: string): Promise<WebSearchOutput> {
-  const client = new Anthropic({ apiKey: config.apiKey, baseURL: config.baseUrl || undefined });
-  const res = await client.beta.messages.create({
-    model: config.model,
-    max_tokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-    messages: [{ role: "user", content: valid.query }],
-    tools: [
+const userTurn = (content: string) => [{ id: newMessageId(), role: "user" as const, content }];
+
+async function anthropicWebSearch(valid: WebSearchInput, runId?: string): Promise<WebSearchOutput> {
+  const result = await callModel({
+    messages: userTurn(valid.query),
+    nativeTools: [
       {
         type: "web_search_20250305",
         name: "web_search",
@@ -114,17 +111,17 @@ async function anthropicWebSearch(valid: WebSearchInput, config: ProviderConfig,
         ...(valid.blocked_domains ? { blocked_domains: valid.blocked_domains } : {}),
       },
     ],
-  } as Parameters<typeof client.beta.messages.create>[0], {
-    timeout: await providerTimeoutMs(),
-    ...(runId ? { headers: { "X-Correlation-Id": runId } } : {}),
-  }) as { content: unknown[] };
+    deadlineMs: await providerTimeoutMs(),
+    correlationId: runId,
+  });
+  const content = result.native.api === "anthropic-messages" ? result.native.content : [];
 
   const blocks: WebSearchResultBlock[] = [];
   const hits: WebSearchHit[] = [];
   const text: string[] = [];
 
-  for (const block of res.content as unknown[]) {
-    const typed = block as Record<string, unknown>;
+  for (const block of content) {
+    const typed = block;
     if (typed.type === "text") {
       blocks.push({ type: "text", content: typed });
       if (typeof typed.text === "string") text.push(typed.text);
@@ -143,27 +140,23 @@ async function anthropicWebSearch(valid: WebSearchInput, config: ProviderConfig,
   return { query: valid.query, hits: dedupeHits(hits), text: text.join("\n").trim(), blocks };
 }
 
-async function openaiWebSearch(valid: WebSearchInput, config: ProviderConfig, runId?: string): Promise<WebSearchOutput> {
-  const baseURL = config.baseUrl ? normalizeApiBase(config.baseUrl) : undefined;
-  const client = new OpenAI({ apiKey: config.apiKey, baseURL });
-  const res = await client.responses.create(
-    {
-      model: config.model,
-      input: valid.query,
-      tools: [{ type: "web_search_preview" }],
-    },
-    {
-      timeout: await providerTimeoutMs(),
-      ...(runId ? { headers: { "X-Correlation-Id": runId } } : {}),
-    },
-  );
+async function openaiWebSearch(valid: WebSearchInput, runId?: string): Promise<WebSearchOutput> {
+  const result = await callModel({
+    messages: userTurn(valid.query),
+    nativeTools: [{ type: "web_search_preview" }],
+    api: "responses",
+    deadlineMs: await providerTimeoutMs(),
+    correlationId: runId,
+  });
+  type OutputItem = { type: string; content?: { type: string; text: string; annotations: { type: string; title: string; url: string }[] }[] };
+  const output = (result.native.api === "responses" ? result.native.output : []) as unknown as OutputItem[];
 
   const hits: WebSearchHit[] = [];
   const text: string[] = [];
 
-  for (const item of res.output) {
+  for (const item of output) {
     if (item.type !== "message") continue;
-    for (const content of item.content) {
+    for (const content of item.content ?? []) {
       if (content.type !== "output_text") continue;
       text.push(content.text);
       for (const ann of content.annotations) {
@@ -209,27 +202,21 @@ export async function webFetch(url: string, runId?: string): Promise<WebFetchOut
   if (!config.apiKey) {
     throw new Error("Anthropic API key is required for native web fetch.");
   }
-  return anthropicWebFetch(url, config, runId);
+  return anthropicWebFetch(url, runId);
 }
 
-async function anthropicWebFetch(url: string, config: ProviderConfig, runId?: string): Promise<WebFetchOutput> {
-  const client = new Anthropic({ apiKey: config.apiKey, baseURL: config.baseUrl || undefined });
+async function anthropicWebFetch(url: string, runId?: string): Promise<WebFetchOutput> {
   // No beta namespace/header needed — web_fetch is a GA server tool.
-  const res = await client.messages.create(
-    {
-      model: config.model,
-      max_tokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-      messages: [{ role: "user", content: `Fetch the content at ${url} and return nothing else.` }],
-      tools: [{ type: "web_fetch_20260318", name: "web_fetch", max_uses: 1 }],
-    } as unknown as Parameters<typeof client.messages.create>[0],
-    {
-      timeout: await providerTimeoutMs(),
-      ...(runId ? { headers: { "X-Correlation-Id": runId } } : {}),
-    },
-  ) as { content: unknown[] };
+  const result = await callModel({
+    messages: userTurn(`Fetch the content at ${url} and return nothing else.`),
+    nativeTools: [{ type: "web_fetch_20260318", name: "web_fetch", max_uses: 1 }],
+    deadlineMs: await providerTimeoutMs(),
+    correlationId: runId,
+  });
+  const content = result.native.api === "anthropic-messages" ? result.native.content : [];
 
-  for (const block of res.content) {
-    const typed = block as Record<string, unknown>;
+  for (const block of content) {
+    const typed = block;
     if (typed.type !== "web_fetch_tool_result") continue;
     const result = typed.content as Record<string, unknown>;
     if (result.type === "web_fetch_tool_result_error") {

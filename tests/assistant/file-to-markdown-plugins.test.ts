@@ -33,7 +33,9 @@ async function runConversion(input: Record<string, unknown>) {
   _setRunCommandForTests(async ({ command }) => {
     commands.push(command);
     // Stand in for markitdown: write the output file the tool will read back.
-    const outPath = command.match(/-o '([^']+)'/)?.[1];
+    // The path is one shell word: quoted, or plain when nothing in it needs it.
+    const m = command.match(/-o (?:'([^']+)'|(\S+))/);
+    const outPath = m?.[1] ?? m?.[2];
     if (outPath) await writeText(outPath, "# converted");
     return { ok: true, exitCode: 0, output: "" };
   });
@@ -57,7 +59,7 @@ test("the dispatched markitdown command enables plugins", async () => {
     ).toMatch(/\s(-p|--use-plugins)\s/);
     expect(result).toContain("# converted");
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -70,7 +72,7 @@ test("enabling plugins does not disturb path quoting", async () => {
 
     expect(commands[0]).toContain(`'/workspace/an awkward'\\''s name.pdf'`);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -82,6 +84,6 @@ test("a rejected path never reaches the shell", async () => {
     expect(commands).toHaveLength(0);
     expect(result).toContain("Error");
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });

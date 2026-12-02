@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { harnessCredentialEnv } from "@/lib/devharness/harness-config";
+import { execFile as execFileAsync } from "@/lib/process";
+import { harnessProcessEnv } from "@/lib/devharness/harness-config";
 import { getSourceRepoRoot } from "@/lib/gitops/filesystems";
 import CLAUDE_MODELS from "@/lib/devharness/claude-models.json";
 
@@ -18,7 +17,6 @@ import CLAUDE_MODELS from "@/lib/devharness/claude-models.json";
 export const dynamic = "force-dynamic";
 export const maxDuration = 15;
 
-const execFileAsync = promisify(execFile);
 const OPENCODE_TIMEOUT_MS = 10_000;
 
 function claudeModels(): string[] {
@@ -32,7 +30,7 @@ async function openCodeModels(): Promise<string[]> {
       // server process serving this request may be running from a detached
       // preview worktree that no longer exists.
       cwd: await getSourceRepoRoot(),
-      env: { ...process.env, ...harnessCredentialEnv() },
+      env: harnessProcessEnv(),
       timeout: OPENCODE_TIMEOUT_MS,
     });
     return stdout

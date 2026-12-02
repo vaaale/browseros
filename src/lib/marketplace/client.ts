@@ -1,18 +1,31 @@
 import "server-only";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { itemSpecFolder } from "@/system/items/spec-folder";
+import { execFile as exec } from "@/lib/process";
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
 import { dataDir } from "@/os/data-dir";
-import { itemLinkPath, getInstalledItem } from "@/system/items/installed";
 import { writeFileAtomic } from "@/os/atomic-write";
 import { commitAll } from "@/lib/gitfs/store";
 import { ITEM_STORE_PREFIX } from "@/lib/specs/item-stores";
-import { installItemApp } from "@/lib/apps/store";
+import { installItemApp, readAppManifest } from "@/lib/apps/store";
 import { logger } from "@/lib/logging/server-logger";
+import { classifyFileBytes, type ItemFiles } from "@/lib/apps/item-files";
 import { parseFrontmatter, asString } from "@/lib/agent/subagents/markdown";
 import { installService } from "@/system/marketplace/install/serviceInstaller";
 import type { AppManifest } from "@/os/types";
+import { parseJson, readJsonFile } from "@/os/json-file";
+import { pathExists } from "@/os/path-exists";
+import { isSafeItemId } from "@/os/item-id";
+import { CONFIGURED_REMOTE_PROTOCOLS } from "@/lib/gitops/remote-policy";
+import { listWritableMarketplaces, WRITABLE_DIR } from "./writable";
+import { escapingLinks } from "./clone-links";
+import { isPathInside } from "@/os/path-jail";
+import { readPluginManifestAt } from "@/lib/bos-plugins/manifest";
+import { updateHostedItems } from "@/system/items/update";
+import { canAdvanceToConsent, commitAt, consentedCommit, type ConsentAnswer } from "@/system/items/consent-commit";
+import { enqueuePerKey } from "@/lib/agent/write-queue";
+import { noItemUpdate, type ItemUpdateResult } from "@/system/items/update-summary";
+import { declaredItemName, titleCaseItemId } from "@/lib/marketplace/item-manifest";
 import {
   validateManifest,
   validateMarketplaceUrl,
@@ -30,23 +43,45 @@ import {
 // before use, and git runs via execFile (no shell) so a hostile URL can't inject
 // a command.
 
-const exec = promisify(execFile);
 const COMPONENT = "marketplace";
 
-// dataDir()/user-apps/ (user-specs/002-service-daemons's "local marketplace")
-// is exposed as an always-present, auto-scanned marketplace under this
-// reserved id — same manifest shape, same install ops, no git clone involved.
-// cloneDir()/readManifest() special-case it below; every install* function
-// downstream (adoptSpec/installSkill/installMarketplaceItem)
-// works against it unmodified because they only ever go through those two.
-export const LOCAL_MARKETPLACE_ID = "user-apps";
+// Two kinds of source share this module and one id namespace (071 FR-012):
+//   - the user's OWN marketplaces, `user-marketplaces/<id>/` (writable.ts) —
+//     same manifest shape, same install ops, no git clone involved here;
+//   - REGISTERED marketplaces, read-only clones at `marketplace/<id>/`.
+// `sourceOf()` says which an id is; every install* function downstream
+// (adoptSpec/installSkill/installMarketplaceItem) goes through it and
+// readManifest, and works against either unmodified.
 
 const clonesDir = () => path.join(dataDir(), "marketplace");
 const configFile = () => path.join(dataDir(), "config", "marketplaces.json");
-const userAppsDir = () => path.join(dataDir(), "user-apps");
-/** Items live under items/ — identical to any marketplace clone (034 FR-001). */
-const userAppsItemsDir = () => path.join(userAppsDir(), "items");
-const cloneDir = (id: string) => (id === LOCAL_MARKETPLACE_ID ? userAppsDir() : path.join(clonesDir(), id));
+/** A registered (read-only) marketplace's clone. Only ever called with an id
+ *  that is a safe path segment: a catalog's validated id at add time, or one
+ *  that passed `sourceOf`. */
+const cloneDir = (id: string) => path.join(clonesDir(), id);
+
+function withCloneOperation<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  return enqueuePerKey(`marketplace:${dataDir()}:${id}`, operation);
+}
+
+/**
+ * Where marketplace `id` lives, and whether it is one of the user's own — THE
+ * gate for every op that names a marketplace by id (remove, sync, adopt, every
+ * install). The id comes from a request body and becomes a path segment
+ * (`marketplace/<id>`), and `path.join` collapses `..` rather than jailing it:
+ * unchecked, `remove` of `../vfs` deleted the VFS and `sync` ran git in any
+ * repository the path named. So an id that is not a safe item id is refused
+ * before any path is built, and one that is neither the user's own marketplace
+ * nor registered in `marketplaces.json` is refused too — a clone directory
+ * nobody registered is not a marketplace.
+ */
+async function sourceOf(id: string): Promise<{ root: string; writable: boolean }> {
+  if (!isSafeItemId(id)) throw new Error(`Refused marketplace id "${id}": not a valid marketplace id.`);
+  const own = (await listWritableMarketplaces()).find((m) => m.id === id);
+  if (own) return { root: own.root, writable: true };
+  if (!(await readConfig()).some((m) => m.id === id)) throw new Error(`Marketplace "${id}" is not registered.`);
+  return { root: cloneDir(id), writable: false };
+}
 const MANIFEST = "marketplace.json";
 
 // Claude plugin format constants (US-6).
@@ -54,10 +89,6 @@ const CLAUDE_SKILLS_INDEX = "skills_index.json";
 const CLAUDE_PLUGIN_JSON = path.join(".claude-plugin", "plugin.json");
 // Anthropic agent-skills format: .claude-plugin/marketplace.json with plugins[].skills[] paths.
 const ANTHROPIC_MARKETPLACE_JSON = path.join(".claude-plugin", "marketplace.json");
-
-function toDisplayName(slug: string): string {
-  return slug.split(/[-_]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
-}
 
 async function isClaudePlugin(dir: string): Promise<boolean> {
   return pathExists(path.join(dir, CLAUDE_SKILLS_INDEX));
@@ -76,23 +107,37 @@ function extractFrontmatter(content: string, field: string): string | undefined 
   return value?.replace(/^(["'])(.*)\1$/, "$2");
 }
 
+/** Write a catalog BOS converted from a Claude-format repository into its
+ *  clone — after the ONE validation every catalog passes (`validateManifest`):
+ *  converted is not trusted, and an id or path it carries becomes a path
+ *  segment exactly as a native catalog's does. Atomically, like every write
+ *  under data/: the clone's files may be hardlinked into a DataFS clone. */
+async function writeConvertedCatalog(dir: string, converted: MarketplaceManifest, from: string): Promise<MarketplaceManifest> {
+  let manifest: MarketplaceManifest;
+  try {
+    manifest = validateManifest(converted);
+  } catch (err) {
+    throw new Error(`The catalog converted from ${from} is not valid: ${(err as Error).message}`, { cause: err });
+  }
+  await writeFileAtomic(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2));
+  return manifest;
+}
+
 /** Read the Claude skills_index.json + plugin.json and write a synthesized marketplace.json. */
 async function convertClaudePlugin(dir: string): Promise<MarketplaceManifest> {
   const indexRaw = await fs.readFile(path.join(dir, CLAUDE_SKILLS_INDEX), "utf8");
-  const indexParsed = JSON.parse(indexRaw) as Record<string, unknown>;
+  const indexParsed = parseJson(indexRaw, CLAUDE_SKILLS_INDEX) as Record<string, unknown>;
   // skills_index.json is { version, generated, skills: [...] }, not a bare array.
   const index = (Array.isArray(indexParsed.skills) ? indexParsed.skills : Array.isArray(indexParsed) ? indexParsed : []) as Array<Record<string, unknown>>;
 
-  let pluginMeta: Record<string, unknown> = {};
-  try {
-    pluginMeta = JSON.parse(await fs.readFile(path.join(dir, CLAUDE_PLUGIN_JSON), "utf8")) as Record<string, unknown>;
-  } catch {
-    // optional — continue without it
-  }
+  // Optional: a repo without one is converted without it. One that exists but
+  // is damaged is an error naming the file.
+  const pluginJson = path.join(dir, CLAUDE_PLUGIN_JSON);
+  const pluginMeta = ((await readJsonFile(pluginJson, `plugin manifest ${pluginJson}`)) ?? {}) as Record<string, unknown>;
 
   const rawId = typeof pluginMeta.name === "string" ? pluginMeta.name : "claude-plugin";
   const id = rawId.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const name = toDisplayName(rawId);
+  const name = titleCaseItemId(rawId);
   const version = typeof pluginMeta.version === "string" ? pluginMeta.version : "0.0.0";
 
   const items: MarketplaceManifest["items"] = index
@@ -101,7 +146,7 @@ async function convertClaudePlugin(dir: string): Promise<MarketplaceManifest> {
       const skillName = entry.name as string;
       return {
         id: skillName,
-        name: toDisplayName(skillName),
+        name: titleCaseItemId(skillName),
         description: typeof entry.description === "string" ? entry.description : "",
         tags: Array.isArray(entry.tags)
           ? (entry.tags as unknown[]).filter((t): t is string => typeof t === "string")
@@ -113,8 +158,7 @@ async function convertClaudePlugin(dir: string): Promise<MarketplaceManifest> {
       };
     });
 
-  const manifest: MarketplaceManifest = { id, name, version, items };
-  await fs.writeFile(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2));
+  const manifest = await writeConvertedCatalog(dir, { id, name, version, items }, CLAUDE_SKILLS_INDEX);
   logger().debug(COMPONENT, "synthesized marketplace.json from Claude plugin", { id, skills: items.length });
   return manifest;
 }
@@ -131,11 +175,11 @@ async function convertClaudePlugin(dir: string): Promise<MarketplaceManifest> {
  */
 async function convertAnthropicPlugin(dir: string): Promise<MarketplaceManifest> {
   const raw = await fs.readFile(path.join(dir, ANTHROPIC_MARKETPLACE_JSON), "utf8");
-  const meta = JSON.parse(raw) as Record<string, unknown>;
+  const meta = parseJson(raw, ANTHROPIC_MARKETPLACE_JSON) as Record<string, unknown>;
 
   const rawId = typeof meta.name === "string" ? meta.name : "anthropic-skills";
   const id = rawId.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const name = toDisplayName(rawId);
+  const name = titleCaseItemId(rawId);
   const metaObj = meta.metadata && typeof meta.metadata === "object" ? meta.metadata as Record<string, unknown> : {};
   const plugins = Array.isArray(meta.plugins) ? (meta.plugins as Array<Record<string, unknown>>) : [];
   const firstPluginVersion = plugins.map((p) => p.version).find((v) => typeof v === "string") as string | undefined;
@@ -158,7 +202,13 @@ async function convertAnthropicPlugin(dir: string): Promise<MarketplaceManifest>
       // when more skill folders exist on disk.
       for (const ref of plugin.skills as unknown[]) {
         if (typeof ref !== "string") continue;
-        push(ref.replace(/^\.\//, ""), pluginVersion); // "./skills/foo" → "skills/foo"
+        const rel = ref.replace(/^\.\//, ""); // "./skills/foo" → "skills/foo"
+        // Checked BEFORE its SKILL.md is read below: an unchecked `../x` read
+        // a file outside the repository into the catalog.
+        if (!relPathOk(rel)) {
+          throw new Error(`${ANTHROPIC_MARKETPLACE_JSON}: plugin "${String(plugin.name)}" lists the skill path "${ref}", which leaves the repository.`);
+        }
+        push(rel, pluginVersion);
       }
       continue;
     }
@@ -197,37 +247,50 @@ async function convertAnthropicPlugin(dir: string): Promise<MarketplaceManifest>
       try {
         const skillMd = await fs.readFile(path.join(dir, relPath, "SKILL.md"), "utf8");
         description = extractFrontmatter(skillMd, "description") ?? "";
-      } catch { /* leave empty */ }
+      } catch (err) {
+        // A skill without a SKILL.md just has no description.
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
       return {
         id: skillId,
-        name: toDisplayName(skillId),
+        name: titleCaseItemId(skillId),
         description,
         skill: { path: relPath, version: skillVersion },
       };
     }),
   );
 
-  const manifest: MarketplaceManifest = { id, name, version, items };
-  await fs.writeFile(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2));
+  const manifest = await writeConvertedCatalog(dir, { id, name, version, items }, ANTHROPIC_MARKETPLACE_JSON);
   logger().debug(COMPONENT, "synthesized marketplace.json from Anthropic skills plugin", { id, skills: items.length });
   return manifest;
 }
 
-async function git(args: string[], cwd?: string): Promise<void> {
-  await exec("git", args, { cwd, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 });
+async function git(args: string[], cwd?: string, allowProtocols?: string): Promise<void> {
+  await gitOut(args, cwd, allowProtocols);
 }
 
-async function pathExists(p: string): Promise<boolean> {
-  return fs.access(p).then(() => true).catch(() => false);
+/** GIT_ALLOW_PROTOCOL overrides every `protocol.*.allow` in git config, so a
+ *  marketplace's remote can never run `ext::` or a remote helper, whatever
+ *  validateMarketplaceUrl let through (defence in depth; the same set BOS's
+ *  other git runs use, src/lib/gitops/remote-policy.ts). */
+async function gitOut(args: string[], cwd?: string, allowProtocols = CONFIGURED_REMOTE_PROTOCOLS): Promise<string> {
+  const { stdout } = await exec("git", args, {
+    cwd,
+    timeout: 60_000,
+    maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, GIT_ALLOW_PROTOCOL: allowProtocols },
+  });
+  return String(stdout);
 }
 
+/** The registered marketplaces; none when the file does not exist yet. A
+ *  damaged file throws — every writer here is load → change → write, so
+ *  reading it as "none registered" would replace the whole list. */
 async function readConfig(): Promise<RegisteredMarketplace[]> {
-  try {
-    const parsed = JSON.parse(await fs.readFile(configFile(), "utf8")) as unknown;
-    return Array.isArray(parsed) ? (parsed as RegisteredMarketplace[]) : [];
-  } catch {
-    return [];
-  }
+  const parsed = await readJsonFile(configFile());
+  if (parsed === undefined) return [];
+  if (!Array.isArray(parsed)) throw new Error(`${configFile()} is damaged: expected a list of marketplaces`);
+  return parsed as RegisteredMarketplace[];
 }
 
 async function writeConfig(list: RegisteredMarketplace[]): Promise<void> {
@@ -235,7 +298,7 @@ async function writeConfig(list: RegisteredMarketplace[]): Promise<void> {
 }
 
 /**
- * Scan dataDir()/user-apps/items/ and infer an item entry per directory — a
+ * Scan a marketplace's items/ (one of the user's own) and infer an item entry per directory — a
  * `services/service.json` makes it a `services` entry, an `app/index.html` an
  * `app` entry (the same item can be both, e.g. the Terminal reference item), a
  * non-empty `spec/` a `spec` entry. This preserves auto-discovery: dropping a
@@ -246,13 +309,26 @@ async function writeConfig(list: RegisteredMarketplace[]): Promise<void> {
  * `items/x/app/dist`, and plugin facets such as voiceEngine) exist only in the
  * manifest and MUST survive — see reconcileLocalManifest (034 FR-003).
  */
-/** Read a JSON file, returning null instead of throwing — used while scanning,
- *  where a missing or half-written file must not abort the whole catalog. */
-async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
+/** A JSON file met while scanning a marketplace of the user's, or null when it is absent. One
+ *  that cannot be read or parsed (a half-written app.json) must not abort the
+ *  whole catalog, so it is also null — but logged, naming the file. */
+async function readScannedJson(filePath: string): Promise<Record<string, unknown> | null> {
   try {
-    return JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
-  } catch {
+    return ((await readJsonFile(filePath)) as Record<string, unknown> | undefined) ?? null;
+  } catch (err) {
+    logger().warn(COMPONENT, `skipping ${filePath} while scanning a marketplace: ${(err as Error).message}`);
     return null;
+  }
+}
+
+/** A directory's entries, or none when it does not exist. */
+async function readdirIfExists(dir: string): Promise<Dirent[]> {
+  try {
+    return await fs.readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    throw err;
   }
 }
 
@@ -279,16 +355,16 @@ function hasAnyFacet(item: MarketplaceItem): boolean {
  * items carrying a `skill` facet — the same shape the Claude/Anthropic
  * synthesizers emit (see synthesizeFromClaudePlugin above).
  *
- * 034-user-apps-marketplace-parity says user-apps has the same layout as any
+ * 034 (marketplace parity) says the user's marketplace has the same layout as any
  * marketplace clone, and a CLONE's skills are catalogued. The local scan only
- * ever walked `items/`, so skills sitting in `user-apps/skills/` existed on
+ * ever walked `items/`, so skills sitting in its `skills/` existed on
  * disk, were git-tracked, and were completely invisible in the Marketplace —
  * they could never be installed from it. Items and skills are siblings in the
  * repo layout, so both are scanned.
  */
-async function scanLocalSkills(existingIds: Set<string>): Promise<MarketplaceItem[]> {
-  const root = path.join(userAppsDir(), "skills");
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [] as import("node:fs").Dirent[]);
+async function scanLocalSkills(marketplaceRoot: string, existingIds: Set<string>): Promise<MarketplaceItem[]> {
+  const root = path.join(marketplaceRoot, "skills");
+  const entries = await readdirIfExists(root);
   const items: MarketplaceItem[] = [];
 
   for (const entry of entries) {
@@ -306,7 +382,7 @@ async function scanLocalSkills(existingIds: Set<string>): Promise<MarketplaceIte
       continue;
     }
 
-    let name = toDisplayName(id);
+    let name = titleCaseItemId(id);
     let description = "";
     let version = "0.0.0";
     try {
@@ -333,9 +409,9 @@ async function scanLocalSkills(existingIds: Set<string>): Promise<MarketplaceIte
   return items;
 }
 
-async function scanLocalItems(): Promise<MarketplaceItem[]> {
-  const root = userAppsItemsDir();
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [] as import("node:fs").Dirent[]);
+async function scanLocalItems(marketplaceRoot: string): Promise<MarketplaceItem[]> {
+  const root = path.join(marketplaceRoot, "items");
+  const entries = await readdirIfExists(root);
   const items: MarketplaceItem[] = [];
 
   for (const entry of entries) {
@@ -343,22 +419,18 @@ async function scanLocalItems(): Promise<MarketplaceItem[]> {
     const id = entry.name;
     const itemDir = path.join(root, id);
 
-    let name = toDisplayName(id);
+    const name = (await declaredItemName(itemDir)) ?? titleCaseItemId(id);
     let description = "";
     let version = "0.0.0";
 
     let services: MarketplaceItem["services"];
     const serviceManifestPath = path.join(itemDir, "services", "service.json");
-    if (await pathExists(serviceManifestPath)) {
-      try {
-        const raw = JSON.parse(await fs.readFile(serviceManifestPath, "utf8")) as Record<string, unknown>;
-        if (typeof raw.name === "string" && raw.name.trim()) name = raw.name;
-        if (typeof raw.description === "string") description = raw.description;
-        if (typeof raw.version === "string") version = raw.version;
-        services = { entrypoint: path.posix.join("items", id), version };
-      } catch {
-        // Malformed service.json — skip the services entry, still consider app/spec below.
-      }
+    // Malformed service.json → no services entry (logged); app/spec are still considered below.
+    const serviceManifest = await readScannedJson(serviceManifestPath);
+    if (serviceManifest) {
+      if (typeof serviceManifest.description === "string") description = serviceManifest.description;
+      if (typeof serviceManifest.version === "string") version = serviceManifest.version;
+      services = { entrypoint: path.posix.join("items", id), version };
     }
 
     // Local items install with origin "local" (same-origin iframe), so an
@@ -370,11 +442,10 @@ async function scanLocalItems(): Promise<MarketplaceItem[]> {
     // legitimately holds only the manifest. Keying on index.html alone made such
     // an item invisible in its own marketplace even while installed and running.
     let app: MarketplaceItemApp | undefined;
-    const appManifest = await readJsonSafe(path.join(itemDir, "app", "app.json"));
+    const appManifest = await readScannedJson(path.join(itemDir, "app", "app.json"));
     const hasIndexHtml = await pathExists(path.join(itemDir, "app", "index.html"));
     if (appManifest || hasIndexHtml) {
       const icon = typeof appManifest?.icon === "string" ? appManifest.icon : undefined;
-      if (typeof appManifest?.name === "string" && appManifest.name.trim()) name = appManifest.name;
       app = {
         entrypoint: `items/${id}/app`,
         // An appUrl in the manifest means the app is served by a plugin, not from
@@ -386,9 +457,10 @@ async function scanLocalItems(): Promise<MarketplaceItem[]> {
     }
 
     let spec: MarketplaceItemSpec | undefined;
-    const specDir = path.join(itemDir, "spec");
-    if ((await fs.readdir(specDir).catch(() => [])).length > 0) {
-      spec = { path: `items/${id}/spec`, version };
+    // `spec/`, or the item's method's own folder (087).
+    const specFolder = await itemSpecFolder(itemDir);
+    if ((await readdirIfExists(path.join(itemDir, specFolder))).length > 0) {
+      spec = { path: `items/${id}/${specFolder}`, version };
     }
 
     // A plugin/ facet makes an item real even with nothing else in it (an engine
@@ -407,43 +479,14 @@ async function scanLocalItems(): Promise<MarketplaceItem[]> {
 }
 
 /**
- * The username of the requesting user, for naming a brand-new user-apps
- * marketplace (034 FR-006). The bastion injects `x-bos-username` on every
- * proxied request, so this is only available inside a request scope —
- * deliberately, which is why naming happens on first catalog read rather than at
- * boot. Outside a request (or standalone, with no bastion) it returns null.
- */
-async function requestUsername(): Promise<string | null> {
-  try {
-    const { headers } = await import("next/headers");
-    return (await headers()).get("x-bos-username");
-  } catch {
-    return null;
-  }
-}
-
-/** Name for a not-yet-initialised user-apps marketplace: `<username>-marketplace`. */
-async function defaultLocalMarketplaceName(): Promise<string> {
-  const fromRequest = await requestUsername();
-  if (fromRequest && /^[a-z0-9_-]+$/i.test(fromRequest)) return `${fromRequest.toLowerCase()}-marketplace`;
-  // Standalone BOS has no bastion user; the OS account is the best available name.
-  try {
-    const os = await import("node:os");
-    const local = os.userInfo().username;
-    if (local && /^[a-z0-9_-]+$/i.test(local) && local !== "user") return `${local.toLowerCase()}-marketplace`;
-  } catch { /* userInfo can throw in exotic environments */ }
-  return "my-marketplace";
-}
-
-/**
- * Reconcile dataDir()/user-apps/marketplace.json against items/ and return it.
+ * Reconcile one of the user's marketplaces' marketplace.json against its items/ and return it.
  *
  * MERGE, never regenerate (034 FR-003). A scan cannot reproduce curated
  * metadata — tags, icons, hand-written descriptions, non-standard entrypoints
  * (`items/lunar-lander/app/dist`), or plugin facets (`runtime: "plugin-served"`,
  * `voiceEngine.engineId`). Regenerating would strip a curated marketplace to a
  * skeleton and commit that, which is exactly what must not happen when the user
- * points user-apps at a real published marketplace.
+ * adds a real published marketplace as one of their own.
  *
  * Writes + commits ONLY when something actually changed, so reading the catalog
  * never dirties a repo the user may be tracking against a remote (034 FR-004).
@@ -452,16 +495,25 @@ async function defaultLocalMarketplaceName(): Promise<string> {
  *  and the per-facet liveness checks above cannot drift apart. */
 const FACET_KEYS = ["app", "spec", "services", "skill", "serverPlugin", "voiceEngine"] as const;
 
-async function reconcileLocalManifest(): Promise<MarketplaceManifest> {
-  const root = userAppsDir();
+/** The manifest an own marketplace starts with — at "Create new", and when
+ *  reconciliation finds none. ONE definition: a second copy once lacked
+ *  `version`, so every new empty marketplace was listed with an error and no
+ *  items. Named after the id the user gave it — not `<username>-marketplace`
+ *  (034's single-marketplace default), which would give two such marketplaces
+ *  one manifest id (071). */
+export function emptyOwnManifest(marketplaceId: string): MarketplaceManifest {
+  return { id: marketplaceId, name: marketplaceId, version: "1.0.0", description: "My own apps, services and plugins.", items: [] };
+}
+
+async function reconcileLocalManifest(root: string, marketplaceId: string): Promise<MarketplaceManifest> {
   const manifestPath = path.join(root, MANIFEST);
 
   let existing: MarketplaceManifest | null = null;
   let raw: string | null = null;
   try {
     raw = await fs.readFile(manifestPath, "utf8");
-  } catch {
-    raw = null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   if (raw !== null) {
     // A malformed manifest is the user's curated content — surface it, never
@@ -476,9 +528,9 @@ async function reconcileLocalManifest(): Promise<MarketplaceManifest> {
     }
   }
 
-  const scannedItems = await scanLocalItems();
+  const scannedItems = await scanLocalItems(root);
   // Skills are siblings of items in the repo layout, so both feed the manifest.
-  const scanned = [...scannedItems, ...(await scanLocalSkills(new Set(scannedItems.map((i) => i.id))))];
+  const scanned = [...scannedItems, ...(await scanLocalSkills(root, new Set(scannedItems.map((i) => i.id))))];
 
   // Repair entrypoints left behind by the pre-034 flat layout. A manifest
   // written before items/ existed declares `terminal/app`; the directory now
@@ -532,13 +584,7 @@ async function reconcileLocalManifest(): Promise<MarketplaceManifest> {
     return next;
   };
 
-  const base: MarketplaceManifest = existing ?? {
-    id: await defaultLocalMarketplaceName(),
-    name: await defaultLocalMarketplaceName(),
-    version: "1.0.0",
-    description: "My own apps, services and plugins.",
-    items: [],
-  };
+  const base: MarketplaceManifest = existing ?? emptyOwnManifest(marketplaceId);
 
   // Keep declared entries in their existing order, dropping only those whose
   // content is actually GONE FROM DISK. Then append newly discovered items.
@@ -613,7 +659,11 @@ async function reconcileLocalManifest(): Promise<MarketplaceManifest> {
       : parts.length
         ? `sync marketplace manifest (${parts.join(", ")})`
         : "repair marketplace manifest";
-    await commitAll(root, summary).catch(() => undefined);
+    // The manifest is written either way; an uncommitted one is picked up by
+    // the next commit in that marketplace, so this is logged rather than fatal.
+    await commitAll(root, summary).catch((err) =>
+      logger().error(COMPONENT, "could not commit the reconciled local manifest", err, { summary }),
+    );
     logger().info(COMPONENT, "local manifest reconciled", { added: added.length, pruned, created: existing === null });
   }
 
@@ -648,13 +698,13 @@ async function withoutMissingFacets(manifest: MarketplaceManifest, root: string)
 }
 
 async function readManifest(id: string): Promise<MarketplaceManifest> {
-  // user-apps is a real marketplace repo with a real on-disk manifest (034
-  // FR-002); it is reconciled against items/ first so hand-created folders are
-  // picked up, then read like any other.
-  if (id === LOCAL_MARKETPLACE_ID) return reconcileLocalManifest();
-  const root = cloneDir(id);
+  // One of the user's marketplaces is a real marketplace repo with a real
+  // on-disk manifest (034 FR-002); it is reconciled against items/ first so
+  // hand-created folders are picked up, then read like any other.
+  const { root, writable } = await sourceOf(id);
+  if (writable) return reconcileLocalManifest(root, id);
   const raw = await fs.readFile(path.join(root, MANIFEST), "utf8");
-  return withoutMissingFacets(validateManifest(JSON.parse(raw)), root);
+  return withoutMissingFacets(validateManifest(parseJson(raw, `${id}/${MANIFEST}`)), root);
 }
 
 /** Register a marketplace: allowlist the URL, clone, validate the manifest, keep. */
@@ -667,12 +717,22 @@ export async function addMarketplace(url: string): Promise<RegisteredMarketplace
   await fs.rm(tmp, { recursive: true, force: true });
   logger().debug(COMPONENT, "cloning marketplace", { url: safeUrl });
   try {
-    await git(["clone", "--depth", "1", safeUrl, tmp]);
+    // `--`: the URL is never an option. Only what the validator admitted may run.
+    await git(["clone", "--depth", "1", "--", safeUrl, tmp], undefined, allowLocal ? "https:ssh:file" : "https:ssh");
+    // Before anything in it is read: a link out of the repository would be
+    // followed by every reader of its items (clone-links.ts).
+    const leaving = await escapingLinks(tmp, "HEAD");
+    if (leaving.length > 0) {
+      throw new Error(
+        `Refused marketplace ${safeUrl}: it holds symbolic links that lead outside the repository (${leaving.join(", ")}). ` +
+        `BOS does not register a repository whose links reach the rest of the machine.`,
+      );
+    }
 
     // Prefer a native marketplace.json; fall back to Claude plugin format (US-6).
     let manifest: MarketplaceManifest;
     if (await pathExists(path.join(tmp, MANIFEST))) {
-      manifest = validateManifest(JSON.parse(await fs.readFile(path.join(tmp, MANIFEST), "utf8")));
+      manifest = validateManifest(parseJson(await fs.readFile(path.join(tmp, MANIFEST), "utf8"), MANIFEST));
     } else if (await isClaudePlugin(tmp)) {
       manifest = await convertClaudePlugin(tmp);
     } else if (await isAnthropicPlugin(tmp)) {
@@ -684,22 +744,13 @@ export async function addMarketplace(url: string): Promise<RegisteredMarketplace
       );
     }
 
-    // "user-apps" stays reserved as the internal key for the local slot — a
-    // remote claiming it would alias onto dataDir()/user-apps via cloneDir().
-    if (manifest.id === LOCAL_MARKETPLACE_ID) {
-      throw new Error(`"${LOCAL_MARKETPLACE_ID}" is a reserved marketplace id — rename the marketplace in its manifest.`);
-    }
-    // Your own user-apps repo IS a marketplace, so adding it (or any repo whose
-    // manifest id matches it) as a remote would register the same marketplace
-    // twice (034 FR-007).
-    const localId = await pathExists(userAppsDir())
-      ? await readManifest(LOCAL_MARKETPLACE_ID).then((m) => m.id).catch(() => null)
-      : null;
-    if (localId && manifest.id === localId) {
-      throw new Error(
-        `"${manifest.id}" is already your own local marketplace (dataDir()/user-apps/) — ` +
-        `there is no need to add it as a remote.`,
-      );
+    // Your own marketplaces ARE marketplaces, so adding one of them (or any
+    // repo whose manifest id matches one) to install from would register the
+    // same marketplace twice (034 FR-007). Their ids share one namespace with
+    // registered ones too (071 FR-012).
+    const own = (await listWritableMarketplaces()).find((m) => m.id === manifest.id || m.manifestId === manifest.id);
+    if (own) {
+      throw new Error(`"${manifest.id}" is already your own marketplace ${own.label} (${own.id}) — there is no need to add it to install from.`);
     }
     if ((await readConfig()).some((m) => m.id === manifest.id) || (await pathExists(cloneDir(manifest.id)))) {
       throw new Error(`Marketplace "${manifest.id}" is already registered.`);
@@ -716,15 +767,22 @@ export async function addMarketplace(url: string): Promise<RegisteredMarketplace
     logger().info(COMPONENT, "marketplace registered", { id: manifest.id, items: manifest.items.length });
     return entry;
   } finally {
-    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tmp, { recursive: true, force: true }).catch((err) =>
+      logger().warn(COMPONENT, `could not remove the temporary clone ${tmp}`, { error: (err as Error).message }),
+    );
   }
 }
 
 /** Unregister a marketplace and delete its clone. Adopted specs are unaffected
  *  (adoption is a fork) — this only removes the read-only source + its apps. */
 export async function removeMarketplace(id: string): Promise<void> {
-  if (id === LOCAL_MARKETPLACE_ID) {
-    throw new Error(`"${LOCAL_MARKETPLACE_ID}" mirrors your local user-apps/ folder, not a registered marketplace — there's nothing to remove.`);
+  return withCloneOperation(id, () => removeMarketplaceUnlocked(id));
+}
+
+async function removeMarketplaceUnlocked(id: string): Promise<void> {
+  const source = await sourceOf(id);
+  if (source.writable) {
+    throw new Error(`"${id}" is one of your own marketplaces, not a registered one — remove it in Settings → Repositories.`);
   }
 
   // Installed items are symlinks INTO this clone (035), so removing it would
@@ -741,20 +799,61 @@ export async function removeMarketplace(id: string): Promise<void> {
   }
 
   await writeConfig((await readConfig()).filter((m) => m.id !== id));
-  await fs.rm(cloneDir(id), { recursive: true, force: true }).catch(() => {});
+  // Half-done is reported, not hidden: a clone left behind blocks adding the
+  // same marketplace again.
+  try {
+    await fs.rm(source.root, { recursive: true, force: true });
+  } catch (err) {
+    throw new Error(`Marketplace "${id}" was unregistered, but its clone at ${source.root} could not be deleted: ${(err as Error).message}`, { cause: err });
+  }
   logger().info(COMPONENT, "marketplace removed", { id });
 }
 
-/** Pull the latest for a registered marketplace. Installed items are symlinks
- *  into the clone, so a sync updates every item installed from it with no
- *  reinstall (035 SC-002). Nothing to do for the local user-apps/ marketplace —
- *  BOS doesn't manage that repo's git remote; the user does, as with user-specs/. */
-export async function syncMarketplace(id: string): Promise<void> {
-  if (id === LOCAL_MARKETPLACE_ID) return;
-  if (!(await pathExists(cloneDir(id)))) throw new Error(`Marketplace "${id}" is not registered.`);
-  await git(["pull", "--ff-only"], cloneDir(id));
+/** What a sync did to the items installed from the marketplace — the item
+ *  update's own result (src/system/items/update.ts). */
+export type SyncResult = ItemUpdateResult;
+
+/** Bring a registered marketplace up to date. Installed items are symlinks into
+ *  the clone, so a sync updates every item installed from it with no reinstall
+ *  (035 SC-002). The sync FETCHES, then fast-forwards to `@{upstream}` inside
+ *  THE item update (updateHostedItems): consent for changed item code first —
+ *  ItemCodeChangeConsentError, the route's 409, unless repeated with `trust`
+ *  (057 Q-10, ADR-12) — then the new code runs at once (bundled agents
+ *  re-seeded, plugins reloaded, services restarted). Code changed outside BOS
+ *  (a manual `git pull` in the clone) is covered per item only.
+ *
+ *  Nothing to do for one of the user's own marketplaces: its remote is theirs,
+ *  pulled in Settings → Repositories — through the same item update
+ *  (src/lib/gitops/remote-sync.ts). */
+export async function syncMarketplace(id: string, opts: ConsentAnswer = {}): Promise<SyncResult> {
+  const consented = consentedCommit(opts);
+  return withCloneOperation(id, () => syncMarketplaceUnlocked(id, consented));
+}
+
+async function syncMarketplaceUnlocked(id: string, consented: string | undefined): Promise<SyncResult> {
+  const source = await sourceOf(id);
+  if (source.writable) return noItemUpdate();
+  const d = source.root;
+  if (!(await pathExists(d))) throw new Error(`Marketplace "${id}" is not registered.`);
+  await git(["fetch", "--quiet"], d);
+  const upstream = await commitAt(d, "@{upstream}");
+  const target = consented && await canAdvanceToConsent(d, consented, upstream) ? consented : upstream;
+  // Judged on the tree the clone would move to, before it moves.
+  const leaving = await escapingLinks(d, target);
+  if (leaving.length > 0) {
+    throw new Error(
+      `Refused to sync marketplace "${id}": its update holds symbolic links that lead outside the repository (${leaving.join(", ")}). ` +
+      `The clone was not moved.`,
+    );
+  }
+  const { items } = await updateHostedItems(d, { target, consented, source: id }, () => {
+    if (consented && target !== consented) {
+      throw new Error("The approved commit is no longer the update target. Sync again to review the current update.");
+    }
+    return git(["merge", "--ff-only", "--quiet", "--", target], d);
+  });
+
   // Regenerate the synthesized marketplace.json for converted plugin repos (US-6).
-  const d = cloneDir(id);
   if (await isClaudePlugin(d)) {
     await convertClaudePlugin(d);
   } else if (await isAnthropicPlugin(d)) {
@@ -766,6 +865,7 @@ export async function syncMarketplace(id: string): Promise<void> {
     entry.lastSynced = new Date().toISOString();
     await writeConfig(list);
   }
+  return items;
 }
 
 export async function listRegistered(): Promise<RegisteredMarketplace[]> {
@@ -775,14 +875,18 @@ export async function listRegistered(): Promise<RegisteredMarketplace[]> {
 export interface MarketplaceCatalogEntry extends RegisteredMarketplace {
   items: MarketplaceItem[];
   error?: string;
+  /** One of the user's own marketplaces (071) — the client learns it here,
+   *  never from a hardcoded id (FR-004). */
+  writable?: boolean;
 }
 
-/** All registered marketplaces with their (validated) items — for the app UI.
- *  Prepends the always-present local user-apps/ "marketplace" (not stored in
- *  marketplaces.json — it exists whenever dataDir()/user-apps/ does). */
+/** All marketplaces with their (validated) items — for the app UI: the user's
+ *  own first (071: every one under `user-marketplaces/`, none stored in
+ *  marketplaces.json — the folder is the registration), then the registered
+ *  ones. */
 export async function listCatalog(): Promise<MarketplaceCatalogEntry[]> {
   const registered = await readConfig();
-  const entries = await Promise.all(
+  const theirs = await Promise.all(
     registered.map(async (m) => {
       try {
         return { ...m, items: (await readManifest(m.id)).items };
@@ -792,26 +896,22 @@ export async function listCatalog(): Promise<MarketplaceCatalogEntry[]> {
     }),
   );
 
-  if (await pathExists(userAppsDir())) {
-    // The slot is keyed by LOCATION (LOCAL_MARKETPLACE_ID); the displayed
-    // identity comes from the repo's own manifest, so a user-apps pointed at a
-    // published marketplace shows that marketplace's name (034 FR-007).
-    const local: RegisteredMarketplace = {
-      id: LOCAL_MARKETPLACE_ID,
-      url: "(local) dataDir()/user-apps/",
-      name: "My Apps",
-      addedAt: "",
-      lastSynced: null,
-    };
-    try {
-      const manifest = await readManifest(LOCAL_MARKETPLACE_ID);
-      entries.unshift({ ...local, name: manifest.name || local.name, items: manifest.items });
-    } catch (err) {
-      entries.unshift({ ...local, items: [], error: (err as Error).message });
-    }
-  }
-
-  return entries;
+  const own = await Promise.all(
+    (await listWritableMarketplaces()).map(async (mk): Promise<MarketplaceCatalogEntry> => {
+      // Keyed by LOCATION (the folder id); the displayed name comes from the
+      // repo's own manifest, so a marketplace that is a published one shows
+      // that marketplace's name (034 FR-007).
+      const entry = { id: mk.id, url: `(yours) ${WRITABLE_DIR}/${mk.id}`, name: mk.label, addedAt: "", lastSynced: null, writable: true };
+      if (!mk.isRepo) return { ...entry, items: [], error: mk.error };
+      try {
+        const manifest = await readManifest(mk.id);
+        return { ...entry, name: manifest.name || mk.label, items: manifest.items };
+      } catch (err) {
+        return { ...entry, items: [], error: (err as Error).message };
+      }
+    }),
+  );
+  return [...own, ...theirs];
 }
 
 /**
@@ -821,8 +921,7 @@ export async function listCatalog(): Promise<MarketplaceCatalogEntry[]> {
  * `items/<id>`, and otherwise walk a declared entrypoint upwards to the ancestor
  * named after the item.
  */
-function itemDirFor(marketplaceId: string, item: MarketplaceItem): string {
-  const root = cloneDir(marketplaceId);
+function itemDirFor(root: string, item: MarketplaceItem): string {
   const conventional = path.join(root, "items", item.id);
   const entry = item.app?.entrypoint ?? item.services?.entrypoint ?? item.voiceEngine?.entrypoint
     ?? item.integration?.entrypoint ?? item.serverPlugin?.entrypoint ?? item.spec?.path;
@@ -843,34 +942,35 @@ function findItem(manifest: MarketplaceManifest, itemId: string): MarketplaceIte
   return item;
 }
 
-/** Every file under `dir`, keyed by its `/`-separated path relative to `dir`,
- *  decoded as UTF-8. `.git` is skipped. A file that is not valid UTF-8 is
- *  refused by name: the item-install path carries text, and decoding binary
- *  leniently would corrupt it without a word. */
-async function readTextTree(dir: string, rel = ""): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+/** Every file under `dir`, keyed by its `/`-separated path relative to `dir`:
+ *  text as text, anything else as bytes (classifyFileBytes — the same rule the
+ *  item build uses; 055 D-3). `.git` is skipped. Anything that is neither a
+ *  file nor a folder — a symbolic link, above all — fails naming it (`shownAs`
+ *  is `dir` as the user knows it), as a build does (055 FR-015): skipping it
+ *  silently adopted a spec with a hole in it, and following it copied whatever
+ *  host file it named into the user's own marketplace. */
+async function readSpecTree(dir: string, shownAs: string, rel = ""): Promise<ItemFiles> {
+  const out: ItemFiles = {};
   for (const entry of await fs.readdir(path.join(dir, rel), { withFileTypes: true })) {
     if (entry.name === ".git") continue;
     const relPath = rel ? `${rel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      Object.assign(out, await readTextTree(dir, relPath));
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    const bytes = await fs.readFile(path.join(dir, relPath));
-    try {
-      out[relPath] = decoder.decode(bytes);
-    } catch (err) {
-      throw new Error(`Cannot adopt: spec/${relPath} is not UTF-8 text, and only text spec files can be adopted.`, { cause: err });
+      Object.assign(out, await readSpecTree(dir, shownAs, relPath));
+    } else if (entry.isFile()) {
+      out[relPath] = classifyFileBytes(await fs.readFile(path.join(dir, relPath)));
+    } else {
+      throw new Error(
+        `${shownAs}/${relPath} is not a regular file (a symbolic link, socket or device) — an adopted spec can only contain files and folders.`,
+      );
     }
   }
   return out;
 }
 
 /**
- * Adopt an item's spec (028): fork its `spec/` folder into the user's OWN
- * marketplace as a new item — `user-apps/items/<id>/spec/` — which the user then
+ * Adopt an item's spec (028): fork its spec folder into the user's OWN
+ * marketplace as a new item — `items/<id>/spec/`, or its method's own folder
+ * (087), in one of the user's marketplaces — which the user then
  * owns, with no ongoing link to the source.
  *
  * Through createItemSpec, the one path that creates an item with a spec (Build
@@ -891,12 +991,27 @@ export async function adoptSpec(
   const manifest = await readManifest(marketplaceId);
   const item = findItem(manifest, itemId);
   if (!item.spec) throw new Error(`Item "${itemId}" has no adoptable spec.`);
-  const src = path.join(cloneDir(marketplaceId), item.spec.path);
+  const root = (await sourceOf(marketplaceId)).root;
+  // resolve, not join: a trailing `/` would make lstat follow a link.
+  const src = path.resolve(root, item.spec.path);
   if (!(await pathExists(src))) throw new Error(`Spec folder missing in marketplace clone: ${item.spec.path}`);
+  // The folder itself, and the folders above it, are judged too: a spec folder
+  // that is a link — or sits below one that leads out — would read the host.
+  if ((await fs.lstat(src)).isSymbolicLink()) {
+    throw new Error(`${item.spec.path} is a symbolic link — an adopted spec folder must be a folder of the marketplace itself.`);
+  }
+  if (!isPathInside(await fs.realpath(root), await fs.realpath(src))) {
+    throw new Error(`${item.spec.path} leads outside the marketplace's repository — it cannot be adopted.`);
+  }
 
-  const specFiles = await readTextTree(src);
+  const specFiles = await readSpecTree(src, item.spec.path);
+  // The method the specs are WRITTEN IN travels with them (087): an OpenSpec
+  // item's folder and its units mean nothing poured into another method's.
+  const binding = specFiles["spec-store.json"];
+  const bound = binding === undefined ? undefined : (parseJson(String(binding), `${item.spec.path}/spec-store.json`) as { workflow?: unknown; method?: unknown });
+  const workflow = [bound?.workflow, bound?.method].find((v): v is string => typeof v === "string" && v.trim().length > 0);
   const { createItemSpec } = await import("@/lib/specs/create");
-  const { id, path: specPath } = await createItemSpec({ name: item.name, specFiles, branch: ctx.branch });
+  const { id, path: specPath } = await createItemSpec({ name: item.name, specFiles, branch: ctx.branch, ...(workflow ? { workflow } : {}) });
   logger().info(COMPONENT, "spec adopted", { marketplaceId, itemId, id, branch: ctx.branch });
   return { id, storePath: `${ITEM_STORE_PREFIX}${id}`, specPath };
 }
@@ -918,7 +1033,7 @@ export async function installSkill(marketplaceId: string, itemId: string): Promi
   const item = findItem(manifest, itemId);
   if (!item.skill) throw new Error(`Item "${itemId}" has no skill to install.`);
 
-  const skillDir = path.join(cloneDir(marketplaceId), item.skill.path);
+  const skillDir = path.join((await sourceOf(marketplaceId)).root, item.skill.path);
   if (!(await pathExists(skillDir))) {
     throw new Error(`Skill folder missing in marketplace clone: ${item.skill.path}`);
   }
@@ -945,18 +1060,31 @@ export async function installSkill(marketplaceId: string, itemId: string): Promi
 }
 
 /**
- * Install a marketplace ITEM — the unit of installation. An item is a
- * self-contained folder that may bundle an app/ (UI), services/, hooks/,
- * config/, spec/, doc/; installing it lands it under dataDir()/user-apps/<id>/
- * (the user's local marketplace, a GitFS repo) and symlinks each facet into
- * dataDir()/system/<type>/<id> — ONE mechanism for every item shape, whether
- * UI-only, service-only, or both.
+ * Install a marketplace ITEM — the unit of installation. Installing is ONE
+ * symlink (035): `system/<id>` → the item where its marketplace put it; every
+ * facet is then read through that link. Which facets an item has comes from the
+ * ONE installed-item scan (`readItemFacets`), exactly as boot reads them — so an
+ * item's plugin loads at install whenever the next boot would load it, whatever
+ * its catalog entry lists (057 FR-005, ADR-5). The catalog keys only decide
+ * whether the item is offered at all.
  */
 export async function installMarketplaceItem(
   marketplaceId: string,
   itemId: string,
-  /** 048 FR-006 — a method pack's selected modules. Ignored for other items. */
-  modules?: string[],
+  opts: ConsentAnswer & {
+    /** 048 FR-006 — a method pack's selected modules. Ignored for other items. */
+    modules?: string[];
+  } = {},
+): Promise<{ app?: AppManifest; serviceId?: string; pluginId?: string }> {
+  const consented = consentedCommit(opts);
+  return withCloneOperation(marketplaceId, () => installMarketplaceItemUnlocked(marketplaceId, itemId, opts.modules, consented));
+}
+
+async function installMarketplaceItemUnlocked(
+  marketplaceId: string,
+  itemId: string,
+  modules: string[] | undefined,
+  consented: string | undefined,
 ): Promise<{ app?: AppManifest; serviceId?: string; pluginId?: string }> {
   const manifest = await readManifest(marketplaceId);
   const item = findItem(manifest, itemId);
@@ -964,16 +1092,107 @@ export async function installMarketplaceItem(
   // is refused SERVER-SIDE even when the UI issues the op — the Install button
   // appears to do nothing, with the error surfacing as "has nothing
   // installable", which points at the pack rather than at this check.
-  if (!item.app && !item.services && !item.integration && !item.voiceEngine && !item.method) {
-    throw new Error(`Item "${itemId}" has nothing installable (no app, services, integration, voiceEngine, or method).`);
+  if (!item.app && !item.services && !item.serverPlugin && !item.integration && !item.voiceEngine && !item.method) {
+    throw new Error(`Item "${itemId}" has nothing installable (no app, services, serverPlugin, integration, voiceEngine, or method).`);
+  }
+  const source = await sourceOf(marketplaceId);
+  const itemDir = itemDirFor(source.root, item);
+  const { readItemFacets, isItemInstalled, deriveItemOrigin } = await import("@/system/items/installed");
+  const facets = await readItemFacets(itemDir);
+  // A damaged app.json fails the install HERE, naming the file, before any
+  // facet is installed — installItemApp reads it at the end, after the item
+  // link (and any plugin/service facet) already exists, which would leave a
+  // half-installed item (055 D-5).
+  const appManifest = item.app ? await readAppManifest(path.join(itemDir, "app"), item.id) : undefined;
+
+  // Consent, BEFORE anything is linked or loaded (057 FR-005a, design fact 2:
+  // the pack gate used to run after the plugin had already run). Without it the
+  // install is refused with ItemOriginRefusedError — the route answers 409 and
+  // the Marketplace shows its consent dialog. With `trust`, the opt-in is
+  // recorded NOW, before the facets: each facet's own check reads the file (the
+  // loader, installMethodPack, and the service manager, whose auto-start runs
+  // during this install).
+  //
+  // The same question carries the capabilities a third-party app asks for: it
+  // is granted them only by this confirmation (035 — a grant is something BOS
+  // gives, not something an item claims), so an app that ships no server code
+  // but asks for capabilities is asked about too.
+  const consent = await import("@/system/items/origin-opt-in");
+  const codeRef = { id: item.id, facets, ...deriveItemOrigin(itemDir) };
+  const wasInstalled = await isItemInstalled(item.id);
+  const { planInstallGrants, grantsNeedConsent, applyInstallGrants, declaredCapabilities } = await import("@/system/items/capabilities");
+  const grants = item.app ? await planInstallGrants({ id: item.id, declared: declaredCapabilities(appManifest), origin: codeRef.origin, fresh: !wasInstalled }) : undefined;
+  const needsCodeConsent = consent.requiresOriginOptIn(facets, codeRef.origin) && !(await consent.hasOriginOptIn(item.id));
+  const asksGrants = grants !== undefined && grantsNeedConsent(grants);
+  const requiresConsent = needsCodeConsent || asksGrants;
+  const current = requiresConsent || consented ? await commitAt(source.root, "HEAD") : undefined;
+  const approved = consented !== undefined && consented === current;
+  let recordedOptIn = false;
+  if (requiresConsent && !approved) {
+    // The question names what the plugin declares it uses (065 C-2), read
+    // from the clone by the one reader — an invalid declaration fails here,
+    // by name, before anything is linked.
+    const uses = needsCodeConsent && facets.plugin ? (await readPluginManifestAt(path.join(itemDir, "plugin"), item.id)).uses : [];
+    const asked = needsCodeConsent ? codeRef : { ...codeRef, facets: { plugin: false, service: false } };
+    throw new consent.ItemOriginRefusedError(asked, item.name, uses, asksGrants ? grants.declared : [], current);
+  }
+  if (consented && !approved) {
+    throw new Error("The marketplace changed since consent was requested. Install again to review the current item.");
+  }
+  if (needsCodeConsent) {
+    await consent.recordOriginOptIn(item.id);
+    recordedOptIn = true;
   }
 
-  // BOS plugin facets (integration + voiceEngine) — install first so the plugin
-  // is active by the time the app (if any) is registered.
+  // The one link, before any facet: each is read through it.
+  const { installItemLink } = await import("@/system/marketplace/install/symlinkManager");
+  await installItemLink(itemDir, item.id);
+  try {
+    // The app's grants, before the app is registered: what the user's own
+    // declares, or what the user just confirmed for a third-party one.
+    if (grants) await applyInstallGrants(grants, approved);
+    return await installLinkedFacets(marketplaceId, item, itemDir, facets, wasInstalled, modules);
+  } catch (err) {
+    // No consent outlives a failed install, and a FRESH install that failed is
+    // not left half-installed: whatever its facets registered is undone by the
+    // one uninstall. An update keeps the item installed (its failure is on the
+    // item: a reload records it).
+    if (!wasInstalled) {
+      try {
+        const { uninstallItem } = await import("@/system/items/uninstall");
+        await uninstallItem(item.id);
+      } catch (rollbackErr) {
+        throw new Error(`${(err as Error).message} — and rolling the install back failed: ${(rollbackErr as Error).message}`, { cause: err });
+      }
+    }
+    if (recordedOptIn) await consent.revokeOriginOptIn(item.id);
+    throw err;
+  }
+}
+
+/** Every facet of an item already linked at `system/<id>`. */
+async function installLinkedFacets(
+  marketplaceId: string,
+  item: MarketplaceItem,
+  itemDir: string,
+  facets: { plugin: boolean },
+  wasInstalled: boolean,
+  modules: string[] | undefined,
+): Promise<{ app?: AppManifest; serviceId?: string; pluginId?: string }> {
+  const itemId = item.id;
+  const source = await sourceOf(marketplaceId);
+
+  // The plugin facet — first, so it is running by the time the app (if any) is
+  // registered. An item already installed is an UPDATE: its new code is
+  // reloaded, and a failure is recorded on the installed item. A FRESH install
+  // whose plugin cannot load fails with the cause (and is rolled back), instead
+  // of reporting success for a plugin that is not running.
   let pluginId: string | undefined;
-  const pluginFacet = item.integration ?? item.voiceEngine;
-  if (pluginFacet) {
-    ({ pluginId } = await installBosPlugin(marketplaceId, itemId));
+  if (facets.plugin) {
+    const { loadItemPlugin, reloadItemPlugin } = await import("@/lib/bos-plugins/loader");
+    if (wasInstalled) await reloadItemPlugin(item.id);
+    else await loadItemPlugin(item.id);
+    pluginId = item.id;
   }
 
   // 045 FR-012/FR-013a: method facet. Registers descriptor + agent root +
@@ -981,17 +1200,6 @@ export async function installMarketplaceItem(
   // without a per-pack opt-in. Done before the app/service facets so a refusal
   // stops the whole install rather than leaving half an item registered.
   if (item.method) {
-    // 035: installing IS the symlink, and NOTHING ELSE creates one for a
-    // method-only pack. The app branch below links iframe apps, services copy
-    // the directory, and a plugin facet has its own path — which is why BMAD
-    // (carrying an `integration`) installed correctly and the first method-ONLY
-    // pack did not. Idempotent for the same source, so it is safe after a
-    // plugin facet has already linked the item.
-    if (!item.services) {
-      const { installItemLink } = await import("@/system/marketplace/install/symlinkManager");
-      await installItemLink(itemDirFor(marketplaceId, item), item.id);
-    }
-
     const { installMethodPack } = await import("@/lib/specs/method/install");
     const { getInstalledItem } = await import("@/system/items/installed");
     const installed = await getInstalledItem(itemId);
@@ -1008,34 +1216,22 @@ export async function installMarketplaceItem(
     const descriptor = await installMethodPack({
       itemId,
       itemPath: installed.itemPath,
-      facets: { plugin: installed.facets.plugin },
+      facets: { plugin: installed.facets.plugin, service: installed.facets.service },
       origin: installed.origin,
+      marketplaceId: installed.marketplaceId,
     });
-    // Record the selection, then RE-REGISTER so the roots reflect it. The first
-    // install used the descriptor's own defaults, because the selection has to
-    // be validated against a descriptor that is already loaded.
+    // Record the selection through the one writer (075 FR-004), which reconciles
+    // the pack's agent roots and any installed project runtime at once. The
+    // first install used the descriptor's own defaults, because a selection is
+    // validated against a descriptor that is already loaded; ids the pack no
+    // longer offers are dropped and logged by the writer.
     if (modules) {
-      const { selectModules } = await import("@/lib/specs/method/modules");
-      const { dropped } = await selectModules(descriptor, modules);
-      if (dropped.length) {
-        // The pack no longer offers these. Not fatal — the install proceeds with
-        // what it does offer — but the user asked for something they are not
-        // getting, and a stale selection they cannot see is what made reinstall
-        // impossible before this was a drop rather than a throw.
-        console.warn(
-          `[marketplace] "${itemId}" no longer offers module(s) ${dropped.join(", ")} — installed without them.`,
-        );
-      }
-      await installMethodPack({
-        itemId,
-        itemPath: installed.itemPath,
-        facets: { plugin: installed.facets.plugin },
-        origin: installed.origin,
-      });
+      const { setModuleSelection } = await import("@/lib/specs/method/modules");
+      await setModuleSelection(descriptor.id, modules);
     }
   }
 
-  // Service facet: copies the full item directory into user-apps/<id>/.
+  // Service facet: registered and started through the same link.
   let serviceId: string | undefined;
   if (item.services) {
     ({ serviceId } = await installMarketplaceService(marketplaceId, itemId));
@@ -1050,27 +1246,22 @@ export async function installMarketplaceItem(
         name: item.name,
         icon: item.app.icon,
         origin: "local",
-        marketplaceId: marketplaceId === LOCAL_MARKETPLACE_ID ? undefined : marketplaceId,
+        marketplaceId,
         appUrl: `/api/plugin/${item.id}/app`,
       });
     } else {
       // Iframe app: nothing is copied (035 FR-001). The app facet is served
-      // through the item symlink, so the item stays where its marketplace put it.
-      // `item.app.entrypoint` may point below the item root (e.g.
-      // `items/x/app/dist`), so derive the ITEM directory to link, not the app dir.
-      const appEntry = path.join(cloneDir(marketplaceId), item.app.entrypoint);
+      // through the item link above, so the item stays where its marketplace put
+      // it.
+      const appEntry = path.join(source.root, item.app.entrypoint);
       if (!(await pathExists(appEntry))) {
         throw new Error(`App folder missing in marketplace clone: ${item.app.entrypoint}`);
-      }
-      if (!item.services) {
-        const { installItemLink } = await import("@/system/marketplace/install/symlinkManager");
-        await installItemLink(itemDirFor(marketplaceId, item), item.id);
       }
       app = await installItemApp(item.id, {
         name: item.name,
         icon: item.app.icon,
-        origin: marketplaceId === LOCAL_MARKETPLACE_ID ? "local" : "marketplace",
-        marketplaceId: marketplaceId === LOCAL_MARKETPLACE_ID ? undefined : marketplaceId,
+        origin: source.writable ? "local" : "marketplace",
+        marketplaceId,
       });
     }
   }
@@ -1080,199 +1271,11 @@ export async function installMarketplaceItem(
 }
 
 /**
- * Install a BOS plugin (integration or voiceEngine facet) from a marketplace.
- * Symlinks the item into dataDir()/system/<id> and activates its plugin facet
- * via the bos-plugin loader. Nothing is copied (035 FR-001).
- */
-export async function installBosPlugin(
-  marketplaceId: string,
-  itemId: string,
-): Promise<{ pluginId: string }> {
-  const manifest = await readManifest(marketplaceId);
-  const item = findItem(manifest, itemId);
-  const facet = item.integration ?? item.voiceEngine;
-  if (!facet) throw new Error(`Item "${itemId}" has no integration or voiceEngine facet.`);
-
-  const src = path.join(cloneDir(marketplaceId), facet.entrypoint);
-  if (!(await pathExists(src))) {
-    throw new Error(`Plugin directory missing in marketplace clone: ${facet.entrypoint}`);
-  }
-
-  const pluginJsonPath = path.join(src, "bos-plugin.json");
-  if (!(await pathExists(pluginJsonPath))) {
-    throw new Error(`Item "${itemId}" has no bos-plugin.json — not a BOS plugin.`);
-  }
-
-  const pluginManifest = JSON.parse(await fs.readFile(pluginJsonPath, "utf8")) as { id?: string };
-  if (!pluginManifest.id) throw new Error("bos-plugin.json missing required 'id' field");
-
-  // NOTHING is copied (035 FR-001/FR-008): a plugin is an ordinary item facet.
-  // The item is symlinked into dataDir()/system/<id> and the loader reads its
-  // plugin/ facet through that link. dataDir()/bos-plugins/ is gone.
-  const { installItemLink } = await import("@/system/marketplace/install/symlinkManager");
-  await installItemLink(itemDirFor(marketplaceId, item), item.id);
-
-  const { loadPlugin } = await import("@/lib/bos-plugins/loader");
-  await loadPlugin(path.join(itemLinkPath(item.id), "plugin"));
-
-  logger().info(COMPONENT, "bos plugin installed", { marketplaceId, itemId, pluginId: pluginManifest.id });
-  return { pluginId: pluginManifest.id };
-}
-
-/**
- * Uninstall a BOS plugin. Calls its deactivate() hook via the stored module
- * instance (preserving the factory-function pattern), removes its app store
- * entry if any, then deletes the plugin directory.
- */
-export async function uninstallBosPlugin(pluginId: string): Promise<void> {
-  const pluginDir = path.join(itemLinkPath(pluginId), "plugin");
-  if (!(await pathExists(pluginDir))) return;
-
-  // Use the already-loaded module instance so deactivate() runs with the same
-  // sdk-injected closures that activate() used. Re-importing would give a
-  // factory function (live-avatar pattern), not the instantiated object.
-  const ctx = { pluginId, log: { info: console.log, warn: console.warn, error: console.error } };
-  try {
-    const { getLoadedPluginModule, unloadPlugin } = await import("@/lib/bos-plugins/loader");
-    const mod = getLoadedPluginModule(pluginId);
-    if (mod) {
-      await mod.deactivate?.(ctx);
-    }
-    unloadPlugin(pluginId);
-  } catch (err) {
-    logger().warn(COMPONENT, `deactivate() failed for plugin ${pluginId}`, { error: (err as Error).message });
-  }
-
-  // Remove the app store entry if this plugin had a plugin-served app.
-  try {
-    const { uninstallApp, readApp } = await import("@/lib/apps/store");
-    const app = await readApp(pluginId);
-    if (app?.appUrl) await uninstallApp(pluginId);
-  } catch {
-    // App may not exist — not an error.
-  }
-
-  // Uninstall = remove the item symlink (035 FR-003). NEVER delete pluginDir:
-  // it resolves THROUGH the symlink into the marketplace clone (or the user's own
-  // repo), so removing it would destroy the item's source rather than uninstall it.
-  const { uninstallItemLink } = await import("@/system/marketplace/install/symlinkManager");
-  await uninstallItemLink(pluginId);
-  logger().info(COMPONENT, "bos plugin uninstalled", { pluginId });
-}
-
-/**
- * Uninstall an installed item, whatever it is made of — the mirror of
- * installMarketplaceItem.
- *
- * Facets come from the INSTALLED item (the shared scan), not from a marketplace
- * manifest: uninstalling must keep working after the marketplace it came from has
- * been removed, and after the manifest stopped declaring a facet that is still
- * installed here.
- *
- * Order matters — each step needs the item link the next one removes: deactivate
- * the plugin while its files are still reachable, stop the service before its
- * definition disappears, then drop the app. Every step already ends in
- * `uninstallItemLink`, which is idempotent, so the last one to run wins and the
- * link is gone either way (035 FR-003).
- */
-export async function uninstallMarketplaceItem(itemId: string): Promise<void> {
-  const item = await getInstalledItem(itemId);
-  if (!item) throw new Error(`"${itemId}" is not installed.`);
-
-  // 045 FR-012/FR-016: unregister the descriptor, agent root and template
-  // mount. Runs FIRST so nothing resolves the pack while its files are being
-  // removed. Stores still bound to it then render "method not installed" —
-  // they must never silently fall back to spec-kit and reinterpret content
-  // authored under another framework.
-  if (item.facets.method) {
-    const { uninstallMethodPack, readMethodManifest } = await import("@/lib/specs/method/install");
-    const packId = await readMethodManifest(item.itemPath).then((m) => m.id).catch(() => itemId);
-    await uninstallMethodPack(packId);
-  }
-
-  if (item.facets.plugin) await uninstallBosPlugin(itemId);
-  if (item.facets.service) {
-    const { uninstallService } = await import("@/system/marketplace/install/serviceInstaller");
-    await uninstallService(itemId);
-  }
-  if (item.facets.app) {
-    const { uninstallApp } = await import("@/lib/apps/store");
-    await uninstallApp(itemId);
-  }
-
-  // A plugin-only item's link is removed by uninstallBosPlugin; a facet-less or
-  // broken item still has to lose its link, so make the removal explicit.
-  const { uninstallItemLink } = await import("@/system/marketplace/install/symlinkManager");
-  await uninstallItemLink(itemId);
-  logger().info(COMPONENT, "item uninstalled", { itemId, facets: Object.keys(item.facets) });
-}
-
-/**
- * Install a server plugin from a marketplace. Validates the plugin manifest,
- * copies files to dataDir()/plugins/<id>/, and registers it.
- */
-export async function installServerPlugin(
-  marketplaceId: string,
-  itemId: string,
-): Promise<{ pluginId: string }> {
-  const manifest = await readManifest(marketplaceId);
-  const item = findItem(manifest, itemId);
-
-  // Use item.serverPlugin.entrypoint if available, falling back to item.app?.entrypoint.
-  const pluginEntrypoint = item.serverPlugin?.entrypoint ?? item.app?.entrypoint;
-  if (!pluginEntrypoint) {
-    throw new Error(`Item "${itemId}" has no serverPlugin or app entrypoint — not a server plugin.`);
-  }
-
-  // Read the plugin.json from the marketplace item's directory.
-  const itemDir = path.join(cloneDir(marketplaceId), pluginEntrypoint);
-  const pluginJsonPath = path.join(itemDir, "plugin.json");
-
-  if (!(await pathExists(pluginJsonPath))) {
-    throw new Error(`Item "${itemId}" has no plugin.json — not a server plugin.`);
-  }
-
-  const pluginJsonContent = await fs.readFile(pluginJsonPath, "utf8");
-  const pluginManifest = JSON.parse(pluginJsonContent) as {
-    id?: string;
-    name?: string;
-    version?: string;
-    type?: string;
-    provides?: string[];
-  };
-
-  if (!pluginManifest.id) throw new Error("plugin.json missing required 'id' field");
-  if (pluginManifest.type !== "server-plugin") throw new Error("plugin.json type must be 'server-plugin'");
-
-  // Install the plugin files to dataDir()/plugins/<id>/.
-  const { installPlugin } = await import("@/lib/plugins/loader");
-  await installPlugin(itemDir, {
-    id: pluginManifest.id,
-    name: pluginManifest.name ?? item.name,
-    version: pluginManifest.version ?? "0.0.0",
-    type: "server-plugin",
-    provides: (pluginManifest.provides as never[]) ?? [],
-    description: item.description,
-  });
-
-  // Auto-activate the plugin.
-  const { activatePlugin } = await import("@/lib/plugins/registry");
-  await activatePlugin(pluginManifest.id);
-
-  logger().info(COMPONENT, "server plugin installed", {
-    marketplaceId,
-    itemId,
-    pluginId: pluginManifest.id,
-  });
-  return { pluginId: pluginManifest.id };
-}
-
-/**
  * Install a service daemon item from a marketplace (user-specs/002-service-daemons).
  * Copies the item's full directory (services/, config/, and any of spec/, doc/,
- * app/, hooks/) into dataDir()/user-apps/<id>/ — the user's local marketplace —
+ * app/, hooks/) into `items/<id>/` in one of the user's own marketplaces —
  * then creates the dataDir()/system/ symlinks via installService(), exactly the
- * same division of labor as installServerPlugin: this function does
+ * same division of labor as the other installers: this function does
  * "Step 1" (get the item onto disk somewhere durable); serviceInstaller.ts does
  * the rest (validate + symlink + register).
  */
@@ -1281,7 +1284,7 @@ export async function installMarketplaceService(marketplaceId: string, itemId: s
   const item = findItem(manifest, itemId);
   if (!item.services) throw new Error(`Item "${itemId}" has no services entrypoint.`);
 
-  const src = path.join(cloneDir(marketplaceId), item.services.entrypoint);
+  const src = path.join((await sourceOf(marketplaceId)).root, item.services.entrypoint);
   if (!(await pathExists(src))) throw new Error(`Service folder missing in marketplace clone: ${item.services.entrypoint}`);
   if (!(await pathExists(path.join(src, "services", "service.json")))) {
     throw new Error(`Item "${itemId}" has no services/service.json — not a service item.`);

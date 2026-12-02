@@ -24,6 +24,8 @@ import { NextRequest } from "next/server";
 import { join } from "path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
 import { specsRoot } from "../../src/os/specs-dir";
 import { ensureStores } from "../../src/lib/specs/seed";
 import { createProject } from "../../src/lib/specs/projects";
@@ -34,15 +36,26 @@ import type { MethodDescriptor } from "../../src/lib/specs/method/types";
 import * as specfs from "../../src/lib/dev/spec-fs";
 import { BRANCH_REQUIRED } from "../../src/lib/specs/error-codes";
 import { POST } from "../../src/app/api/specs/route";
+import { stubConversationBranch } from "./_conversation-branch";
+import { branchCopy } from "./_branch-copy";
 
 /** Every write to user-specs rides a real feature branch (020/FR-013). With no
- *  Supervisor in a unit run there is no worktree to route into, so the write
- *  lands in the base checkout — the branch NAME is what the gate wants. */
+ *  Supervisor in a unit run, the branch's copy of the store is a worktree of it
+ *  on the branch (branch-route.ts) — `branchCopy(BRANCH)` — and that is where
+ *  every write below lands; the base checkout never sees it. */
 const BRANCH = "bos/testfixture-spec-tree-delete";
 
-async function post(body: Record<string, unknown>) {
-  const res = await POST(new NextRequest("http://local/api/specs", { method: "POST", body: JSON.stringify(body) }));
-  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+/** `branch` is the CONVERSATION's branch: the route resolves it from the
+ *  conversation id (005 FR-012) and takes none from the request. */
+async function post({ branch, ...body }: Record<string, unknown>) {
+  const conv = stubConversationBranch();
+  try {
+    conv.set(typeof branch === "string" ? branch : undefined);
+    const res = await POST(new NextRequest("http://local/api/specs", { method: "POST", body: JSON.stringify({ ...body, conversationId: conv.id }) }));
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  } finally {
+    conv.restore();
+  }
 }
 
 /** A Project with one feature unit directly inside it and two more nested in a
@@ -71,7 +84,7 @@ test("describe-dir-deletion counts the units and files under a plain folder", as
     expect(d.units, "two feature leaves below it").toBe(2);
     expect(d.files, "spec.md + plan.md + spec.md + notes.md").toBe(4);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -81,13 +94,13 @@ test("describe-dir-deletion reports 0 for an empty folder — and that is still 
   const { cleanup } = useTestDataDir("052-describe-empty");
   try {
     await alphaStore();
-    mkdirSync(join(specsRoot(), "user-specs", "alpha", "empty"), { recursive: true });
+    mkdirSync(join(branchCopy(BRANCH), "alpha", "empty"), { recursive: true });
 
     const { status, body } = await post({ op: "describe-dir-deletion", path: "user-specs/alpha/empty", branch: BRANCH });
     expect(status).toBe(200);
     expect(body.deletion).toMatchObject({ units: 0, files: 0 });
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -103,7 +116,7 @@ test("describe-dir-deletion refuses a path that is not there, rather than report
     expect(status).toBe(400);
     expect(String(body.error)).toMatch(/nope/);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -115,7 +128,7 @@ test("describe-dir-deletion refuses a FILE — a file delete is the other path",
     expect(status).toBe(400);
     expect(String(body.error)).toMatch(/not a folder/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -123,22 +136,22 @@ test("delete-dir without confirm is refused with the count — even when the cou
   const { cleanup } = useTestDataDir("052-delete-unconfirmed");
   try {
     await alphaStore();
-    mkdirSync(join(specsRoot(), "user-specs", "alpha", "empty"), { recursive: true });
+    mkdirSync(join(branchCopy(BRANCH), "alpha", "empty"), { recursive: true });
 
     const full = await post({ op: "delete-dir", path: "user-specs/alpha/drafts", branch: BRANCH });
     expect(full.status).toBe(409);
     expect(full.body.deletion).toMatchObject({ units: 2 });
     expect(String(full.body.error)).toMatch(/confirm/);
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "drafts")), "nothing was removed").toBe(true);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "drafts")), "nothing was removed").toBe(true);
 
     // No destructive fast-path at zero: an empty folder is confirmed like any
     // other (Story 3).
     const empty = await post({ op: "delete-dir", path: "user-specs/alpha/empty", branch: BRANCH });
     expect(empty.status).toBe(409);
     expect(empty.body.deletion).toMatchObject({ units: 0, files: 0 });
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "empty"))).toBe(true);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "empty"))).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -150,10 +163,10 @@ test("delete-dir with confirm removes the folder and everything in it (FR-007)",
     const { status, body } = await post({ op: "delete-dir", path: "user-specs/alpha/drafts", confirm: true, branch: BRANCH });
     expect(status).toBe(200);
     expect(body.ok).toBe(true);
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "drafts")), "the folder is gone").toBe(false);
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "001-one", "spec.md")), "and its siblings are not").toBe(true);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "drafts")), "the folder is gone").toBe(false);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "001-one", "spec.md")), "and its siblings are not").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -161,13 +174,13 @@ test("delete-dir with confirm removes an empty folder too", async () => {
   const { cleanup } = useTestDataDir("052-delete-empty");
   try {
     await alphaStore();
-    mkdirSync(join(specsRoot(), "user-specs", "alpha", "empty"), { recursive: true });
+    mkdirSync(join(branchCopy(BRANCH), "alpha", "empty"), { recursive: true });
 
     const { status } = await post({ op: "delete-dir", path: "user-specs/alpha/empty", confirm: true, branch: BRANCH });
     expect(status).toBe(200);
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "empty"))).toBe(false);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "empty"))).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -182,9 +195,9 @@ test("delete-dir rides a feature branch like every other write (FR-010)", async 
     // The client turns THIS code into a human-facing "pick a branch" message
     // rather than showing the agent-facing recovery text.
     expect(body.code).toBe(BRANCH_REQUIRED);
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "drafts"))).toBe(true);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "drafts"))).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -197,7 +210,7 @@ test("delete-dir cannot remove a STORE — a bare store id is not a folder", asy
     expect(String(body.error)).toMatch(/folder inside/i);
     expect(existsSync(join(specsRoot(), "user-specs")), "the store survives").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -209,7 +222,7 @@ test("delete-dir is refused in a read-only store", async () => {
     expect(status).toBe(400);
     expect(String(body.error)).toMatch(/read-only/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -250,7 +263,7 @@ test("delete-dir is refused inside a frozen section, and the folder survives", a
     expect(existsSync(archived), "frozen history is not removed").toBe(true);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -268,9 +281,9 @@ test("delete-dir cannot be walked out of its folder — `.`, `..` and friends ar
       expect(status, `${path} must be refused`).toBe(400);
       expect(String(body.error), path).toMatch(/folder inside|Unknown spec store|escapes/i);
     }
-    expect(existsSync(join(specsRoot(), "user-specs", "alpha", "001-one", "spec.md")), "the store is intact").toBe(true);
+    expect(existsSync(join(branchCopy(BRANCH), "alpha", "001-one", "spec.md")), "the store is intact").toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -282,23 +295,27 @@ test("an ITEM store's root is protected too — prepareWrite's Project rule does
   const { dir, cleanup } = useTestDataDir("052-delete-item-root");
   try {
     await ensureStores();
+    // 071: an item write rides a branch tied to the marketplace it lands in.
+    const marketplace = makeMarketplace(dir, "own");
+    await setBranchScope(BRANCH, { kind: "marketplace-item", marketplaceId: "own" });
     const { id } = await createItemSpec({ name: "My App", specBody: "# My App\n", branch: BRANCH });
     await specfs.writeFile(`item-${id}/research/notes.md`, "notes\n", { branch: BRANCH });
-    const spec = join(dir, "user-apps", "items", id, "spec");
+    // 092: the app's specs are `specs/`, its spec the first feature.
+    const spec = join(marketplace, "items", id, "specs");
 
     for (const path of [`item-${id}`, `item-${id}/.`]) {
       const { status, body } = await post({ op: "delete-dir", path, confirm: true, branch: BRANCH });
       expect(status, path).toBe(400);
       expect(String(body.error), path).toMatch(/folder inside|op and path are required/i);
     }
-    expect(existsSync(join(spec, "spec.md")), "the item's spec facet is intact").toBe(true);
+    expect(existsSync(join(spec, `001-${id}`, "spec.md")), "the item's spec facet is intact").toBe(true);
 
     // A real folder INSIDE the item is deletable, which is the point of the op.
     const ok = await post({ op: "delete-dir", path: `item-${id}/research`, confirm: true, branch: BRANCH });
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     expect(existsSync(join(spec, "research"))).toBe(false);
-    expect(existsSync(join(spec, "spec.md"))).toBe(true);
+    expect(existsSync(join(spec, `001-${id}`, "spec.md"))).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

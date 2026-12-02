@@ -26,7 +26,7 @@ test.describe("credentials-index", () => {
       expect(afterRemove.entries["hash-a"]).toBeUndefined();
       expect(afterRemove.entries["hash-b"].service).toBe("service-b");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -36,7 +36,7 @@ test.describe("credentials-index", () => {
       await expect(removeIndexEntry("does-not-exist")).resolves.toBeUndefined();
       expect(await readIndex()).toEqual({ version: 1, entries: {} });
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -45,20 +45,22 @@ test.describe("credentials-index", () => {
     try {
       expect(await readIndex()).toEqual({ version: 1, entries: {} });
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
-  test("a corrupted index file reads as empty rather than throwing", async () => {
+  // It used to read as empty — and the next writeIndexEntry then replaced the
+  // whole index with one entry (tests/os/damaged-state-files.test.ts).
+  test("a corrupted index file is an error naming the file, not an empty index", async () => {
     const { dir, cleanup } = useTestDataDir("creds-index-corrupted");
     try {
       const systemDir = join(dir, "system");
       mkdirSync(systemDir, { recursive: true });
       writeFileSync(join(systemDir, "credentials-index.json"), "{ not valid json");
 
-      expect(await readIndex()).toEqual({ version: 1, entries: {} });
+      await expect(readIndex()).rejects.toThrow(/credentials-index\.json/);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 });

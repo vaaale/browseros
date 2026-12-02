@@ -61,10 +61,17 @@ async function getMessages(request: APIRequestContext, conversationId: string): 
 }
 
 test.describe("agent delegation v2", () => {
-  test("delegating to an agent whose allowlist includes a v2-only tool resolves it (US-1, SC-001)", async ({ request }) => {
+  // US-1 was written against a "v2-only" tool — one the v2 registry knew and
+  // the legacy capability list did not — which a delegation's gate dropped.
+  // That list is the unified registry now, so no such tool exists; and the tool
+  // this used, ui_preview_generate, is a SURFACE tool since 025's surface
+  // agents: it exists only while a UI Preview window is open, never in this
+  // browserless run. The contract kept: a tool from the delegate's own
+  // allowlist resolves inside the inner loop, and its progress streams live.
+  test("delegating to an agent resolves a tool from its allowlist inside the inner loop (US-1, SC-001)", async ({ request }) => {
     const conversationId = `e2e-025-us1-${Date.now()}`;
     const innerTask = script([
-      { text: "rendering", tools: [{ name: "ui_preview_generate", args: { description: "a simple form" } }] },
+      { text: "listing", tools: [{ name: "file_list", args: { path: "/" } }] },
       { text: "done" },
     ]);
     const message = script([
@@ -81,8 +88,8 @@ test.describe("agent delegation v2", () => {
     expect(toolResult.result).not.toContain("unknown tool");
     expect(toolResult.result).not.toContain("Error:");
 
-    const progress = events.find((e) => e.type === "tool_progress" && e.event?.tool === "ui_preview_generate");
-    expect(progress, "expected a live tool_progress event for ui_preview_generate inside the inner loop").toBeTruthy();
+    const progress = events.find((e) => e.type === "tool_progress" && e.event?.tool === "file_list");
+    expect(progress, "expected a live tool_progress event for file_list inside the inner loop").toBeTruthy();
   });
 
   test("an ephemeral delegate can call a tool inherited from the parent's allowlist immediately (US-2, SC-002)", async ({ request }) => {

@@ -47,7 +47,7 @@ test("every write method refuses without an active feature branch — none touch
     await expect(docsFs.remove("usage/x.md")).rejects.toThrow(msg);
     await expect(docsFs.rename("usage/x.md", "usage/y.md")).rejects.toThrow(msg);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -79,7 +79,7 @@ test("writes land in the active branch's Supervisor-mounted worktree, not the ca
       restoreSupervisor();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -99,7 +99,7 @@ test("reads resolve through the active branch's Supervisor worktree when one is 
       restoreSupervisor();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -118,7 +118,7 @@ test("reads fall back to the canonical checkout when the Supervisor's begin call
       restoreSupervisor();
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -131,7 +131,7 @@ test("stat/readText/readBuffer/exists report a missing page as not-found rather 
     await expect(docsFs.readBuffer("usage/does-not-exist-xyz.md")).rejects.toThrow("ENOENT");
     expect(await docsFs.exists("usage/does-not-exist-xyz.md")).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -143,6 +143,6 @@ test("readBuffer reads an existing page's bytes", async () => {
     const buf = await docsFs.readBuffer("usage/introduction.md");
     expect(buf.length).toBeGreaterThan(0);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

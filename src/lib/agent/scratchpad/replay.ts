@@ -7,6 +7,7 @@
 
 import { getNotes, isInitialized, markInitialized } from "./store";
 import type { Note, ScratchpadOperation } from "./types";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 const SCRATCHPAD_TOOL_NAMES = new Set(["scratchpad_write", "scratchpad_edit", "scratchpad_delete"]);
 
@@ -34,12 +35,8 @@ function readToolCall(t: unknown): RawToolCall | null {
 
 function parseArgs(raw: string | undefined): Record<string, unknown> | null {
   if (typeof raw !== "string" || raw.length === 0) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+  const parsed = parseJsonOrUndefined(raw);
+  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
 }
 
 function normalizeTimestamp(m: RawMessage, fallbackIndex: number): string {
@@ -133,12 +130,10 @@ export async function ensureInitialized(
   loadMessages: (id: string) => Promise<unknown[]>,
 ): Promise<void> {
   if (isInitialized(conversationId)) return;
-  let messages: unknown[] = [];
-  try {
-    messages = (await loadMessages(conversationId)) ?? [];
-  } catch {
-    messages = [];
-  }
+  // No catch: a transcript that cannot be loaded is not an empty scratchpad.
+  // The failure reaches the scratchpad tool, nothing is marked initialized, and
+  // the next call replays again.
+  const messages = (await loadMessages(conversationId)) ?? [];
   const ops = extractScratchpadOps(messages);
   replayOperations(conversationId, ops);
   markInitialized(conversationId);

@@ -17,6 +17,7 @@ import {
   resolveHarnessSelection,
   openCodeProviderEnv,
   openCodeModelProviderId,
+  openCodeModel,
   type ClaudeProviderConfig,
   type OpenCodeProviderConfig,
 } from "./provider";
@@ -228,9 +229,10 @@ export async function regenerateHarnessConfigFiles(): Promise<void> {
   const ocConfig: Record<string, unknown> = {};
   const providerId = openCodeModelProviderId(opencode);
   if (providerId) {
-    const entry = openCodeProviderFileEntry(opencode, model || undefined);
+    const resolved = openCodeModel(opencode, model);
+    const entry = openCodeProviderFileEntry(opencode, resolved?.bare);
     if (entry) ocConfig.provider = { [providerId]: entry };
-    if (model) ocConfig.model = `${providerId}/${model}`;
+    if (resolved) ocConfig.model = resolved.qualified;
   }
   const ocMcp: Record<string, unknown> = {};
   for (const s of servers) ocMcp[s.name] = toOpenCodeMcpEntry(s);

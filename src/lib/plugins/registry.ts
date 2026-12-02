@@ -1,16 +1,9 @@
 import "server-only";
-import type {
-  PluginDefinition,
-  RunContext,
-  PluginContext,
-  PluginStatus,
-  PluginsConfig,
-} from "./types";
-import type { ChatMessage } from "@/lib/assistant/messages";
-import type { TurnToolCall } from "@/lib/assistant/agent-loop";
-import type { ToolCallDecision } from "@/lib/assistant/hooks";
-import type { RunFinishReason } from "@/lib/assistant/run-events";
-import { trackStart, trackEnd } from "./monitor";
+import type { PluginDefinition, PluginContext, PluginsConfig } from "./types";
+import type { HookSet } from "@/lib/assistant/hooks";
+import { enqueuePerKey } from "@/lib/agent/write-queue";
+import { dataDir } from "@/os/data-dir";
+import { clearLastError, recordLifecycleFailure } from "./status";
 
 // ── Global registry ─────────────────────────────────────────────────────────
 // Uses globalThis for hot-reload safety, matching the existing __bosRunHooks
@@ -35,18 +28,17 @@ export function registerPlugin(def: PluginDefinition): void {
   state().plugins.set(def.manifest.id, def);
 }
 
-/** Unregister a plugin by id. Calls dispose() if available. */
+/** Unregister a plugin by id, disposing it first if it was started. The plugin
+ *  is removed even when dispose() throws — it must stop running either way —
+ *  and the dispose() error is then rethrown to the caller. */
 export async function unregisterPlugin(id: string): Promise<void> {
-  const def = state().plugins.get(id);
-  if (def?.dispose) {
-    try {
-      await def.dispose();
-    } catch {
-      // Dispose errors are non-fatal.
-    }
+  try {
+    await disposePluginIfInitialized(id);
+  } finally {
+    state().plugins.delete(id);
+    state().contexts.delete(id);
+    clearLastError(id);
   }
-  state().plugins.delete(id);
-  state().contexts.delete(id);
 }
 
 /** Get a registered plugin by id. */
@@ -54,9 +46,24 @@ export function getPlugin(id: string): PluginDefinition | undefined {
   return state().plugins.get(id);
 }
 
-/** List all registered plugins in registration order. */
+/** List all registered plugins in registration order — active or not. This is
+ *  the Settings view (every plugin the user can toggle); a run must use
+ *  `activePlugins()` instead. */
 export function listPlugins(): PluginDefinition[] {
   return [...state().plugins.values()];
+}
+
+/** The plugins whose hooks a run composes: those switched on in Settings →
+ *  Plugins, in the order configured there (`plugins.json` `active`). An id in
+ *  `active` that is not registered in this process is skipped — it has no
+ *  hooks to run. */
+export async function activePlugins(): Promise<PluginDefinition[]> {
+  const { active } = await readPluginsConfig();
+  const registered = state().plugins;
+  return active.flatMap((id) => {
+    const def = registered.get(id);
+    return def ? [def] : [];
+  });
 }
 
 /** Get the context for a plugin. */
@@ -70,154 +77,94 @@ export function setPluginContext(id: string, ctx: PluginContext): void {
 }
 
 // ── Hook composition ────────────────────────────────────────────────────────
-// Composes plugin hooks into a single RunHooks-compatible object.
-// Follows the same guarded semantics as src/lib/assistant/hooks.ts but adds
-// beforeRun and afterRun which are new plugin-specific hook points.
+// Plugins do not have a composer of their own: each active plugin is one named
+// set in the run's ONE composer (composeHooks, src/lib/assistant/hooks.ts),
+// guarded by the one guard under the plugin limit below (055 D-1).
 
-const HOOK_TIMEOUT_MS = 15_000;
+/** Each plugin's hook invocations run under this limit. */
+export const PLUGIN_HOOK_TIMEOUT_MS = 15_000;
 
-async function guarded<T>(label: string, fn: () => Promise<T>, onError?: (msg: string) => void): Promise<T | undefined> {
-  const key = trackStart("pipeline", label);
-  try {
-    return await Promise.race([
-      fn(),
-      new Promise<undefined>((resolve) => {
-        const t = setTimeout(() => resolve(undefined), HOOK_TIMEOUT_MS);
-        t.unref?.();
-      }),
-    ]);
-  } catch (e) {
-    onError?.(`plugin hook ${label} failed: ${(e as Error).message}`);
-    return undefined;
-  } finally {
-    trackEnd(key);
-  }
-}
-
-/** Compose all plugin hooks into a single runnable pipeline.
- *  Returns an object that can be used as RunHooks plus beforeRun/afterRun. */
-export function composePluginHooks(
-  plugins: PluginDefinition[],
-  onError?: (msg: string) => void,
-): {
-  beforeRun: (messages: ChatMessage[], ctx: RunContext) => Promise<ChatMessage[]>;
-  extendSystemPrompt: (ctx: RunContext) => Promise<string | undefined>;
-  beforeToolCall: (call: TurnToolCall, ctx: RunContext) => Promise<ToolCallDecision>;
-  afterToolCall: (call: TurnToolCall, result: string, ctx: RunContext) => Promise<void>;
-  afterRun: (response: { text: string; toolCalls: TurnToolCall[] }, ctx: RunContext) => Promise<{ text: string; toolCalls: TurnToolCall[] }>;
-  onRunFinished: (summary: { reason: RunFinishReason; error?: string }, ctx: RunContext) => Promise<void>;
-  onError: (error: Error, ctx: RunContext) => Promise<void>;
-} {
-  const active = plugins.filter((p) => p.hooks);
-
-  return {
-    beforeRun: async (messages, ctx) => {
-      let current = messages;
-      for (const p of active) {
-        if (!p.hooks.beforeRun) continue;
-        const result = await guarded("beforeRun", () => p.hooks.beforeRun!(current, ctx), onError);
-        if (result) current = result;
-      }
-      return current;
-    },
-
-    extendSystemPrompt: async (ctx) => {
-      const parts: string[] = [];
-      for (const p of active) {
-        if (!p.hooks.extendSystemPrompt) continue;
-        const extra = await guarded("extendSystemPrompt", () => p.hooks.extendSystemPrompt!(ctx), onError);
-        if (extra?.trim()) parts.push(extra.trim());
-      }
-      return parts.length ? parts.join("\n\n") : undefined;
-    },
-
-    beforeToolCall: async (call, ctx) => {
-      for (const p of active) {
-        if (!p.hooks.beforeToolCall) continue;
-        const decision = await guarded("beforeToolCall", () => p.hooks.beforeToolCall!(call, ctx), onError);
-        if (decision && decision.allow === false) return decision;
-      }
-      return { allow: true };
-    },
-
-    afterToolCall: async (call, result, ctx) => {
-      for (const p of active) {
-        if (!p.hooks.afterToolCall) continue;
-        await guarded("afterToolCall", () => p.hooks.afterToolCall!(call, result, ctx), onError);
-      }
-    },
-
-    afterRun: async (response, ctx) => {
-      let current = response;
-      for (const p of active) {
-        if (!p.hooks.afterRun) continue;
-        const result = await guarded("afterRun", () => p.hooks.afterRun!(current, ctx), onError);
-        if (result) current = result;
-      }
-      return current;
-    },
-
-    onRunFinished: async (summary, ctx) => {
-      for (const p of active) {
-        if (!p.hooks.onRunFinished) continue;
-        await guarded("onRunFinished", () => p.hooks.onRunFinished!(summary, ctx), onError);
-      }
-    },
-
-    onError: async (error, ctx) => {
-      for (const p of active) {
-        if (!p.hooks.onError) continue;
-        await guarded("onError", () => p.hooks.onError!(error, ctx), onError);
-      }
-    },
-  };
+/** The run's view of the active plugins: one named set per plugin with hooks,
+ *  in the order given (activePlugins(): the order configured in Settings). */
+export function pluginHookSets(plugins: PluginDefinition[]): HookSet[] {
+  return plugins
+    .filter((p) => p.hooks)
+    .map((p) => ({
+      id: p.manifest.id,
+      hooks: p.hooks,
+      limitMs: PLUGIN_HOOK_TIMEOUT_MS,
+      ...(p.scope ? { scope: p.scope } : {}),
+      ...(p.cueReplay ? { cueReplay: p.cueReplay } : {}),
+      ...(p.budgets ? { budgets: p.budgets } : {}),
+    }));
 }
 
 // ── Config persistence ──────────────────────────────────────────────────────
+//
+// plugins.json (`data/config/plugins.json`, the config store's "plugins"
+// namespace) has ONE writer: every read-modify-write runs through
+// updatePluginsConfig, queued per data root on the process-wide write queue —
+// so Settings, ensureDefaultPlugins, the compaction tab, the memory plugin, the
+// legacy migration and the item plugin loader can never interleave and lose a
+// change, whichever module instance they run in (057 design §3.2, S2). Reads are
+// not queued: every write is atomic, so a read sees a whole file.
+
+const pluginsConfigKey = () => `plugins-config:${dataDir()}`;
 
 export async function readPluginsConfig(): Promise<PluginsConfig> {
   const { readNamespace } = await import("@/lib/config/store");
   const raw = await readNamespace("plugins");
   return {
     active: Array.isArray(raw.active) ? (raw.active as string[]) : [],
+    disabled: Array.isArray(raw.disabled) ? (raw.disabled as string[]) : [],
     config: raw.config && typeof raw.config === "object" ? (raw.config as Record<string, Record<string, unknown>>) : {},
   };
 }
 
-export async function writePluginsConfig(config: PluginsConfig): Promise<void> {
+async function writeNamespaceNow(config: PluginsConfig): Promise<void> {
   const { writeNamespace } = await import("@/lib/config/store");
   await writeNamespace("plugins", config as unknown as Record<string, unknown>);
 }
 
+/** Replace the whole file — on the same queue as every read-modify-write, so it
+ *  cannot land in the middle of one. */
+export async function writePluginsConfig(config: PluginsConfig): Promise<void> {
+  await enqueuePerKey(pluginsConfigKey(), () => writeNamespaceNow(config));
+}
+
+/** THE read-modify-write of plugins.json. `mutate` changes the freshly read
+ *  config in place; returning `false` means it changed nothing, and nothing is
+ *  written. Resolves to the config as it now stands. `mutate` must not call
+ *  another plugins.json writer (the queue is not re-entrant). */
+export async function updatePluginsConfig(
+  mutate: (config: PluginsConfig) => void | false | Promise<void | false>,
+): Promise<PluginsConfig> {
+  return enqueuePerKey(pluginsConfigKey(), async () => {
+    const config = await readPluginsConfig();
+    if ((await mutate(config)) !== false) await writeNamespaceNow(config);
+    return config;
+  });
+}
+
 export async function patchPluginConfig(pluginId: string, patch: Record<string, unknown>): Promise<void> {
-  const config = await readPluginsConfig();
-  config.config[pluginId] = { ...(config.config[pluginId] ?? {}), ...patch };
-  await writePluginsConfig(config);
+  await updatePluginsConfig((config) => {
+    config.config[pluginId] = { ...(config.config[pluginId] ?? {}), ...patch };
+  });
 }
 
 // ── Lifecycle helpers ────────────────────────────────────────────────────────
 //
 // Shared by every caller that needs to actually run a plugin's initialize/
 // dispose hooks (not just flip its entry in plugins.json). Built-in plugins
-// (memory, compaction) self-register via a side-effect import in their
-// init.ts at module load — they are ALWAYS already in the in-memory registry
-// by the time any of these run, unlike a freshly marketplace-installed plugin
-// which still needs the disk hot-load path in activatePlugin() below.
+// (memory, compaction, self-heal) self-register via a side-effect import in
+// their init.ts at module load, so they are always in the in-memory registry
+// by the time any of these run.
 
 async function buildPluginContext(id: string): Promise<PluginContext> {
   const { dataDir } = await import("@/os/data-dir");
-  const path = await import("path");
-  const fs = await import("fs");
   const { logger } = await import("@/lib/logging");
-  const pluginDir = path.default.join(dataDir(), "plugins", id);
   return {
     dataDir: dataDir(),
-    readFile: async (rel: string) => fs.promises.readFile(path.default.join(pluginDir, rel), "utf8"),
-    writeFile: async (rel: string, content: string) => {
-      const fullPath = path.default.join(pluginDir, rel);
-      await fs.promises.mkdir(path.default.dirname(fullPath), { recursive: true });
-      await fs.promises.writeFile(fullPath, content, "utf8");
-    },
     readTranscript: async (convId: string) => {
       const { loadConversationMessages } = await import("@/lib/assistant/conversation-store");
       return loadConversationMessages(convId);
@@ -235,8 +182,24 @@ export async function ensurePluginInitialized(id: string): Promise<void> {
   const def = state().plugins.get(id);
   if (!def?.initialize || getPluginContext(id)) return;
   const ctx = await buildPluginContext(id);
+  // The context is in place while initialize() runs (a plugin may look itself
+  // up), but it only counts as "started" once initialize() succeeded — a failed
+  // start must be retried on the next activation, never skipped.
   setPluginContext(id, ctx);
-  await def.initialize(ctx);
+  try {
+    await def.initialize(ctx);
+  } catch (err) {
+    state().contexts.delete(id);
+    throw err;
+  }
+}
+
+/** Forget which plugins were started, without stopping them — for the test
+ *  harness only (tests/services/_test-env.ts, at a test's cleanup). "Started"
+ *  is kept per process, which is right where the data dir never changes; across
+ *  two tests' data dirs it made the second test's switch-on skip initialize(). */
+export function _resetStartedPluginsForTests(): void {
+  state().contexts.clear();
 }
 
 /** Call a registered plugin's dispose() if it was initialized, then drop its
@@ -248,62 +211,29 @@ export async function ensurePluginInitialized(id: string): Promise<void> {
 export async function disposePluginIfInitialized(id: string): Promise<void> {
   const def = state().plugins.get(id);
   if (!def?.dispose || !getPluginContext(id)) return;
-  await def.dispose();
-  state().contexts.delete(id);
+  try {
+    await def.dispose();
+  } finally {
+    // Even a failed dispose() leaves the plugin no longer "started": the next
+    // activation must run initialize() again rather than trust a half-stopped
+    // plugin. The error itself propagates to the caller.
+    state().contexts.delete(id);
+  }
 }
 
-// ── Activation / deactivation ───────────────────────────────────────────────
-
-export async function activatePlugin(id: string): Promise<void> {
-  const config = await readPluginsConfig();
-  if (!config.active.includes(id)) {
-    config.active.push(id);
-    await writePluginsConfig(config);
-  }
-
-  if (!state().plugins.has(id)) {
-    // Hot-register: a plugin not yet in the in-memory registry (e.g. a fresh
-    // marketplace install) needs loading from disk before it can initialize.
+/** At boot: start every plugin switched on in Settings → Hooks. One that
+ *  cannot start is logged with its cause and recorded as its last error, and
+ *  the others still start — one plugin's broken dependency must not keep the
+ *  rest from running. */
+export async function initializeActivePlugins(): Promise<void> {
+  const { logger } = await import("@/lib/logging");
+  for (const plugin of await activePlugins()) {
+    const id = plugin.manifest.id;
     try {
-      const { loadPluginFromDir } = await import("./loader");
-      const { dataDir } = await import("@/os/data-dir");
-      const path = await import("path");
-      const pluginDir = path.default.join(dataDir(), "plugins", id);
-      const def = await loadPluginFromDir(pluginDir);
-      if (def) registerPlugin(def);
-    } catch {
-      // Hot-register failure is non-fatal — plugin will be available after restart.
+      await ensurePluginInitialized(id);
+    } catch (err) {
+      logger().error("plugins", `plugin ${id}: initialize() failed at boot`, err);
+      recordLifecycleFailure(id, "initialize()", err);
     }
   }
-
-  await ensurePluginInitialized(id);
-}
-
-export async function deactivatePlugin(id: string): Promise<void> {
-  const config = await readPluginsConfig();
-  const idx = config.active.indexOf(id);
-  if (idx !== -1) {
-    config.active.splice(idx, 1);
-    await writePluginsConfig(config);
-  }
-  await unregisterPlugin(id);
-}
-
-export async function reorderPlugins(orderedIds: string[]): Promise<void> {
-  const config = await readPluginsConfig();
-  config.active = orderedIds;
-  await writePluginsConfig(config);
-}
-
-// ── Plugin status (for Settings UI) ─────────────────────────────────────────
-
-export async function getPluginStatuses(): Promise<PluginStatus[]> {
-  const config = await readPluginsConfig();
-  const plugins = listPlugins();
-  return plugins.map((p) => ({
-    id: p.manifest.id,
-    manifest: p.manifest,
-    active: config.active.includes(p.manifest.id),
-    config: config.config[p.manifest.id] ?? {},
-  }));
 }

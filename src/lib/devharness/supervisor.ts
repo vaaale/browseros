@@ -55,6 +55,17 @@ export function supervisorState(): Promise<Record<string, unknown> | null> {
   return call("state");
 }
 
+/** 071 FR-107: after an item moved from `from` to `to` (its absolute folders
+ *  in canonical data), have the Supervisor point every data clone's install
+ *  link still leading to `from` at `to`. The number relinked; throws with the
+ *  Supervisor's reason. */
+export async function supervisorRelinkItem(from: string, to: string): Promise<number> {
+  const r = await call("items/relink", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from, to }) });
+  if (!r) throw new Error("Supervisor request failed for items/relink (see devharness.supervisor logs for detail)");
+  if (r.ok === false) throw new Error(String(r.error ?? "relinking failed for an unknown reason"));
+  return typeof r.relinked === "number" ? r.relinked : 0;
+}
+
 /** All git branches the Supervisor knows about. Returns null when not under the
  *  Supervisor. */
 export function supervisorBranches(): Promise<Record<string, unknown> | null> {
@@ -67,6 +78,15 @@ export function supervisorBranches(): Promise<Record<string, unknown> | null> {
 export function supervisorNextChanges(branch?: string): Promise<Record<string, unknown> | null> {
   const qs = branch ? `?branch=${encodeURIComponent(branch)}` : "";
   return call(`preview-changes${qs}`);
+}
+
+/** The pending candidate a `preview-changes` answer names — or, when the
+ *  Supervisor could not read the branch's changes, `candidateError`: never
+ *  `candidate: null` for that, which reads as "nothing pending" and sends the
+ *  agent to re-apply an edit that is there (093). */
+export function candidateOf(sup: Record<string, unknown> | null): { candidate: unknown; candidateError?: string } {
+  if (sup && sup.ok === false) return { candidate: null, candidateError: String(sup.error ?? "the Supervisor could not read the branch's changes") };
+  return { candidate: sup && sup.ok && sup.candidate ? sup.candidate : null };
 }
 
 /** A branch's provisioning answer, remembered per branch.
@@ -84,7 +104,7 @@ export function supervisorNextChanges(branch?: string): Promise<Record<string, u
  *  seam, and a per-consumer memo is a rule each new caller has to re-learn.
  *
  *  AN ANSWER, NOT A VERDICT. The paths in it are re-checked by the consumers
- *  that use them (`branchSpecsRoot` and `branchItemStoreRoot` both `fs.access`
+ *  that use them (branch-route.ts `mountedGitRoot` and spec-fs `branchItemStoreRoot` both check
  *  before trusting a mount), and `forgetBranch` is how one that finds them gone
  *  makes the next call ask again. Only a SUCCESSFUL begin is remembered: a
  *  failure cached would make one unreachable moment permanent for the life of
@@ -153,7 +173,7 @@ export async function supervisorBeginOrThrow(
   if (!worktree) {
     throw new Error(`Supervisor returned no worktree for branch "${branch}"`);
   }
-  // The preview's data clone, where the branch-coupled `user-apps` worktree is
+  // The preview's data clone, where the branch-coupled marketplace worktree is
   // mounted. Unlike `worktree` this is not fatal when absent — only item-owned
   // spec stores need it, and they raise their own, specific error (spec-fs's
   // branchItemStoreRoot) rather than breaking every other caller of begin.
@@ -209,7 +229,7 @@ export function __resetWorkspaceMemoForTest(): void {
 /** Provision (or resume) the project worktree for `branch` in repository
  *  `repoId`. Idempotent on the Supervisor's side, memoised here. */
 export function supervisorWorkspaceBegin(branch: string, repoId: string): Promise<Record<string, unknown> | null> {
-  const key = `${repoId} ${branch}`;
+  const key = `${repoId}\u0000${branch}`;
   const hit = workspaceMemo.get(key);
   if (hit) return hit;
   const pending = call("workspace/begin", {
@@ -284,12 +304,12 @@ export function supervisorWorkspaceDiscard(branch: string): Promise<Record<strin
  *  that no longer exists is worse than no memo at all. */
 function forgetWorkspaceFor(branch: string): void {
   for (const key of [...workspaceMemo.keys()]) {
-    if (key.endsWith(` ${branch}`)) workspaceMemo.delete(key);
+    if (key.endsWith(`\u0000${branch}`)) workspaceMemo.delete(key);
   }
 }
 
 // The app-content candidate (`supervisorAppBegin`, /__supervisor/app-begin) is
-// retired. `data/user-apps` is a branch-COUPLED repo like every spec store —
+// retired. A marketplace is a branch-COUPLED repo like every spec store —
 // it mounts as a worktree on the active `bos/*` feature branch and promotes or
 // discards with the code — so there is no second, in-place branch scheme over
 // it any more, and no separate promote/discard surface for app content.

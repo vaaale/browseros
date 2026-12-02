@@ -2,8 +2,8 @@
 
 **Spec**: `user-specs/core-platform/035-spec-promote-conflict-escalation/`
 
-BOS operates on several git repos — its own source, each spec store, `user-apps`,
-and any VFS-mounted repo. When a merge or rebase in one of them conflicts and the
+BOS operates on several git repos — its own source, each spec store, each of the
+user's marketplaces (`user-marketplaces/<id>`), and any VFS-mounted repo. When a merge or rebase in one of them conflicts and the
 deterministic steps can't fix it, the operation does **not** stop with a
 "resolve manually" message. It creates a durable **resolution session**, hands it
 to a **conflict-resolution agent** working inside that repo, and opens the Build
@@ -45,6 +45,12 @@ detection ──▶ reconcile() ──▶ session ──▶ agent ──▶ (ask
 Step 5 now: reads the configured agent, captures the conflict snapshot from
 refs, creates the session, tags the conversation, emits the auto-launch event,
 starts the run, and waits for the **session** (not the run) to settle.
+For the Git Remotes UI, pull and push-recovery offer a choice first. Selecting
+the agent returns as soon as its session is created; the shared pipeline
+continues to monitor the session separately from the request. This path stages
+resolutions in the session until the reviewed checkout is verified unchanged
+and clean, and failure does not reset or clean unrelated files. The alternative
+is Git's merge with `-X theirs`, not replacing the whole tree with the remote.
 
 ### "escalated" is not "merged" — verify, don't trust the status
 
@@ -58,7 +64,8 @@ force-**deleting the source branch**.
 if (outcome.status === "success" || outcome.status === "escalated") return { ok: true, … };
 ```
 
-On 2026-10-09 a real promote escalated a `user-apps` conflict and logged
+On 2026-10-09 a real promote escalated a conflict in `user-apps` (then the user's
+only marketplace) and logged
 "merged … via conflict resolution" **one second later**. Nothing had merged —
 canonical `user-apps` had not moved in four days and no session was ever
 created — but `promoteCoupled` ran `git branch -D` on the strength of that
@@ -82,7 +89,7 @@ step is missing. They now perform the merge when they claim to have resolved.
 
 ```ts
 interface WorkContext {
-  repoKind: "source" | "user-specs" | "user-apps" | "vfs-mount" | "generic";
+  repoKind: "source" | "user-specs" | "marketplace" | "vfs-mount" | "generic";
   repoPath: string;   // the working tree the agent operates in
   repoRoot: string;   // differs for a linked worktree
   baseRef: string;    // merge-base sha ("" when there is none)
@@ -102,7 +109,7 @@ the tools or the store — adding a new repo kind means passing a different
 `mode: "plumbing"` is for the case with no live checkout to write into — a
 coupled repo whose primary checkout is on a detached HEAD, so there is no branch
 to merge into directly. (Until app-candidate was retired this also covered that
-second scheme holding `user-apps`'s primary checkout.) There, steps
+second scheme holding the local marketplace's primary checkout.) There, steps
 2–4 are skipped entirely — they all operate on a working tree — and the
 resolutions are landed with `commit-tree` + `update-ref`, leaving the live
 checkout untouched.
@@ -312,10 +319,10 @@ Every conflict-capable operation in BOS, and where it now goes:
 
 | # | Site | Repo | Was |
 |---|---|---|---|
-| 1 | `coupledConflicts` pre-check → `resolveCoupledConflicts` (`tools/supervisor/lib/coupled-repos.mjs`) | spec stores + user-apps | `throw "promote blocked — …"` (**the reported bug**) |
-| 2 | `promoteCoupled` (same file) | spec stores + user-apps | `merge --abort` + "merge manually in \<root\>" |
-| 3 | `appPromote` (`tools/supervisor/lib/app-candidate.mjs`) | user-apps | raw `git merge`, threw on conflict — path retired; user-apps now merges only via `promoteCoupled` (row 2) |
-| 4 | `promoteFeature` (`src/lib/specs/promote.ts`) | user-specs | `merge --abort` + `{ kind: "conflict" }` |
+| 1 | `coupledConflicts` pre-check → `resolveCoupledConflicts` (`tools/supervisor/lib/coupled-repos.mjs`) | spec stores + the branch's marketplace | `throw "promote blocked — …"` (**the reported bug**) |
+| 2 | `promoteCoupled` (same file) | spec stores + the branch's marketplace | `merge --abort` + "merge manually in \<root\>" |
+| 3 | `appPromote` (`tools/supervisor/lib/app-candidate.mjs`) | the local marketplace | raw `git merge`, threw on conflict — path retired; a marketplace now merges only via `promoteCoupled` (row 2) |
+| 4 | `promoteFeature` (`src/lib/specs/promote.ts`) | user-specs | `merge --abort` + `{ kind: "conflict" }` — path retired; the module had no caller (and no longer typechecked) and was removed |
 | 5 | `case "fetch"` (`src/app/api/git-remotes/route.ts`) | any managed repo | `rebaseConflict: true`, "resolve manually, or force-push" |
 | 6 | `case "push"` recovery (same file) | any managed repo | same |
 | 7 | `resolveConflict` via `/api/git-sync` `resolve` | VFS mount | aborted and threw — **found by the completeness sweep**, not in the original list |

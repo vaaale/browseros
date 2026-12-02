@@ -199,7 +199,7 @@ test("a bos/* branch SCOPED to a marketplace item is never reclaimed", async () 
   const scopesFile = join(scopesDir, "branch-scopes.json");
   mkdirSync(scopesDir, { recursive: true });
   const scopes = existsSync(scopesFile) ? JSON.parse(readFileSync(scopesFile, "utf8")) : {};
-  scopes[branch] = { kind: "marketplace-item", itemId: "okf-knowledge-base" };
+  scopes[branch] = { kind: "marketplace-item", itemId: "okf-knowledge-base", marketplaceId: "user-apps" };
   writeFileSync(scopesFile, JSON.stringify(scopes, null, 2));
 
   const { removed } = await reconcileFeatureBranches();

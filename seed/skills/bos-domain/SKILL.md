@@ -22,7 +22,7 @@ Every piece of work is one of exactly four shapes — note that "app" and "servi
 |---|---|---|---|---|
 | `bos-core` | Part of BOS itself — Settings, desktop, API routes, server logic that isn't a self-contained app/service | `src/` | `bos/` | build → preview → promote |
 | `builtin-app` | A first-class window app compiled into BOS | `src/apps/<id>/` | `bos/` | build → preview → promote |
-| `marketplace-item` | A self-contained, installable item, not a BOS-source change — an app facet (`app/`, an iframe UI), a service facet (`services/`, an independent worker-thread daemon on its own port, outside Next.js entirely), or both together | `data/user-apps/items/<id>/` | `bos/` | build → install → promote |
+| `marketplace-item` | A self-contained, installable item, not a BOS-source change — an app facet (`app/`, an iframe UI), a service facet (`services/`, an independent worker-thread daemon on its own port, outside Next.js entirely), or both together | `data/user-marketplaces/<marketplace>/items/<id>/` | `bos/` | build → install → promote |
 | `project` | A repository the user registered, which BOS **drives but does not host** — a game, a service, a data pipeline, anything | its own repository | `prj/` | commit → merge → push |
 
 The first three all RUN INSIDE BOS. A `project` does not: nothing about it is installed, bundled, served or previewed by BOS, and that one sentence is where every other difference comes from.
@@ -46,6 +46,8 @@ If built-in vs. marketplace is the live question (not core-vs-item), use the dec
 
 State the classification and rationale explicitly, in that exact vocabulary — it needs to drop straight into a spec's `App Target` field (or the equivalent field in whatever framework is active) without translation.
 
+BOS checks that field (089). Written as `**App Target**: <shape>` in a unit's requirements, it is compared with where the unit lives — an app's own spec store expects `marketplace-item`; `user-specs` and the system store expect `bos-core` or `builtin-app` — and with the branch it is on (a BOS branch expects a BOS shape, an app's branch that app). Build Studio shows a disagreement in the unit's header. So get it right, and when the work moves, move the spec with it.
+
 ## BOS's real containers
 
 When describing where something runs, use BOS's actual containers. Never substitute a generic one ("the API", "the database") that has no BOS counterpart.
@@ -53,7 +55,7 @@ When describing where something runs, use BOS's actual containers. Never substit
 - The **Next.js app process** — everything behind `src/app/api/**/route.ts`, plus SSR.
 - The **Supervisor** and its preview worktrees — owns lifecycle, preview, promote and rollback for BOS's self-modification.
 - A **worker-thread service process** (`ServiceManager.ts`) — an installed item's own daemon, on its own port, outside Next.js entirely.
-- A **marketplace item's own git repo** — `data/user-apps/` or a registered marketplace clone.
+- A **marketplace item's own git repo** — one of the user's own marketplaces under `data/user-marketplaces/`, or a registered marketplace clone.
 - The **VFS/GitFS stores** — the user's sandbox and the git-backed content roots.
 - **Bastion** — the multi-user proxy and per-user container supervisor, if the work is deployment-relevant.
 

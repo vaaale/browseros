@@ -12,14 +12,26 @@ import {
 
 const TMP = join(__dirname, ".tmp-manifest-validator");
 
+// The item dirs this worker's current test made. Removed after EACH test, not
+// once after the file: the suite is fullyParallel, so this file's other tests
+// may be running in another worker — and removing TMP whole would pull their
+// directories out from under them. Left in place, every run left nine behind.
+const made: string[] = [];
+test.afterEach(() => {
+  while (made.length) rmSync(made.pop()!, { recursive: true, force: true });
+});
+
 function freshItemDir(name: string): string {
   const dir = join(TMP, name);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
+  made.push(dir);
   return dir;
 }
 
 const VALID: Record<string, unknown> = { id: "my-svc", name: "My Service", version: "1.0.0", entry: "index.js" };
+/** VALID without one field. */
+const without = (field: string): Record<string, unknown> => Object.fromEntries(Object.entries(VALID).filter(([k]) => k !== field));
 
 test.describe("validateManifest — valid manifests", () => {
   test("accepts a minimal valid manifest (no itemDir → skips entry existence check)", async () => {
@@ -54,29 +66,25 @@ test.describe("validateManifest — missing required fields", () => {
   });
 
   test("rejects missing id", async () => {
-    const { id, ...rest } = VALID;
-    const result = await validateManifest(rest);
+    const result = await validateManifest(without("id"));
     expect(result.valid).toBe(false);
     expect(result.errors.some((e) => e.includes("manifest.id"))).toBe(true);
   });
 
   test("rejects missing name", async () => {
-    const { name, ...rest } = VALID;
-    const result = await validateManifest(rest);
+    const result = await validateManifest(without("name"));
     expect(result.valid).toBe(false);
     expect(result.errors.some((e) => e.includes("manifest.name"))).toBe(true);
   });
 
   test("rejects missing version", async () => {
-    const { version, ...rest } = VALID;
-    const result = await validateManifest(rest);
+    const result = await validateManifest(without("version"));
     expect(result.valid).toBe(false);
     expect(result.errors.some((e) => e.includes("manifest.version"))).toBe(true);
   });
 
   test("rejects missing entry", async () => {
-    const { entry, ...rest } = VALID;
-    const result = await validateManifest(rest);
+    const result = await validateManifest(without("entry"));
     expect(result.valid).toBe(false);
     expect(result.errors.some((e) => e.includes("manifest.entry"))).toBe(true);
   });

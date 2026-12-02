@@ -2,7 +2,8 @@
 
 import { useEffect, useRef } from "react";
 import { useOSStoreApi } from "@/store/os-provider";
-import { fsClient, settingsClient } from "@/lib/os-client";
+import { associationsClient, fsClient, mimeClient, settingsClient } from "@/lib/os-client";
+import { makeOpener, openForAssistant } from "@/lib/open-client";
 import { classifyMediaTarget, mediaTargetLabel, proxiedMediaUrl } from "@/lib/apps/media";
 import type { AppManifest } from "@/os/types";
 import { registerFrontendTool, type FrontendToolHandler } from "@/lib/assistant/client/run-client";
@@ -19,6 +20,20 @@ export function FrontendToolsV2(_: { conversationId: string }) {
 
   useEffect(() => {
     const handlers: Record<string, FrontendToolHandler> = {
+      // 086 FR-018: Open (no appId) or Open with (appId) for a file — through the same
+      // answer and the same opener the Files app uses, so the assistant and a
+      // double-click cannot disagree about which app a file opens in.
+      bos_file_open: async ({ path, appId }) => {
+        const filePath = String(path ?? "").trim();
+        if (!filePath) return "Error: bos_file_open: path is required.";
+        let answer;
+        try {
+          answer = await associationsClient.file(filePath);
+        } catch (err) {
+          return `Error: bos_file_open: could not look up ${filePath}: ${(err as Error).message}`;
+        }
+        return openForAssistant(makeOpener(() => store.getState()), answer, typeof appId === "string" && appId ? appId : undefined);
+      },
       bos_app_launch: async ({ appId, params }) => {
         // `params` is forwarded to store.launch's second argument, which is
         // what every app reads as `AppProps.params` — so a window can be
@@ -88,11 +103,11 @@ export function FrontendToolsV2(_: { conversationId: string }) {
           try {
             const res = await fetch(checkUrl);
             if (!res.ok) {
-              const body = await res.json().catch(() => ({}) as { error?: string });
+              const body = (await res.json().catch((err: unknown) => ({ error: `HTTP ${res.status} (error body not JSON: ${(err as Error).message})` }))) as { error?: string };
               return `Could not open preview: ${body.error ?? `HTTP ${res.status}`} for ${checkUrl}. Double-check the path — if it's under /Specs or /Docs, confirm the active feature branch is set for this conversation.`;
             }
-          } catch {
-            return `Could not open preview: request to ${checkUrl} failed.`;
+          } catch (err) {
+            return `Could not open preview: request to ${checkUrl} failed: ${(err as Error).message}`;
           }
         }
 
@@ -102,7 +117,7 @@ export function FrontendToolsV2(_: { conversationId: string }) {
         // and the v1 action in OSActions.tsx) share one classifier. A non-media
         // target falls through with params untouched.
         const target = typeof params.url === "string" ? params.url : "";
-        const mode = target ? classifyMediaTarget(target) : null;
+        const mode = target ? await classifyMediaTarget(target, mimeClient.forNames) : null;
         if (mode) {
           delete params.url;
           params.mode = mode;
@@ -162,49 +177,13 @@ export function FrontendToolsV2(_: { conversationId: string }) {
         }
         return `Installed "${app?.name ?? name}". It is in your dock and open.`;
       },
-      // A staged project can be a multi-facet ITEM (app/, services/, config/),
-      // not just an app — res.app is only present if it has an app facet, and
-      // res.service is only present if it has a services facet. A services-only
-      // item has nothing to launch as a window.
-      app_build: async ({ name, dir, entry, icon, id }, { conversationId }) => {
-        const res = await fetch("/api/apps/build", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, dir, entry, icon, id, conversationId }),
-        }).then((r) => r.json());
-        if (res.error) return `Error: ${res.error}`;
-        const app = res.app as AppManifest | undefined;
-        const service = res.service as { id: string; name: string } | undefined;
-        if (res.branch) {
-          // Same as app_install: the content is in the branch's clone, so
-          // nothing here can run it yet. The service facet was validated but
-          // deliberately not started — the branch's preview starts it on boot.
-          const built: string[] = [];
-          if (app) built.push(`app "${app.name}"`);
-          if (service) built.push(`service "${service.name}"`);
-          if (built.length === 0) built.push(`item "${name}"`);
-          return `Built ${built.join(" + ")} on ${res.branch}. Not running in this version — build that branch and open its Preview to try it, then promote to make it live.`;
-        }
-        if (app) {
-          store.getState().registerApp(app);
-          store.getState().launch(app.id);
-        }
-        const parts: string[] = [];
-        if (app) parts.push(`app "${app.name}" (in your dock and open)`);
-        if (service) parts.push(`service "${service.name}" (installed and started — manage it from Settings → Plugins → Services)`);
-        if (parts.length === 0) parts.push(`item "${name}"`);
-        return `Built and installed ${parts.join(" + ")}.`;
-      },
-      app_list: async () => {
-        const res = await fetch("/api/apps").then((r) => r.json());
-        const apps = (res.apps ?? []) as { id: string; name: string; status?: string }[];
-        return JSON.stringify(apps.map((a) => ({ id: a.id, name: a.name, status: a.status ?? "installed" })));
-      },
       app_uninstall: async ({ id }) => {
         const res = await fetch(`/api/apps?id=${encodeURIComponent(String(id ?? ""))}`, { method: "DELETE" }).then((r) => r.json());
         if (res.error) return `Error: ${res.error}`;
         store.getState().unregisterApp(String(id ?? ""));
-        return `Uninstalled ${id} (hidden from the desktop; files kept and restorable in Settings → Apps).`;
+        const warnings = Array.isArray(res.warnings) ? (res.warnings as string[]) : [];
+        const done = `Uninstalled ${id} (removed from the desktop; reinstall it from the Marketplace).`;
+        return warnings.length ? `${done} Warnings: ${warnings.join("; ")}` : done;
       },
       // Elicitations: push a blocking card into the transcript and await the
       // user's choice (the kernel's signal withdraws the card on stop).
@@ -213,6 +192,7 @@ export function FrontendToolsV2(_: { conversationId: string }) {
       // AssistantChatV2 instances are mounted simultaneously (e.g. Chat + Build Studio).
       agent_request_claude: (input, { signal, conversationId }) => elicit("agent_request_claude", input, conversationId, signal),
       dev_branch_request: (input, { signal, conversationId }) => elicit("dev_branch_request", input, conversationId, signal),
+      app_move: (input, { signal, conversationId }) => elicit("app_move", input, conversationId, signal),
     };
     const unbind = Object.entries(handlers).map(([name, h]) => registerFrontendTool(name, h));
     return () => unbind.forEach((u) => u());

@@ -65,6 +65,11 @@ provider into a **generated** config file inside the harness's own home director
 (`~/.claude/settings.json` for Claude, `~/.config/opencode/opencode.json` for
 OpenCode) — these are regenerated on every save, so don't hand-edit them.
 
+For OpenCode, the **Model** field takes either a model picked from its list
+(`LocalOpenAI/Qwen3.8-27B`, already carrying its provider) or a bare model id
+(`Qwen3.8-27B`), which BOS prefixes with the selected provider. Both end up as the
+same model.
+
 For OpenCode, an optional **Context window** field is written alongside the model
 as that model's `limit.context` in the generated `opencode.json`, so OpenCode stops
 before exceeding it. Leave it blank to use OpenCode's own built-in default instead.

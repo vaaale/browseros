@@ -6,19 +6,25 @@ import { useOSStore } from "@/store/os-provider";
 import { VersionControls } from "./VersionControls";
 import { EventBell } from "./EventBell";
 import { ConflictLaunch } from "./ConflictLaunch";
+import { responseError } from "@/lib/http/response-error";
+import { AppRecordingIndicator } from "./AppRecordingIndicator";
 
 interface SessionData { multiUser: boolean; username: string | null; }
 
 function MultiUserControls() {
   const [session, setSession] = useState<SessionData | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
 
+  // A failed read leaves the controls hidden, as in standalone mode — but
+  // logged with its cause (console.error reaches the central log), so it is
+  // not mistaken for one.
   useEffect(() => {
     fetch("/api/system/session")
-      .then((r) => r.json())
-      .then((d) => {
-        setSession(d as SessionData);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await responseError(r));
+        setSession((await r.json()) as SessionData);
       })
-      .catch(() => {});
+      .catch((err: unknown) => console.error("topbar: session read failed:", err instanceof Error ? err.message : err));
   }, []);
 
   if (!session?.multiUser) return null;
@@ -26,8 +32,21 @@ function MultiUserControls() {
   const { username } = session;
   const avatarUrl = username ? `/avatar/${encodeURIComponent(username)}` : null;
 
+  // Only a logout the bastion confirmed leaves the page: one whose POST failed
+  // never cleared the session cookie, and the login page would then claim a
+  // logout that did not happen.
   const logout = async () => {
-    await fetch("/logout", { method: "POST" }).catch(() => {});
+    setLogoutError(null);
+    try {
+      const r = await fetch("/logout", { method: "POST" });
+      if (!r.ok) throw new Error(await responseError(r));
+    } catch (err) {
+      const cause = err instanceof Error ? err.message : String(err);
+      console.error("topbar: log out failed:", cause);
+      setLogoutError(cause);
+      return;
+    }
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- /app/login is the bastion's page, not a Next route: a full navigation is the point
     window.location.href = "/app/login";
   };
 
@@ -51,6 +70,11 @@ function MultiUserControls() {
             <span className="text-xs font-semibold">{username[0]?.toUpperCase()}</span>
           )}
         </a>
+      )}
+      {logoutError && (
+        <span role="alert" title={logoutError} className="text-red-300">
+          Log out failed
+        </span>
       )}
       <button
         type="button"
@@ -98,6 +122,7 @@ export function Topbar() {
         <VersionControls />
       </div>
       <div className="flex items-center gap-2 justify-self-end">
+        <AppRecordingIndicator />
         <ConflictLaunch />
         <EventBell />
         <Clock />

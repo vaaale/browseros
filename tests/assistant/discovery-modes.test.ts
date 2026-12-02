@@ -46,16 +46,16 @@ async function call(input: Record<string, unknown>): Promise<Record<string, unkn
 type Row = { id: string; description: string; reasons?: unknown[] };
 const idsOf = (o: Record<string, unknown>) => ((o.results ?? []) as Row[]).map((r) => r.id);
 
-let env: { cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 test.beforeEach(() => {
   env = useTestDataDir("discovery-modes");
   // Everything granted; Files + Gmail hidden, so both a small and a large group
   // are exercised.
   setInRunAgent(RUN_ID, agent(listCapabilities().map((c) => c.id), [...FILES, ...GMAIL]));
 });
-test.afterEach(() => {
+test.afterEach(async () => {
   clearInRunAgent(RUN_ID);
-  env.cleanup();
+  await env.cleanup();
 });
 
 // ── FR-024a / ADR-7: no schemas in the payload ──────────────────────────────

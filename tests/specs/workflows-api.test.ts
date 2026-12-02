@@ -24,36 +24,37 @@ async function detail(id: string) {
 test("the list reports LINKS and GATES separately", async () => {
   const { cleanup } = useTestDataDir("wf-api-list");
   try {
-    const specKit = (await list()).find((w) => w.id === "spec-kit");
+    const specKit = (await list()).find((w) => w.id === "spec-kit-bos");
     expect(specKit, "the built-in is always there").toBeTruthy();
-    expect(specKit!.phases).toBe(12);
-    expect(specKit!.links, "6 distinct pairs").toBe(6);
+    expect(specKit!.phases).toBe(13);
+    expect(specKit!.links, "8 distinct pairs").toBe(8);
     expect(specKit!.gates, "and ZERO enforced — the distinction the UI exists to show").toBe(0);
-    expect(specKit!.isolated).toBe(5);
+    expect(specKit!.isolated).toBe(4);
     expect(specKit!.customizable, "spec-kit declares no override surface").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("the detail carries a laid-out graph the client does not have to compute", async () => {
   const { cleanup } = useTestDataDir("wf-api-detail");
   try {
-    const { status, body } = await detail("spec-kit");
+    const { status, body } = await detail("spec-kit-bos");
     expect(status).toBe(200);
     const w = body.workflow!;
 
-    // Position is the pack's DECLARED order, not a dependency depth. Only 2 of
-    // spec-kit's 11 consecutive steps are backed by a dependency, so laying out
-    // by depth scattered a pipeline whose order is mostly conventional.
+    // Position is the pack's DECLARED order, not a dependency depth. Few of
+    // spec-kit's consecutive steps are backed by a dependency, so laying out by
+    // depth scattered a pipeline whose order is mostly conventional.
     const order = Object.fromEntries(w.nodes.map((n) => [n.id, n.order]));
     expect(order.constitution, "first in phases[]").toBe(0);
     expect(order.specify).toBe(1);
-    expect(order["ui-design"], "fourth, because the pack lists it fourth").toBe(3);
-    expect(order.design).toBe(4);
-    expect(order.review).toBe(5);
+    expect(order.checklist, "fourth, because the pack lists it fourth").toBe(3);
+    expect(order["ui-design"]).toBe(4);
+    expect(order.design).toBe(5);
+    expect(order.review).toBe(6);
     // ...and it keeps that place even though NOTHING depends on it.
-    expect(w.isolatedPhases.map((i) => i.id)).toContain("ui-design");
+    expect(w.isolatedPhases.map((i) => i.id)).toContain("checklist");
     expect(w.nodes.find((n) => n.id === "ui-design")!.optional, "the [X] in the request").toBe(true);
 
     // What the pack declared about a phase, not an interpretation (FR-020).
@@ -62,10 +63,10 @@ test("the detail carries a laid-out graph the client does not have to compute", 
     expect(w.nodes.find((n) => n.id === "analyze")!.writes, "declares nothing, shows nothing").toEqual([]);
     expect(w.nodes.find((n) => n.id === "ui-design")!.writes, "051's optional phase").toEqual(["mockup.html"]);
 
-    expect(w.isolatedPhases.map((i) => i.id).sort()).toEqual(["analyze", "constitution", "converge", "test", "ui-design"]);
+    expect(w.isolatedPhases.map((i) => i.id).sort()).toEqual(["analyze", "checklist", "constitution", "converge"]);
     expect(w.unreadable, "every reference in spec-kit is understood").toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -77,7 +78,7 @@ test("an unknown workflow is a 404 that names it, not an empty graph", async () 
     expect(body.error).toContain("no-such-workflow");
     expect(body.workflow, "an empty graph would render as 'this pipeline has no steps'").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -86,7 +87,7 @@ test("fork through the route, and it becomes a first-class workflow", async () =
   try {
     const res = await POST(new Request("http://t/api/workflows", {
       method: "POST",
-      body: JSON.stringify({ source: "spec-kit", id: "lean", label: "Lean" }),
+      body: JSON.stringify({ source: "spec-kit-bos", id: "lean", label: "Lean" }),
     }) as unknown as Parameters<typeof POST>[0]);
     expect(res.status).toBe(200);
 
@@ -94,8 +95,8 @@ test("fork through the route, and it becomes a first-class workflow", async () =
     const lean = all.find((w) => w.id === "lean")!;
     expect(lean, "listed beside the packs, not in a second category").toBeTruthy();
     expect(lean.owned, "and marked as the user's, with what it came from").toEqual({
-      from: "spec-kit",
-      fromVersion: (all.find((w) => w.id === "spec-kit"))!.version,
+      from: "spec-kit-bos",
+      fromVersion: (all.find((w) => w.id === "spec-kit-bos"))!.version,
       // 051 T021 — `rev` travels with the rest so the canvas can state the
       // revision it edited against. Fetching it at Save time instead would read
       // a NEWER revision than the one on screen, which is the concurrent
@@ -103,12 +104,12 @@ test("fork through the route, and it becomes a first-class workflow", async () =
       rev: 1,
       // FR-008 — drift, as a NOTICE. A fork freshly taken is level with its
       // source; the canvas only says anything when these disagree.
-      currentVersion: (all.find((w) => w.id === "spec-kit"))!.version,
+      currentVersion: (all.find((w) => w.id === "spec-kit-bos"))!.version,
       behind: false,
     });
-    expect(all.find((w) => w.id === "spec-kit")!.owned, "a pack's own is not owned").toBeUndefined();
+    expect(all.find((w) => w.id === "spec-kit-bos")!.owned, "a pack's own is not owned").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -119,18 +120,16 @@ test("the detail says HOW MANY phases BOS can describe, and names the driver ski
   // user was asking to see.
   const { cleanup } = useTestDataDir("wf-api-prompts");
   try {
-    const { status, body } = await detail("spec-kit");
+    const { status, body } = await detail("spec-kit-bos");
     expect(status).toBe(200);
     const w = body.workflow!;
-    expect(w.describedPhases, "8 of spec-kit's 12 declare a prompt; it uses no skills").toBe(8);
-    expect(w.phases).toBe(12);
-    expect(w.driverSkill).toBe("spec-kit-driver");
+    expect(w.describedPhases, "every one of spec-kit · BOS's 13 phases names its skill (091)").toBe(13);
+    expect(w.phases).toBe(13);
+    expect(w.driverSkill).toBe("speckit-bos-flavor");
     // And per node, so the canvas can mark it without a second request.
-    expect(w.nodes.filter((n) => n.hasInstructions)).toHaveLength(8);
-    expect(w.nodes.filter((n) => !n.hasInstructions).map((n) => n.id).sort())
-      .toEqual(["design", "review", "test", "ui-design"]);
+    expect(w.nodes.filter((n) => n.hasInstructions)).toHaveLength(13);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -140,10 +139,12 @@ test("a pack that declares NO prompts at all reports zero — the BMAD/OpenSpec 
   // descriptor rather than skipped, which keeps the assertion running everywhere.
   const { cleanup } = useTestDataDir("wf-api-no-prompts");
   try {
-    const { getMethod, registerMethod, __resetMethodsForTest } = await import("../../src/lib/specs/method/registry");
+    const { getMethod, registerMethod } = await import("../../src/lib/specs/method/registry");
     const { ensureBuiltinMethod } = await import("../../src/lib/specs/method/resolve");
     ensureBuiltinMethod();
-    const base = getMethod("spec-kit")!;
+    // A plain pack: not a flavor of anything (090).
+    const base = { ...getMethod("spec-kit-bos")! };
+    delete base.flavor;
     registerMethod({
       ...base,
       id: "promptless", label: "Promptless", builtin: false,
@@ -155,9 +156,8 @@ test("a pack that declares NO prompts at all reports zero — the BMAD/OpenSpec 
     expect(w.describedPhases, "zero, and that is the pack's design").toBe(0);
     expect(w.nodes.some((n) => n.hasInstructions)).toBe(false);
     expect(w.driverSkill, "so the UI can say WHERE the instructions actually are").toBe("promptless-driver");
-    __resetMethodsForTest();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -167,22 +167,22 @@ test("a fork whose source has moved on reports it — a fork must not be a SILEN
   // with judgement", which is an agent's job.
   const { cleanup } = useTestDataDir("wf-api-drift");
   try {
-    await POST(new Request("http://t/api/workflows", {
-      method: "POST", body: JSON.stringify({ source: "spec-kit", id: "lean" }),
+    const forked = await POST(new Request("http://t/api/workflows", {
+      method: "POST", body: JSON.stringify({ source: "spec-kit-bos", id: "lean" }),
     }) as unknown as Parameters<typeof POST>[0]);
+    expect(forked.status, "the fork itself must succeed, or there is no drift to report").toBe(200);
 
-    const { getMethod, registerMethod } = await import("../../src/lib/specs/method/registry");
-    const { __resetMethodsForTest } = await import("../../src/lib/specs/method/registry");
-    const moved = { ...getMethod("spec-kit")!, version: "9.9.9" };
-    registerMethod(moved);
+    const { getMethod, registerMethod, methodPackRoot } = await import("../../src/lib/specs/method/registry");
+    const moved = { ...getMethod("spec-kit-bos")!, version: "9.9.9" };
+    // BOS's built-in pack upgrading underneath the fork, by its own source (S2).
+    registerMethod(moved, methodPackRoot("spec-kit-bos"), "spec-kit", "builtin");
 
     const owned = (await list()).find((w) => w.id === "lean")!.owned!;
     expect(owned.fromVersion, "what it was taken at, unchanged").toBe("1.0.0");
     expect(owned.currentVersion, "and what exists now").toBe("9.9.9");
     expect(owned.behind).toBe(true);
-    __resetMethodsForTest();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -194,11 +194,12 @@ test("a fork whose source pack is UNINSTALLED still works, and says that instead
   // a fork from an override (SC-001).
   const { cleanup } = useTestDataDir("wf-api-source-gone");
   try {
-    const { getMethod, registerMethod, unregisterMethod, __resetMethodsForTest } =
-      await import("../../src/lib/specs/method/registry");
+    const { getMethod, registerMethod, unregisterMethod } = await import("../../src/lib/specs/method/registry");
     const { ensureBuiltinMethod } = await import("../../src/lib/specs/method/resolve");
     ensureBuiltinMethod();
-    registerMethod({ ...getMethod("spec-kit")!, id: "somepack", label: "Some pack", version: "2.0.0", builtin: false });
+    const plain = { ...getMethod("spec-kit-bos")! };
+    delete plain.flavor; // a plain pack, not a flavor (090)
+    registerMethod({ ...plain, id: "somepack", label: "Some pack", version: "2.0.0", builtin: false });
 
     await POST(new Request("http://t/api/workflows", {
       method: "POST", body: JSON.stringify({ source: "somepack", id: "mine" }),
@@ -211,9 +212,8 @@ test("a fork whose source pack is UNINSTALLED still works, and says that instead
     const owned = all.find((w) => w.id === "mine")!.owned!;
     expect(owned.currentVersion, "no source to compare against").toBeNull();
     expect(owned.behind, "and therefore NOT behind — there is nothing to be behind").toBe(false);
-    __resetMethodsForTest();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -228,7 +228,7 @@ test("a pack's workflow cannot be deleted, and says why", async () => {
     expect(body.error).toMatch(/comes from a pack/);
     expect(body.error, "and points at what WOULD work").toMatch(/Uninstall the pack/);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -236,7 +236,7 @@ test("deleting a fork removes it from the list", async () => {
   const { cleanup } = useTestDataDir("wf-api-delete-fork");
   try {
     await POST(new Request("http://t/api/workflows", {
-      method: "POST", body: JSON.stringify({ source: "spec-kit", id: "temp" }),
+      method: "POST", body: JSON.stringify({ source: "spec-kit-bos", id: "temp" }),
     }) as unknown as Parameters<typeof POST>[0]);
     expect((await list()).some((w) => w.id === "temp")).toBe(true);
 
@@ -244,6 +244,6 @@ test("deleting a fork removes it from the list", async () => {
     expect(res.status).toBe(200);
     expect((await list()).some((w) => w.id === "temp"), "gone from the registry too, not just from disk").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

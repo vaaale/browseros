@@ -1,13 +1,14 @@
 // REPRODUCTION: "the branch is showing for all repos in the BS tree".
 //
-// Every marketplace item lives in the SAME `user-apps` repository. Once that
+// Every item of a marketplace lives in the SAME repository (071: one of the
+// user's marketplaces, `user-marketplaces/<id>` — here `own`). Once that
 // repo is coupled to a feature branch, "this store is on branch X" is literally
 // true of every item in it — so a row that reports the branch it was read
 // through reports it on all of them at once. Eleven items, eleven badges, for a
 // change that concerns exactly one.
 //
 // The scope already records which item the branch is FOR
-// (`{ kind: "marketplace-item", itemId: "agentic-text-editor" }`). Nothing read
+// (`{ kind: "marketplace-item", marketplaceId, itemId: "agentic-text-editor" }`). Nothing read
 // it, so the tree could not tell the item being worked on from its ten
 // neighbours.
 //   npm run test:unit -- tests/specs/item-store-branch-badge.test.ts
@@ -19,6 +20,10 @@ import { execFileSync } from "child_process";
 import { useTestDataDir } from "../services/_test-env";
 import { specTree } from "../../src/lib/specs/pipeline";
 import type { SpecTreeNode } from "../../src/lib/specs/types";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+
+/** The user's marketplace every item here lives in (071). */
+const MARKETPLACE = "own";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -27,7 +32,7 @@ function git(cwd: string, args: string[]): string {
 /** An installed local item with a spec facet — the 035 symlink is what makes it
  *  installed, and item-stores.ts is what turns it into a store. */
 function installItem(dataDir: string, id: string): void {
-  const itemPath = join(dataDir, "user-apps", "items", id);
+  const itemPath = join(dataDir, "user-marketplaces", MARKETPLACE, "items", id);
   mkdirSync(join(itemPath, "spec"), { recursive: true });
   writeFileSync(join(itemPath, "spec", "spec.md"), `# ${id}\n\nA spec for ${id}.\n`);
   mkdirSync(join(dataDir, "system"), { recursive: true });
@@ -56,52 +61,48 @@ function itemsWithLiveBranch(tree: SpecTreeNode[]): string[] {
 test("a marketplace branch badges the item it is FOR — not every item sharing the repo", async () => {
   const { dir: dataDir, cleanup } = useTestDataDir("item-branch-badge");
   try {
-    const apps = join(dataDir, "user-apps");
-    mkdirSync(apps, { recursive: true });
-    git(apps, ["init", "-q", "-b", "master"]);
+    const apps = makeMarketplace(dataDir, MARKETPLACE);
     writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ items: [] }, null, 2));
     for (const id of ["agentic-text-editor", "lunar-lander", "terminal"]) installItem(dataDir, id);
     git(apps, ["add", "-A"]);
     git(apps, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "items"]);
 
     const branch = "bos/testfixture-agentic-editor-appearance";
-    scope(dataDir, branch, { kind: "marketplace-item", itemId: "agentic-text-editor" });
+    scope(dataDir, branch, { kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: "agentic-text-editor" });
 
     const tree = await specTree(branch);
     const badged = rowsWithLiveBranch(tree);
 
     // Over EVERY row, not just the items: a marketplace-item branch claims that
     // one item and nothing else — not user-specs, and not its ten neighbours in
-    // the same user-apps repo.
+    // the same marketplace repo.
     expect(badged, "only the item the branch is scoped to carries the branch").toEqual([
       "item-agentic-text-editor",
     ]);
 
     // The row the user is working in must still SAY the branch — the whole point
-    // of the badge is that a marketplace change branches user-apps and nothing
-    // else, so this is the only row that can report it at all.
+    // of the badge is that a marketplace change branches that marketplace and
+    // nothing else, so this is the only row that can report it at all.
     const worked = tree.find((g) => g.path === "item-agentic-text-editor");
     expect(worked?.liveBranch).toBe(branch);
     // ...and it is carried on the synthetic row too, which is what the sidebar
     // actually draws (item groups are flattened under one "User Apps" heading).
     expect(worked?.children?.[0]?.liveBranch).toBe(branch);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("a bos-core branch badges no item at all", async () => {
   const { dir: dataDir, cleanup } = useTestDataDir("item-branch-badge");
   try {
-    const apps = join(dataDir, "user-apps");
-    mkdirSync(apps, { recursive: true });
-    git(apps, ["init", "-q", "-b", "master"]);
+    const apps = makeMarketplace(dataDir, MARKETPLACE);
     writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ items: [] }, null, 2));
     installItem(dataDir, "lunar-lander");
     git(apps, ["add", "-A"]);
     git(apps, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "items"]);
 
-    // BOS's own source + user-specs. user-apps is not coupled, so no item is on
+    // BOS's own source + user-specs. No marketplace is coupled, so no item is on
     // this branch and claiming otherwise is simply false.
     scope(dataDir, "bos/testfixture-core-change", { kind: "bos-core" });
     const tree = await specTree("bos/testfixture-core-change");
@@ -112,33 +113,31 @@ test("a bos-core branch badges no item at all", async () => {
     // which is the one row that can report it.
     expect(rowsWithLiveBranch(tree)).toEqual(["user-specs"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test("an UNSCOPED branch does not pretend to know which item it is for", async () => {
   const { dir: dataDir, cleanup } = useTestDataDir("item-branch-badge");
   try {
-    const apps = join(dataDir, "user-apps");
-    mkdirSync(apps, { recursive: true });
-    git(apps, ["init", "-q", "-b", "master"]);
+    const apps = makeMarketplace(dataDir, MARKETPLACE);
     writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ items: [] }, null, 2));
     for (const id of ["lunar-lander", "terminal"]) installItem(dataDir, id);
     git(apps, ["add", "-A"]);
     git(apps, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "items"]);
 
-    // No scope recorded. user-apps IS coupled under the unscoped fallback, so
-    // every item is genuinely on the branch and none is distinguishable — badging
-    // all of them is the noise this test exists to prevent, and badging one would
-    // be a guess. Say nothing.
+    // No scope recorded. 071: an unscoped branch couples NO marketplace (before
+    // 071 the unscoped fallback coupled user-apps), so no item is on it — and
+    // even when every item was, none was distinguishable: badging all of them is
+    // the noise this test exists to prevent, and badging one would be a guess.
+    // Say nothing.
     scope(dataDir, "bos/testfixture-other", { kind: "bos-core" });
     const tree = await specTree("bos/testfixture-legacy-no-scope");
     expect(itemsWithLiveBranch(tree), "no item can be singled out without an itemId").toEqual([]);
     // The unscoped fallback claims user-specs and nothing else — same as
-    // bos-core. It is a weaker claim than the coupling (user-apps IS coupled),
-    // and deliberately so: naming every item would be noise, naming one a guess.
+    // bos-core.
     expect(rowsWithLiveBranch(tree)).toEqual(["user-specs"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

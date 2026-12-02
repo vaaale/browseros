@@ -12,8 +12,10 @@ import type { WebhookReceiveResult, WebhookSecrets, WebhookConfig } from "./type
 //
 // The handler is responsible for:
 //   - `verify(req, body, secrets, config)`: return true iff the request is
-//     authentic. Handlers may use `verifySignature` from `./verify.ts` (default
-//     HMAC scheme) or a custom scheme (Gmail JWT).
+//     authentic, false when it checked and refused it (→ 401). THROW when it
+//     could not check (→ logged, 503, the provider retries). Handlers may use
+//     `verifySignature` from `./verify.ts` (default HMAC scheme) or a custom
+//     scheme (Gmail JWT).
 //   - `receive(req, body, config)`: parse the payload and return a list of
 //     `IntegrationEvent`s to emit + an optional custom ack body.
 //
@@ -23,9 +25,11 @@ import type { WebhookReceiveResult, WebhookSecrets, WebhookConfig } from "./type
 
 export interface WebhookHandler {
   /**
-   * Return true iff the request is authentic. Called after the framework
-   * confirms the service is enabled + a config exists. Handlers should NOT
-   * modify state here — this is a pure predicate.
+   * Return true iff the request is authentic, false when it was checked and
+   * refused (the receiver answers 401). Throw when it could not be checked —
+   * a provider unreachable — and the receiver logs it and answers 503. Called
+   * after the framework confirms the service is enabled + a config exists.
+   * Handlers should NOT modify state here — this is a pure predicate.
    */
   verify(input: {
     req: NextRequest;
@@ -59,8 +63,15 @@ export interface WebhookHandler {
   onDisable?(input: { integrationId: string; serviceId: string }): Promise<void>;
 
   /**
-   * Optional lifecycle hook called by `rotateSecret` AFTER a new primary
-   * secret has been minted (the "rotate" / "Generate token" action).
+   * Optional lifecycle hook called whenever the set of ACCEPTED secrets
+   * changes (`reason`):
+   *  - `"rotated"` — by `rotateSecret`, AFTER a new primary has been minted
+   *    (the "rotate" / "Generate token" action);
+   *  - `"previous-expired"` — by the integrations daemon's sweep
+   *    (`retireExpiredPreviousSecrets`), once the replaced secret's grace
+   *    window (`PREVIOUS_SECRET_GRACE_MS`) is over. `secrets` no longer holds
+   *    `previous`; the store is updated only after this hook succeeds, so a
+   *    failure is retried by the next sweep rather than forgotten.
    *
    * Distinct from `onEnable`, and not a convenience: a MANUALLY registered
    * webhook enables with `mintSecret:false`, so its first token is minted
@@ -78,5 +89,6 @@ export interface WebhookHandler {
     serviceId: string;
     config: WebhookConfig | undefined;
     secrets: WebhookSecrets;
+    reason: "rotated" | "previous-expired";
   }): Promise<void>;
 }

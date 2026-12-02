@@ -1,6 +1,4 @@
 import "server-only";
-import Anthropic from "@anthropic-ai/sdk";
-import OpenAI from "openai";
 import {
   RENDER_A2UI_TOOL_DEF,
   BASIC_CATALOG_ID,
@@ -11,13 +9,15 @@ import {
   assembleOps,
   type A2UIValidationError,
 } from "@ag-ui/a2ui-toolkit";
-import { getProviderConfig, DEFAULT_MAX_TOKENS } from "@/lib/agent/provider";
-import { familyOf, normalizeApiBase } from "@/lib/agent/provider-meta";
-import { describeCatalogForPrompt } from "@/apps/ui-preview/catalog-schema";
+import { callModel } from "@/lib/agent/model-call";
+import { newMessageId } from "@/lib/assistant/messages";
+import { describeCatalogForPrompt } from "./catalog-schema";
 import { logger } from "@/lib/logging";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { parseJson } from "@/os/json-file";
 
 // A2UI generation service (025-ui-preview-a2ui-tools). Extracted from the old
-// `a2ui_render` tool: the LLM-driven generation of a validated A2UI v0.9
+// `a2ui_render` tool (since removed): the LLM-driven generation of a validated A2UI v0.9
 // operations envelope from a natural-language description, now consumed via an
 // API route by the UI Preview app's `ui_preview_generate`/`ui_preview_patch`
 // frontend tools (which generate AND render in one step) instead of being a
@@ -45,7 +45,7 @@ export interface A2UIGenerationResult {
 }
 
 // Full per-component prop schema derived at call time from the SAME zod schemas
-// src/apps/ui-preview/catalog.tsx renders with — see catalog-schema.ts.
+// src/components/a2ui/catalog.tsx renders with — see catalog-schema.ts.
 function bosDesignContext(): string {
   return `## What you are building
 You are composing an A2UI v0.9 component tree — NOT an HTML/CSS/JavaScript page.
@@ -92,6 +92,11 @@ Use these patterns whenever the request implies interaction:
   "Label: value" line, use a Row with a static label Text plus a second Text
   bound to the path.
 - **Links**: a Button action \`{"event": {"name": "openUrl", "context": {"url": "https://…"}}}\`.
+- **Sending the user's input** (forms, reviews, anything that asks the user
+  something): give the surface ONE Button that sends it, with the action
+  \`{"event": {"name": "submit", "context": {}}}\` — e.g. a "Send" button at the
+  bottom. The whole data model (every bound field) is handed to whoever asked
+  for the surface. Put anything that identifies the click in \`context\`.
 - **Tabs / multi-step wizards**: use the Tabs component (one entry per tab, each
   with its own \`child\`). Clicking a tab header switches it automatically. To make
   a **"Next"/"Back" button move between tabs**, bind the Tabs' \`activeTab\` to a
@@ -99,8 +104,16 @@ Use these patterns whenever the request implies interaction:
   setData action pointing at it. Example:
   \`{"id":"wizard","component":"Tabs","activeTab":{"path":"/step"},"activeTabPath":"/step","tabs":[{"title":"Register","child":"t0"},{"title":"Plan","child":"t1"},{"title":"Finish","child":"t2"}]}\`
   and a Next button inside tab 0: \`"action":{"event":{"name":"setData","context":{"target":"/step","value":1}}}\` (Back would use value 0). Each button hardcodes the index of the tab it goes to.
-Only "setData" and "openUrl" action names are handled; do not invent other
-action names (they will do nothing).
+Only "setData", "openUrl" and "submit" action names are handled; do not invent
+other action names (they will do nothing).
+
+## Content
+- **Text renders markdown** (headings, lists, bold, code, tables) in its default
+  variant — put long-form content in one Text rather than splitting it into
+  many. The h1..h5 and caption variants are plain text.
+- **Media from the user's files**: an Image, Video or AudioPlayer \`url\` may be
+  a path in the user's files, e.g. \`"/Videos/film/shot-01.mp4"\` or
+  \`"/Pictures/ref.png"\` — BOS loads it. Web URLs work too.
 
 ## BOS design constraints
 - Dark theme only — assume a dark host background.
@@ -108,44 +121,30 @@ action names (they will do nothing).
 - Keep the same surfaceId across iterations of the same design so updates replace it in place.`;
 }
 
-async function invokeSubagent(prompt: string, signal: AbortSignal): Promise<Record<string, unknown> | null> {
-  const c = await getProviderConfig();
-  if (familyOf(c.provider) === "anthropic") {
-    const client = new Anthropic({ apiKey: c.apiKey || "MISSING", baseURL: c.baseUrl || undefined });
-    const res = await client.messages.create(
-      {
-        model: c.model,
-        max_tokens: c.maxTokens ?? DEFAULT_MAX_TOKENS,
-        system: prompt,
-        messages: [{ role: "user", content: "Generate the UI now." }],
-        tools: [{ name: RENDER_TOOL.name, description: RENDER_TOOL.description, input_schema: RENDER_TOOL.parameters as Anthropic.Tool.InputSchema }],
-        tool_choice: { type: "tool", name: RENDER_TOOL.name },
-      },
-      { signal },
-    );
-    const block = res.content.find((b): b is Anthropic.Messages.ToolUseBlock => b.type === "tool_use");
-    return (block?.input as Record<string, unknown>) ?? null;
+/** The model's render-tool arguments — or, when it produced none it could
+ *  use, why not. The reason is fed back into the retry prompt, so it must say
+ *  what actually went wrong rather than "returned no components". */
+type SubagentReply = { args: Record<string, unknown> } | { problem: string };
+
+const NO_RENDER_CALL = "The model did not call the render tool.";
+
+async function invokeSubagent(prompt: string, signal: AbortSignal): Promise<SubagentReply> {
+  // The one model call (spec 056): streamed, the configured output budget
+  // sent, and a Responses-API provider called through the Responses API.
+  const result = await callModel({
+    system: prompt,
+    messages: [{ id: newMessageId(), role: "user", content: "Generate the UI now." }],
+    tools: [{ name: RENDER_TOOL.name, description: RENDER_TOOL.description, parameters: RENDER_TOOL.parameters as Record<string, unknown> }],
+    toolChoice: { name: RENDER_TOOL.name },
+    signal,
+  });
+  const call = result.toolCalls.find((c) => c.name === RENDER_TOOL.name);
+  if (!call) return { problem: NO_RENDER_CALL };
+  const parsed = parseJsonOrUndefined(call.arguments);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { problem: "The model's render-tool arguments were not a valid JSON object." };
   }
-  const client = new OpenAI({ apiKey: c.apiKey || "local", baseURL: c.baseUrl ? normalizeApiBase(c.baseUrl) : undefined });
-  const res = await client.chat.completions.create(
-    {
-      model: c.model,
-      messages: [
-        { role: "system", content: prompt },
-        { role: "user", content: "Generate the UI now." },
-      ],
-      tools: [{ type: "function", function: { name: RENDER_TOOL.name, description: RENDER_TOOL.description, parameters: RENDER_TOOL.parameters } }],
-      tool_choice: { type: "function", function: { name: RENDER_TOOL.name } },
-    },
-    { signal },
-  );
-  const call = res.choices?.[0]?.message?.tool_calls?.[0];
-  if (!call || call.type !== "function") return null;
-  try {
-    return JSON.parse(call.function.arguments) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  return { args: parsed as Record<string, unknown> };
 }
 
 function currentStateBlock(surfaceId: string, components: A2UIComponentSnapshot[]): string {
@@ -174,12 +173,9 @@ const E2E_PREFIX = "@@e2e ";
 function scriptedOperations(description: string): Record<string, unknown>[] | null {
   if (process.env.BOS_E2E_SCRIPTED !== "1") return null;
   if (!description.startsWith(E2E_PREFIX)) return null;
-  try {
-    const parsed = JSON.parse(description.slice(E2E_PREFIX.length)) as { operations?: unknown };
-    return Array.isArray(parsed.operations) ? (parsed.operations as Record<string, unknown>[]) : [];
-  } catch {
-    return [];
-  }
+  // A malformed directive is a broken TEST — never an empty envelope.
+  const parsed = parseJson(description.slice(E2E_PREFIX.length), "@@e2e A2UI directive") as { operations?: unknown };
+  return Array.isArray(parsed.operations) ? (parsed.operations as Record<string, unknown>[]) : [];
 }
 
 /** The surface id the given operations target (from any op payload carrying
@@ -195,21 +191,59 @@ function surfaceIdOf(operations: Record<string, unknown>[]): string | undefined 
   return undefined;
 }
 
+/** One line per value under `data`, as a JSON pointer and its type — arrays
+ *  by length and their first item, strings cut short: the model binds to the
+ *  paths and never needs the content itself. */
+function describeDataShape(value: unknown, pointer = "", lines: string[] = []): string[] {
+  const at = pointer || "/";
+  if (Array.isArray(value)) {
+    lines.push(`${at}: array of ${value.length}`);
+    if (value.length > 0) describeDataShape(value[0], `${pointer}/0`, lines);
+  } else if (value && typeof value === "object") {
+    if (pointer) lines.push(`${at}: object`);
+    for (const [k, v] of Object.entries(value)) describeDataShape(v, `${pointer}/${k}`, lines);
+  } else if (typeof value === "string") {
+    lines.push(`${at}: string, e.g. ${JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value)}`);
+  } else {
+    lines.push(`${at}: ${value === null ? "null" : typeof value}`);
+  }
+  return lines;
+}
+
+function dataBlock(data: Record<string, unknown>): string {
+  return `
+
+## Data
+The surface's data model is ALREADY set to the caller's data — its shape is:
+${describeDataShape(data).map((l) => `- ${l}`).join("\n")}
+Show this content by binding to these paths with {"path": "/…"} — never restate
+or copy it as literal text: the user must see it exactly as written. Repeat a
+component over an array with a List whose children are a template bound to the
+array. Bind each input to a NEW path of its own (e.g. a comment per item under
+\`/comments/<item id>\`), never to a path above.`;
+}
+
 async function runGeneration(params: {
   intent: "create" | "update";
   description: string;
   surfaceId: string;
   currentComponents?: A2UIComponentSnapshot[];
+  data?: Record<string, unknown>;
   signal: AbortSignal;
 }): Promise<A2UIGenerationResult> {
-  const { intent, description, surfaceId, currentComponents, signal } = params;
+  const { intent, description, surfaceId, currentComponents, data, signal } = params;
 
   const scripted = scriptedOperations(description);
-  if (scripted) return { ok: true, surfaceId: surfaceIdOf(scripted) ?? surfaceId, operations: scripted };
+  if (scripted) {
+    const resolved = surfaceIdOf(scripted) ?? surfaceId;
+    // The caller's data is bound whoever wrote the layout (FR-108).
+    const bound = data ? [...scripted, { version: "v0.9", updateDataModel: { surfaceId: resolved, path: "/", value: data } }] : scripted;
+    return { ok: true, surfaceId: resolved, operations: bound };
+  }
 
   const stateBlock = currentComponents?.length ? currentStateBlock(surfaceId, currentComponents) : "";
   const basePrompt = buildSubagentPrompt({
-    contextPrompt: `${bosDesignContext()}\n\n## Request\nSurface id: ${surfaceId}\nIntent: ${intent}\n${description}${stateBlock}`,
+    contextPrompt: `${bosDesignContext()}\n\n## Request\nSurface id: ${surfaceId}\nIntent: ${intent}\n${description}${stateBlock}${data ? dataBlock(data) : ""}`,
   });
 
   // Own the validate→retry loop (instead of the toolkit's runA2UIGenerationWithRecovery)
@@ -225,10 +259,12 @@ async function runGeneration(params: {
   let prompt = basePrompt;
   let lastErrors: A2UIValidationError[] = [];
   for (let attempt = 1; attempt <= MAX_A2UI_ATTEMPTS; attempt++) {
-    const args = await invokeSubagent(prompt, signal);
+    const reply = await invokeSubagent(prompt, signal);
+    const args = "args" in reply ? reply.args : undefined;
     const returned = Array.isArray(args?.components) ? (args!.components as Record<string, unknown>[]) : [];
     if (returned.length === 0) {
-      lastErrors = [{ code: "empty_components", path: "components", message: "The model returned no components." }];
+      const message = "problem" in reply ? reply.problem : "The model returned no components.";
+      lastErrors = [{ code: "empty_components", path: "components", message }];
       prompt = augmentPromptWithValidationErrors(basePrompt, lastErrors);
       continue;
     }
@@ -242,7 +278,9 @@ async function runGeneration(params: {
         surfaceId: resolvedSurfaceId,
         catalogId: BASIC_CATALOG_ID,
         components: returned,
-        data: (args!.data as Record<string, unknown>) ?? undefined,
+        // The caller's data, verbatim, when there is any — never the model's
+        // retelling of it (FR-108).
+        data: data ?? (args!.data as Record<string, unknown>) ?? undefined,
       }) as Record<string, unknown>[];
       return { ok: true, surfaceId: resolvedSurfaceId, operations };
     }
@@ -323,11 +361,19 @@ function mergeComponentsById(base: A2UIComponentSnapshot[], overlay: Record<stri
 }
 
 /** Generate a fresh A2UI surface from a natural-language description. */
-export function generateA2UI(params: { description: string; surfaceId?: string; signal: AbortSignal }): Promise<A2UIGenerationResult> {
+export function generateA2UI(params: {
+  description: string;
+  surfaceId?: string;
+  /** Content to show, set as the surface's data model verbatim; the model
+   *  only binds to it (Workflows US24, FR-108). */
+  data?: Record<string, unknown>;
+  signal: AbortSignal;
+}): Promise<A2UIGenerationResult> {
   return runGeneration({
     intent: "create",
     description: params.description,
     surfaceId: params.surfaceId?.trim() || A2UI_DEFAULT_SURFACE_ID,
+    ...(params.data ? { data: params.data } : {}),
     signal: params.signal,
   });
 }

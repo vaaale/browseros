@@ -18,6 +18,7 @@
 // every store bound to it, silently, on restart.
 
 import "server-only";
+import { orAbsent } from "@/os/path-exists";
 import * as specfs from "@/lib/dev/spec-fs";
 import { listStores } from "@/lib/specs/stores";
 import { listProjects } from "@/lib/specs/projects";
@@ -71,8 +72,11 @@ async function discover(
   // walk cannot see it. leafDirsFromPaths is the same leaf rule over git's
   // flat path list (leaf.ts) — NOT a second implementation.
   const onBranch = new Set<string>();
-  for (const branch of await listDraftBranches(storeRoot).catch(() => [] as string[])) {
-    const files = await listAllBranchFiles(storeRoot, branch).catch(() => [] as string[]);
+  // listDraftBranches contains its own failure (logged, none listed). A branch
+  // it listed whose files cannot be read is a real failure: swallowed, its
+  // units would simply not be reported, and the change would look safe.
+  for (const branch of await listDraftBranches(storeRoot)) {
+    const files = await listAllBranchFiles(storeRoot, branch);
     for (const dir of leafDirsFromPaths(files, descriptor)) {
       if (!dir || base.has(dir)) continue;
       if (projectId && dir !== projectId && !dir.startsWith(`${projectId}/`)) continue;
@@ -90,7 +94,7 @@ export async function walkUnits(storeId: string, rel: string, descriptor: Method
 }
 
 async function walk(storeId: string, rel: string, descriptor: MethodDescriptor, out: Set<string>): Promise<void> {
-  const entries = await specfs.listDir(`${storeId}/${rel}`).catch(() => []);
+  const entries = (await orAbsent(specfs.listDir(`${storeId}/${rel}`))) ?? [];
   if (isLeafListing(entries, descriptor)) {
     out.add(rel);
     return;
@@ -148,19 +152,4 @@ export function describePreflight(r: PreflightReport): string {
   }
   lines.push("", "Recommended: adopt a new method on a NEW store or Project rather than converting this one.");
   return lines.join("\n");
-}
-
-/** FR-010c — the upgrade trigger. Called when a pack re-registers with a
- *  descriptor that differs from the one its stores were bound to.
- *
- *  Returns the stores that would lose content. Nobody CHOSE an upgrade, so
- *  this holds and reports rather than applying: the caller must not proceed
- *  for any store in the returned list. */
-export async function preflightMethodUpgrade(
-  from: MethodDescriptor,
-  to: MethodDescriptor,
-  boundStoreIds: string[],
-): Promise<PreflightReport[]> {
-  const reports = await Promise.all(boundStoreIds.map((id) => preflightMethodChange(id, from, to).catch(() => null)));
-  return reports.filter((r): r is PreflightReport => r !== null && r.wouldOrphan);
 }

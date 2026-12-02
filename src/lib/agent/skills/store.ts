@@ -3,6 +3,9 @@ import { promises as fs } from "fs";
 import path from "path";
 import { dataDir } from "@/os/data-dir";
 import { writeFileAtomic } from "@/os/atomic-write";
+import { fsErrorAt } from "@/os/fs-error";
+import { orAbsent, pathExists } from "@/os/path-exists";
+import { logger } from "@/lib/logging";
 import { parseFrontmatter, buildFrontmatter, asString } from "@/lib/agent/subagents/markdown";
 import { reconcileInstalledItemAssets } from "@/system/marketplace/install/bundledAssets";
 import { archiveSeededDir, decideSeedAction, readSeedStamp, seedRev, writeSeedStamp } from "@/lib/agent/seed-sync";
@@ -210,13 +213,27 @@ async function archiveDroppedSeedSkills(seedIds: Set<string>): Promise<void> {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     if (seedIds.has(entry.name)) continue;
     const dirPath = path.join(skillsDir(), entry.name);
-    const action = decideSeedAction({
-      inSeed: false,
-      liveRev: await liveSkillRev(dirPath),
-      stamp: await readSeedStamp(dirPath),
-    });
-    if (action === "archive") await archiveSeededDir(dirPath, ARCHIVE_DIR, entry.name);
+    try {
+      const action = decideSeedAction({
+        inSeed: false,
+        liveRev: await liveSkillRev(dirPath),
+        stamp: await readSeedStamp(dirPath),
+      });
+      if (action === "archive") await archiveSeededDir(dirPath, ARCHIVE_DIR, entry.name);
+    } catch (err) {
+      leftAloneBySeeding(entry.name, err);
+    }
   }
+}
+
+/** Containment: a skill seeding cannot read is one it cannot judge, so it is
+ *  neither refreshed nor archived — and the rest are still reconciled. One
+ *  unreadable skill used to abort the whole pass, failing the lookup of an
+ *  unrelated skill with ITS error, and the pass never ran again. */
+function leftAloneBySeeding(id: string, err: unknown): void {
+  logger().warn("skills", `skill "${id}" could not be read; seeding leaves it alone`, {
+    error: (err as Error).message,
+  });
 }
 
 /** The ids `seed/skills/` currently ships, resolved the same way seeding does. */
@@ -249,23 +266,20 @@ async function ensureSeed(): Promise<void> {
   // exactly — see seed-sync.ts for why a stamp is needed to tell those apart.
   const entries = await fs.readdir(SEED_DIR, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
-    if (entry.isDirectory()) await seedFromDiskPath(path.join(SEED_DIR, entry.name));
+    if (!entry.isDirectory()) continue;
+    try {
+      await seedFromDiskPath(path.join(SEED_DIR, entry.name));
+    } catch (err) {
+      leftAloneBySeeding(entry.name, err);
+    }
   }
   await archiveDroppedSeedSkills(await listSeedSkillIds());
 
-  // 046 T008 / FR-008b — method packs' bundled skills.
-  //
-  // AFTER the archive above, and as its OWN step rather than riding
-  // reconcileInstalledItemAssets() below. That pass is memoized per data root
-  // and the AGENT store consumes it first (subagents/store.ts), so a skill
-  // archived here could never be re-seeded in the same process: the memo would
-  // already be resolved from before the archive ran. That is precisely the
-  // defect that would leave a deployment with the driver skill archived and
-  // nothing put back — Build Studio with no pipeline at all.
-  //
-  // Kind-scoped on purpose: the pack's AGENTS are discovered from its root in
-  // place (045 FR-001), never copied into data/agents/.
-  await seedMethodPackSkills();
+  // 073 — a method pack's skills are read in place from the pack
+  // (`skills/method-skills.ts`), never linked or copied here. What earlier BOS
+  // put here is removed — BOS's own links and untouched copies; a copy the
+  // user edited stays, as their library skill.
+  await removeMethodSkillsFromTheLibrary();
 
   // Marketplace items may bundle their own skills (040-okf-knowledge-base) —
   // reconciled here for the same reason the agent store does it: an
@@ -274,27 +288,15 @@ async function ensureSeed(): Promise<void> {
   await reconcileInstalledItemAssets();
 }
 
-/** Copy every registered method pack's bundled skills into `data/skills/`.
- *
- *  Skills are COPIED where agents are DISCOVERED. The asymmetry is real and
- *  deliberate: skill resolution has a single root today, so a pack skill has to
- *  land in it to be loadable at all, while agent discovery is already
- *  multi-root (045 FR-001). Converging the two on multi-root skills is the
- *  eventual fix; until then this step is what makes a pack's driver skill
- *  reachable, and it reconciles by the bundled-asset provenance contract
- *  (replace when untouched, conflict when diverged) rather than by `.seed-rev`. */
-async function seedMethodPackSkills(): Promise<void> {
-  const { listMethods, methodPackRoot } = await import("@/lib/specs/method/registry");
+/** Reconcile `data/skills/` against every registered method (073 FR-003). */
+async function removeMethodSkillsFromTheLibrary(): Promise<void> {
+  const { listMethods } = await import("@/lib/specs/method/registry");
   const { ensureBuiltinMethod } = await import("@/lib/specs/method/resolve");
-  const { seedPackBundledSkills } = await import("@/system/marketplace/install/bundledAssets");
+  const { removeMethodSkillsFromLibrary } = await import("@/system/marketplace/install/bundledAssets");
   ensureBuiltinMethod();
-  for (const method of listMethods()) {
-    const root = methodPackRoot(method.id);
-    if (!root) continue; // a descriptor registered without a source root has no skills to seed
-    await seedPackBundledSkills(root, method.id, method.version).catch(() => {
-      // Best-effort, like every other seeding step: a pack whose skills cannot
-      // be read must not stop the rest of the skill library from loading.
-    });
+  const kept = await removeMethodSkillsFromLibrary(listMethods().map((m) => m.id));
+  for (const id of kept) {
+    logger().warn("skills", `kept "${id}" as a library skill: it is a method pack's skill the user edited`, { id });
   }
 }
 
@@ -327,28 +329,27 @@ function fromMarkdown(id: string, src: string, extras: Partial<Pick<Skill, "scri
   };
 }
 
-async function pathExists(p: string): Promise<boolean> {
-  try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
-  }
+/** A filesystem error from inside skill `id`'s directory, naming the path
+ *  within the skill instead of the host path — an agent handed the host path
+ *  takes it to file_read, which only sees the VFS (fs-error.ts). */
+function skillFsError(err: unknown, id: string, dirPath: string, relPath = ""): unknown {
+  const host = (err as NodeJS.ErrnoException).path;
+  const rel = host ? path.relative(dirPath, host) : relPath;
+  return fsErrorAt(err, rel && !rel.startsWith("..") ? `'${rel}' in skill "${id}"` : `in skill "${id}"`);
 }
 
+/** NOT a skip on failure: the writer removes every asset missing from what was
+ *  read, so a file left out here because it could not be read was deleted by
+ *  the next edit to any other part of the skill. Only one that is gone is. */
 async function readAssetsDir(dir: string): Promise<SkillAsset[]> {
   if (!(await pathExists(dir))) return [];
   const files = (await fs.readdir(dir)).filter((f) => !f.startsWith("."));
   const out: SkillAsset[] = [];
   for (const name of files.sort()) {
     const full = path.join(dir, name);
-    try {
-      const stat = await fs.stat(full);
-      if (!stat.isFile()) continue;
-      out.push({ name, content: await fs.readFile(full, "utf8") });
-    } catch {
-      /* skip */
-    }
+    const stat = await orAbsent(fs.stat(full));
+    if (!stat?.isFile()) continue;
+    out.push({ name, content: await fs.readFile(full, "utf8") });
   }
   return out;
 }
@@ -425,7 +426,7 @@ async function writeSkillFiles(dir: string, files: SkillAsset[] | undefined): Pr
 async function writeAssetsDir(dir: string, assets: SkillAsset[] | undefined): Promise<void> {
   if (assets === undefined) return;
   await fs.mkdir(dir, { recursive: true });
-  const existing = (await fs.readdir(dir).catch(() => [])).filter((f) => !f.startsWith("."));
+  const existing = (await fs.readdir(dir)).filter((f) => !f.startsWith("."));
   const keep = new Set(assets.map((a) => safeAssetName(a.name)));
   for (const name of existing) {
     if (!keep.has(name)) await fs.rm(path.join(dir, name), { force: true, recursive: true });
@@ -437,24 +438,33 @@ async function writeAssetsDir(dir: string, assets: SkillAsset[] | undefined): Pr
 }
 
 async function listSkillIds(): Promise<string[]> {
-  const names = await fs.readdir(skillsDir()).catch(() => [] as string[]);
+  const names = (await orAbsent(fs.readdir(skillsDir()))) ?? [];
   const ids = new Set<string>();
   for (const name of names) {
     if (name.startsWith(".")) continue;
     const full = path.join(skillsDir(), name);
-    let stat;
     try {
-      stat = await fs.stat(full);
-    } catch {
-      continue;
-    }
-    if (stat.isDirectory()) {
-      if (await pathExists(path.join(full, SKILL_FILE))) ids.add(name);
-    } else if (stat.isFile() && name.endsWith(".md")) {
-      ids.add(name.replace(/\.md$/, ""));
+      // Absent: a link to an uninstalled item's skill.
+      const stat = await orAbsent(fs.stat(full));
+      if (stat?.isDirectory()) {
+        if (await pathExists(path.join(full, SKILL_FILE))) ids.add(name);
+      } else if (stat?.isFile() && name.endsWith(".md")) {
+        ids.add(name.replace(/\.md$/, ""));
+      }
+    } catch (err) {
+      leftOutOfLibrary(name, err);
     }
   }
   return [...ids];
+}
+
+/** Containment, not absence: one skill that cannot be read must not take the
+ *  library — and with it every agent's prompt — down with it. It is left out,
+ *  and the log says which and why. */
+function leftOutOfLibrary(id: string, err: unknown): void {
+  logger().warn("skills", `skill "${id}" could not be read; it is left out of the library`, {
+    error: (err as Error).message,
+  });
 }
 
 /**
@@ -483,16 +493,36 @@ function readOnlySkillError(id: string, sourceItemId?: string): Error {
 }
 
 async function readSkillById(id: string, withAssets: boolean): Promise<Skill | undefined> {
+  try {
+    return await readSkillFrom(id, withAssets);
+  } catch (err) {
+    throw skillFsError(err, id, path.join(skillsDir(), id));
+  }
+}
+
+/** Read the skill in directory `dir` (`<dir>/SKILL.md`), or undefined when it
+ *  has none. THE skill reader: the library (`data/skills/<id>`) and a method's
+ *  own root (`<pack>/skills/<id>`, 073) both read through it. */
+export async function readSkillAt(dir: string, id: string, withAssets: boolean): Promise<Skill | undefined> {
+  const dirFile = path.join(dir, SKILL_FILE);
+  if (!(await pathExists(dirFile))) return undefined;
+  const extras: Partial<Pick<Skill, "scripts" | "references" | "files">> = {};
+  if (withAssets) {
+    extras.scripts = await readAssetsDir(path.join(dir, SCRIPTS_DIR));
+    extras.references = await readAssetsDir(path.join(dir, REFERENCES_DIR));
+    extras.files = await readSkillFiles(dir);
+  }
+  try {
+    return fromMarkdown(id, await fs.readFile(dirFile, "utf8"), extras);
+  } catch (err) {
+    throw skillFsError(err, id, dir);
+  }
+}
+
+async function readSkillFrom(id: string, withAssets: boolean): Promise<Skill | undefined> {
   const dirPath = path.join(skillsDir(), id);
-  const dirFile = path.join(dirPath, SKILL_FILE);
-  if (await pathExists(dirFile)) {
-    const extras: Partial<Pick<Skill, "scripts" | "references" | "files">> = {};
-    if (withAssets) {
-      extras.scripts = await readAssetsDir(path.join(dirPath, SCRIPTS_DIR));
-      extras.references = await readAssetsDir(path.join(dirPath, REFERENCES_DIR));
-      extras.files = await readSkillFiles(dirPath);
-    }
-    const skill = fromMarkdown(id, await fs.readFile(dirFile, "utf8"), extras);
+  const skill = await readSkillAt(dirPath, id, withAssets);
+  if (skill) {
     const { readOnly, sourceItemId } = await skillLinkInfo(id);
     if (readOnly) {
       skill.readOnly = true;
@@ -532,8 +562,8 @@ export async function listSkills(): Promise<Skill[]> {
     try {
       const s = await readSkillById(id, false);
       if (s) skills.push(s);
-    } catch {
-      /* skip */
+    } catch (err) {
+      leftOutOfLibrary(id, err);
     }
   }
   return skills;
@@ -575,12 +605,20 @@ async function skillDir(idOrName: string): Promise<string | undefined> {
 export async function readSkillFile(idOrName: string, relPath: string): Promise<string> {
   const dir = await skillDir(idOrName);
   if (!dir) throw new Error(`No skill "${idOrName}" (or it has no bundled files).`);
+  return readSkillFileIn(dir, relPath, idOrName);
+}
+
+/** `readSkillFile` for a skill already resolved to its directory (a method's
+ *  own root, 073). Same path guard. */
+export async function readSkillFileIn(dir: string, relPath: string, idOrName: string): Promise<string> {
   const abs = path.resolve(dir, relPath);
   const rel = path.relative(dir, abs);
   if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error(`Path escapes skill directory: ${relPath}`);
   }
-  return fs.readFile(abs, "utf8");
+  return fs.readFile(abs, "utf8").catch((err: unknown) => {
+    throw skillFsError(err, idOrName, dir, relPath);
+  });
 }
 
 /** List a skill's bundled files (relative paths, excluding SKILL.md itself) so
@@ -588,10 +626,15 @@ export async function readSkillFile(idOrName: string, relPath: string): Promise<
 export async function listSkillFiles(idOrName: string): Promise<string[]> {
   const base = await skillDir(idOrName);
   if (!base) return [];
+  return listSkillFilesIn(base, idOrName);
+}
+
+/** `listSkillFiles` for a skill already resolved to its directory (073). */
+export async function listSkillFilesIn(base: string, idOrName: string): Promise<string[]> {
   const root: string = base;
   const out: string[] = [];
   async function walk(d: string): Promise<void> {
-    const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => []);
+    const entries = await fs.readdir(d, { withFileTypes: true });
     for (const e of entries) {
       if (e.name.startsWith(".")) continue;
       const full = path.join(d, e.name);
@@ -599,7 +642,11 @@ export async function listSkillFiles(idOrName: string): Promise<string[]> {
       else if (!(d === root && e.name === SKILL_FILE)) out.push(path.relative(root, full));
     }
   }
-  await walk(root);
+  try {
+    await walk(root);
+  } catch (err) {
+    throw skillFsError(err, idOrName, root);
+  }
   return out.sort();
 }
 
@@ -610,12 +657,42 @@ export async function listSkillFiles(idOrName: string): Promise<string[]> {
 export async function stageSkillFiles(idOrName: string, destDir: string): Promise<boolean> {
   const dir = await skillDir(idOrName);
   if (!dir) return false;
+  await stageSkillDir(dir, destDir);
+  return true;
+}
+
+/** `stageSkillFiles` for a skill already resolved to its directory (073). */
+export async function stageSkillDir(dir: string, destDir: string): Promise<void> {
   await fs.mkdir(destDir, { recursive: true });
   // dereference: a symlinked (item-installed) skill must be staged as REAL
   // files — reproducing the link in a sandbox leaves `../system/<id>/…`
   // resolving to nothing, and every script path in the skill breaks.
   await fs.cp(dir, destDir, { recursive: true, dereference: true });
-  return true;
+}
+
+/**
+ * Why `name` cannot become a NEW skill, or undefined when it can. `saveSkill`
+ * is create-or-replace by the id it slugs from the name, so a caller that means
+ * "create" — the slow loop's `skill_create`, whose name comes from a model
+ * reading transcript text — must ask first:
+ *   - the id (or name) is a library skill's already — seeded, the user's, an
+ *     agent's or an installed item's: saving would replace it;
+ *   - the id is a method pack's skill's: a library skill of that id is served
+ *     instead of it to every run not working in that method (resolveRunSkill).
+ */
+export async function newSkillConflict(name: string): Promise<string | undefined> {
+  const id = slugify(name);
+  const existing = (await getSkill(id)) ?? (await getSkill(name));
+  if (existing) return `a skill "${existing.id}" already exists — it would be replaced`;
+  const { listMethods } = await import("@/lib/specs/method/registry");
+  const { ensureBuiltinMethod } = await import("@/lib/specs/method/resolve");
+  const { methodSkill } = await import("./method-skills");
+  ensureBuiltinMethod();
+  for (const m of listMethods()) {
+    const hit = await methodSkill(m.id, id, false);
+    if (hit) return `"${hit.skill.id}" is a skill of the method ${m.label} ("${m.id}") — a library skill of that id would shadow it`;
+  }
+  return undefined;
 }
 
 export async function saveSkill(input: {
@@ -705,6 +782,99 @@ function withEditedSubFile(skill: Skill, hit: SubFile, content: string): Pick<Sk
     // Untouched unless the edit landed there — see the `files` note on saveSkill.
     ...(hit.kind === "files" ? { files: replaceAt(skill.files) } : {}),
   };
+}
+
+/** The asset arrays for a CREATE-or-replace of one bundled file.
+ *
+ *  An existing file goes through `withEditedSubFile` unchanged; a NEW one is
+ *  routed to the array its path belongs to by the same rule `subFilesOf`
+ *  flattens — `scripts/<name>` and `references/<name>` to their arrays as BARE
+ *  names, everything else to `files` as the relative path it was given. */
+function withUpsertedSubFile(
+  skill: Skill,
+  rel: string,
+  content: string,
+): Pick<Skill, "scripts" | "references" | "files"> | { error: string } {
+  const hit = subFilesOf(skill).find((f) => f.rel === rel);
+  if (hit) return withEditedSubFile(skill, hit, content);
+
+  const segments = rel.split("/");
+  for (const [kind, dir] of [
+    ["scripts", SCRIPTS_DIR],
+    ["references", REFERENCES_DIR],
+  ] as const) {
+    if (segments[0] !== dir) continue;
+    // `scripts/` and `references/` are FLAT: `writeAssetsDir` writes bare names
+    // and `readSkillFiles` skips both directories entirely, so a nested path
+    // under one has nowhere to live. Refused by name rather than silently
+    // flattened into `<dir>/<basename>`, which is a file the caller did not ask
+    // for and would overwrite.
+    if (segments.length !== 2 || !segments[1]) {
+      return {
+        error: `"${rel}" is nested under ${dir}/, which holds flat file names only — use ${dir}/<name>, or put it under another directory.`,
+      };
+    }
+    const added = [...(skill[kind] ?? []), { name: segments[1], content }];
+    return {
+      scripts: kind === "scripts" ? added : skill.scripts,
+      references: kind === "references" ? added : skill.references,
+      // Left out, so `writeSkillFiles` leaves the rest of the directory alone —
+      // see the `files` note on saveSkill.
+    };
+  }
+  // The whole array, not just the addition: `writeSkillFiles` removes every
+  // tracked file the array no longer carries.
+  return { scripts: skill.scripts, references: skill.references, files: [...(skill.files ?? []), { name: rel, content }] };
+}
+
+/**
+ * Write ONE bundled file of a skill by relative path: created when absent,
+ * fully replaced when present.
+ *
+ * The create-or-replace primitive `patchSkill` structurally cannot be — it
+ * replaces found text, so a reference document that does not exist yet has no
+ * anchor to aim at. Together they are the write half of the read surface
+ * (`readSkillFile`/`listSkillFiles`), which could always reach every bundled
+ * file while the write path stopped at the SKILL.md body.
+ *
+ * Errors come back through the return value, like `patchSkill`'s: this is the
+ * LLM tool surface and the model needs the reason — above all the read-only
+ * skill's "duplicate it to edit it" — in-band.
+ */
+export async function upsertSkillFile(
+  idOrName: string,
+  relPath: string,
+  content: string,
+): Promise<Skill | { error: string }> {
+  const skill = await getSkill(idOrName);
+  if (!skill) return { error: `No skill "${idOrName}".` };
+  if (skill.readOnly) return { error: readOnlySkillError(skill.id, skill.sourceItemId).message };
+
+  let rel: string;
+  try {
+    rel = safeRelPath(relPath);
+  } catch (err) {
+    // Bound, not discarded (this file is in eslint's BASELINE, so the rule will
+    // not catch a swallow here): safeRelPath's message already names the
+    // offending path, and the model is the one that has to correct it.
+    return { error: (err as Error).message };
+  }
+  if (rel === SKILL_FILE) {
+    return {
+      error: `${SKILL_FILE} is the skill's own instructions, not a bundled file — edit it with skill_patch, or rewrite the skill with skill_save.`,
+    };
+  }
+
+  const assets = withUpsertedSubFile(skill, rel, content);
+  if ("error" in assets) return assets;
+  return saveSkill({
+    name: skill.name,
+    description: skill.description,
+    whenToUse: skill.whenToUse,
+    score: skill.score,
+    content: skill.content,
+    ...assets,
+  });
 }
 
 /**

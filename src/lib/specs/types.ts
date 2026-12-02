@@ -1,6 +1,10 @@
 // Framework-free types for the Build Studio spec subsystem. Keep free of Node
 // and React imports so it is safe to use on both server and client.
 
+import type { StoreKind } from "./store-kind";
+import type { AppTarget, AppTargetMismatch } from "./app-target";
+import type { EdgeKind } from "./method/graph";
+
 /** A phase id. Free-form since 045: the compile-time union that used to live
  *  here named spec-kit's nine phases, which meant every new framework needed a
  *  code change to add one (FR-005/SC-003). Phase ids now come from the active
@@ -38,6 +42,15 @@ export interface Artifact {
   path: string;
 }
 
+/** A unit's workflow as a graph (088): what Build Studio's header draws. */
+export interface UnitPhaseGraph {
+  /** `workflowGraph` over the descriptor the unit was evaluated with. */
+  edges: { from: PhaseId; to: PhaseId; kind: EdgeKind }[];
+  /** Per phase. `artifact`: the store-prefixed path of the first unit-scoped
+   *  file the phase writes that EXISTS, so a click never opens nothing. */
+  phases: Record<PhaseId, { optional: boolean; artifact?: string }>;
+}
+
 export interface Specification {
   /** Path from the store root to the feature leaf — a Project id, any plain
    *  organizational sub-folders, and the NNN-slug, e.g. "bos/001-build-studio"
@@ -53,7 +66,20 @@ export interface Specification {
   path: string;
   artifacts: Artifact[];
   phases: PipelinePhase[];
+  /** What THIS unit's method calls each state (047: OpenSpec's `pending` is
+   *  "Available") — from the descriptor the unit was evaluated with, never the
+   *  default method's or its store's. */
+  stateLabels: Record<PhaseState, string>;
+  /** Its phases' graph, from the same descriptor (088). Empty when
+   *  `phasesError` says that descriptor could not be built. */
+  graph: UnitPhaseGraph;
+  /** Why there are no phases: the unit's own workflow could not be resolved
+   *  (085 — an OpenSpec change naming a schema that does not exist). */
+  phasesError?: string;
   taskProgress?: { done: number; total: number };
+  /** What its requirements say it builds (`**App Target**:`), and — when that
+   *  disagrees with its store or the branch it is listed for — why (089). */
+  appTarget?: { value: AppTarget; mismatch?: AppTargetMismatch };
   /** Set when this specification only reflects a draft `bos/*` branch (020) —
    *  mirrors SpecTreeNode's `branch`. Absent for a base-store specification. */
   branch?: string;
@@ -82,6 +108,9 @@ export interface SpecTreeNode {
    *  marketplace's display name — so the UI can show it without a second
    *  round-trip. Absent for non-item groups. */
   originLabel?: string;
+  /** For an "item"-owned group: which of the user's marketplaces it lives in
+   *  (071) — the heading Build Studio lists it under. */
+  marketplaceId?: string;
   /** Set on a "group" node whose store names a method that is not installed
    *  (046/045 FR-016). The group still renders, carrying the method id, so the
    *  cause is visible — a store that simply vanishes reads as data loss. */
@@ -113,7 +142,7 @@ export interface SpecTreeNode {
    *  branch here" means something — it is a repository BOS drives, with its own
    *  `prj/*` branches — and the UI cannot infer that from the derived fields,
    *  which a project shares with `user-specs`. */
-  storeKind?: "system" | "user-specs" | "marketplace" | "item" | "arbitrary";
+  storeKind?: StoreKind;
   /** 047 US4/FR-006 — set on a node that IS a declared section root. Three
    *  sections with different meanings render in one tree, and `specs/` (current
    *  truth) is not a peer of `changes/` (a proposal): without a visible
@@ -131,13 +160,13 @@ export interface SpecTreeNode {
    *  worktree, the same place writes go, so it is deliberately NOT `branch`
    *  (which means "read-only preview of someone else's draft").
    *
-   *  It exists because nothing said so. A marketplace change branches user-apps
-   *  and only user-apps, every OTHER store showed a branch badge, and the one
+   *  It exists because nothing said so. A marketplace change branches that marketplace
+   *  and only it, every OTHER store showed a branch badge, and the one
    *  store the work was actually happening in showed none — reading, correctly,
    *  as "my branch went everywhere except where I wanted it". */
   liveBranch?: string;
   /** Set on an item store's row when the active branch does NOT couple
-   *  user-apps, carrying why. The row then shows base content: truthful, and
+   *  its marketplace, carrying why. The row then shows base content: truthful, and
    *  the alternative is an empty store or a failed tree. */
   offBranch?: string;
   children?: SpecTreeNode[];
@@ -146,6 +175,6 @@ export interface SpecTreeNode {
 // 045 T007 deleted ARTIFACT_FILES from here. It hardcoded spec-kit's artifact
 // names as THE artifact names, and its only consumer was byArtifactOrder.
 // Display order now comes from the active descriptor's `artifactOrder` — see
-// seed/method-packs/spec-kit/method.json, which reproduces this exact list including
+// seed/method-packs/spec-kit/flavors/bos/method.json, which reproduces this exact list including
 // its OMISSIONS: design.md and test-results.md were never in it, so both fall
 // to a `99 -> localeCompare` tail that 23 live features depend on.

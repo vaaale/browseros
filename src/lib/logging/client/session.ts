@@ -21,8 +21,10 @@ export function getSessionId(): string {
     }
     cached = id;
     return id;
-  } catch {
-    // Private mode / storage blocked: fall back to an in-memory id for this load.
+  } catch (err) {
+    // Private mode / storage blocked (a DOMException — SecurityError or a full
+    // quota): fall back to an in-memory id for this load. Anything else is a bug.
+    if (!(err instanceof DOMException)) throw err;
     cached = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     return cached;
   }

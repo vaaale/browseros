@@ -54,6 +54,12 @@ function toOriginList(raw: string): string {
     .join(";");
 }
 
+/** Whether this environment has declared that Chromium's sandbox cannot run
+ *  here — `BOS_CHROMIUM_NO_SANDBOX=1`, set by the BOS image. Read per call. */
+function chromiumSandboxUnavailable(): boolean {
+  return process.env.BOS_CHROMIUM_NO_SANDBOX === "1";
+}
+
 /**
  * Resolve the configured storage state path, or null when unset.
  *
@@ -77,7 +83,7 @@ function resolveStorageState(raw: string | undefined): string | null {
  */
 export async function getBrowserAutomationStatus(): Promise<BrowserAutomationStatus> {
   const outputVfsDir = SCREENSHOTS_VFS_DIR;
-  const outputHostDir = hostPath(outputVfsDir);
+  const outputHostDir = await hostPath(outputVfsDir);
   const base = { outputHostDir, outputVfsDir };
 
   const reg = getRegistration("browser-automation");
@@ -146,12 +152,14 @@ export async function getBrowserAutomationStatus(): Promise<BrowserAutomationSta
   // fragments read as separate flags.
   const userAgent = (cfg.userAgent || "").trim();
   if (userAgent) args.push("--user-agent", userAgent);
-  // The user container has no CAP_SYS_ADMIN and no seccomp override for
-  // Chromium's own setuid sandbox, so it fails to initialize without this —
-  // observed as browser processes crashing/wedging on launch (never a clean
-  // error), which piled up as zombies and made agent browser-tool calls hang
-  // for minutes waiting on a wedged process instead of failing fast.
-  args.push("--no-sandbox");
+  // Chromium's sandbox is what stands between a page the agent was sent to and
+  // the host BOS runs on, so it is switched off only where it cannot start:
+  // the BOS user container has no CAP_SYS_ADMIN and no seccomp override for
+  // it, and there the browser crashed/wedged at launch (never a clean error),
+  // piling up zombies and hanging browser-tool calls for minutes. The image
+  // says so with BOS_CHROMIUM_NO_SANDBOX=1 (Dockerfile); everywhere else the
+  // sandbox stays on (tests/assistant/browser-automation-sandbox.test.ts).
+  if (chromiumSandboxUnavailable()) args.push("--no-sandbox");
   // Reuse the installed Playwright Chromium (the MCP server otherwise wants a
   // separate chrome-for-testing build). The probe resolves the bundled binary.
   if (caps.chromiumExecutable) args.push("--executable-path", caps.chromiumExecutable);
@@ -173,13 +181,4 @@ export async function getBrowserAutomationStatus(): Promise<BrowserAutomationSta
     browser: true,
     server: { name: "browser-automation", transport: "stdio", command, args },
   };
-}
-
-/**
- * The Playwright MCP server config, or null when automation is disabled or no
- * browser is available (graceful degrade). Kept for the legacy CopilotKit
- * runtime path (agent/runtime.ts); new code should use the session layer.
- */
-export async function getBrowserAutomationServer(): Promise<McpServerConfig | null> {
-  return (await getBrowserAutomationStatus()).server;
 }

@@ -95,8 +95,50 @@ test.describe("resolveCredential", () => {
     }
   });
 
+  // Two users holding the same secret hash: routing took the first match in
+  // directory order, so whichever user sorted first received the other's
+  // traffic (`for (const username of entries) { … if (match) return … }`).
+  // Every user writes their own credentials-index.json, so one user can plant
+  // another's hash — or a collision can happen — and a secret that names two
+  // owners names none: it is refused, and the refusal is logged by user.
+  test("refuses a secret whose hash is held by more than one user", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    try {
+      const shared = "secret-held-twice";
+      for (const user of ["alice", "mallory"]) {
+        await writeIndex(root, user, {
+          [sha256(shared)]: { service: "example-protocol", createdAt: new Date().toISOString() },
+        });
+      }
+      await expect(resolveCredential(shared, root)).resolves.toBeNull();
+      expect(errors.some((e) => e.includes("alice") && e.includes("mallory"))).toBe(true);
+      expect(errors.join("\n")).not.toContain(sha256(shared));
+      expect(errors.join("\n")).not.toContain(shared);
+    } finally {
+      console.error = originalError;
+      await cleanup();
+    }
+  });
+
   test("returns null (not throw) when the users root itself doesn't exist", async () => {
     const missingRoot = path.join(os.tmpdir(), `bos-cred-routing-missing-${randomBytes(6).toString("hex")}`);
     await expect(resolveCredential("whatever", missingRoot)).resolves.toBeNull();
+  });
+
+  // Only "no users root" is "no match". Any other failure to list it (here:
+  // it is not a directory) was a silent null too, so every headless client and
+  // webhook got a 401 — "your credential is wrong" — with nothing logged.
+  test("throws, naming it, when the users root exists but cannot be listed", async () => {
+    const { root, cleanup } = await makeUsersRoot();
+    try {
+      const notADir = path.join(root, "users-root-is-a-file");
+      await fs.writeFile(notADir, "");
+      await expect(resolveCredential("whatever", notADir)).rejects.toThrow(notADir);
+    } finally {
+      await cleanup();
+    }
   });
 });

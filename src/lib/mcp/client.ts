@@ -2,34 +2,26 @@ import "server-only";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { BosStdioClientTransport } from "./stdio-transport";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ClientCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig, McpProbeResult } from "./types";
 import type { Attachment } from "@/lib/assistant/messages";
-import { encodeMcpUi } from "./ui";
-
-// CopilotKit's expected MCP client shape (see @copilotkit/runtime mcp-tools-utils).
-interface CopilotMcpTool {
-  description?: string;
-  schema?: { parameters?: { properties?: Record<string, unknown>; required?: string[]; jsonSchema?: Record<string, unknown> } };
-  execute(params: unknown): Promise<unknown>;
-}
-export interface CopilotMcpClient {
-  tools(): Promise<Record<string, CopilotMcpTool>>;
-  close?(): Promise<void>;
-}
+import type { McpUiPayload } from "./ui";
+import { parseUrlOrNull } from "@/lib/safe-parse";
+import { logger } from "@/lib/logging";
 
 const CONNECT_TIMEOUT_MS = 8000;
 // Spawning a stdio server (e.g. `claude mcp serve`) can take longer to boot.
 const STDIO_CONNECT_TIMEOUT_MS = 30_000;
+let stdioConnectTimeoutMs = STDIO_CONNECT_TIMEOUT_MS;
 
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)),
-  ]);
+/** Test seam: a stdio connect's bound (a 30 s wait has no place in the unit
+ *  suite). `null` restores it. */
+export function _setStdioConnectTimeoutMsForTests(ms: number | null): void {
+  stdioConnectTimeoutMs = ms ?? STDIO_CONNECT_TIMEOUT_MS;
 }
+
 
 function label(cfg: McpServerConfig): string {
   return cfg.name || cfg.endpoint || cfg.command || "mcp";
@@ -47,11 +39,14 @@ function stdioTransport(cfg: McpServerConfig): Transport {
     args = parts.slice(1);
   }
   if (!command) throw new Error('stdio transport requires a command (e.g. "docker" or "claude mcp serve")');
-  return new StdioClientTransport({
+  // On the process helper, not the SDK's StdioClientTransport (spec 058): the
+  // server runs as a child of the helper, and its environment is the SDK's
+  // default plus `cfg.env`, as before.
+  return new BosStdioClientTransport({
     command,
     args,
     cwd: cfg.cwd || process.cwd(),
-    env: { ...getDefaultEnvironment(), ...(cfg.env ?? {}) },
+    env: cfg.env ?? {},
   });
 }
 
@@ -75,13 +70,69 @@ const MCP_APPS_CAPABILITY: ClientCapabilities = {
   },
 };
 
+/** A client closed right after a stop must still deliver the stop: the SDK
+ *  sends `notifications/cancelled` without awaiting it, and a close that
+ *  lands first aborts that send (an HTTP POST in flight) — the server never
+ *  learns the call was stopped and runs it to the end. So close() waits for
+ *  every notification already being sent. Requests are not waited for: a
+ *  request's send can last as long as its answer. The send's own outcome still
+ *  goes to the SDK, which reports a failure; this only observes it settle. */
+function deliverNotificationsBeforeClose(transport: Transport): Transport {
+  const sending = new Set<Promise<unknown>>();
+  const send = transport.send.bind(transport);
+  const close = transport.close.bind(transport);
+  transport.send = (message, options) => {
+    const sent = send(message, options);
+    if (!("id" in message)) {
+      const settled = Promise.allSettled([sent]);
+      sending.add(settled);
+      void settled.then(() => sending.delete(settled));
+    }
+    return sent;
+  };
+  transport.close = async () => {
+    await Promise.allSettled([...sending]);
+    await close();
+  };
+  return transport;
+}
+
+/** Connect, or fail after `ms` — and then CLOSE what the connect started: a
+ *  stdio child started by a connect that timed out otherwise runs until BOS
+ *  exits (062 A-4). The timer is cleared either way. */
+async function connectWithin(client: Client, transport: Transport, ms: number, what: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
+  });
+  const connecting = client.connect(transport);
+  try {
+    const first = await Promise.race([connecting.then(() => "connected" as const), timedOut]);
+    if (first === "connected") return;
+  } finally {
+    clearTimeout(timer);
+  }
+  // The connect is abandoned: closing the transport ends its child, and
+  // rejects the connect still pending — which is the outcome we already have.
+  void connecting.then(
+    () => undefined,
+    (err: unknown) => logger().info("mcp.client", `${what}: the abandoned connect ended`, { error: (err as Error).message }),
+  );
+  try {
+    await transport.close();
+  } catch (err) {
+    logger().warn("mcp.client", `${what}: closing the connect that timed out failed`, { error: (err as Error).message });
+  }
+  throw new Error(`${what} timed out after ${ms}ms`);
+}
+
 export async function connectMcpClient(cfg: McpServerConfig): Promise<Client> {
   const client = new Client({ name: "browseros", version: "0.1.0" }, { capabilities: MCP_APPS_CAPABILITY });
   let transport: Transport;
   let timeout = CONNECT_TIMEOUT_MS;
   if (cfg.transport === "stdio") {
     transport = stdioTransport(cfg);
-    timeout = STDIO_CONNECT_TIMEOUT_MS;
+    timeout = stdioConnectTimeoutMs;
   } else {
     if (!cfg.endpoint) throw new Error("http/sse transport requires an endpoint URL");
     const url = new URL(cfg.endpoint);
@@ -91,7 +142,7 @@ export async function connectMcpClient(cfg: McpServerConfig): Promise<Client> {
         ? new SSEClientTransport(url, { requestInit: headers ? { headers } : undefined })
         : new StreamableHTTPClientTransport(url, { requestInit: headers ? { headers } : undefined });
   }
-  await withTimeout(client.connect(transport), timeout, `MCP connect to ${label(cfg)}`);
+  await connectWithin(client, deliverNotificationsBeforeClose(transport), timeout, `MCP connect to ${label(cfg)}`);
   return client;
 }
 
@@ -110,6 +161,7 @@ export interface McpResultContent {
   text: string;
   /** Images lifted out of the result, in the order the server returned them. */
   attachments: Attachment[];
+  inlineUi?: Pick<McpUiPayload, "html" | "url">;
 }
 
 // MCP and the Messages API spell an image differently — MCP content is flat
@@ -137,21 +189,25 @@ function describeImages(attachments: Attachment[]): string {
     : `[${attachments.length} images (${kinds}) returned — they are attached to this result, visible to you and shown in the chat.]`;
 }
 
+function inlineUiFrom(content: ContentItem[]): McpResultContent["inlineUi"] {
+  for (const item of content) {
+    if (item?.type !== "resource" || !item.resource) continue;
+    const { uri = "", mimeType = "", text } = item.resource;
+    if (!mimeType.includes("html") && !uri.startsWith("ui://")) continue;
+    if (text) return { html: text };
+    const url = parseUrlOrNull(uri);
+    if (url?.protocol === "http:" || url?.protocol === "https:") return { url: url.href };
+  }
+  return undefined;
+}
+
 export function extractContent(result: unknown): McpResultContent {
   const r = result as { content?: ContentItem[]; structuredContent?: unknown };
   if (Array.isArray(r?.content)) {
-    // MCP-UI: surface an interactive HTML resource for iframe rendering.
-    for (const item of r.content) {
-      if (item?.type === "resource" && item.resource) {
-        const { uri = "", mimeType = "", text } = item.resource;
-        if (mimeType.includes("html") || uri.startsWith("ui://")) {
-          if (text) return { text: encodeMcpUi({ html: text }), attachments: [] };
-          if (uri.startsWith("http")) return { text: encodeMcpUi({ url: uri }), attachments: [] };
-        }
-      }
-    }
     const attachments = imageAttachments(r.content);
     const text = r.content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");
+    const inlineUi = inlineUiFrom(r.content);
+    if (inlineUi) return { text, attachments, inlineUi };
     if (text) return { text, attachments };
     if (r?.structuredContent !== undefined) return { text: JSON.stringify(r.structuredContent), attachments };
     // Only now may we fall back to the whole result — and only when no image was
@@ -163,62 +219,11 @@ export function extractContent(result: unknown): McpResultContent {
 }
 
 /** Text-only view of a tool result, for callers that cannot carry an attachment
- *  (the CopilotKit client below, the Claude Code harness probe). An image-only
+ *  (the Claude Code harness). An image-only
  *  result reads as its description rather than as a wall of base64. */
 export function extractText(result: unknown): string {
-  return extractContent(result).text;
-}
-
-/**
- * Build a CopilotKit-compatible MCP client. Resilient by design: if the server
- * is unreachable, returns a client that simply exposes no tools so the agent
- * keeps working instead of failing the whole chat request.
- */
-export async function createBosMcpClient(cfg: McpServerConfig): Promise<CopilotMcpClient> {
-  let client: Client;
-  try {
-    client = await connectMcpClient(cfg);
-  } catch (err) {
-    console.warn(`[BOS][MCP] ${label(cfg)} unavailable: ${(err as Error).message}`);
-    return { async tools() { return {}; } };
-  }
-
-  return {
-    async tools() {
-      try {
-        const { tools } = await client.listTools();
-        const map: Record<string, CopilotMcpTool> = {};
-        for (const t of tools) {
-          const schema = t.inputSchema as { properties?: Record<string, unknown>; required?: string[] } | undefined;
-          map[t.name] = {
-            description: t.description,
-            schema: { parameters: { properties: schema?.properties, required: schema?.required, jsonSchema: t.inputSchema as Record<string, unknown> } },
-            execute: async (params: unknown) => {
-              // Generous timeout: harness tools like Claude Code's "Agent" run
-              // autonomously for a while; reset the clock on progress pings.
-              const res = await client.callTool(
-                { name: t.name, arguments: (params as Record<string, unknown>) ?? {} },
-                undefined,
-                { timeout: 280_000, resetTimeoutOnProgress: true },
-              );
-              return extractText(res);
-            },
-          };
-        }
-        return map;
-      } catch (err) {
-        console.warn(`[BOS][MCP] listTools failed for ${label(cfg)}: ${(err as Error).message}`);
-        return {};
-      }
-    },
-    async close() {
-      try {
-        await client.close();
-      } catch {
-        /* ignore */
-      }
-    },
-  };
+  const content = extractContent(result);
+  return content.inlineUi && !content.text ? "[MCP app returned.]" : content.text;
 }
 
 /** Connectivity check used by the management API and dev studio. */
@@ -235,6 +240,10 @@ export async function probeMcpServer(cfg: McpServerConfig): Promise<McpProbeResu
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   } finally {
-    await client.close().catch(() => {});
+    // The probe already has its answer; a failure to close it afterwards is
+    // reported, not allowed to replace that answer.
+    await client.close().catch((err: unknown) =>
+      console.warn(`[BOS][MCP] closing the probe client for ${cfg.name} failed:`, err),
+    );
   }
 }

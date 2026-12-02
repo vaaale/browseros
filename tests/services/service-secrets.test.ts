@@ -26,9 +26,9 @@ function setupTest(label: string) {
   _resetKeyCache();
   return {
     dir,
-    dispose: () => {
+    dispose: async () => {
       _resetKeyCache();
-      cleanup();
+      await cleanup();
     },
   };
 }
@@ -58,7 +58,7 @@ test.describe("service-secrets", () => {
       expect(await hasAnySecret(SERVICE_A)).toBe(false);
       await expect(verifySecret(SERVICE_A, created.rawSecret)).rejects.toThrow();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -69,7 +69,7 @@ test.describe("service-secrets", () => {
       await expect(verifySecret(SERVICE_A, "not-the-secret")).rejects.toThrow();
       await verifySecret(SERVICE_A, created.rawSecret); // sanity: correct value still verifies
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -79,7 +79,7 @@ test.describe("service-secrets", () => {
       const created = await createSecret(SERVICE_A);
       await expect(verifySecret(SERVICE_B, created.rawSecret)).rejects.toThrow();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -96,7 +96,7 @@ test.describe("service-secrets", () => {
       const afterRevoke = Object.values((await readIndex()).entries);
       expect(afterRevoke.some((e) => e.service === SERVICE_A)).toBe(false);
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -105,7 +105,7 @@ test.describe("service-secrets", () => {
     try {
       await expect(revokeSecret(SERVICE_A, "does-not-exist")).resolves.toBeUndefined();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 
@@ -118,7 +118,7 @@ test.describe("service-secrets", () => {
       await expect(revokeSecret("a:b", "whatever")).rejects.toThrow();
       await expect(hasAnySecret("a:b")).rejects.toThrow();
     } finally {
-      dispose();
+      await dispose();
     }
   });
 });

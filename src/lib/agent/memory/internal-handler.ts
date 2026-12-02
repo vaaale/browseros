@@ -11,7 +11,18 @@ import type { JobDefinition, JobHandler } from "@/lib/scheduler/types";
 
 const LOG = "memory.internal-handler";
 
-const dispatchers = new Map<string, (job: JobDefinition) => Promise<HandlerRunResult>>();
+// ONE table per process, on globalThis. Next compiles instrumentation and the
+// route handlers as separate module instances, and the daemon dispatches
+// through whichever instance installed the `internal` handler last: a
+// module-level Map split the refs between them, so the memory loops, registered
+// when a route activated the memory plugin, were never found by the daemon
+// ("No internal handler registered for ref "memory.fast-loop"", every tick).
+const g = globalThis as unknown as {
+  __bosInternalJobRefs?: Map<string, (job: JobDefinition) => Promise<HandlerRunResult>>;
+};
+const dispatchers = (g.__bosInternalJobRefs ??= new Map());
+// Per instance on purpose: each instance's engine gets the dispatcher once,
+// and every dispatcher reads the one table.
 let installed = false;
 
 function dispatch(handler: JobHandler, job: JobDefinition): Promise<HandlerRunResult> {
@@ -40,4 +51,9 @@ export function registerInternalRef(
 ): void {
   installInternalHandler();
   dispatchers.set(ref, fn);
+}
+
+/** Remove one ref's registration (tests reset what they register). */
+export function _unregisterInternalRefForTests(ref: string): void {
+  dispatchers.delete(ref);
 }

@@ -7,9 +7,13 @@ import { strict as assert } from "node:assert";
 import { runAgentLoop, type AgentLoopDeps, type StreamTurn, type TurnResult } from "../../src/lib/assistant/agent-loop";
 import type { ChatMessage } from "../../src/lib/assistant/messages";
 import type { RunEventInput } from "../../src/lib/assistant/run-events";
-import type { AssistantTool, ToolGateConfig } from "../../src/lib/assistant/tools";
+import type { AssistantTool } from "../../src/lib/assistant/tools";
 import type { FrontendOutcome } from "../../src/lib/assistant/run-manager";
 import type { RunHooks } from "../../src/lib/assistant/hooks";
+import { conversationIO, loadConversationMessagesForViewer } from "../../src/lib/assistant/conversation-store";
+import { useTestDataDir } from "../services/_test-env";
+import { scopedHooks } from "./_scoped-hooks";
+import { gateGranting } from "./_gate";
 
 type TurnScript = TurnResult | ((opts: Parameters<StreamTurn>[0]) => Promise<TurnResult>);
 
@@ -25,9 +29,6 @@ function scriptedProvider(turns: TurnScript[]): StreamTurn {
 // The scripted-turn callbacks in these tests take the loop's stream opts; the
 // added conversationId field is unused by them, so no test body changes.
 
-function openGate(): ToolGateConfig {
-  return { allow: new Set(), deferred: new Set(), registryIds: new Set(), descriptions: {} };
-}
 
 interface Harness {
   deps: AgentLoopDeps;
@@ -57,7 +58,7 @@ function harness(opts: {
     streamTurn: scriptedProvider(opts.turns),
     composeSystem: async () => "system prompt",
     tools: opts.tools ?? {},
-    gate: openGate(),
+    gate: gateGranting(opts.tools ?? {}),
     io: {
       loadMessages: async () => [...store.messages],
       saveMessages: async (m) => {
@@ -69,7 +70,7 @@ function harness(opts: {
       : async () => ({ kind: "timeout" }),
     maxSteps: opts.maxSteps ?? 8,
     toolTimeoutMs: opts.toolTimeoutMs ?? 500,
-    hooks: opts.hooks,
+    hooks: opts.hooks ? scopedHooks(opts.hooks, { runId: "run-test", conversationId: "c-test", agentId: "default_agent" }) : undefined,
   };
   return { deps, store, events, abort };
 }
@@ -87,6 +88,45 @@ function assertNoUnansweredCalls(messages: ChatMessage[]) {
 }
 
 test.describe("agent loop — happy path", () => {
+  test("an MCP app is streamed and saved with the tool message, outside the model context", async () => {
+    const mcpUi = { html: "<p>Example application</p>" };
+    const tool: AssistantTool = {
+      name: "mcp_tool_call",
+      description: "Fixture app",
+      parameters: { type: "object", properties: {} },
+      execution: "server",
+      execute: async () => ({ text: "App summary", mcpUi }),
+    };
+    const fixture = harness({
+      tools: { [tool.name]: tool },
+      turns: [
+        { text: "", toolCalls: [call("app", tool.name)] },
+        async ({ messages }) => {
+          const message = messages.find((item) => item.toolCallId === "app");
+          assert.equal(message?.content, "App summary");
+          assert.ok(message && !("mcpUi" in message));
+          return { text: "done", toolCalls: [] };
+        },
+      ],
+    });
+
+    const { conversationId, agentId } = fixture.deps;
+    const { cleanup } = useTestDataDir("mcp-ui-transcript");
+    try {
+      fixture.deps.io = conversationIO(conversationId, agentId);
+      const result = await runAgentLoop(fixture.deps, { userMessage: { content: "show app" } });
+
+      assert.equal(result.reason, "completed");
+      assert.ok(fixture.events.some((event) =>
+        event.type === "message" && event.message.toolCallId === "app" && event.message.mcpUi === mcpUi,
+      ));
+      const reloaded = await loadConversationMessagesForViewer(conversationId);
+      assert.deepEqual(reloaded.find((message) => message.toolCallId === "app")?.mcpUi, mcpUi);
+    } finally {
+      await cleanup();
+    }
+  });
+
   test("runs turn → server tool → final text, persisting a settled transcript", async () => {
     const echo: AssistantTool = {
       name: "echo",
@@ -253,7 +293,49 @@ test.describe("agent loop — tool failure is in-band", () => {
     const result = await runAgentLoop(h.deps, { userMessage: { content: "go" } });
     assert.equal(result.reason, "completed");
     const toolMsg = h.store.messages.find((m) => m.role === "tool")!;
-    assert.match(toolMsg.content!, /^Error: stuck: no result within/);
+    // A tool that does not declare it stops on its signal may well go on: the
+    // model is told so, and to look before it retries.
+    assert.equal(
+      toolMsg.content,
+      "Error: stuck: no result within 0s — the operation may still be running server-side; check its status before retrying",
+    );
+  });
+
+  // T105: the timeout message is a claim about the tool, so it is the tool's
+  // declaration that decides it. A tool that stops on its signal (an item's
+  // in-process tool, by its contract) is not "maybe still running" — telling a
+  // real model that made it retry a cancelled image generation twice.
+  test("a server tool that declares stopsOnAbort: the timeout aborts its signal and tells the model it was stopped, not to retry", async () => {
+    let aborted = false;
+    const stoppable: AssistantTool = {
+      name: "stoppable",
+      description: "stops when its signal aborts",
+      parameters: { type: "object", properties: {} },
+      execution: "server",
+      stopsOnAbort: true,
+      execute: (_input, ctx) =>
+        new Promise((_, reject) => {
+          ctx.signal.addEventListener("abort", () => {
+            aborted = true;
+            reject(ctx.signal.reason);
+          });
+        }),
+    };
+    const h = harness({
+      turns: [
+        { text: "", toolCalls: [call("c1", "stoppable")] },
+        { text: "moved on", toolCalls: [] },
+      ],
+      tools: { stoppable },
+      toolTimeoutMs: 1_200,
+    });
+    const result = await runAgentLoop(h.deps, { userMessage: { content: "go" } });
+    assert.equal(result.reason, "completed");
+    assert.equal(aborted, true);
+    assert.equal(
+      h.store.messages.find((m) => m.role === "tool")!.content,
+      "Error: stoppable: no result within 1s (Settings → Tools → Tool call timeout), so BOS stopped the call — it was cancelled and does not continue; do not retry it automatically: tell the user it ran past the time limit, and retry only if they ask",
+    );
   });
 
   test("progress events push a streaming tool's idle deadline", async () => {
@@ -364,52 +446,36 @@ test.describe("agent loop — leak retry", () => {
 });
 
 test.describe("agent loop — edit & resubmit", () => {
-  const priorTranscript: ChatMessage[] = [
-    { id: "u1", role: "user", content: "first question" },
-    { id: "a1", role: "assistant", content: "first answer" },
-    { id: "u2", role: "user", content: "flawed question" },
-    { id: "a2", role: "assistant", content: "answer to flawed question" },
-  ];
+  // The loop no longer cuts. An edit-resubmit's cut — and the check that the
+  // message is the last user message — is made by startAssistantRun through
+  // truncateAt, the one cut, before the run starts (059 FR-021); the loop's
+  // own in-memory slice was a second cut path no observer heard about. Those
+  // cases are driven through the route in tests/assistant/run-options-over
+  // -http.test.ts. What the loop still owns is answering the kept message.
 
-  test("truncates from the last user message and re-runs", async () => {
+  test("a regenerate answers the LAST message, which the cut left in place", async () => {
     const h = harness({
-      turns: [{ text: "answer to fixed question", toolCalls: [] }],
-      initial: priorTranscript,
+      turns: [{ text: "a better answer", toolCalls: [] }],
+      initial: [{ id: "u1", role: "user", content: "question" }],
     });
-    const result = await runAgentLoop(h.deps, {
-      userMessage: { content: "fixed question" },
-      editOfMessageId: "u2",
-    });
+    const result = await runAgentLoop(h.deps, { editOfMessageId: "u1" });
     assert.equal(result.reason, "completed");
-    const contents = h.store.messages.map((m) => m.content);
-    assert.deepEqual(contents, ["first question", "first answer", "fixed question", "answer to fixed question"]);
+    assert.deepEqual(h.store.messages.map((m) => [m.id === "u1" ? "u1" : m.role, m.content]), [
+      ["u1", "question"],
+      ["assistant", "a better answer"],
+    ]);
   });
 
-  test("works when the edited message has NO agent response", async () => {
-    const h = harness({
-      turns: [{ text: "now it answers", toolCalls: [] }],
-      initial: [{ id: "u1", role: "user", content: "unanswered" }],
-    });
-    const result = await runAgentLoop(h.deps, {
-      userMessage: { content: "unanswered, edited" },
-      editOfMessageId: "u1",
-    });
-    assert.equal(result.reason, "completed");
-    assert.deepEqual(
-      h.store.messages.map((m) => m.content),
-      ["unanswered, edited", "now it answers"],
-    );
-  });
-
-  test("rejects editing a message that is not the last user message", async () => {
-    const h = harness({ turns: [], initial: priorTranscript });
-    const result = await runAgentLoop(h.deps, {
-      userMessage: { content: "nope" },
-      editOfMessageId: "u1",
-    });
+  test("a regenerate refuses when something follows the message — it does not cut it away", async () => {
+    const initial: ChatMessage[] = [
+      { id: "u1", role: "user", content: "question" },
+      { id: "a1", role: "assistant", content: "an answer written after the cut" },
+    ];
+    const h = harness({ turns: [], initial });
+    const result = await runAgentLoop(h.deps, { editOfMessageId: "u1" });
     assert.equal(result.reason, "error");
-    assert.match(result.error!, /not the last user message/);
-    assert.equal(h.store.messages.length, priorTranscript.length); // untouched
+    assert.match(result.error!, /not the last message/);
+    assert.deepEqual(h.store.messages.map((m) => m.id), ["u1", "a1"]); // untouched
   });
 });
 

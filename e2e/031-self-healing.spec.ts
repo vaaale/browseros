@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { openAssistantOnFreshConversation } from "./_chat";
 
 // E2E coverage for 031-self-healing.
 //
@@ -71,17 +72,33 @@ async function getCase(page: Page, caseId: string): Promise<{ case: CaseRecord; 
   return page.request.get(`/api/self-heal?caseId=${encodeURIComponent(caseId)}`).then((r) => r.json());
 }
 
-async function report(page: Page, body: Record<string, unknown>) {
-  const res = await page.request.post("/api/self-heal?op=report", { data: body });
+// EVERY case this suite files carries a script for its Diagnostician, on its
+// own line of the description — which the Diagnostician's brief embeds verbatim
+// ("reported description"), so the scripted provider picks it up. Unscripted,
+// the run went to the REAL provider: on the rig, a live 401 from
+// api.anthropic.com for every report, whose speed decided which branch of a
+// test ran (SC-015 lost the race to it). Same rule as e2e/002's issues.
+//
+// The default ends without a usable report: the case fails at once, locally
+// and deterministically, which is the outcome these tests were written to
+// tolerate in a provider-less environment.
+const DIAGNOSTICIAN_UNDIAGNOSED = `@@e2e ${JSON.stringify({ turns: [{ text: "e2e: no diagnosis." }] })}`;
+
+async function report(page: Page, body: Record<string, unknown>, diagnostician = DIAGNOSTICIAN_UNDIAGNOSED) {
+  const description = typeof body.description === "string" ? `${body.description}\n${diagnostician}` : diagnostician;
+  const res = await page.request.post("/api/self-heal?op=report", { data: { ...body, description } });
   expect(res.ok()).toBeTruthy();
   return res.json() as Promise<{ outcome: { action: string; caseId?: string; originalCaseId?: string } }>;
 }
 
-/** The read-only transcript API (031 scope-add FR-030). `found: false` is a
- *  normal answer — a run that executed while transcription was off has no file. */
+/** The run's transcript as MARKDOWN, from the read-only transcript API (031
+ *  scope-add FR-030). `found: false` is a normal answer — a run that executed
+ *  while transcription was off has no file. The route's default form is the
+ *  structured entries (FR-037, the .ndjson companion) and carries no markdown;
+ *  `format=md` is the document itself. */
 async function readTranscript(page: Page, runId: string) {
   return page.request
-    .get(`/api/agent-transcripts?runId=${encodeURIComponent(runId)}`)
+    .get(`/api/agent-transcripts?runId=${encodeURIComponent(runId)}&format=md`)
     .then((r) => r.json() as Promise<{ found?: boolean; markdown?: string; status?: string; agentId?: string; caseId?: string }>);
 }
 
@@ -130,15 +147,6 @@ async function findCase(page: Page, marker: string, timeoutMs = 8_000): Promise<
 }
 
 const script = (turns: unknown[]) => `@@e2e ${JSON.stringify({ turns })}`;
-
-async function openAssistantOnFreshConversation(page: Page): Promise<void> {
-  await page.goto("/");
-  await page.getByText("Assistant", { exact: true }).first().dblclick({ timeout: 20_000 });
-  await expect(page.getByTestId("assistant-v2")).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByTestId("chat-textarea")).toBeVisible({ timeout: 15_000 });
-  await page.getByTitle(/New .*conversation/i).first().click();
-  await page.waitForTimeout(400);
-}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Cleanup: feature branches this suite leaves behind as REAL git refs
@@ -194,13 +202,14 @@ test.afterAll(async ({ request }) => {
 
 test.describe("SC-001: the bos_app_launch params gap", () => {
   test("REGRESSION (fails on base): bos_app_launch accepts a `file` param and passes it through", async ({ page }) => {
+    await page.goto("/");
     await openAssistantOnFreshConversation(page);
 
     // The literal case from the bug report: "the agent couldn't open the
     // portfolio report in the Editor because bos_app_launch doesn't accept a
     // file parameter". (This BOS ships no `editor` app, so Files stands in as
     // the target — what is under test is the TOOL, not the app.)
-    await page.getByTestId("chat-textarea").fill(
+    await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(
       script([
         {
           text: "opening a file",
@@ -214,10 +223,10 @@ test.describe("SC-001: the bos_app_launch params gap", () => {
         { text: "Opened it." },
       ]),
     );
-    await page.getByTestId("chat-send-button").click();
+    await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
 
     await expect(page.getByTestId("tool-card").first()).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
+    await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
 
     const convId = await page.evaluate(() => localStorage.getItem("bos.activeConversation.assistant") ?? "");
     const { messages } = await page.request
@@ -235,13 +244,14 @@ test.describe("SC-001: the bos_app_launch params gap", () => {
   });
 
   test("REGRESSION (fails on base): launch params actually reach the app's window", async ({ page }) => {
+    await page.goto("/");
     await openAssistantOnFreshConversation(page);
 
     // The behavioural half of the same gap: `store.launch(appId, params)` has
     // ALWAYS accepted params (src/store/os-store.ts) — the tool was the only
     // thing dropping them. Build Studio reads `params.pane` to open the
     // Self-Heal pane, so if params arrive, the pane is on screen.
-    await page.getByTestId("chat-textarea").fill(
+    await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(
       script([
         {
           text: "opening build studio on the self-heal pane",
@@ -250,13 +260,13 @@ test.describe("SC-001: the bos_app_launch params gap", () => {
         { text: "Opened it." },
       ]),
     );
-    await page.getByTestId("chat-send-button").click();
+    await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
     await expect(page.getByTestId("tool-card").first()).toBeVisible({ timeout: 30_000 });
 
     // On base this never appears: params are dropped, Build Studio opens on its
     // default artifact viewer, and the pane is never mounted.
     await expect(page.getByTestId("self-heal-pane")).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
+    await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
   });
 
   test("an explicit report of that gap creates a case the Diagnostician picks up", async ({ page }) => {
@@ -457,7 +467,7 @@ test.describe("trigger shapes", () => {
 
   test("SC-005: a bug in an app the user does not maintain is notify-only", async ({ page }) => {
     // The ownership predicate is server-side and authoritative: an item id with
-    // no `data/user-apps/items/<id>/` copy can only ever be class `d`. This
+    // no copy in any of the user's marketplaces can only ever be class `d`. This
     // asserts the boundary from the outside — the case exists, and BOS opened
     // no branch and no app rebuild for it.
     const marker = `e2e-notOwned-app-${uniqueSuffix()}`;
@@ -552,7 +562,7 @@ test.describe("Build Studio → Self-Heal", () => {
       await expect(win.getByTestId("self-heal-pane")).toBeVisible({ timeout: 15_000 });
 
       await win.getByTestId("self-heal-report-open").click();
-      await win.getByTestId("self-heal-report-description").fill(`${marker}: reported through the Build Studio button`);
+      await win.getByTestId("self-heal-report-description").fill(`${marker}: reported through the Build Studio button\n${DIAGNOSTICIAN_UNDIAGNOSED}`);
       await win.getByTestId("self-heal-report-tool").fill("file_read");
       await win.getByTestId("self-heal-report-submit").click();
 
@@ -628,8 +638,9 @@ test.describe("Build Studio → Self-Heal", () => {
  */
 async function suspendViaSpine(page: Page, caseId: string, question: string): Promise<() => Promise<void>> {
   const restore = await grantToolToAssistant(page, "self_heal_request_decision");
+  await page.goto("/");
   await openAssistantOnFreshConversation(page);
-  await page.getByTestId("chat-textarea").fill(
+  await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(
     script([
       {
         text: "asking for a decision",
@@ -638,8 +649,8 @@ async function suspendViaSpine(page: Page, caseId: string, question: string): Pr
       { text: "Asked." },
     ]),
   );
-  await page.getByTestId("chat-send-button").click();
-  await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
+  await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
+  await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
   return restore;
 }
 
@@ -1011,13 +1022,21 @@ test.describe("SC-013: Stop and Start a run (FR-034)", () => {
         // The run finished between the report and the click: Stop reports the
         // current status instead of pretending it killed something.
         expect(stop.reason).toBeTruthy();
-        expect((await getCase(page, caseId)).case.status).not.toBe("stopped");
-        // And Start refuses a case that is not stopped, for the same reason.
+        const status = (await getCase(page, caseId)).case.status;
+        expect(status).not.toBe("stopped");
         const start = await page.request
           .post("/api/self-heal?op=start", { data: { caseId } })
           .then((r) => r.json() as Promise<{ started?: boolean; reason?: string }>);
-        expect(start.started).toBe(false);
-        expect(start.reason).toContain("not stopped");
+        if (status === "failed") {
+          // Start relaunches a FAILED case as well as a stopped one — the
+          // pane offers it for both (startRun, RunActions). In this
+          // provider-less environment the Diagnostician usually ends so.
+          expect(start.started).toBe(true);
+        } else {
+          // Any other state: Start refuses, and says why.
+          expect(start.started).toBe(false);
+          expect(start.reason).toContain("not stopped/failed");
+        }
       }
     } finally {
       await dismiss(page, caseId);
@@ -1156,7 +1175,12 @@ test.describe("Settings → Self Improvement: the stuck-detector controls", () =
 test.describe("SC-015: a preview-ready case transitions to resolved when the user promotes its branch", () => {
   test("branch-settled with outcome=promoted resolves the case and announces it", async ({ page }) => {
     const marker = `e2e-settle-${uniqueSuffix()}`;
-    const { outcome } = await report(page, { description: `${marker}: settle me after promote` });
+    // A Diagnostician that is still running when the fix is completed: the
+    // case must not reach a terminal state (`failed`) before completeFix,
+    // which refuses one. The pipeline agent completes a fix the same way, while
+    // its case is still in flight.
+    const slowDiagnostician = `@@e2e ${JSON.stringify({ turns: [{ text: "diagnosing slowly", deltas: 60, delayMs: 1000 }] })}`;
+    const { outcome } = await report(page, { description: `${marker}: settle me after promote` }, slowDiagnostician);
     const caseId = outcome.caseId!;
     const branch = `bos/self-heal-${caseId}`;
     let restoreTools: () => Promise<void> = async () => {};
@@ -1165,8 +1189,9 @@ test.describe("SC-015: a preview-ready case transitions to resolved when the use
       // exists for this branch, so the readiness re-check has nothing to
       // contradict and the reported fix stands — and no git ref is created.
       restoreTools = await grantToolToAssistant(page, "self_heal_complete_fix");
+      await page.goto("/");
       await openAssistantOnFreshConversation(page);
-      await page.getByTestId("chat-textarea").fill(
+      await page.getByTestId("window-chat").getByTestId("chat-textarea").fill(
         script([
           {
             text: "completing the fix",
@@ -1175,8 +1200,8 @@ test.describe("SC-015: a preview-ready case transitions to resolved when the use
           { text: "Completed." },
         ]),
       );
-      await page.getByTestId("chat-send-button").click();
-      await expect(page.getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
+      await page.getByTestId("window-chat").getByTestId("chat-send-button").click();
+      await expect(page.getByTestId("window-chat").getByTestId("chat-stop-button")).toHaveCount(0, { timeout: 60_000 });
       await expect
         .poll(async () => (await getCase(page, caseId)).case.status, { timeout: 20_000 })
         .toBe("preview-ready");
@@ -1194,10 +1219,14 @@ test.describe("SC-015: a preview-ready case transitions to resolved when the use
       expect((await getCase(page, caseId)).case.status).toBe("resolved");
 
       // The settlement is announced (FR-026): fix_promoted carries the case.
-      const promoted = await page.request
+      // The list answers with summaries; the payload is on the event itself.
+      const listed = (await page.request
         .get("/api/events?type=com.bos.self-heal.fix_promoted&limit=50")
-        .then((r) => r.json());
-      expect(JSON.stringify(promoted)).toContain(`"caseId":"${caseId}"`);
+        .then((r) => r.json())) as { events: { id: string; summary: string }[] };
+      const mine = listed.events.find((e) => e.summary.includes(`EHS-${caseId}`));
+      expect(mine, `a fix_promoted event for EHS-${caseId}`).toBeTruthy();
+      const event = (await page.request.get(`/api/events/${mine!.id}`).then((r) => r.json())) as { payload?: { caseId?: string } };
+      expect(event.payload?.caseId).toBe(caseId);
     } finally {
       await restoreTools();
       // Discard rather than dismiss: it deletes the record (and its dedupe

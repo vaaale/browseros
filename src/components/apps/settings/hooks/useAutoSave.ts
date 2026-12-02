@@ -1,21 +1,24 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createSaveQueue, type SaveQueue } from "@/lib/save-queue";
 
 export type AutoSaveStatus = "idle" | "saving" | "saved" | "error";
 
-export interface UseAutoSaveOptions {
+export interface UseAutoSaveOptions<P = unknown> {
   /** How long the "saved" state persists before reverting to "idle". Default 2000ms. */
   savedDelayMs?: number;
+  /** Which thing a patch changes, when patches name one — see SaveQueueOptions. */
+  keyOf?: (patch: P) => string;
 }
 
 export interface UseAutoSaveResult<P> {
   status: AutoSaveStatus;
   error: Error | null;
   /**
-   * Queue a save. At most one request is in flight at a time; while one is
-   * running, the most recent patch supplied here replaces any earlier queued
-   * patch — rapid calls coalesce to a single follow-up write.
+   * Queue a save. At most one request is in flight at a time; what is saved
+   * meanwhile waits as one follow-up write — field patches (plain objects)
+   * merged, any other value replacing the waiting one.
    */
   save: (patch: P) => void;
 }
@@ -26,18 +29,16 @@ export interface UseAutoSaveResult<P> {
  * for checkboxes. Exposes a status the AutoSaveStatus component can render.
  */
 export function useAutoSave<P>(
-  onSave: (patch: P) => Promise<void>,
-  options: UseAutoSaveOptions = {},
+  onSave: (patch: P) => Promise<unknown>,
+  options: UseAutoSaveOptions<P> = {},
 ): UseAutoSaveResult<P> {
-  const { savedDelayMs = 2000 } = options;
+  const { savedDelayMs = 2000, keyOf } = options;
 
   const [status, setStatus] = useState<AutoSaveStatus>("idle");
   const [error, setError] = useState<Error | null>(null);
 
   // Latest onSave without retriggering effects.
   const onSaveRef = useRef(onSave);
-  const inFlightRef = useRef(false);
-  const pendingRef = useRef<{ patch: P } | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
@@ -46,54 +47,46 @@ export function useAutoSave<P>(
   });
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     };
   }, []);
 
-  const drain = useCallback(async () => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    try {
-      while (pendingRef.current) {
-        const { patch } = pendingRef.current;
-        pendingRef.current = null;
-        if (mountedRef.current) setStatus("saving");
-        try {
-          await onSaveRef.current(patch);
-          if (!mountedRef.current) return;
-          setError(null);
-          // Only flip to "saved" when nothing new was queued mid-flight —
-          // otherwise loop straight into the next save without a stale flash.
-          if (!pendingRef.current) {
-            setStatus("saved");
-            if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-            savedTimerRef.current = setTimeout(() => {
-              if (mountedRef.current) setStatus("idle");
-            }, savedDelayMs);
-          }
-        } catch (e) {
-          if (!mountedRef.current) return;
-          setStatus("error");
-          setError(e instanceof Error ? e : new Error(String(e)));
-        }
-      }
-    } finally {
-      inFlightRef.current = false;
-    }
-  }, [savedDelayMs]);
-
+  // The queue (src/lib/save-queue.ts) keeps saving after an unmount — closing
+  // the tab mid-save must not drop the edit — and only the report stops.
+  // Made on the first save, so no ref is touched during render.
+  const queueRef = useRef<SaveQueue<P> | null>(null);
   const save = useCallback(
     (patch: P) => {
-      pendingRef.current = { patch };
-      if (savedTimerRef.current) {
-        clearTimeout(savedTimerRef.current);
-        savedTimerRef.current = null;
-      }
-      void drain();
+      queueRef.current ??= createSaveQueue<P>(
+        async (next) => {
+          await onSaveRef.current(next);
+        },
+        ({ saving, error: failure }) => {
+          if (!mountedRef.current) return;
+          if (savedTimerRef.current) {
+            clearTimeout(savedTimerRef.current);
+            savedTimerRef.current = null;
+          }
+          if (saving) return setStatus("saving");
+          if (failure) {
+            setStatus("error");
+            setError(failure);
+            return;
+          }
+          setError(null);
+          setStatus("saved");
+          savedTimerRef.current = setTimeout(() => {
+            if (mountedRef.current) setStatus("idle");
+          }, savedDelayMs);
+        },
+        { keyOf },
+      );
+      queueRef.current.save(patch);
     },
-    [drain],
+    [savedDelayMs, keyOf],
   );
 
   return { status, error, save };

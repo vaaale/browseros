@@ -19,6 +19,9 @@ import { ensureStores } from "../../src/lib/specs/seed";
 import { registerMethod, __resetMethodsForTest } from "../../src/lib/specs/method/registry";
 import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
 import { specTree, listSpecifications, nextFeatureId, assertEditablePath } from "../../src/lib/specs/pipeline";
+import * as specfs from "../../src/lib/dev/spec-fs";
+import * as vfs from "../../src/os/vfs";
+import { withFeatureScope } from "../../src/lib/specs/feature-context";
 import type { MethodDescriptor } from "../../src/lib/specs/method/types";
 
 const SPEC_KIT = loadBuiltinDescriptor();
@@ -40,10 +43,12 @@ const OPENSPEC: MethodDescriptor = {
   // Pinned to the verified upstream (Fission-AI/openspec@9d4e597). An earlier
   // draft carried an invented "0.9.0"; T002 must ship the real one.
   version: "1.13.0",
+  // 081 D8: `openspec new change` writes `.openspec.yaml` (2.1.1,
+  // src/utils/change-utils.ts), not `proposal.md` — a change exists from then.
   sections: [
-    { rel: "changes", kind: "active", leafMarker: "proposal.md", numbering: "none" },
+    { rel: "changes", kind: "active", leafMarker: "proposal.md", alsoLeafMarkers: [".openspec.yaml"], numbering: "none" },
     { rel: "specs", kind: "truth", leafMarker: "spec.md", numbering: "none" },
-    { rel: "changes/archive", kind: "archive", leafMarker: "proposal.md", numbering: "none", terminal: true, terminalLabel: "Archived" },
+    { rel: "changes/archive", kind: "archive", leafMarker: "proposal.md", alsoLeafMarkers: [".openspec.yaml"], numbering: "none", terminal: true, terminalLabel: "Archived" },
   ],
   // v1.13 keeps project context in config.yaml; project.md is LEGACY —
   // legacy-cleanup.ts detects it only to say it needs manual migration.
@@ -63,8 +68,20 @@ const OPENSPEC: MethodDescriptor = {
     // Enablers, not gates: once the proposal exists these are AVAILABLE. They
     // are expressed as `pending` — the STATE ids stay fixed so parity is
     // expressible — and renamed via stateLabels (047 design §3.5).
-    { id: "specs", label: "Delta specs", requires: ["proposal"], rules: [{ when: { kind: "count", glob: "specs/**/*.md", min: 1 }, then: "done" }] },
-    { id: "design", label: "Design", requires: ["proposal"], rules: [{ when: { kind: "nonEmpty", file: { rel: "design.md" } }, then: "done" }] },
+    // 081 D1: `skip_specs: true` in the change's `.openspec.yaml` means no
+    // delta specs are owed — not applicable, and so not a gate on `tasks`.
+    {
+      id: "specs",
+      label: "Delta specs",
+      requires: ["proposal"],
+      rules: [
+        { when: { kind: "contains", file: { rel: ".openspec.yaml" }, text: "skip_specs: true" }, then: "na" },
+        { when: { kind: "count", glob: "specs/**/*.md", scope: "unit", min: 1 }, then: "done" },
+      ],
+    },
+    // 081 D1: OpenSpec's design is conditional ("create only if…"); skipping it
+    // does not block tasks — "dependencies are enablers, not gates".
+    { id: "design", label: "Design", requires: ["proposal"], optional: true, rules: [{ when: { kind: "nonEmpty", file: { rel: "design.md" } }, then: "done" }] },
     // `tasks` means PLANNED; `apply` means BUILT. Upstream draws this line by
     // putting `apply` outside its `artifacts:` list — it has requires/tracks but
     // no `generates`, because executing a plan produces no new artifact.
@@ -73,7 +90,23 @@ const OPENSPEC: MethodDescriptor = {
     // complete, well-written tasks.md with nothing ticked as "Available", i.e.
     // as an artifact still owed — and leaves execution progress with no chip at
     // all, which is the one signal worth watching.
-    { id: "tasks", label: "Tasks", requires: ["specs", "design"], rules: [{ when: { kind: "nonEmpty", file: { rel: "tasks.md" } }, then: "done" }] },
+    // 081 D1: design is an ENABLER of tasks, not a gate — OpenSpec's skills
+    // write tasks without a design when none is needed — so tasks requires
+    // only specs. (The schema's `requires: [specs, design]` is what the CLI's
+    // status reports; the skills, which BOS runs, treat design as optional.)
+    {
+      id: "tasks",
+      label: "Tasks",
+      requires: ["specs"],
+      rules: [
+        { when: { kind: "nonEmpty", file: { rel: "tasks.md" } }, then: "done" },
+        // With `skip_specs`, nothing is owed before tasks but the proposal.
+        {
+          when: { kind: "all", of: [{ kind: "contains", file: { rel: ".openspec.yaml" }, text: "skip_specs: true" }, { kind: "dependsOn", phase: "proposal", state: "done" }] },
+          then: "pending",
+        },
+      ],
+    },
     { id: "apply", label: "Apply", requires: ["tasks"], rules: [{ when: { kind: "checklist", file: { rel: "tasks.md" }, quantifier: "all" }, then: "done" }] },
   ],
   stateLabels: { done: "Done", pending: "Available", blocked: "Blocked", na: "—" },
@@ -132,7 +165,7 @@ test("BOS must not RESTRUCTURE a store whose method owns the store root", async 
     expect(existsSync(join(root, "user", "changes")), "BOS must not invent a Project around a method-owned root").toBe(false);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -153,7 +186,7 @@ test("SC-002 — a named change with no NNN- prefix is DISCOVERED", async () => 
     ]);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -173,10 +206,10 @@ test("SC-003 — `specs` and `design` are simultaneously available after the pro
     // Enablers, not gates. Neither is owed; both are offered.
     expect(byId.specs, "parallel with design").toBe("pending");
     expect(byId.design, "parallel with specs").toBe("pending");
-    expect(byId.tasks, "genuinely unreachable — both its edges are unmet").toBe("blocked");
+    expect(byId.tasks, "unreachable until there are delta specs").toBe("blocked");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -197,7 +230,7 @@ test("SC-004 — an ARCHIVED change renders terminal, not live", async () => {
     expect([...states], "no live state on frozen history").toEqual(["na"]);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -228,7 +261,7 @@ test("US4 — the three sections are distinguishable in the tree", async () => {
     expect(children.some((n) => n.name === "archive"), "not also hoisted to the top level").toBe(false);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -244,7 +277,7 @@ test("SC-002 — nextFeatureId allocates NO numeric prefix under numbering:none"
     expect(id, "a change is named, not numbered").toBe("user-specs/changes/add-search");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -275,7 +308,7 @@ test("a REBOUND store allocates ids under its new method, without a restart", as
     expect(await nextFeatureId("Add search", "user-specs/alpha"), "spec-kit numbers its features").toBe("user-specs/alpha/001-add-search");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -302,7 +335,7 @@ test("SC-003 (control) — delta specs INSIDE a change are actually seen by the 
     expect(byId.specs, "a delta spec exists, so the phase is done").toBe("done");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -344,7 +377,7 @@ test("FR-009 — archived content is READ-ONLY, and the refusal reaches every wr
     expect(live?.terminal, "active work is not frozen").toBeUndefined();
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -384,6 +417,131 @@ test("FR-017 — `tasks` means PLANNED, `apply` means BUILT", async () => {
     expect(artifacts).not.toContain("apply");
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
+  }
+});
+
+// ── 081 — the pack's defects ───────────────────────────────────────────────
+
+test("081 D1 — skipping the conditional design does not block tasks", async () => {
+  const { cleanup } = useTestDataDir("openspec-design-optional");
+  try {
+    __resetMethodsForTest();
+    registerMethod(SPEC_KIT);
+    registerMethod(OPENSPEC);
+    const root = await openspecStore();
+    write(root, "changes/add-dark-mode/specs/ui/spec.md", "## ADDED Requirements\n");
+    const change = (await listSpecifications()).find((s) => s.path === "user-specs/changes/add-dark-mode")!;
+    const byId = Object.fromEntries(change.phases.map((p) => [p.id, p.state]));
+    expect(byId.design, "still offered").toBe("pending");
+    expect(byId.tasks, "not gated on an optional design").toBe("pending");
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
+  }
+});
+
+test("081 D1 — skip_specs makes specs not applicable, and tasks available", async () => {
+  const { cleanup } = useTestDataDir("openspec-skip-specs");
+  try {
+    __resetMethodsForTest();
+    registerMethod(SPEC_KIT);
+    registerMethod(OPENSPEC);
+    const root = await openspecStore();
+    write(root, "changes/add-dark-mode/.openspec.yaml", "schema: spec-driven\nskip_specs: true\n");
+    const change = (await listSpecifications()).find((s) => s.path === "user-specs/changes/add-dark-mode")!;
+    const byId = Object.fromEntries(change.phases.map((p) => [p.id, p.state]));
+    expect(byId.specs).toBe("na");
+    expect(byId.tasks).toBe("pending");
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
+  }
+});
+
+test("081 D8 — a change OpenSpec created (only .openspec.yaml) is listed", async () => {
+  const { cleanup } = useTestDataDir("openspec-new-change");
+  try {
+    __resetMethodsForTest();
+    registerMethod(SPEC_KIT);
+    registerMethod(OPENSPEC);
+    const root = await openspecStore();
+    write(root, "changes/add-search/.openspec.yaml", "schema: spec-driven\ncreated: 2026-11-22\n");
+    const paths = (await listSpecifications()).map((s) => s.path);
+    expect(paths).toContain("user-specs/changes/add-search");
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
+  }
+});
+
+test("081 D2 — the archive is read-only through every spec-fs door, and the VFS", async () => {
+  const { cleanup } = useTestDataDir("openspec-archive-doors");
+  try {
+    __resetMethodsForTest();
+    registerMethod(SPEC_KIT);
+    registerMethod(OPENSPEC);
+    await openspecStore();
+    // The VFS mount table is process-wide and Playwright reuses workers: point
+    // /Specs at THIS test's stores, as every /Specs test does.
+    const { remountSpecStores } = await import("../../src/lib/specs/spec-mount");
+    await remountSpecStores();
+    const ctx = { branch: "bos/testfixture-archive-doors" };
+    const archived = "user-specs/changes/archive/2026-01-01-add-login/proposal.md";
+    await expect(specfs.writeFile(archived, "rewritten", ctx)).rejects.toThrow(/read-only|archived/i);
+    await expect(specfs.editFile(archived, "Shipped", "Not shipped", ctx)).rejects.toThrow(/read-only|archived/i);
+    await expect(specfs.patchFile(archived, [{ find: "Shipped", replace: "x" }] as never, ctx)).rejects.toThrow(/read-only|archived/i);
+    await expect(specfs.remove(archived, ctx)).rejects.toThrow(/read-only|archived/i);
+    await expect(
+      specfs.rename("user-specs/changes/add-dark-mode/proposal.md", "user-specs/changes/archive/2026-01-01-add-login/stolen.md", ctx),
+      "into the archive",
+    ).rejects.toThrow(/read-only|archived/i);
+    await expect(
+      specfs.rename(archived, "user-specs/changes/add-dark-mode/revived.md", ctx),
+      "out of the archive",
+    ).rejects.toThrow(/read-only|archived/i);
+    await expect(
+      withFeatureScope(ctx, () => vfs.writeText("/Specs/user-specs/changes/archive/2026-01-01-add-login/proposal.md", "via the VFS")),
+    ).rejects.toThrow(/read-only|archived/i);
+    // A live change is still writable through the same doors.
+    await specfs.writeFile("user-specs/changes/add-dark-mode/design.md", "# Design\n", ctx);
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
+  }
+});
+
+test("081 D5 — a store bound by `workflow` (not `method`) is not restructured either", async () => {
+  const { cleanup } = useTestDataDir("openspec-no-restructure-workflow");
+  try {
+    __resetMethodsForTest();
+    registerMethod(SPEC_KIT);
+    registerMethod(OPENSPEC);
+    const root = await openspecStore();
+    const manifest = JSON.parse(readFileSync(join(root, "spec-store.json"), "utf8"));
+    delete manifest.method;
+    writeFileSync(join(root, "spec-store.json"), JSON.stringify({ ...manifest, workflow: "openspec" }, null, 2));
+    await listSpecifications();
+    expect(existsSync(join(root, "changes", "add-dark-mode", "proposal.md"))).toBe(true);
+    expect(existsSync(join(root, "user", "changes")), "the migration read only `method`").toBe(false);
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
+  }
+});
+
+test("081 D5 — a damaged store manifest is never read as 'unbound' by the destructive migration", async () => {
+  const { cleanup } = useTestDataDir("openspec-no-restructure-damaged");
+  try {
+    __resetMethodsForTest();
+    registerMethod(SPEC_KIT);
+    registerMethod(OPENSPEC);
+    const root = await openspecStore();
+    writeFileSync(join(root, "spec-store.json"), "{ not json");
+    await listSpecifications().catch((err: Error) => err);
+    expect(existsSync(join(root, "user", "changes")), "unknown layout: do not rearrange it").toBe(false);
+  } finally {
+    __resetMethodsForTest();
+    await cleanup();
   }
 });

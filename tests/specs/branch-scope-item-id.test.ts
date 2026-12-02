@@ -33,8 +33,11 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
+/** 071: the items live in one of the user's marketplaces — the only one, so a
+ *  marketplace-item branch is tied to it without asking. */
+const MARKETPLACE = "own";
 function layOutItems(dataDir: string, ids: string[]): void {
-  const apps = join(dataDir, "user-apps");
+  const apps = join(dataDir, "user-marketplaces", MARKETPLACE);
   mkdirSync(apps, { recursive: true });
   git(apps, ["init", "-q", "-b", "master"]);
   writeFileSync(join(apps, "marketplace.json"), JSON.stringify({ items: [] }, null, 2));
@@ -90,7 +93,7 @@ for (const sent of ["agentic-text-editor", "item-agentic-text-editor"]) {
       const badged = (await specTree(branch)).filter((g) => g.liveBranch).map((g) => g.path);
       expect(badged).toEqual(["item-agentic-text-editor"]);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 }
@@ -116,7 +119,8 @@ test("a NEW app's id is accepted — the branch exists before the item does", as
     });
 
     expect(status, `a new app's id must not be refused: ${JSON.stringify(json)}`).toBe(200);
-    expect(await getBranchScope(branch)).toEqual({ kind: "marketplace-item", itemId: "follow-the-money" });
+    // 071: the scope also records the marketplace the branch couples (the only one).
+    expect(await getBranchScope(branch)).toEqual({ kind: "marketplace-item", marketplaceId: MARKETPLACE, itemId: "follow-the-money" });
 
     // Not silent, though: an id matching nothing installed is REPORTED, so a
     // typo is still visible instead of quietly producing a branch that can
@@ -126,7 +130,7 @@ test("a NEW app's id is accepted — the branch exists before the item does", as
     expect(String(json.note ?? ""), "and names what IS installed, so a typo shows").toContain("agentic-text-editor");
     expect(json.warning, "nothing went wrong, so nothing is reported as a warning").toBeUndefined();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -144,7 +148,7 @@ test("once the app exists under that id, the branch attributes to it", async () 
     const badged = (await specTree(branch)).filter((g) => g.liveBranch).map((g) => g.path);
     expect(badged).toEqual(["item-follow-the-money"]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -170,12 +174,13 @@ test("marketplace-item with NO scopeId is a DEGRADED branch, not a working one",
     // before that — a branch cut and not yet built on.
     const { status } = await createBranch({ name: branch, scope: "marketplace-item" });
     expect(status).toBe(200);
-    expect(await getBranchScope(branch)).toEqual({ kind: "marketplace-item" });
+    // 071: the marketplace is still recorded — it decides the coupling; only the item is unknown.
+    expect(await getBranchScope(branch)).toEqual({ kind: "marketplace-item", marketplaceId: MARKETPLACE });
 
     const badged = (await specTree(branch)).filter((g) => g.liveBranch).map((g) => g.path);
     expect(badged, "with no itemId nothing can be attributed — this is the cost, not the design").toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -202,7 +207,7 @@ test("Build Studio's picker never produces that degraded branch", async () => {
       "item-agentic-text-editor",
     ]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 

@@ -84,7 +84,6 @@ export interface RegisterRequest {
   timeoutMs?: number;
   enabled?: boolean;
   declaredBy?: HandlerRegistration["declaredBy"];
-  launch?: HandlerRegistration["launch"];
   /** Advisory only since 037 (Event Namespace Relaxation): accepted for
    *  backward compatibility with callers that pass the owner's declared
    *  `eventNamespaces`, but registration is no longer namespace-gated. */
@@ -96,8 +95,13 @@ export async function register(req: RegisterRequest): Promise<HandlerRegistratio
   if (!isValidRegistrationType(req.eventType)) {
     throw new EventApiError("invalid-type", `"${req.eventType}" is not a valid event type or "prefix.*" pattern`);
   }
-  if (req.mode !== "headless" && req.mode !== "ui") {
-    throw new EventApiError("invalid-type", `mode must be "headless" or "ui"`);
+  if (req.mode !== "headless") {
+    // 086: a handler that opens an app is derived from the installed apps on every
+    // request — never registered, which is how one outlived its app and stayed stale.
+    throw new EventApiError(
+      "invalid-type",
+      `mode must be "headless": a UI handler is declared in an app's manifest (eventHandlers) and chosen in Settings → Associations, not registered`,
+    );
   }
   if (!req.ownerId) throw new EventApiError("invalid-type", "ownerId is required");
 
@@ -116,18 +120,13 @@ export async function register(req: RegisterRequest): Promise<HandlerRegistratio
     icon: req.icon,
     enabled: req.enabled ?? existing?.enabled ?? true,
     timeoutMs: req.timeoutMs ?? DEFAULT_HANDLER_TIMEOUT_MS,
-    declaredBy: req.declaredBy ?? (req.mode === "ui" ? "manifest" : "service"),
-    launch: req.launch,
+    declaredBy: req.declaredBy ?? "service",
   };
   return kernel.register(reg);
 }
 
 export async function unregister(handlerId: string, ownerId: string): Promise<void> {
   return kernel.unregister(handlerId, ownerId);
-}
-
-export async function setPreference(eventType: string, preferredHandlerId: string | null) {
-  return kernel.setPreference(eventType, preferredHandlerId);
 }
 
 export function count(): { unreadTotal: number; pendingTotal: number; grandTotal: number } {

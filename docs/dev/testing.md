@@ -102,15 +102,17 @@ outbound connection that isn't loopback or a unix socket. Loopback stays open
 deliberately — tests spawn real local HTTP servers (`tests/bastion/`) and talk
 to `/var/run/docker.sock` (`tests/bastion/image-autobuild.test.ts`).
 
-**This is not hygiene, it's a correctness gate.** Nothing in `src/`
-short-circuits a model call when no provider is configured:
-`src/lib/agent/llm.ts` builds a client with the literal api key `"MISSING"` and
-sends the request anyway. So any test that reaches `runSubAgent` makes a real
-HTTP request, and *which service it hits depends on the machine*:
+**This is not hygiene, it's a correctness gate.** Outside the e2e rig, nothing
+in `src/` short-circuits a model call when no provider is configured:
+`src/lib/agent/model-call/transport.ts` builds a client with the literal api key
+`"MISSING"` and sends the request anyway. So any test that reaches `runSubAgent`
+makes a real HTTP request, and *which service it hits depends on the machine*:
 
-- `data/provider.json` — `src/lib/agent/provider.ts` computes its file path
-  from `dataDir()` at **module scope**, before any test redirects
-  `BOS_DATA_DIR`, so a developer's real provider config can win;
+- `data/provider.json` — before `provider.ts` resolved its path per call, it
+  captured `dataDir()` at **module scope**, before any test redirected
+  `BOS_DATA_DIR`, so a developer's real provider config could win (the same holds
+  for any module that captures a data path at load —
+  `bos-lint/no-module-scope-data-path`);
 - otherwise `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` from the ambient
   environment — for anyone running the suite from a shell that has them set,
   the live Anthropic API.
@@ -125,7 +127,25 @@ otherwise be easy to drop silently.
 **If a test needs a model run, stub the seam** — `_setAgentLayerForTests`,
 `_setDiagnosticianRunnersForTests`, `_setSpineAgentHooksForTests`. Never widen
 the guard. `BOS_TEST_ALLOW_NETWORK=1` exists for a one-off local run, not for
-committed tests.
+committed tests. A test that needs a provider ON THE WIRE (the model call's own
+tests) uses the loopback stub `tests/agent/_model-stub.ts`, which speaks Anthropic
+Messages, Chat Completions and Responses SSE — and `/embeddings`, scripted per
+request (`startModelStub(script, { embeddings })`, 065). A test that needs
+embeddings but not the wire replaces the transport with
+`_setEmbeddingsTransportForTests`; config, batching, validation and errors stay
+real under it.
+
+### …and every model request streams
+
+`tests/_streamed-model-calls.cjs` is preloaded beside the network guard (spec 056
+FR-007): it wraps `fetch`, and a model request — a POST to `/messages`,
+`/chat/completions` or `/responses` whose body names a `model` (MCP's JSON-RPC to
+`/messages` passes) — without `"stream": true` is refused with a 400 the SDK
+neither retries nor renames, and recorded in the file named by
+`BOS_TEST_MODEL_CALL_LOG`. The unit config's global teardown
+(`tests/_unit-global-teardown.ts`) **fails the run** on any recorded violation,
+even one the product code caught. `tests/model-call-guard.test.ts` diverts that
+log for its own deliberate violation; copy that pattern, never disable the guard.
 
 ---
 
@@ -143,6 +163,9 @@ one lived at a boundary a unit test cannot cross:
 | parse → rewrite | a field the parser ignored was **deleted from disk** on the next repair |
 | seed memoisation | `ensureSeed` had already run, so installing seeded nothing |
 | descriptor → message | a warning naming a phase the target method did not have |
+| a separate process | the process helper (058): its children, its death, its restart are only real with a real helper — never stubbed |
+| a SIGKILLed parent / a group stop | the helper must end its children when the server dies however it dies; `tests/process/parent-death.test.ts` runs the server as a bundled child process and kills it |
+| `next build` | `fork(literalPath)` passes `next dev` and every unit test and fails the production build — the gate is `npm run e2e:rig -- run --prod` (after `--`: npm takes a bare `--prod` as its own `--production`, which sets `NODE_ENV=production` and runs the rig in DEV mode, where `next dev` then never becomes healthy) |
 
 A unit test runs in one process, one module instance, one memoised state. The
 fixtures installed and asserted in the same breath, so they could never observe
@@ -206,6 +229,141 @@ guard and cannot see it.
 > **Sandbox every ambient path a test could resolve, not just the one you are
 > thinking about.**
 
+### …and about the data roots
+
+The data roots — `BOS_DATA_DIR`, `BOS_CANONICAL_DATA`, `BOS_SPECS_ROOT` — are not
+cleared, they are **replaced**: the same guard gives every worker a scratch root
+of its own (`tests/services/.tmp/worker-<pid>`, removed at exit), unless the root
+is already inside that sandbox (a child process a test spawned with its test's
+data dir keeps it). `useTestDataDir()` pins them per test and restores them at
+cleanup — to that scratch root, never to unset (`<cwd>/data`: the developer's own)
+or to an inherited value (a deployment's live data).
+
+It matters between tests, where nothing is pinned. The logger flushes on a
+timer, so a record a test logged near its end was written after its cleanup —
+into whatever the data root had become. A developer's `data/logs` held 4,678 of
+this suite's records that way. Pinned by
+`tests/specs/unit-suite-never-writes-real-data.test.ts`, from a child process
+like its siblings.
+
+**Await the cleanup.** It returns a Promise (it removes the directory once the
+logger has settled), and one called bare rejects after its test has passed:
+Playwright then reports the failure against whatever test the worker runs next.
+`tests/services/test-data-dir-cleanup-awaited.test.ts` refuses a bare
+`cleanup();` in any file that uses `useTestDataDir`.
+
+`cleanup()` restores the variables synchronously and removes the directory only
+after the logger has settled, so a write already going into it neither fails
+(`ENOENT`) nor recreates it; it returns a promise that resolves when the
+directory is gone (`tests/specs/test-env-sandbox.test.ts`). That removal is
+`removeAfterLogs` (`tests/services/_test-env.ts`), and **every sandbox helper that
+pins the data dir tears down through it** — `useSelfHealTestRoot` and the browser
+automation sandbox once removed their directories without waiting, and a
+`completeFix` log line recreated `self-heal/.tmp/complete-ok-*` after its test
+(`tests/self-heal/test-root-cleanup.test.ts`). It also forgets which
+plugins were started (`_resetStartedPluginsForTests`): "started" is kept per
+process, which is right where the data dir never changes, and made the next
+test's switch-on skip `initialize()` — so a Settings load in one test seeded
+memory's jobs there and in no later test.
+
+### …and about the checkout it runs from
+
+Test data dirs live **inside** the checkout (`tests/services/.tmp/…`), and git
+finds a repository by walking up from its cwd. So a git command in a test dir
+that never became its own repo — because an earlier step of the test failed —
+ran against **BOS itself**. It happened: `history.test.ts`'s
+`commitDirect(userAppsRoot, …)` (`git add -A; git commit`) and
+`item-stores.test.ts`'s `git checkout -b bos/testfixture-some-feature` switched
+a developer's checkout to a fixture branch and committed their whole
+uncommitted working tree as `t <t@t>: spec: write spec.md`. Inside a live BOS
+that checkout is the deployment's repo.
+
+The guard puts the checkout's root in `GIT_CEILING_DIRECTORIES`, which every
+git a test — or the code under test — spawns inherits: git started below the
+root cannot climb into it, so a missing repo is "not a git repository", a loud
+failure. Git run *from* the root still finds it. Pinned by
+`tests/specs/unit-suite-never-commits-to-bos.test.ts`. The product carries the
+mirror‑image guard for the same reason (`data/` sits inside the checkout too):
+`commitScoped` refuses a directory its enclosing repository ignores
+(`tests/specs/commit-scoped-enclosing-repo.test.ts`).
+
+### …and leaves nothing in it
+
+Everything a test makes in the checkout's scratch dirs — `tests/**/.tmp*/` —
+must be gone when the test ends. The global setup empties them, so what is
+there afterwards is this run's (a run killed half-way never ran its cleanups);
+the global teardown **fails the run** on anything left, naming each fixture once
+(`tests/_test-scratch.ts`, `tests/test-scratch.test.ts`). Debris there is not
+harmless: `next build` walks the whole project root, and a link left dangling
+under it is a fatal panic ([design heuristics](design-heuristics.md), "Turbopack
+walks the whole project root"). 9,121 leftovers had piled up before the check
+existed. What leaked, and the one way each is now done:
+
+- **A directory beside the data dir** — a preview's clone, a second version —
+  comes from `useTestDataDir(...).sibling(name)`, which `cleanup()` removes
+  with the data dir. Never `join(dir, "..", …)` by hand.
+- **A store that memoises its root** must be let go of at cleanup, or the next
+  caller recreates the removed root. The event store memoises
+  `<dataDir>/events` at first use: every fixture that pins a data dir calls
+  `releaseDataDir()` (`tests/services/_test-env.ts`) at cleanup, and pins it
+  through the one `pinDataDir` — the self-heal fixture had a hand-rolled copy
+  of both (`tests/events/fixture-cleanup.test.ts`).
+- **A registry filled from the data dir** is emptied with it. The method
+  registry holds the built-in pack, the packs installed under the data dir and
+  the user's forks, and it outlives the dir: a fork one test registered made
+  the next test on that worker refuse to fork the same id, so
+  `releaseDataDir()` resets it too (`tests/specs/workflows-api.test.ts`, the
+  drift test after the fork test).
+- **A run a test cancels** is awaited (`run.done`), not just cancelled: a run
+  still composing its instructions seeds skills into whatever data dir is
+  current — the next test's.
+- **A file's own scratch dir** is emptied after EACH test, not once after the
+  file: the suite is `fullyParallel`, so the file's other tests may be running
+  in another worker.
+
+The runner's own `worker-<pid>` sandbox (above) is live until it exits, after
+the teardown, and is the one entry the check passes over.
+
+## An e2e run reaches no model provider unless it means to
+
+The rig sets `BOS_E2E_SCRIPTED=1` and configures no provider. A run whose task has
+an `@@e2e` line (on any line of it) is answered by the scripted provider
+(`src/lib/assistant/e2e-provider.ts`). Any other model call with no API key and no
+base URL is refused before a request is made, as `e2e-unscripted`
+(`callModel`, `tests/agent/model-call-e2e-unscripted.test.ts`). Before that, such a
+call went to the vendor's public endpoint: every self-heal report in e2e/031 sent a
+live, unauthenticated request to api.anthropic.com, and the speed of its 401 decided
+which branch of a test ran.
+
+So a server-composed task is scripted through the text it embeds. e2e/002's issues
+and notes carry their script, and so does every report e2e/031 files (the
+Diagnostician's brief quotes the description, on its own line). A path with no free
+text (a workflow-timeout trigger) ends at once and locally as `e2e-unscripted`, which
+is deterministic.
+
+## The live provider check is opt-in
+
+`e2e/056-streaming-model-calls-live.spec.ts` runs the model call against a REAL
+provider — the user's endpoint (`http://wingman.akhbar.lan:9090`), through its
+Anthropic Messages API and its Chat Completions API, with the one resident model
+(`Qwen3.8-27B`; a request for another model evicts it). It is skipped unless
+`BOS_E2E_LIVE_PROVIDER=wingman`, changes the RIG's provider config (never the
+developer's), and runs alone, after the commit (the rig serves HEAD):
+
+```
+BOS_E2E_LIVE_PROVIDER=wingman npm run test:e2e -- e2e/056-streaming-model-calls-live.spec.ts
+```
+
+## Local repositories as git remotes — `BOS_TEST_LOCAL_GIT_REMOTES`
+
+Product code refuses a local path or `file://` URL as a git remote (the remote-URL
+allow-list, `src/lib/gitops/remote-url.ts`): it would read the host's own files.
+This suite's fixtures use local bare repositories as remotes everywhere, so
+`playwright.unit.config.ts` sets `BOS_TEST_LOCAL_GIT_REMOTES=1`, the one
+allowance `remote-policy.ts` reads. No deployment sets it. A test that asserts the
+refusal clears it for its own duration (`tests/gitops/remote-url-allow-list.test.ts`,
+`withoutLocalAllowance`).
+
 ## Fixture branches are named `bos/testfixture-…`
 
 Every `bos/…` branch literal in `tests/` and `e2e/` starts with
@@ -239,6 +397,80 @@ Comments are deliberately not scanned: prose quoting the real historical branch
 names (or a production log line containing one) is evidence, and rewriting it
 would destroy the explanation.
 
+## A chat e2e test owns its conversation, and waits for its own run
+
+E2E specs run in parallel (two workers) against **one** rig, and the Assistant
+opens on whichever conversation is active. Two rules follow, both learned from
+`e2e/025-surface-agents.spec.ts`:
+
+- **Start a conversation of your own** (the "New … conversation" button) before
+  sending. Two tests in one conversation interleave their messages — and since
+  049, a send into a conversation with a run in flight is folded into that run as
+  a *steer*, so one test's scripted turns were absorbed into the other's run and
+  never executed.
+- **Wait for the run your send started, not for the Stop button to be absent.**
+  In the instant after Send the button is absent because the new run has not
+  begun, so the helper returned early and `.last()` matched the previous turn's
+  card. Ask the server: one more user turn persisted than before, and no run
+  active on the conversation (`sendAndWaitForFinish` in that spec).
+
+- **Don't click through to your chat once the page has run.** A browser serves the
+  frontend tools of every run it is attached to (first claim wins — by design, any
+  open BOS tab may serve a run), and a fresh page opens the Assistant on the most
+  recent conversation: often another spec's, with a run in flight. That spec's
+  `ui_preview_open` then opens a window **on your desktop**, over your chat, and
+  every click there is hit‑tested against it. `e2e/055-feedback-during-run.spec.ts`
+  failed exactly so, beside `013-ui-preview-catalog`. Send with `fill` + `press("Enter")`;
+  assertions (`toBeEnabled`, `toHaveAttribute`) need no pointer.
+
+Also mind a tool card's sections: since 045 (FR-015) **Input and Output start
+collapsed** and a collapsed section renders nothing — open it (read
+`aria-expanded` first; clicking an open one closes it) before asserting on a
+result, and expect JSON results pretty‑printed.
+
+## The rig runs your **committed** code
+
+The rig's repo is a `git clone` of this checkout (`provisionRepo` in
+`e2e/rig/rig.mjs`), so it serves the current branch's **HEAD** — uncommitted edits
+are not in it. An e2e run against a change you have not committed tests the code
+*before* the change: a new spec fails (which is a fine red), and a spec you expect
+to go green stays red no matter what the working tree says. Commit, then run.
+
+**From a git worktree** too: the clone gets a COPY of what the worktree's
+`node_modules` is, even when the worktree links it to the main checkout's — a
+copied link would point out of the clone, where Turbopack will not compile
+("Could not find the Next.js package") and the rig never becomes healthy
+(`copyNodeModules`, `tests/specs/e2e-rig-node-modules.test.ts`). And a stop
+ends every process still running inside the rig's root before removing it, so a
+failed start whose Supervisor died first does not leave an orphaned
+`next-server` writing into a directory being deleted (`endProcessesUnder`,
+`tests/specs/e2e-rig-stop-ends-writers.test.ts`).
+
+## Press an app's own buttons inside its frame with a DOM click
+
+Under the rig's `next dev`, opening an app makes Turbopack rebuild (`[Fast
+Refresh] rebuilding` … `done`, 100–200 ms), and a Playwright click at page
+coordinates that lands in that window never reaches an out-of-process
+(opaque-origin) frame: no click event in the frame's document, the frame not
+reloaded, its window unmoved — the test then waits for an answer that never
+comes, about one run in three. A spec that drives an APP's own controls presses
+them with `locator.dispatchEvent("click")`, which is delivered inside the frame;
+the desktop's chrome (the Dock, title bars, the traffic lights) keeps real
+clicks (`e2e/069-app-opens-own-window.spec.ts`).
+
+## The rig hands over a warm instance
+
+In dev mode Next compiles a route on its first request, which can outlast an
+assertion's timeout. So `startRig` (`e2e/rig/rig.mjs`) requests `/` and the
+routes the desktop calls while booting (`warmRoutes`) before it reports
+**ready**. A route counts as warm once it has **answered**: status and headers
+mean Next compiled it and ran its handler. Its body is then closed, never read.
+One of these routes, `/api/events/stream`, never ends, and leaving its socket
+open kept `npm run e2e:rig start` alive after it printed the origins (T105). A
+route that answers with an error status is logged, because a 404 warms nothing.
+`tests/specs/e2e-rig-warm.test.ts` checks this against a local server that
+streams forever.
+
 ## E2E fixtures go into the rig's data dir — `suiteDataDir()`
 
 `npm run test:e2e` runs against the **rig** (`e2e/rig/`), an instance with its
@@ -267,7 +499,74 @@ Two consequences:
   rig (`seedFirstRun`), so a spec needs no first-run-wizard bypass of its own.
 - The rig's spec stores start **empty** — there is no spec seed. A spec that
   needs a Project or a feature creates it (AGENTS.md §3); one that assumes a
-  developer's local specs fails in the rig.
+  developer's local specs fails in the rig. No API writes a store's base (every
+  user-specs write needs a feature branch, and the system store is read-only), so
+  a Project the test needs to *exist* is a fixture file — `project.json` under
+  `suiteDataDir()/specs/<store>/<project>/`, removed in `afterAll`
+  (`e2e/037-project-layer.spec.ts`). What a test writes on a branch is then that
+  Project's **draft**: in the rig the Supervisor gives the branch its own
+  worktree, so the tree draws it from base with the branch's changes grafted in,
+  keyed `<path>@<branch>`. (A Project *created* on the branch is a plain folder
+  there until it is promoted.) Tree rows carry `aria-expanded`; open one only
+  when it is closed.
+
+### Specs share one rig — and BOS restores what the last one left open
+
+Every spec talks to the same instance, so what one leaves behind the next one
+starts with:
+
+- **Windows are not restored — but a live conflict session opens one.** A page
+  starts with no windows (`createOSStore`). A conflict session that is still
+  open, though, is pushed into every tab by design (`ConflictLaunch`, 035
+  FR-007/FR-024): Build Studio opens by itself, on its conflict pane, over
+  whatever the test is driving. That is why `e2e/035-conflict-resolution.spec.ts`
+  runs in the **`desktop-global`** project (below), and the likely source of
+  the earlier belief that BOS "reopens" windows.
+- **A window's conversation keeps its branch.** Build Studio's embedded chat
+  persists its active feature branch, so tests that switch it run in order
+  (`test.describe.configure({ mode: "default" })`) and leave it cleared.
+- **Fixture ids are per test.** Under `fullyParallel`, two tests purging and
+  installing ONE fixture id take it away from each other mid-test
+  (`e2e/045-method-packs.spec.ts` gives each its own pack).
+
+### A spec whose state reaches every tab runs in `desktop-global`
+
+`playwright.config.ts` has two projects. `chromium` runs everything else, in
+parallel; `desktop-global` runs the specs whose state reaches every open tab —
+035, whose live conflict sessions open Build Studio in any page that loads, and
+whose `beforeEach` abandons every session (so two of its own tests in parallel
+would close each other's); and 061, which turns voice output on and selects a
+recording voice engine — global settings, so every page that starts a run
+speaks it through that engine, and another spec's chat replies landed in 061's
+exact-text assertions (found running it beside 064); and 066, which selects a
+recording engine as the global one for the same reason; and 070, which also turns
+voice output off with the speaker button and an audio sink on. It runs after `chromium`, one test at a time
+(`workers: 1`).
+
+The ordering has two halves, because Playwright's `dependencies` alone skips a
+dependent project whenever any test it depends on failed (measured): the
+config's `dependencies: ["chromium"]` orders a direct `npx playwright test`,
+and `npm run e2e:rig run` runs the projects as two passes, the second with
+`--no-deps` so it always runs (`e2e/rig/passes.mjs`). A pass is counted first
+with the real `playwright test --list` (`listedCount`), which reads Playwright's
+exit 1 on "No tests found" as 0 — until 065 that exit crashed every filtered run
+of `chromium`-only specs after its green pass. Each pass writes its HTML
+report to `playwright-report/<project>/`; `desktop-global`'s failure artifacts
+go to `test-results/desktop-global/`. A filter that leaves one pass empty skips
+it; a filter that matches nothing fails. Pinned by
+`tests/specs/e2e-desktop-global.test.ts`.
+
+A spec joins it by adding its file to `DESKTOP_GLOBAL` in the config — only for
+state the product deliberately pushes into every tab. State a test merely
+shares (a config namespace, a fixture id) is the test's to isolate.
+
+### A race is reproduced, not hoped for
+
+A test that "usually" hits a race is a flake waiting to be blamed on the
+product. Hold the answer that must lose with `page.route`, release it once the
+one that must win is on screen, then assert — `e2e/037-project-layer.spec.ts`
+"an older tree answer…" fails every time without `newestRequest`, not one run
+in five.
 
 ### First request takes ten seconds? Check `localhost`'s IPv6 lookup
 
@@ -279,6 +578,66 @@ first `page.request` in every test costs 10 s, and a 10 s `expect.poll` budget
 is gone before its first answer. Measure it with
 `node -e 'require("dns").lookup("localhost",{family:6},()=>{})'` under `time`.
 The fix is the host's (`::1 localhost` in `/etc/hosts`), not a longer timeout.
+
+## The process helper in tests
+
+Each Playwright worker gets one real process helper, started by the first call
+that needs it. It is never stubbed (Q-10): what a test asserts about a git
+command, a `run_command` or an MCP stdio server is what the helper really ran.
+A test that kills the helper (`process.kill(_helperPidForTests()!, "SIGKILL")`)
+gets a new one on the next call. Wait for the command itself to be running
+(a marker file it writes) before killing, not for "any call in flight": BOS
+often runs git through the helper first.
+
+`tests/benchmarks/spawn-helper.test.ts` (`npm run test:bench`) times a spawn
+directly and through the helper at ~2 GB resident, and
+`tests/benchmarks/spec-tree.test.ts` holds Build Studio's tree with a draft
+branch to its budget there (058 SC-002) — not e2e/058, where the same tree
+measured the other worker's load (400–700 ms under the full run, ~36 ms quiet). Its first import is
+`../_tsconfig-paths.cjs`, because `test:bench` does not preload the `@/…` shim
+and `package.json` stays as it is.
+
+On the rig, `BOS_RIG_SPAWN_METER=<file> npm run e2e:rig run` records every spawn
+of every process the Supervisor starts, with its blocked time
+(`e2e/rig/spawn-meter.cjs`). `npm run e2e:rig spawn-report <file>` sums it per
+spawning process.
+
+## Suites that are not Playwright specs
+
+Nine files beside their modules (`src/**/__tests__/*.test.ts`) export a
+`runAll()` instead of declaring Playwright tests. For a long time nothing ran
+them — a test nobody runs passes forever, and one of them pinned a swallowed
+error as the intended behaviour. They are now run by
+`tests/legacy-runall-suites.test.ts`, one test per suite, and a guard in the
+same file fails when a `runAll()` suite exists that is not wired in. Write new
+tests as Playwright specs under `tests/`; if you add a `runAll()` suite anyway,
+wire it there.
+
+## Rules enforced by a test, not by review
+
+The HTTP proxy matcher tests run Next's matcher in a child process
+(`tests/http/_next-matcher.cjs`). The child initializes Next's Node environment
+before loading its testing entry point, so Next's diagnostics have working
+async-local storage. Keep that initialization out of Playwright workers.
+
+- **Swallowed errors are lint errors** (`eslint.config.mjs`): an empty catch,
+  `.catch(() => x)` with no parameter, and a parameterless `catch {` — an error
+  that is never bound cannot have been inspected. The selectors themselves are
+  pinned by `tests/config/lint-rules.test.ts`, which runs ESLint out of process
+  (inside the Playwright runner it crashes on `NODE_OPTIONS`). The `BASELINE`
+  list in `eslint.config.mjs` is files that violated a rule when it landed:
+  **never add to it**, and remove a file from it when you touch it — fixing its
+  sites is part of that change.
+- **Data paths resolve per call** — `bos-lint/no-module-scope-data-path` (see
+  [design heuristics](design-heuristics.md)).
+- **Processes start through `@/lib/process`** —
+  `bos-lint/no-direct-child-process` refuses `child_process` and the MCP SDK's
+  `StdioClientTransport` in `src/` outside the process module and `__tests__/`
+  (`tests/process/lint-rule.test.ts`; `tests/process/no-direct-spawn.test.ts`
+  counts the product paths' spawns from the worker: zero).
+- **Source files are text.** A raw NUL byte in a `.ts` file makes `grep`/`rg`
+  treat it as binary, so every search silently skips it. Write `\u0000`;
+  `tests/os/source-files-are-text.test.ts` fails on a raw one.
 
 ## Determinism rules
 
@@ -342,6 +701,15 @@ instead. `ServiceManager.test.ts`'s crash fixture used to `process.exit()` on a
 that window; under load the tick slipped past it, the window closed unseen, and
 the wait could then never succeed. It now exits when the test drops a
 `.exit-now` file, so the ordering is guaranteed rather than probable.
+
+**A module loaded fresh must not split the worker in two.** Loading a module
+fresh (to re-run its module-scope state) by deleting it from `require.cache` and
+leaving it deleted made every LATER `require` in the worker get the new instance
+while modules already loaded kept the old one: `mcp-server-list-allowlist.test.ts`
+patched `getAgent` on one instance while the MCP gateway called the other, and
+failed whenever the worker ran a store-reloading test first. Use
+`freshModule(require.resolve(…))` (`tests/services/_fresh-module.ts`), which
+restores the original entry before returning.
 
 Raising a timeout is almost never the fix for either class. If a wait can miss
 its condition entirely, a longer wait just fails more slowly.

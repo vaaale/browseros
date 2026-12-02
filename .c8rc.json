@@ -3,14 +3,15 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "bastion/src/**/*.ts",
-    "tools/supervisor/**/*.mjs"
+    "tools/supervisor/**/*.mjs",
+    "tools/supervisor/**/*.cjs"
   ],
   "exclude": [
     "**/*.test.ts",
     "**/*.d.ts",
     "src/apps/_*.generated.ts"
   ],
-  "extension": [".ts", ".tsx", ".mjs"],
+  "extension": [".ts", ".tsx", ".mjs", ".cjs"],
   "all": true,
   "reporter": ["text-summary", "html", "json-summary", "lcovonly"],
   "reports-dir": "coverage"

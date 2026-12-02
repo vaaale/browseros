@@ -153,6 +153,9 @@ test("docker-entrypoint.sh leaves no root-owned directory under the data mount",
         PATH: `${binDir}:${process.env.PATH}`,
         SHIM_LOG: logFile,
         BOS_DATA_DIR: dataDir,
+        // The helper's root-owned config (/usr/local/etc) is not writable
+        // here; it lands beside the shims instead.
+        BOS_VFS_LINK_CONF: path.join(binDir, "bos-vfs-link.conf"),
       },
       stdio: "pipe",
     });

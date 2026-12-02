@@ -3,6 +3,9 @@
 import { memo } from "react";
 import { Markdown } from "@copilotkit/react-ui";
 import { markdownRenderers } from "@/components/agent/MarkdownRenderers";
+import { ChatImage } from "./ChatImage";
+
+const chatRenderers = { ...markdownRenderers, img: ChatImage as (typeof markdownRenderers)[string] };
 
 // Markdown for v2 chat messages, reusing the SAME code renderer (Prism
 // highlighting + HTML live preview) so v2 output matches the current chat.
@@ -19,7 +22,7 @@ import { markdownRenderers } from "@/components/agent/MarkdownRenderers";
 export const ChatMarkdown = memo(function ChatMarkdown({ content }: { content: string }) {
   return (
     <div className="bos-chat-markdown copilotKitMarkdown break-words text-sm leading-relaxed">
-      <Markdown content={content} components={markdownRenderers} />
+      <Markdown content={content} components={chatRenderers} />
     </div>
   );
 });

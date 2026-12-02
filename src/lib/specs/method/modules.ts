@@ -19,7 +19,9 @@ import { promises as fs } from "fs";
 import path from "path";
 import { itemConfigDir } from "@/system/items/installed";
 import { logger } from "@/lib/logging/server-logger";
-import { normalizeModules, type MethodDescriptor, type ModuleSpec } from "./types";
+import { readJsonFile } from "@/os/json-file";
+import { writeFileAtomic } from "@/os/atomic-write";
+import { closeSelection, isDefaultModule, normalizeModules, type MethodDescriptor, type ModuleSpec } from "./types";
 
 const COMPONENT = "specs.method.modules";
 const SELECTION_FILE = "modules.json";
@@ -28,26 +30,25 @@ function selectionPath(packId: string, root?: string): string {
   return path.join(itemConfigDir(packId, root), SELECTION_FILE);
 }
 
-/** Module ids selected at install. Falls back to the descriptor's own
- *  `default` flags, so a pack installed before this existed behaves as its
- *  author intended rather than as "nothing selected". */
+/** Module ids selected. Falls back to the descriptor's defaults (one rule,
+ *  `isDefaultModule`), so a pack installed before a selection existed behaves
+ *  as its author intended. A REQUIRED module is always in. A selection file
+ *  that cannot be read THROWS, naming it: read as "nothing selected" it would
+ *  silently drop a method's skills. */
 export async function selectedModules(descriptor: MethodDescriptor, root?: string): Promise<string[]> {
   const declared = normalizeModules(descriptor.modules);
   if (declared.length === 0) return [];
-  try {
-    const raw = await fs.readFile(selectionPath(descriptor.id, root), "utf8");
-    const parsed = JSON.parse(raw) as { modules?: unknown };
-    if (Array.isArray(parsed.modules)) {
-      const valid = new Set(declared.map((m) => m.id));
-      // Drop ids the pack no longer declares: an upgrade may remove a module,
-      // and carrying a stale id forward would register a root for a directory
-      // that is gone.
-      return parsed.modules.filter((m): m is string => typeof m === "string" && valid.has(m));
-    }
-  } catch {
-    /* never selected, or unreadable — fall through to the defaults */
+  const file = selectionPath(descriptor.id, root);
+  const parsed = (await readJsonFile(file, `module selection ${file}`)) as { modules?: unknown } | undefined;
+  const required = declared.filter((m) => m.required).map((m) => m.id);
+  if (parsed === undefined) return declared.filter(isDefaultModule).map((m) => m.id);
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.modules)) {
+    throw new Error(`${file} is damaged: expected { "modules": [ … ] }`);
   }
-  return declared.filter((m) => m.default).map((m) => m.id);
+  // Drop ids the pack no longer declares: an upgrade may remove a module.
+  const valid = new Set(declared.map((m) => m.id));
+  const chosen = parsed.modules.filter((m): m is string => typeof m === "string" && valid.has(m));
+  return declared.map((m) => m.id).filter((id) => chosen.includes(id) || required.includes(id));
 }
 
 export interface ModuleSelection {
@@ -79,8 +80,11 @@ export interface ModuleSelection {
  * needed. Silent was the problem, not permissive.
  */
 export async function selectModules(descriptor: MethodDescriptor, ids: string[], root?: string): Promise<ModuleSelection> {
-  const declared = new Set(normalizeModules(descriptor.modules).map((m) => m.id));
-  const stored = ids.filter((id) => declared.has(id));
+  const modules = normalizeModules(descriptor.modules);
+  const declared = new Set(modules.map((m) => m.id));
+  // A required module cannot be deselected (075), and what a selected module
+  // implies comes with it (083).
+  const stored = closeSelection(modules, ids);
   const dropped = ids.filter((id) => !declared.has(id));
 
   if (dropped.length) {
@@ -94,7 +98,7 @@ export async function selectModules(descriptor: MethodDescriptor, ids: string[],
 
   const dir = itemConfigDir(descriptor.id, root);
   await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(selectionPath(descriptor.id, root), JSON.stringify({ modules: stored }, null, 2) + "\n", "utf8");
+  await writeFileAtomic(selectionPath(descriptor.id, root), JSON.stringify({ modules: stored }, null, 2) + "\n");
   return { stored, dropped };
 }
 
@@ -104,7 +108,37 @@ export async function activeModules(descriptor: MethodDescriptor, root?: string)
   return normalizeModules(descriptor.modules).filter((m) => selected.has(m.id));
 }
 
-/** A module's agents directory, relative to the PACK root. */
-export function moduleAgentsDir(module: ModuleSpec): string {
-  return module.agentsDir ?? path.join("modules", module.id, "agents");
+/** A module's agents directory, relative to the PACK root — only when it
+ *  declares one (075). */
+export function moduleAgentsDir(module: ModuleSpec): string | undefined {
+  return module.agentsDir;
+}
+
+/** A method's declared modules and its selection — a fork's are its base
+ *  pack's, which is what its runs read (076 FR-006). */
+export async function moduleState(methodId: string): Promise<{ pack: string; declared: ModuleSpec[]; selected: string[] }> {
+  const { getMethod, methodReleasePack } = await import("./registry");
+  const pack = methodReleasePack(methodId);
+  const descriptor = getMethod(pack);
+  if (!descriptor) throw new Error(`No installed method "${pack}".`);
+  return { pack, declared: normalizeModules(descriptor.modules), selected: await selectedModules(descriptor) };
+}
+
+/** THE way a selection changes (075 FR-004): store it, then reconcile what it
+ *  governs at once — the pack's module agent roots, and every project where
+ *  the method's runtime is installed (its config names the selected modules).
+ *  The install dialog, Build Studio's Setup and the agent all come here. A
+ *  fork's id selects for its base pack (076 FR-006). */
+export async function setModuleSelection(methodId: string, ids: string[], branch?: string): Promise<ModuleSelection & { notRefreshed?: { store: string; project?: string; why: string }[] }> {
+  const { getMethod, methodPackRoot, methodReleasePack } = await import("./registry");
+  const pack = methodReleasePack(methodId);
+  const descriptor = getMethod(pack);
+  const packRoot = methodPackRoot(pack);
+  if (!descriptor || !packRoot) throw new Error(`No installed method "${pack}".`);
+  const selection = await selectModules(descriptor, ids);
+  const { registerModuleAgentRoots } = await import("./install");
+  await registerModuleAgentRoots(descriptor, packRoot);
+  const { refreshProjectRuntimes } = await import("./project-runtime");
+  const { skipped } = await refreshProjectRuntimes(pack, branch);
+  return skipped.length ? { ...selection, notRefreshed: skipped.map((x) => ({ ...x.home, why: x.why })) } : selection;
 }

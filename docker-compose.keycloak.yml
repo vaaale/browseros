@@ -1,5 +1,9 @@
 # Keycloak override: adds a local Keycloak instance with a pre-seeded BOS realm.
 # Usage: docker compose -f docker-compose.yml -f docker-compose.keycloak.yml up
+#
+# Keycloak is on bos-net only, which the bastion is on and no user container
+# is: users' containers each have a network of their own (docs/dev/deployment.md
+# § "User networks"). Never add Keycloak to a user's network.
 
 services:
   keycloak:

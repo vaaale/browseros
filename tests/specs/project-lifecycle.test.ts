@@ -5,19 +5,22 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { useTestDataDir } from "../services/_test-env";
-import { specsRoot } from "../../src/os/specs-dir";
+import { makeMarketplace } from "../fixtures/user-marketplaces.mjs";
+import { setBranchScope } from "../../src/lib/specs/branch-scope";
 import { ensureStores } from "../../src/lib/specs/seed";
 import { listStores } from "../../src/lib/specs/stores";
 import { createProject, listProjects, renameProject, deleteProject, projectUnitCount } from "../../src/lib/specs/projects";
 import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
 import { bindingScopeOf, kindOf, projectsAre, honoursProjectBinding } from "../../src/lib/specs/store-kind";
+import { branchCopy } from "./_branch-copy";
 
 const SPEC_KIT = loadBuiltinDescriptor();
 
 /** user-specs is branch-coupled (020) — a write without an active feature
- *  branch is REFUSED, which is FR-013 working. Any non-empty name satisfies the
- *  gate; the worktree cannot materialise under the test data dir, so writes
- *  fall through to the base checkout. */
+ *  branch is REFUSED, which is FR-013 working. With no Supervisor the branch's
+ *  copy of the store is a worktree of it on the branch (`branchCopy`), where
+ *  every write below lands — and where the lifecycle ops look for the
+ *  Projects they act on. */
 const BR = { branch: "bos/testfixture-lifecycle-test" };
 function write(root: string, rel: string, body: string): void {
   const p = join(root, rel);
@@ -33,18 +36,19 @@ test("rename moves the DIRECTORY and the LABEL together", async () => {
   try {
     await ensureStores();
     await createProject("user-specs", "Alpha", undefined, BR);
-    write(join(specsRoot(), "user-specs"), "alpha/001-one/spec.md", "# One\n");
+    write(branchCopy(BR.branch), "alpha/001-one/spec.md", "# One\n");
 
     const renamed = await renameProject("user-specs", "alpha", "Document Processing", BR);
     expect(renamed.id).toBe("document-processing");
     expect(renamed.label).toBe("Document Processing");
 
-    const root = join(specsRoot(), "user-specs");
+    const root = branchCopy(BR.branch);
     expect(existsSync(join(root, "document-processing", "001-one", "spec.md")), "content moved with it").toBe(true);
     expect(existsSync(join(root, "alpha")), "and nothing is left behind").toBe(false);
-    expect((await listProjects("user-specs")).map((p) => p.id)).toEqual(["document-processing"]);
+    expect((await listProjects("user-specs", BR)).map((p) => p.id)).toEqual(["document-processing"]);
+    expect(await listProjects("user-specs"), "base sees none of it until promote").toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -56,7 +60,7 @@ test("rename PRESERVES manifest keys it does not model", async () => {
   try {
     await ensureStores();
     await createProject("user-specs", "Alpha", undefined, BR);
-    const root = join(specsRoot(), "user-specs");
+    const root = branchCopy(BR.branch);
     const p = join(root, "alpha", "project.json");
     const before = JSON.parse(readFileSync(p, "utf8"));
     writeFileSync(p, JSON.stringify({ ...before, workflow: "bmad:enterprise", customKey: "keep me" }, null, 2));
@@ -67,7 +71,7 @@ test("rename PRESERVES manifest keys it does not model", async () => {
     expect(after.customKey, "and so does a key this module never heard of").toBe("keep me");
     expect(after.label).toBe("Beta");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -78,18 +82,18 @@ test("FR-006 — the unit count a delete confirmation must quote", async () => {
   try {
     await ensureStores();
     await createProject("user-specs", "Alpha", undefined, BR);
-    const root = join(specsRoot(), "user-specs");
-    expect(await projectUnitCount("user-specs", "alpha", SPEC_KIT), "a fresh project holds nothing").toBe(0);
+    const root = branchCopy(BR.branch);
+    expect(await projectUnitCount("user-specs", "alpha", SPEC_KIT, BR), "a fresh project holds nothing").toBe(0);
 
     write(root, "alpha/001-one/spec.md", "# One\n");
     write(root, "alpha/nested/002-two/spec.md", "# Two\n");
-    expect(await projectUnitCount("user-specs", "alpha", SPEC_KIT), "nested units count too").toBe(2);
+    expect(await projectUnitCount("user-specs", "alpha", SPEC_KIT, BR), "nested units count too").toBe(2);
 
     await deleteProject("user-specs", "alpha", BR);
     expect(existsSync(join(root, "alpha"))).toBe(false);
-    expect(await listProjects("user-specs")).toEqual([]);
+    expect(await listProjects("user-specs", BR)).toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -99,8 +103,10 @@ test("FR-011 — binding scope comes from the store KIND", async () => {
   const { dir, cleanup } = useTestDataDir("lifecycle-kinds");
   try {
     await ensureStores();
-    mkdirSync(join(dir, "user-apps", "items", "my-app", "spec"), { recursive: true });
-    writeFileSync(join(dir, "user-apps", "items", "my-app", "spec", "spec.md"), "# App\n");
+    // 071: an item lives in one of the user's marketplaces, user-marketplaces/<id>.
+    const marketplace = makeMarketplace(dir, "own");
+    mkdirSync(join(marketplace, "items", "my-app", "spec"), { recursive: true });
+    writeFileSync(join(marketplace, "items", "my-app", "spec", "spec.md"), "# App\n");
 
     const stores = await listStores();
     const system = stores.find((s) => s.owner === "system")!;
@@ -117,7 +123,7 @@ test("FR-011 — binding scope comes from the store KIND", async () => {
     expect(bindingScopeOf(item), "an item IS a project; its store-level binding is that project's").toBe("store");
     expect(projectsAre(item), "and it contains none").toBe("none");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -126,8 +132,12 @@ test("FR-012 — a new item's primary artifact follows the CONFIGURED default", 
   // primaryArtifactName() passed an EMPTY binding to resolveMethod, so it
   // always fell through to spec-kit and always wrote spec.md. The comment above
   // that function said it existed to prevent exactly this.
-  const { cleanup } = useTestDataDir("lifecycle-default-artifact");
+  const { dir, cleanup } = useTestDataDir("lifecycle-default-artifact");
   try {
+    // 071: a new item is written to the marketplace its branch is scoped to —
+    // an unscoped branch couples none and is refused.
+    makeMarketplace(dir, "own");
+    await setBranchScope(BR.branch, { kind: "marketplace-item", marketplaceId: "own" });
     const { registerMethod, __resetMethodsForTest } = await import("../../src/lib/specs/method/registry");
     const { writeNamespace } = await import("../../src/lib/config/store");
     __resetMethodsForTest();
@@ -148,7 +158,7 @@ test("FR-012 — a new item's primary artifact follows the CONFIGURED default", 
     expect(existsSync(join(item.itemPath, "spec", "spec.md")), "not spec-kit's").toBe(false);
     __resetMethodsForTest();
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -173,11 +183,11 @@ test("FR-013 — create and delete agree: BOTH need a feature branch", async () 
     // With a branch, both halves work — the point is that they AGREE, not that
     // writes got harder.
     await createProject("user-specs", "Alpha", undefined, BR);
-    expect((await listProjects("user-specs")).map((p) => p.id)).toEqual(["alpha"]);
+    expect((await listProjects("user-specs", BR)).map((p) => p.id)).toEqual(["alpha"]);
     await deleteProject("user-specs", "alpha", BR);
-    expect((await listProjects("user-specs")).map((p) => p.id)).toEqual([]);
+    expect((await listProjects("user-specs", BR)).map((p) => p.id)).toEqual([]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -195,6 +205,6 @@ test("the branch refusal is identifiable without parsing its prose", async () =>
     // The agent-facing recovery is still in the message — both audiences served.
     expect(err.message).toContain("dev_branch_request");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

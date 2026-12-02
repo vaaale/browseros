@@ -26,8 +26,9 @@ the Map is rebuilt from it lazily on first access.
   `editNote` / `deleteNote`. Return `ToolResult` values; do no I/O.
 - `src/lib/assistant/tools/server/scratchpad.ts` — the server tools (the retired v1 `ScratchpadActions.tsx` wrappers are gone).
   Reads the active conversationId via `useActiveConversationId(agentId)`,
-  keeps it in a ref (mirrors `SubAgentActions`); `/api/copilotkit` applies the
-  016 unified allowlist and 025 deferred visibility server-side.
+  keeps it in a ref (mirrors `SubAgentActions`); the run's tool gate
+  (`src/lib/assistant/gate.ts`) applies the 016 unified allowlist and 025
+  deferred visibility server-side.
 - `src/lib/agent/capabilities-registry.ts` — four `scratchpad_*` entries in
   the `Scratchpad` group, `context: "action"` (client‑only; no server tool
   counterpart).

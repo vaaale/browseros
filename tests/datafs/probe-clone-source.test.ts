@@ -32,6 +32,7 @@ import { test, expect } from "@playwright/test";
 import { join } from "path";
 import { mkdtempSync, rmSync, mkdirSync, readdirSync } from "fs";
 import { crossDeviceRoot } from "./_cross-device";
+import { pinDataDir } from "../_pin-data-dir";
 
 function useDirs() {
   // Under the repo tree, NOT the temp dir: these tests need the data dir and
@@ -42,11 +43,10 @@ function useDirs() {
   const data = join(root, "data");
   mkdirSync(data, { recursive: true });
   const prev = {
-    data: process.env.BOS_DATA_DIR,
     clones: process.env.BOS_DATA_CLONES,
     source: process.env.BOS_CLONE_SOURCE,
   };
-  process.env.BOS_DATA_DIR = data;
+  const unpin = pinDataDir(data);
   // Every ambient path this probe can resolve has to be pinned, not just the
   // one under test: inside a live deployment BOS_CLONE_SOURCE names the real
   // canonical data dir, and the probe writes a scratch file into whatever it
@@ -71,13 +71,13 @@ function useDirs() {
     cleanup() {
       for (const dir of trash) rmSync(dir, { recursive: true, force: true });
       for (const [name, value] of [
-        ["BOS_DATA_DIR", prev.data],
         ["BOS_DATA_CLONES", prev.clones],
         ["BOS_CLONE_SOURCE", prev.source],
       ] as const) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
+      unpin();
       rmSync(root, { recursive: true, force: true });
     },
   };

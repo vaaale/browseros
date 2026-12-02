@@ -94,3 +94,20 @@ test("a branch that is not there at all is not an error", async () => {
 });
 
 test.after(() => env.cleanup?.());
+
+// `merge-base --is-ancestor` exits 1 for "not merged" — the answer. Any OTHER
+// failure (here: the base ref does not exist, exit 128) used to land in the
+// same bare catch and be reported as "NOT merged", which keeps the branch (the
+// safe direction) but tells the user the wrong thing.
+test("when git cannot tell whether the branch is merged, the branch is kept and the warning says why", async () => {
+  const root = repoWithUnmergedBranch("cannot-tell");
+  const tip = git(root, ["rev-parse", "bos/testfixture-work"]);
+  const warnings = [];
+
+  const deleted = await deleteMergedBranch({ id: "user-apps", root }, "bos/testfixture-work", "no-such-base", warnings);
+
+  assert.equal(deleted, false);
+  assert.equal(git(root, ["rev-parse", "bos/testfixture-work"]), tip, "the branch survives");
+  assert.match(warnings.join(" | "), /could not tell whether/);
+  assert.doesNotMatch(warnings.join(" | "), /is NOT merged/, "it must not claim an answer it does not have");
+});

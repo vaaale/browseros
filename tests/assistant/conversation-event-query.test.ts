@@ -68,7 +68,7 @@ const MESSAGES = [
   },
 ];
 
-let env: { dir: string; cleanup: () => void };
+let env: ReturnType<typeof useTestDataDir>;
 
 test.beforeEach(async () => {
   env = useTestDataDir("conversation-event-query");

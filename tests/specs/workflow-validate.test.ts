@@ -9,25 +9,12 @@
 //   npm run test:unit -- tests/specs/workflow-validate.test.ts
 import "../services/_stub-server-only";
 import { test, expect } from "@playwright/test";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
 import { validateDescriptor } from "../../src/lib/specs/method/validate";
 import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
 import type { MethodDescriptor } from "../../src/lib/specs/method/types";
 
 const SPEC_KIT = loadBuiltinDescriptor() as MethodDescriptor;
 
-/** Same loader as workflow-graph.test.ts: absent is a real state on a fresh
- *  checkout, and it must SKIP LOUDLY rather than pass over an unread file. */
-function marketplacePack(id: string): MethodDescriptor | null {
-  for (const base of [
-    join(process.cwd(), "data", "user-apps", "items", id, "method", "method.json"),
-    join(process.cwd(), "..", "bos-marketplace", "items", id, "method", "method.json"),
-  ]) {
-    if (existsSync(base)) return JSON.parse(readFileSync(base, "utf8")) as MethodDescriptor;
-  }
-  return null;
-}
 
 /** A descriptor with the required scaffolding, so a test can state only the
  *  thing it is about. */
@@ -81,13 +68,9 @@ test("spec-kit's zero gates are NOT a problem", () => {
   expect(validateDescriptor(SPEC_KIT)).toEqual([]);
 });
 
-for (const id of ["bmad", "openspec"]) {
-  test(`${id} validates clean`, () => {
-    const pack = marketplacePack(id);
-    test.skip(pack === null, `${id} is not installed — clone bos-marketplace to exercise this`);
-    expect(validateDescriptor(pack as MethodDescriptor)).toEqual([]);
-  });
-}
+// A shipped pack validating clean is enforced where it enters BOS — at install
+// (081 D7, tests/specs/method-install-validates.test.ts) — not by reading
+// ../bos-marketplace here and skipping when it is absent.
 
 // ---------------------------------------------------------------------------
 // What it does catch

@@ -26,10 +26,10 @@ export function firstUserMessageId(messages: ChatMessage[]): string | undefined 
   return messages.find((m) => m.role === "user")?.id;
 }
 
-/** Ids of every message inside a "protected" turn: the first turn (original
- *  intent), plus any turn containing a call to a tool in `unrecoverableTools`.
- *  Protected turns are never placeholdered (Layer 1) or grouped into a block
- *  (Layer 2).
+/** Ids of every protected message: the first turn (original intent), plus
+ *  every tool group that called a tool in `unrecoverableTools`. Protected
+ *  messages are never placeholdered (Layer 1), collapsed or force-cleared
+ *  (Layer 3), and a turn holding one is never grouped into a block (Layer 2).
  *
  *  The first-turn pin is CAPPED by `pinBudgetTokens` when one is given. It used
  *  to be unconditional — pin the whole turn, whatever it cost — which deadlocks
@@ -47,9 +47,14 @@ export function firstUserMessageId(messages: ChatMessage[]): string | undefined 
  *  rather than ending the walk, so cheap trailing messages (an assistant's
  *  closing summary) still make it in behind an oversized tool result.
  *
- *  `unrecoverableTools` turns are NOT capped: naming a tool there is an explicit
- *  "never lose this" from the operator, and Layer 3's emergency pass already
- *  honours it unconditionally. */
+ *  `unrecoverableTools` groups are NOT capped: naming a tool there is an
+ *  explicit "never lose this" from the operator, and Layer 3's emergency pass
+ *  already honours it unconditionally. What it keeps is the GROUP that made the
+ *  call (the assistant message and its results), never the rest of the turn:
+ *  an agentic run is one turn, so protecting the turn let one `skill_load`
+ *  make a run's every sub-agent result untouchable — c-mw39frz3bubn held 350K
+ *  of scout results that way against a 317K budget
+ *  (tests/agent/compaction-unrecoverable-group.test.ts). */
 export function protectedTurnMessageIds(
   messages: ChatMessage[],
   unrecoverableTools: string[],
@@ -63,13 +68,15 @@ export function protectedTurnMessageIds(
     const from = starts[t];
     const to = t + 1 < starts.length ? starts[t + 1] : messages.length;
     const turnMsgs = messages.slice(from, to);
-    const hasUnrecoverableCall =
-      unrecoverable.size > 0 &&
-      turnMsgs.some((m) => m.role === "assistant" && (m.toolCalls ?? []).some((tc) => unrecoverable.has(tc.function.name)));
-
-    if (hasUnrecoverableCall) {
-      for (const m of turnMsgs) protectedIds.add(m.id);
-      continue;
+    // Whole groups, for the same reason the cap below charges whole groups: a
+    // protected assistant over clearable results is a half-pinned group that
+    // Layer 3 can neither collapse nor keep intact.
+    const groups = findToolGroups(turnMsgs);
+    for (const g of groups) {
+      const assistant = turnMsgs[g.assistantIndex];
+      if (!(assistant.toolCalls ?? []).some((tc) => unrecoverable.has(tc.function.name))) continue;
+      protectedIds.add(g.assistantId);
+      for (const rid of g.resultIds) protectedIds.add(rid);
     }
     if (t !== 0) continue;
 
@@ -82,8 +89,7 @@ export function protectedTurnMessageIds(
     // leaves a half-pinned group that nothing downstream can act on: Layer 1
     // would clear results under a pinned assistant, and Layer 3 would refuse to
     // collapse the group because its assistant is protected — so the cap would
-    // free no space at all.
-    const groups = findToolGroups(turnMsgs);
+    // free no space at all. A group already protected above is not charged.
     const byAssistantId = new Map(groups.map((g) => [g.assistantId, g]));
     const ownedResults = new Set<string>();
     for (const g of groups) for (const rid of g.resultIds) ownedResults.add(rid);
@@ -98,6 +104,7 @@ export function protectedTurnMessageIds(
         continue;
       }
       if (ownedResults.has(m.id)) continue; // priced with its group's assistant
+      if (protectedIds.has(m.id)) continue; // an unrecoverable group, kept uncharged
       const group = byAssistantId.get(m.id);
       const unit = group ? [m, ...turnMsgs.filter((x) => group.resultIds.has(x.id))] : [m];
       const cost = estimateChatTokens("", unit);

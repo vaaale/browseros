@@ -3,7 +3,11 @@ import { promises as fs } from "fs";
 import path from "path";
 import { specsRoot } from "@/os/specs-dir";
 import { ensureRepo, commitAll } from "@/lib/gitfs/store";
-import { STORE_MANIFEST, PROJECT_MANIFEST, type StoreManifest } from "@/lib/specs/stores";
+import { STORE_MANIFEST, PROJECT_MANIFEST, STORE_ROOT_KEEP, SYSTEM_STORE_ID, USER_STORE_ID, bindingOf, type StoreManifest } from "@/lib/specs/stores";
+import { writeFileAtomic } from "@/os/atomic-write";
+import { orAbsent, pathExists } from "@/os/path-exists";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
+import { logger } from "@/lib/logging/server-logger";
 import type { ProjectManifest } from "@/lib/specs/projects";
 
 // Seed the built-in spec stores under specsRoot() (018-external-spec-store;
@@ -22,12 +26,12 @@ import type { ProjectManifest } from "@/lib/specs/projects";
 
 const SEED_BUNDLE = path.join(process.cwd(), "seed", "spec-store");
 const LEGACY_ROOT = path.join(process.cwd(), "specs");
-const SYSTEM_STORE_ID = "bos-system-specs";
-const USER_STORE_ID = "user-specs";
 // Phase-2 fixed-layout artifacts that used the wrong ids; removed on migration.
 const STRAY_IDS = ["user", "system"];
 
-const SYSTEM_MANIFEST: StoreManifest = {
+/** The system store's manifest — THE one: the seed writes it, and so does the
+ *  setup wizard over whatever manifest an adopted remote carries. */
+export const SYSTEM_MANIFEST: StoreManifest = {
   label: "System specs",
   owner: "system",
   writable: false, // Governs the Build Studio pipeline UI only; agent file_* tools ignore this (see comment above).
@@ -40,23 +44,16 @@ const USER_MANIFEST: StoreManifest = {
   requiresPromote: false,
 };
 
-async function pathExists(p: string): Promise<boolean> {
-  try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
-async function writeManifest(dir: string, m: StoreManifest): Promise<void> {
-  await fs.writeFile(path.join(dir, STORE_MANIFEST), JSON.stringify(m, null, 2) + "\n");
+/** Write a store's manifest (atomically: a store's manifest decides whether it may be written). */
+export async function writeStoreManifest(dir: string, m: StoreManifest): Promise<void> {
+  await writeFileAtomic(path.join(dir, STORE_MANIFEST), JSON.stringify(m, null, 2) + "\n");
 }
 
 /** Copy entries from `src` into `dst` that don't already exist in `dst` — additive,
  *  never overwriting a file that may have been edited. Skips `.git`/the manifest. */
 async function copyMissing(src: string, dst: string): Promise<void> {
-  const entries = await fs.readdir(src, { withFileTypes: true }).catch(() => [] as import("fs").Dirent[]);
+  const entries = (await orAbsent(fs.readdir(src, { withFileTypes: true }))) ?? [];
   for (const e of entries) {
     if (e.name === ".git" || e.name === STORE_MANIFEST) continue;
     const s = path.join(src, e.name);
@@ -71,10 +68,8 @@ async function copyMissing(src: string, dst: string): Promise<void> {
 }
 
 async function hasRemote(dir: string): Promise<boolean> {
-  try {
-    const cfg = await fs.readFile(path.join(dir, ".git", "config"), "utf8");
-    return cfg.includes("[remote ");
-  } catch { return false; }
+  const cfg = await orAbsent(fs.readFile(path.join(dir, ".git", "config"), "utf8"));
+  return cfg?.includes("[remote ") ?? false;
 }
 
 async function ensureSystemStore(dir: string): Promise<void> {
@@ -86,7 +81,7 @@ async function ensureSystemStore(dir: string): Promise<void> {
   if (!await hasRemote(dir) && await pathExists(SEED_BUNDLE)) {
     await copyMissing(SEED_BUNDLE, dir);
   }
-  await writeManifest(dir, SYSTEM_MANIFEST); // read-only manifest (single source of truth)
+  await writeStoreManifest(dir, SYSTEM_MANIFEST); // read-only manifest (single source of truth)
   await commitAll(dir, fresh ? "seed system spec store" : "sync system specs");
 }
 
@@ -103,10 +98,18 @@ async function ensureUserStore(dir: string): Promise<void> {
   // customized `label` is worth preserving; the rest is this store's fixed
   // identity, same principle as the system store's "single source of truth"
   // manifest above.
-  const existing = await fs
-    .readFile(path.join(dir, STORE_MANIFEST), "utf8")
-    .then((raw) => JSON.parse(raw) as Partial<StoreManifest>)
-    .catch(() => ({} as Partial<StoreManifest>));
+  // Absent: a fresh store. DAMAGED: left exactly as it is, and said (081 D5).
+  // Read as "{}" — as it was — the rewrite below replaced the user's manifest
+  // with a default one, dropping their binding; the 033 migration then saw an
+  // unbound store and restructured it.
+  const file = path.join(dir, STORE_MANIFEST);
+  const raw = await orAbsent(fs.readFile(file, "utf8"));
+  const parsed = raw === undefined ? {} : parseJsonOrUndefined(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    logger().error("specs.seed", "the user spec store's manifest is not a JSON object — left untouched; fix it by hand", undefined, { file });
+    return;
+  }
+  const existing = parsed as Partial<StoreManifest>;
   const label = typeof existing.label === "string" && existing.label.trim() ? existing.label.trim() : USER_MANIFEST.label;
   // PRESERVE BY DEFAULT, enforce only the three fields that ARE this store's
   // identity. Everything else in the manifest is user data.
@@ -123,7 +126,7 @@ async function ensureUserStore(dir: string): Promise<void> {
   //
   // Spreading `existing` first ends the pattern: a new binding field is
   // preserved because nobody has to remember to preserve it.
-  await writeManifest(dir, {
+  await writeStoreManifest(dir, {
     ...existing,
     label,
     owner: USER_MANIFEST.owner,
@@ -136,10 +139,8 @@ async function ensureUserStore(dir: string): Promise<void> {
   await commitAll(dir, fresh ? "init user spec store" : "sync user spec store");
 }
 
-// Store-root entries that are never part of a Project (033) — sibling
-// metadata to the feature tree, not specs themselves. Dotfiles/dirs (.git,
-// .specify) are skipped separately below.
-const STORE_ROOT_KEEP = new Set([STORE_MANIFEST, "overview.md", "discrepancies.md"]);
+// Store-root entries that are never part of a Project: STORE_ROOT_KEEP
+// (stores.ts). Dotfiles/dirs (.git, .specify) are skipped separately below.
 
 /** Does this store's METHOD define the store root's layout?
  *
@@ -158,14 +159,20 @@ const STORE_ROOT_KEEP = new Set([STORE_MANIFEST, "overview.md", "discrepancies.m
  *  is a destructive rename, and refusing to run costs nothing a later boot
  *  cannot do once the pack is installed. */
 async function methodOwnsStoreRoot(dir: string): Promise<boolean> {
-  let methodId: string | undefined;
-  try {
-    const raw = await fs.readFile(path.join(dir, STORE_MANIFEST), "utf8");
-    const m = JSON.parse(raw) as { method?: unknown };
-    methodId = typeof m.method === "string" && m.method.trim() ? m.method.trim() : undefined;
-  } catch {
-    return false; // no manifest, no binding — ordinary pre-Project content
+  const file = path.join(dir, STORE_MANIFEST);
+  // No manifest, no binding — ordinary pre-Project content. Anything else that
+  // stops the read is an UNKNOWN layout, and this decides a destructive
+  // rename: not knowing is the strongest reason not to rearrange (below).
+  const raw = await orAbsent(fs.readFile(file, "utf8"));
+  if (raw === undefined) return false;
+  const m = parseJsonOrUndefined(raw);
+  if (!m || typeof m !== "object") {
+    logger().error("specs.seed", "a store manifest is not valid JSON — leaving the store's layout untouched", undefined, { file });
+    return true;
   }
+  // `workflow` supersedes `method` (081 D5): reading only `method`, this
+  // restructured a store bound by `workflow` as if it were unbound.
+  const methodId = bindingOf(m as { workflow?: unknown; method?: unknown });
   if (!methodId) return false;
   const { getMethod } = await import("./method/registry");
   const descriptor = getMethod(methodId);
@@ -182,7 +189,7 @@ async function methodOwnsStoreRoot(dir: string): Promise<boolean> {
  *  finer-grained reorganization is explicitly deferred to later. */
 async function migrateToDefaultProject(dir: string, projectId: string, projectLabel: string): Promise<boolean> {
   if (await methodOwnsStoreRoot(dir)) return false;
-  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [] as import("fs").Dirent[]);
+  const entries = (await orAbsent(fs.readdir(dir, { withFileTypes: true }))) ?? [];
   // Already reorganized into one or more real Projects (any top-level dir
   // owning a project.json) — nothing left to migrate, regardless of what
   // they're named or how many there are. Without this check, a later manual
@@ -235,7 +242,8 @@ export async function ensureStores(): Promise<void> {
   // Remove Phase-2 fixed-layout artifacts (wrong ids) so discovery sees only the
   // canonical stores.
   for (const stray of STRAY_IDS) {
-    await fs.rm(path.join(root, stray), { recursive: true, force: true }).catch(() => {});
+    // `force` is the expected absence; anything else (a permission) is real.
+    await fs.rm(path.join(root, stray), { recursive: true, force: true });
   }
   // Non-destructive legacy → new-root content migration.
   await migrateLegacyStore(root, SYSTEM_STORE_ID);

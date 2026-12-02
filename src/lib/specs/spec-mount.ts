@@ -1,13 +1,14 @@
 import "server-only";
 import path from "node:path";
 import { specsRoot } from "@/os/specs-dir";
-import { dataDir } from "@/os/data-dir";
-import { registerMount, unregisterMount } from "@/os/vfs";
+import { registerBranchScopedNamespace, registerMount, unregisterMount } from "@/os/vfs";
 import { SpecFS } from "@/os/fs/spec-fs";
 import { ReadonlyFS } from "@/os/fs/readonly-fs";
 import { DocsFS } from "@/os/fs/docs-fs";
 import { ensureStoresOnce } from "@/lib/specs/seed";
-import { listStores, storeMountPath, isProjectStore } from "@/lib/specs/stores";
+import { listStores, storeMountPath, isProjectStore, SYSTEM_STORE_ID, USER_STORE_ID } from "@/lib/specs/stores";
+import { kindOf } from "@/lib/specs/store-kind";
+import { selfWorktreesBase } from "@/lib/specs/branch-route";
 import { ProjectFS, RetiredMountFS } from "@/lib/specs/project-fs";
 
 /** Anything this module mounts and may sweep at boot. `ProjectFS`'s sweep is a
@@ -27,17 +28,16 @@ import { logger } from "@/lib/logging/server-logger";
 //                               eventually needs code, so its spec rides the
 //                               same branch. `bos-system-specs` is the
 //                               READ-ONLY case: every write throws
-//                               SpecFSReadOnlyError regardless of an active
+//                               StoreReadOnlyError regardless of an active
 //                               feature branch.
-//   /Methods/<id>/templates   → ReadonlyFS(<pack>/templates), read-only, one per method
+//   /Methods/<id>/templates   → ReadonlyFS(release, pack layers), read-only, one per method
 //   /Docs                     → DocsFS(docs/), writable, branch-coupled
 //
 // Idempotent: the first call registers every mount and kicks each SpecFS's
 // one-time crash-recovery sweep. Invoked lazily from vfs.ensureVfs() via
 // dynamic import so the low-level VFS never statically depends on the spec layer.
 
-export const USER_STORE_ID = "user-specs";
-export const SYSTEM_STORE_ID = "bos-system-specs";
+export { USER_STORE_ID };
 const COMPONENT = "system-mounts";
 
 export function userSpecRoot(): string {
@@ -65,20 +65,21 @@ const specStoreMounts = new Set<string>();
  *  remount is the bug this shape exists to avoid — mounts would be correct
  *  only for whatever packs happened to be installed at boot. */
 export async function remountMethodTemplates(): Promise<void> {
-  const { listMethods, methodPackRoot } = await import("@/lib/specs/method/registry");
+  const { listMethods } = await import("@/lib/specs/method/registry");
+  const { methodTemplateRoots } = await import("@/lib/specs/method/releases");
   const { ensureBuiltinMethod } = await import("@/lib/specs/method/resolve");
   await ensureBuiltinMethod();
   for (const method of listMethods()) {
-    // `templates` is PACK-RELATIVE, so it resolves against the root recorded at
-    // registration — BOS's tree for the built-in pack, the installed item for
-    // any other. 046 removed the builtin/pack branch that used to live here:
-    // both are packs now, and only the registrar knows where each came from.
-    const root = methodPackRoot(method.id) ?? path.join(dataDir(), "system", method.id);
     // A pack that declares NO templates gets no mount. Mounting anyway pointed
     // /Methods/<id>/templates at the pack root, which is worse than nothing: an
     // agent told to read a template would list the pack's own internals.
     if (!method.templates) continue;
-    registerMount(`/Methods/${method.id}/templates`, new ReadonlyFS(path.join(root, method.templates)));
+    // `templates` is PACK-RELATIVE: it resolves in the method's content roots —
+    // the active release, then the root recorded at registration (091). The
+    // layers are resolved per read, so activating or rolling back a release
+    // needs no remount, in this module instance or any other.
+    const id = method.id;
+    registerMount(`/Methods/${id}/templates`, new ReadonlyFS(() => methodTemplateRoots(id)));
   }
 }
 
@@ -101,7 +102,7 @@ export async function remountMethodTemplates(): Promise<void> {
  *  mounts below, and the reason this is NOT guarded by the `mounted` latch.
  *
  *  ITEM-owned stores are deliberately excluded. Their content lives inside the
- *  shared `user-apps` repo and is already reached by one mechanism — the
+ *  its marketplace's repo and is already reached by one mechanism — the
  *  `app_spec_*` tools (lib/assistant/tools/server/specs.ts), which refuse
  *  non-item stores for the mirror-image reason. Mounting them here would be a
  *  second path to the same content, which is the failure mode this subsystem
@@ -116,7 +117,7 @@ export async function remountMethodTemplates(): Promise<void> {
  *
  *  Returns the backends now mounted, so the caller can sweep them. */
 export async function remountSpecStores(): Promise<SweepableMount[]> {
-  const worktrees = path.join(specsRoot(), ".worktrees");
+  const worktrees = selfWorktreesBase();
   const stores = (await listStores()).filter((s) => s.owner !== "item");
 
   // A PROJECT contributes TWO prefixes: its real mount at `/Projects/<id>`, and
@@ -145,7 +146,7 @@ export async function remountSpecStores(): Promise<SweepableMount[]> {
       // the source rather than the root of anything, which is the confusion
       // that put an entire game outside any repository.
       const fs = new ProjectFS(store, worktrees);
-      registerMount(prefix, fs);
+      registerMount(prefix, fs, { branchScoped: true });
       specStoreMounts.add(prefix);
       mounts.push(fs);
 
@@ -156,15 +157,15 @@ export async function remountSpecStores(): Promise<SweepableMount[]> {
       // mount — and it turns every stale reference, from a prompt or a doc or
       // an old conversation, into a loud error naming the right path.
       const retired = `/Specs/${store.id}`;
-      registerMount(retired, new RetiredMountFS(retired, prefix));
+      registerMount(retired, new RetiredMountFS(retired, prefix), { branchScoped: true });
       specStoreMounts.add(retired);
       continue;
     }
     // `repoRoot` + `repoOffset`, never `root`: a store reached by symlink has a
     // `root` that is the link, and git must run in the real repo while content
     // resolves one offset below it (lib/specs/stores.ts, `repoOffset`).
-    const fs = new SpecFS(store.repoRoot, store.id, worktrees, store.writable, store.repoOffset);
-    registerMount(prefix, fs);
+    const fs = new SpecFS(store.repoRoot, store.id, worktrees, store.writable, store.repoOffset, { kind: kindOf(store) });
+    registerMount(prefix, fs, { branchScoped: true });
     specStoreMounts.add(prefix);
     mounts.push(fs);
   }
@@ -182,7 +183,10 @@ export async function ensureSystemMounts(): Promise<void> {
 
   // Crash recovery (N-review) runs ONCE, at boot, over the stores mounted then —
   // see remountSpecStores for why it does not belong inside it.
-  for (const fs of await remountSpecStores()) void fs.runStartupSweep();
+  // Awaited: a sweep left running after this returns runs git in a store
+  // beside whatever the caller does next. Through the process helper a sweep
+  // is a few ms of git per tree, and the stores sweep in parallel.
+  await Promise.all((await remountSpecStores()).map((fs) => fs.runStartupSweep()));
 
   // Per-pack template mounts (FR-011).
   await remountMethodTemplates();
@@ -193,7 +197,13 @@ export async function ensureSystemMounts(): Promise<void> {
   // /Templates/commands/<step>.md fails at runtime with an empty read rather
   // than a missing mount, which is the harder failure to attribute. Every
   // reference was rewritten to /Methods/<id>/templates in the same change.
-  registerMount("/Docs", new DocsFS());
+  // Branch-scoped (057 FR-015): DocsFS reads the active branch's docs.
+  registerMount("/Docs", new DocsFS(), { branchScoped: true });
+  // The store namespaces themselves, whatever is mounted in them now: a spec
+  // store or a project answers per feature branch, and a path there with no
+  // store under it is a decoy no store reads.
+  registerBranchScopedNamespace("/Specs");
+  registerBranchScopedNamespace("/Projects");
 
   logger().debug(COMPONENT, "system VFS mounts registered", {
     userSpecRoot: userSpecRoot(),

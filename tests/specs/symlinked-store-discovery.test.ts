@@ -53,7 +53,7 @@ test("a store symlinked into the specs root is discovered", async () => {
     expect(stores.map((s) => s.id), "a symlinked store must still be discovered").toContain("user-specs");
     expect(stores.find((s) => s.id === "user-specs")?.owner).toBe("user");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -73,7 +73,7 @@ test("a symlink pointing at a non-directory, or at nothing, is skipped without t
     expect((await listStores()).map((s) => s.id)).not.toContain("file-link");
     expect((await listStores()).map((s) => s.id)).not.toContain("dangling");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -147,7 +147,7 @@ test("the Supervisor mounts exactly the stores BOS discovers — symlinks and su
     expect(userSpecs.root).toBe(own);
     expect(userSpecs.offset, "a store that IS its repo needs no descent").toBe("");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -189,6 +189,6 @@ test("a symlinked store's offset within its repo is the real one, not a path bac
 
     expect(stores.find((s) => s.id === "user-specs")!.repoOffset, "a store that IS its repo needs no descent").toBe("");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

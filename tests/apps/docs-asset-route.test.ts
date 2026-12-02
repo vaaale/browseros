@@ -59,7 +59,7 @@ test("a docs asset is served as its own bytes, with the right content type", asy
     // Not merely non-empty — actually a PNG.
     expect(bytes.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -70,7 +70,7 @@ test("a name with a space survives the catch-all's decoded segments", async () =
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/png");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -86,7 +86,7 @@ test("an installed item's own assets are served — the same overlay the tree us
     expect(res.status).toBe(200);
     expect(Buffer.from(await res.arrayBuffer()).equals(PNG)).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -99,7 +99,7 @@ test("BOS's own assets win a collision — an item extends the tree, never shado
     expect(res.status).toBe(200);
     expect(Buffer.from(await res.arrayBuffer()).equals(PNG), "the item's file must not be served").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -108,7 +108,7 @@ test("markdown is NOT servable here — /api/docs owns pages", async () => {
   try {
     expect((await serve("usage/introduction.md")).status).toBe(404);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -119,7 +119,7 @@ test("traversal out of the docs root is refused, however it is spelled", async (
       expect((await serve(p)).status, p).toBe(404);
     }
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -129,7 +129,7 @@ test("a missing asset is a 404, not a 500", async () => {
     expect((await serve("assets/nope.png")).status).toBe(404);
     expect((await serve("assets")).status, "a directory is not an asset").toBe(404);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -144,6 +144,6 @@ test("a served asset cannot execute — an item's docs are third-party content",
     expect(res.status).toBe(200);
     expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

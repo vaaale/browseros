@@ -29,7 +29,7 @@ test("precedence: data/ shadows a pack, a pack shadows seed/", async () => {
     expect(architect?.sourceRoot).toBe("This deployment");
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -49,7 +49,7 @@ test("a pack's agent is discovered, tagged with its contributing root", async ()
     expect(sally?.packId).toBe("bmad");
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -72,7 +72,7 @@ test("SC-006 — a delegate-only root is absent from the picker but still delega
     expect(await getAgent("internal-reviewer"), "must be reachable by agent_delegate").toBeDefined();
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -90,11 +90,11 @@ test("FR-001a — two packs offering the same id is REPORTED, not silently resol
     expect(collisions.find((c) => c.id === "architect")?.roots).toEqual(["A Pack", "B Pack"]);
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
-test("FR-002a — ONE total order over four levels, packs sorted by PACK ID", () => {
+test("FR-002a — ONE total order over four levels, packs sorted by PACK ID", async () => {
   // Install order varies per machine, so resolving a collision by it would make
   // "which agent did I get" depend on history nobody can inspect.
   //
@@ -118,7 +118,7 @@ test("FR-002a — ONE total order over four levels, packs sorted by PACK ID", ()
     ]);
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -166,7 +166,7 @@ test("SC-008 — seed reconciliation only ever writes to data/agents/", async ()
     expect(existsSync(join(packRoot, "architect", ".seed-rev")), "no seed stamp inside a pack root").toBe(false);
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -184,6 +184,6 @@ test("unregistering a pack root removes its agents from discovery", async () => 
     expect(unregisterPackAgentRoot("pack"), "second removal reports nothing to remove").toBe(false);
   } finally {
     __resetPackAgentRootsForTest();
-    cleanup();
+    await cleanup();
   }
 });

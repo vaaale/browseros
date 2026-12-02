@@ -50,7 +50,7 @@ async function withFork(name: string, body: (rev: number) => Promise<void>): Pro
     await body(wf.rev);
   } finally {
     __resetMethodsForTest();
-    cleanup();
+    await cleanup();
   }
 }
 

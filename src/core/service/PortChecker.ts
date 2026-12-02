@@ -8,16 +8,19 @@ import net from "node:net";
  * bind happens moments later inside the worker thread.
  */
 export function checkPortAvailable(port: number, host: string = "127.0.0.1"): Promise<boolean> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const server = net.createServer();
+    // A bind that fails (in use, not permitted) is "not available".
     server.once("error", () => resolve(false));
     server.once("listening", () => {
       server.close(() => resolve(true));
     });
     try {
       server.listen(port, host);
-    } catch {
-      resolve(false);
+    } catch (err) {
+      // listen() throws SYNCHRONOUSLY only for an invalid port or host — a
+      // configuration error, not a busy port. Report it as one.
+      reject(err);
     }
   });
 }

@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "http";
+import { WEBHOOK_PROVIDERS } from "./gateway-contract.cjs";
 
 // Webhook secret-header extraction (034-secrets-authentication).
 //
@@ -16,7 +17,8 @@ import type { IncomingMessage } from "http";
 // the half that needs a test that actually runs.
 //
 // ADDING A PROVIDER IS TWO EDITS, and either one alone still yields a 401:
-//   1. its header name here, and
+//   1. its entry in WEBHOOK_PROVIDERS (gateway-contract.cjs) — header, the
+//      credentials-index service, and the receiver route it may reach — and
 //   2. the container-side webhook handler recording sha256(secret) in the
 //      credentials index (src/lib/integrations/webhooks/routing-index.ts).
 // GitLab shipped with (2) missing and was 401'd at the gateway; when that was
@@ -26,7 +28,9 @@ import type { IncomingMessage } from "http";
  *  bare `IncomingMessage` alike. */
 type HeaderCarrier = Pick<IncomingMessage, "headers">;
 
-/** Header names that carry a provider's shared secret verbatim.
+/** Header names that carry a provider's shared secret verbatim — derived
+ *  from WEBHOOK_PROVIDERS (gateway-contract.cjs), which also names the one
+ *  receiver route each provider's secret may reach.
  *
  *  - Telegram echoes `setWebhook`'s `secret_token` on every delivery.
  *  - GitLab echoes the project's configured "Secret token" — its scheme is a
@@ -35,10 +39,7 @@ type HeaderCarrier = Pick<IncomingMessage, "headers">;
  *
  *  A provider that signs rather than echoes (Gmail's Pub/Sub JWT) can NEVER
  *  appear here: there is no raw secret in the request to hash. */
-export const WEBHOOK_SECRET_HEADERS = [
-  "x-telegram-bot-api-secret-token",
-  "x-gitlab-token",
-] as const;
+export const WEBHOOK_SECRET_HEADERS: readonly string[] = WEBHOOK_PROVIDERS.map((p) => p.header);
 
 /** The presented secret from the first recognised header, or null when the
  *  request carries none (i.e. it is not a webhook delivery we can route). */

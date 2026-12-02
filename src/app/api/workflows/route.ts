@@ -11,7 +11,9 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { readPhaseInstructions, writePhaseInstructions, revertPhaseInstructions } from "@/lib/specs/method/instructions";
-import { listMethods, getMethod } from "@/lib/specs/method/registry";
+import { listMethods, getMethod, methodReleasePack } from "@/lib/specs/method/registry";
+import { methodSource } from "@/lib/specs/method/sources";
+import type { StoreKind } from "@/lib/specs/store-kind";
 import { ensureBuiltinMethod } from "@/lib/specs/method/resolve";
 import { workflowGraph, type PhaseEdge, type IsolatedPhase } from "@/lib/specs/method/graph";
 import { logger } from "@/lib/logging";
@@ -80,10 +82,16 @@ export interface WorkflowSummary {
    *  editor. Nothing declares one yet — the field is here so the list can state
    *  the fact rather than imply it. */
   customizable: boolean;
+  /** Where it can be bound (083): what offers it — the New app dialog
+   *  included (087) — offers it only there. */
+  storeKinds?: StoreKind[];
 }
 
 export interface WorkflowDetail extends WorkflowSummary {
   storeRoot: string;
+  /** What the method calls the workflows it keeps in each project (085:
+   *  OpenSpec's "Schemas") — they are forked and edited there, not here. */
+  homeWorkflows?: string;
   /** The skill that teaches an agent to RUN this pipeline.
    *
    *  Surfaced because it is the answer to "where are this pack's instructions?"
@@ -134,6 +142,8 @@ function readsOf(edges: PhaseEdge[], phaseId: string): string[] {
   return [...new Set(edges.filter((e) => e.to === phaseId && e.via).map((e) => e.via as string))];
 }
 
+const homeWorkflowsLabel = (id: string): string | undefined => methodSource(methodReleasePack(id))?.homeWorkflows?.label;
+
 function summarize(id: string, owned?: Map<string, Owned>): WorkflowDetail | null {
   const d = getMethod(id);
   if (!d) return null;
@@ -151,7 +161,9 @@ function summarize(id: string, owned?: Map<string, Owned>): WorkflowDetail | nul
     isolated: g.isolated.length,
     ...(owned?.get(id) ? { owned: owned.get(id) } : {}),
     customizable: Array.isArray((d as { overrides?: unknown[] }).overrides) && ((d as { overrides?: unknown[] }).overrides?.length ?? 0) > 0,
+    ...(d.storeKinds ? { storeKinds: d.storeKinds } : {}),
     storeRoot: d.storeRoot,
+    ...(homeWorkflowsLabel(d.id) ? { homeWorkflows: homeWorkflowsLabel(d.id) } : {}),
     ...(d.driverSkill ? { driverSkill: d.driverSkill } : {}),
     builders: d.builders ?? [],
     describedPhases: d.phases.filter((p) => p.instructions || p.skills?.length).length,
@@ -291,17 +303,15 @@ export async function DELETE(req: NextRequest) {
   try {
     const id = new URL(req.url).searchParams.get("id") ?? "";
     if (!id) return NextResponse.json({ error: "id is required" }, { status: 400 });
+    // The pack's own workflows name their pack in the refusal.
+    ensureBuiltinMethod();
+    const { ensureInstalledMethodPacks } = await import("@/lib/specs/method/install");
+    await ensureInstalledMethodPacks();
 
-    const { readUserWorkflow, deleteUserWorkflow } = await import("@/lib/specs/method/user-workflows");
-    if (!(await readUserWorkflow(id))) {
-      return NextResponse.json(
-        { error: `"${id}" is not one of your workflows — it comes from a pack. Uninstall the pack to remove it.` },
-        { status: 400 },
-      );
-    }
-    const { unregisterMethod } = await import("@/lib/specs/method/registry");
+    // Validates the id, refuses one that is not the user's, removes and
+    // unregisters it — one function, so no path is built from an unchecked id.
+    const { deleteUserWorkflow } = await import("@/lib/specs/method/user-workflows");
     await deleteUserWorkflow(id);
-    unregisterMethod(id);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return NextResponse.json({ error: (err as Error).message }, { status: 400 });
@@ -348,6 +358,7 @@ export async function GET(req: NextRequest) {
         id: w.id, label: w.label, version: w.version, builtin: w.builtin,
         phases: w.phases, links: w.links, gates: w.gates,
         isolated: w.isolated, customizable: w.customizable,
+        ...(w.storeKinds ? { storeKinds: w.storeKinds } : {}),
         ...(w.owned ? { owned: w.owned } : {}),
       }));
 

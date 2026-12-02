@@ -14,13 +14,34 @@ A skill is a folder `data/skills/<id>/SKILL.md` (+ optional `scripts/`,
 `references/`), or a flat `data/skills/<id>.md`. Frontmatter:
 `name, description, whenToUse, pinned?, score?` + a markdown body (the procedure).
 
-Tools (context "both" — main chat + sub-agents): `skill_list`, `skill_load`,
-`skill_read_file` (bundled references/scripts), `skill_save`. Store API
-(`skills/store.ts`): `listSkills`, `getSkill`, `readSkillFile`, `listSkillFiles`,
-`saveSkill`, `removeSkill`. The skills index (name + when‑to‑use digest) is injected
+Tools (context "both" — main chat + sub-agents, except `skill_save` which is
+"action"): `skill_list`, `skill_load`, `skill_read_file` (bundled
+references/scripts), `skill_save`, and the two WRITE tools that reach a bundled
+file — `skill_write_file` (create or fully replace one file by relative path)
+and `skill_patch` (replace an exact substring in SKILL.md, or in the file named
+by its optional `file`). Registering a tool grants it to **nobody** —
+`isToolOffered` denies a server tool unless the agent's own allowlist names it —
+so the two write tools are granted exactly where `skill_save` is: the seeded
+agents `assistant`, `docs-cataloger`, `docs-explorer`, `researcher` and
+`scheduler-architect` (`seed/agents/*/AGENT.md`), pinned by
+`tests/agent/skill-write-file.test.ts`. Store API (`skills/store.ts`): `listSkills`, `getSkill`,
+`readSkillFile`, `listSkillFiles`, `saveSkill`, `upsertSkillFile`, `patchSkill`,
+`removeSkill`. The skills index (name + when‑to‑use digest) is injected
 into instructions; full bodies load **on demand** (`skill_load`) so the prompt stays
 small, and a skill's bundled scripts are run via `run_command` (pass `skill=<id>` to
 stage them into the sandbox workspace).
+
+**A skill that cannot be read is an error, never a smaller skill.** Edits write
+back what was read, and `references/` is rewritten to exactly the list it is
+handed — so a reference skipped because it was unreadable was deleted by the next
+edit to any other part of the skill. Reading one fails instead, named by its path
+within the skill (`'references/x.md' in skill "<id>"`), never the host path — an
+agent handed `/home/…/data/skills/…` takes it to `file_read`, which only sees the
+VFS. The two places that read the whole library *contain* a skill they cannot
+read rather than fail with it, and log which and why: the library listing leaves
+it out (one broken skill must not empty every agent's skills index), and seeding
+neither refreshes nor archives it (it cannot judge what it cannot read).
+Pinned by `tests/agent/skill-load-unreadable-files.test.ts`.
 
 **Seeded skills** live in `seed/skills/<id>/` (SKILL.md + optional `scripts/`,
 `references/`) and are reconciled into `data/skills/` on boot — see below.
@@ -131,6 +152,13 @@ instead, and consolidation into long-term memory is a separate **slow loop**. Se
 and consolidate them into memory/skill updates — no longer a single manual
 end-of-task action.
 
+A background pass changes only the skills its conversation used: the fast
+loop's `skill_patch` the skills the chunk loaded, the slow loop's the episode's
+`skillsUsed`, and the self-improvement pass's `skill_improve` (started by
+`self_improve` or by a thumbs-down the fast loop finds) the skills the
+conversation loaded. The slow loop's `skill_create` makes a new id only. All
+enforced in the tool — see memory.md, "What a loop's tools may touch".
+
 ---
 
 ## Pass 2 — improve a skill / GEPA (`skills/improve.ts`)
@@ -141,7 +169,7 @@ version.
 
 > This is **GEPA‑lite**: a single reflective optimization, not the full GEPA loop
 > (candidate generation + evaluation against representative tasks + Pareto selection
-> + versioned rollback). See `specs/discrepancies.md`.
+> + versioned rollback). See the Skill Curation owner spec.
 
 ---
 
@@ -161,4 +189,4 @@ but not from improvement). Runs **on demand** (no persistent scheduler).
 - Adjust Curator policy in `curator.ts`; keep "archive, don't delete" and the
   pinned/seeded protections.
 - If you implement full GEPA, add candidate evaluation + version retention and
-  update the spec + `discrepancies.md`.
+  update the Skill Curation owner spec.

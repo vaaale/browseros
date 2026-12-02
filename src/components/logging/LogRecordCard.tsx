@@ -3,6 +3,7 @@
 import { ChevronRight } from "lucide-react";
 import { copyToClipboard } from "@/components/logging/useLogContextMenu";
 import type { LogRecord } from "@/lib/logging/models/log-models";
+import { stringifyOrString } from "@/lib/safe-parse";
 
 // The shared, expanded body of a log row (039-log-viewer-card). ONE component,
 // rendered by BOTH log surfaces — the toolbar's RecentLogPopover
@@ -28,11 +29,7 @@ export const STREAM_COLOR: Record<string, string> = {
 // pass through untouched; anything unserialisable (a cycle, a BigInt) falls
 // back to its String() form rather than losing the value entirely.
 export function safeJson(v: unknown): string {
-  try {
-    return typeof v === "string" ? v : JSON.stringify(v, null, 2);
-  } catch {
-    return String(v);
-  }
+  return typeof v === "string" ? v : stringifyOrString(v, 2);
 }
 
 // The chevron that marks a row's open/closed state. Lives in the <summary> of

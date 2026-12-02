@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useState, type ReactNode } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { CardScopeProvider } from "@/lib/agent/card-collapse";
-import { useConversations, useActiveConversation, newConversation, selectConversation } from "@/lib/agent/conversations";
+import { useConversations, useActiveConversation, newConversation, selectConversation, conversationForSend } from "@/lib/agent/conversations";
 import { DEFAULT_AGENT_ID } from "@/lib/agent/agent-ids";
 import { useOSStore } from "@/store/os-provider";
 import { chatFontCss } from "@/os/chat-fonts";
@@ -11,7 +11,7 @@ import { ConversationPanel } from "@/components/apps/assistant/ConversationPanel
 import { AgentSelector, ConversationSelector, FeatureBranchSelector } from "@/components/apps/assistant/AgentSelector";
 import { SelfImproveIndicator } from "@/components/agent/SelfImproveIndicator";
 import { openConversation } from "@/lib/assistant/client/run-client";
-import { useChatSelector } from "@/lib/assistant/client/chat-store";
+import { useChatSelector, clearChatError } from "@/lib/assistant/client/chat-store";
 import { markViewing } from "@/lib/assistant/client/active-runs";
 import { MessageListV2 } from "./MessageListV2";
 import { ChatInputV2 } from "./ChatInputV2";
@@ -48,6 +48,22 @@ export interface AssistantChatV2Props {
 // (including the input, mid-keystroke), on top of whatever the chat store
 // itself is already doing. Safe because every real caller passes only
 // primitive props.
+/** Something this page failed to do for the conversation — load it, follow or
+ *  stop its reply, deliver a tool result, save a rating (ChatState.clientError).
+ *  Above the composer, so it shows whatever state the message list is in. */
+function ChatClientError({ conversationId }: { conversationId: string }) {
+  const error = useChatSelector(conversationId, (s) => s.clientError);
+  if (!error) return null;
+  return (
+    <div data-testid="chat-client-error" className="mx-3 mb-2 flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+      <span className="min-w-0 flex-1 break-words">{error}</span>
+      <button onClick={() => clearChatError(conversationId)} title="Dismiss" className="shrink-0 rounded px-1 text-rose-200/70 hover:bg-white/10 hover:text-rose-100">
+        ×
+      </button>
+    </div>
+  );
+}
+
 export const AssistantChatV2 = memo(function AssistantChatV2(props: AssistantChatV2Props) {
   const [currentAgentId, setCurrentAgentId] = useState(props.agentId ?? DEFAULT_AGENT_ID);
   const activeConv = useActiveConversation(currentAgentId);
@@ -89,7 +105,9 @@ export const AssistantChatV2 = memo(function AssistantChatV2(props: AssistantCha
     return () => clearTimeout(t);
   }, [conv.loaded, conv.activeId, conv.conversations, resolvedAgentId]);
 
-  const ensureConversation = useCallback(() => newConversation(resolvedAgentId), [resolvedAgentId]);
+  // The composer's target before this view has one: the agent's active
+  // conversation once loaded — never a new one just because the list is late.
+  const ensureConversation = useCallback(() => conversationForSend(resolvedAgentId), [resolvedAgentId]);
 
   const settings = useOSStore((s) => s.settings);
   const chatFontSize = settings.chatFontSize ?? 15;
@@ -147,6 +165,7 @@ export const AssistantChatV2 = memo(function AssistantChatV2(props: AssistantCha
             </div>
             <MessageListV2 conversationId={conversationId} agentId={resolvedAgentId} initialLabel={props.initialLabel} />
           </div>
+          <ChatClientError conversationId={conversationId} />
           <ChatInputV2
             conversationId={conversationId}
             agentId={resolvedAgentId}

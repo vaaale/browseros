@@ -10,10 +10,11 @@ import { useTestDataDir } from "../services/_test-env";
 import { specsRoot } from "../../src/os/specs-dir";
 import { ensureStores } from "../../src/lib/specs/seed";
 import { preflightMethodChange, describePreflight } from "../../src/lib/specs/method/preflight";
-import { requiresOriginOptIn, hasOriginOptIn, recordOriginOptIn, revokeOriginOptIn } from "../../src/lib/specs/method/install";
+import { requiresOriginOptIn, hasOriginOptIn, recordOriginOptIn, revokeOriginOptIn } from "../../src/system/items/origin-opt-in";
 // 046 T006: the descriptor is the PACK's method.json now, not a TS module.
-import { loadBuiltinDescriptor } from "../../src/lib/specs/method/builtin-pack";
-const SPEC_KIT = loadBuiltinDescriptor();
+import { loadSpeckitBos } from "./_speckit-bos";
+// BOS's spec-kit pipeline (a user-specs store's method): the flavor since 090.
+const SPEC_KIT = loadSpeckitBos();
 import type { MethodDescriptor } from "../../src/lib/specs/method/types";
 
 function git(cwd: string, args: string[]): string {
@@ -61,7 +62,7 @@ test("SC-005 — a method change that would hide content reports WHICH paths, no
     // Project, not converting one in place.
     expect(text).toMatch(/new store or Project/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -74,7 +75,7 @@ test("a no-op change reports no orphans", async () => {
     expect(r.orphaned).toEqual([]);
     expect(describePreflight(r)).toMatch(/hides nothing/);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -96,22 +97,24 @@ test("FR-010a — draft-branch-only units are reported SEPARATELY", async () => 
     expect(r.orphanedOnBranch, "the in-progress draft must be called out").toContain("alpha/004-draft");
     expect(describePreflight(r)).toMatch(/draft feature branch/i);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("SC-016 — the origin gate: plugin-bearing packs from a marketplace need a per-pack opt-in", async () => {
+test("SC-016 — the origin gate: plugin-bearing packs from a marketplace need a per-item opt-in", async () => {
   const { cleanup } = useTestDataDir("preflight-origin");
   try {
     // Same pack, two origins. From the user's own user-apps it is their own
     // work and installs freely; from a marketplace it is third-party
-    // server-side code.
-    expect(requiresOriginOptIn({ plugin: true }, "local"), "own user-apps needs no ceremony").toBe(false);
-    expect(requiresOriginOptIn({ plugin: true }, "marketplace")).toBe(true);
-    // A pack with NO plugin facet is just data — no gate either way.
-    expect(requiresOriginOptIn({ plugin: false }, "marketplace")).toBe(false);
+    // server-side code. Since 057 one policy covers every item, and a service is
+    // server code too (Q-2).
+    expect(requiresOriginOptIn({ plugin: true, service: false }, "local"), "own user-apps needs no ceremony").toBe(false);
+    expect(requiresOriginOptIn({ plugin: true, service: false }, "marketplace")).toBe(true);
+    expect(requiresOriginOptIn({ plugin: false, service: true }, "marketplace")).toBe(true);
+    // A pack with NO plugin or service facet is just data — no gate either way.
+    expect(requiresOriginOptIn({ plugin: false, service: false }, "marketplace")).toBe(false);
 
-    // The opt-in is recorded PER PACK, not as a global "allow plugin packs"
+    // The opt-in is recorded PER ITEM, not as a global "allow plugin packs"
     // switch that would silently cover every future pack.
     expect(await hasOriginOptIn("openspec")).toBe(false);
     await recordOriginOptIn("openspec");
@@ -122,7 +125,7 @@ test("SC-016 — the origin gate: plugin-bearing packs from a marketplace need a
     await revokeOriginOptIn("openspec");
     expect(await hasOriginOptIn("openspec")).toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -149,6 +152,6 @@ test("FR-008 — a Project-scoped preflight reports only THAT project's units", 
     const whole = await preflightMethodChange("user-specs", SPEC_KIT, OTHER);
     expect(whole.orphaned).toContain("beta/001-elsewhere");
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

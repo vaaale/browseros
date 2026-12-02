@@ -109,7 +109,7 @@ test.describe("browser_save_page", () => {
   test.afterEach(async () => {
     await shutdownBrowserSessions();
     _setBrowserSessionHooksForTests(null);
-    env.cleanup();
+    await env.cleanup();
   });
 
   test("writes the page open in the agent's own session to output_path as markdown, and returns only a receipt", async () => {

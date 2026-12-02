@@ -4,6 +4,11 @@ import type { AssistantTool } from "../../tools";
 import { serverTool, schema, p } from "./util";
 import { paginateConversation, segmentIntoTurns, renderMessages, type AnyMessage } from "@/lib/agent/conversation-chunking";
 import { walkConversationEvents, findConversationEvent } from "@/lib/agent/conversation-events";
+import { CHATS_DIR, conversationPath, ownerOf } from "@/os/chats-dir";
+import { assertCallerOwns, ConversationNotYoursError } from "@/lib/assistant/conversation-access";
+import type { ToolContext } from "@/lib/assistant/tools";
+import { readConversationFile } from "@/lib/assistant/conversation-store";
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 
 // Tools for the conversation-reviewer agent: read a PAST conversation
 // (any conversationId, not just the caller's own) in verifiable pages, then
@@ -24,7 +29,6 @@ import { walkConversationEvents, findConversationEvent } from "@/lib/agent/conve
 // deliberately UNCHANGED; it is the integrity guarantee, not part of the
 // format.
 
-const CHATS_DIR = "/Documents/Chats";
 const REPORTS_DIR = "/Documents/BOS Improvements";
 
 // Every span the query pair returns is capped. The whole point of these two
@@ -51,14 +55,28 @@ interface ConversationFile {
   messages?: AnyMessage[];
 }
 
-async function loadConversationFile(conversationId: string): Promise<ConversationFile | undefined> {
+/** The conversation's file, or undefined when there is no such conversation —
+ *  the store's one reader, so a damaged conversation is an error here too,
+ *  never "No conversation found". */
+/** Why this run may not read that conversation, or null when it may.
+ *
+ *  The caller is the RUN's OWN conversation (059 §3.4): a review tool running
+ *  in a BOS chat is BOS, one running inside an item's conversation is that
+ *  item. Checked BEFORE the file is looked for, so a refusal is never
+ *  indistinguishable from "no such conversation" — and so a refusal cannot
+ *  confirm, by its wording, that a conversation exists (FR-009). */
+function ownershipRefusal(conversationId: string, ctx: ToolContext): string | null {
   try {
-    const raw = await vfs.readText(`${CHATS_DIR}/${conversationId}.json`);
-    const parsed = JSON.parse(raw) as ConversationFile;
-    return parsed && typeof parsed === "object" ? parsed : undefined;
-  } catch {
-    return undefined;
+    assertCallerOwns(conversationId, ownerOf(ctx.conversationId));
+    return null;
+  } catch (err) {
+    if (err instanceof ConversationNotYoursError) return err.message;
+    throw err;
   }
+}
+
+async function loadConversationFile(conversationId: string): Promise<ConversationFile | undefined> {
+  return (await readConversationFile(conversationId)) as ConversationFile | undefined;
 }
 
 /** Best-effort: which sub-agents this conversation delegated to, mined from
@@ -78,7 +96,8 @@ function collectDelegatedAgents(messages: AnyMessage[]): string[] {
       if (name !== "agent_delegate" && name !== "dev_delegate") continue;
       let input = (call.input ?? call.arguments ?? {}) as Record<string, unknown> | string;
       if (typeof input === "string") {
-        try { input = JSON.parse(input) as Record<string, unknown>; } catch { input = {}; }
+        // Arguments that are not JSON name no agent.
+        input = (parseJsonOrUndefined(input) as Record<string, unknown> | undefined) ?? {};
       }
       const agentId = String((input as Record<string, unknown>).agent ?? "").trim();
       if (agentId) ids.add(agentId);
@@ -239,12 +258,14 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
     conversation_overview: serverTool(
       "conversation_overview",
       "Get the shape of a past conversation BEFORE reviewing it: title, primary agent, sub-agents it delegated to, and total pages (see conversation_page). Call this first, every time — it tells you exactly how many pages you must cover; guessing is what leads to a review that silently stops partway through.",
-      schema({ conversationId: p.str('The conversation id, e.g. "c-abc123" — the file is /Documents/Chats/<id>.json.') }, ["conversationId"]),
-      async (input) => {
+      schema({ conversationId: p.str(`The conversation id, e.g. "c-abc123" — the file is ${CHATS_DIR}/<id>.json.`) }, ["conversationId"]),
+      async (input, ctx) => {
         const id = String(input.conversationId ?? "").trim();
         if (!id) return "No conversationId provided.";
+        const refusal = ownershipRefusal(id, ctx);
+        if (refusal) return refusal;
         const file = await loadConversationFile(id);
-        if (!file) return `No conversation found at /Documents/Chats/${id}.json.`;
+        if (!file) return `No conversation found at ${conversationPath(id)}.`;
         const messages = Array.isArray(file.messages) ? file.messages : [];
         const totalPages = paginateConversation(messages).length;
         return JSON.stringify(
@@ -277,12 +298,14 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
         },
         ["conversationId", "page"],
       ),
-      async (input) => {
+      async (input, ctx) => {
         const id = String(input.conversationId ?? "").trim();
         const page = Number(input.page);
         if (!id) return "No conversationId provided.";
+        const refusal = ownershipRefusal(id, ctx);
+        if (refusal) return refusal;
         const file = await loadConversationFile(id);
-        if (!file) return `No conversation found at /Documents/Chats/${id}.json.`;
+        if (!file) return `No conversation found at ${conversationPath(id)}.`;
         const messages = Array.isArray(file.messages) ? file.messages : [];
         const pages = paginateConversation(messages);
         if (!Number.isInteger(page) || page < 1 || page > pages.length) {
@@ -306,11 +329,13 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
         },
         ["conversationId"],
       ),
-      async (input) => {
+      async (input, ctx) => {
         const id = String(input.conversationId ?? "").trim();
         if (!id) return "No conversationId provided.";
+        const refusal = ownershipRefusal(id, ctx);
+        if (refusal) return refusal;
         const file = await loadConversationFile(id);
-        if (!file) return `No conversation found at ${CHATS_DIR}/${id}.json.`;
+        if (!file) return `No conversation found at ${conversationPath(id)}.`;
         const rows = walkConversationEvents(Array.isArray(file.messages) ? file.messages : []);
 
         const wantTool = String(input.tool ?? "").trim();
@@ -372,13 +397,15 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
         },
         ["conversationId", "path"],
       ),
-      async (input) => {
+      async (input, ctx) => {
         const id = String(input.conversationId ?? "").trim();
         const path = String(input.path ?? "").trim();
         if (!id) return "No conversationId provided.";
         if (!path) return "No path provided — get one from conversation_query.";
+        const refusal = ownershipRefusal(id, ctx);
+        if (refusal) return refusal;
         const file = await loadConversationFile(id);
-        if (!file) return `No conversation found at ${CHATS_DIR}/${id}.json.`;
+        if (!file) return `No conversation found at ${conversationPath(id)}.`;
         const row = findConversationEvent(Array.isArray(file.messages) ? file.messages : [], path);
         if (!row) {
           return `No event at path \`${path}\` in ${id}. Paths come from conversation_query — they are not guessable, and they change meaning between conversations.`;
@@ -417,13 +444,15 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
         },
         ["conversationId", "reviewId", "eventsIndexed", "report"],
       ),
-      async (input) => {
+      async (input, ctx) => {
         const conversationId = String(input.conversationId ?? "").trim();
         const reviewId = String(input.reviewId ?? "").trim().replace(/[^a-zA-Z0-9._-]/g, "-");
         if (!conversationId) return "No conversationId provided.";
         if (!reviewId) return "No reviewId provided.";
+        const refusal = ownershipRefusal(conversationId, ctx);
+        if (refusal) return refusal;
         const file = await loadConversationFile(conversationId);
-        if (!file) return `No conversation found at /Documents/Chats/${conversationId}.json.`;
+        if (!file) return `No conversation found at ${conversationPath(conversationId)}.`;
         const messages = Array.isArray(file.messages) ? file.messages : [];
         const totalPages = paginateConversation(messages).length;
 
@@ -467,7 +496,7 @@ export function conversationReviewTools(): Record<string, AssistantTool> {
         }
 
         const reportBody = reportObj;
-        await vfs.mkdir(REPORTS_DIR).catch(() => undefined);
+        await vfs.mkdir(REPORTS_DIR);
         const outPath = `${REPORTS_DIR}/${reviewId}.md`;
         await vfs.writeText(
           outPath,

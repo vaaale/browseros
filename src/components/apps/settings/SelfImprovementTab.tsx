@@ -1,6 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { readConfigNamespace, writeConfigNamespace } from "@/lib/config/client";
+import { AutoSaveStatus } from "./AutoSaveStatus";
+import { SettingsLoadFailure } from "./SettingsLoadFailure";
+import { useAutoSave } from "./hooks/useAutoSave";
 
 // Settings → Self Improvement (031-self-healing FR-027).
 //
@@ -16,6 +20,7 @@ interface Values {
   "triggers.hardError": boolean;
   "triggers.repeatedFailure": boolean;
   "triggers.workflowTimeout": boolean;
+  "triggers.workflowLoopLimit": boolean;
   "triggers.logEvents": boolean;
   "diagnostician.scheduled": boolean;
   "diagnostician.idleThresholdSec": number;
@@ -49,6 +54,7 @@ const DEFAULTS: Values = {
   "triggers.hardError": false,
   "triggers.repeatedFailure": false,
   "triggers.workflowTimeout": false,
+  "triggers.workflowLoopLimit": true,
   "triggers.logEvents": false,
   "diagnostician.scheduled": false,
   "diagnostician.idleThresholdSec": 300,
@@ -161,13 +167,12 @@ export function SelfImprovementTab() {
   const [values, setValues] = useState<Values>(DEFAULTS);
   const [platform, setPlatform] = useState<PlatformValues>(PLATFORM_DEFAULTS);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      const res = (await fetch("/api/config").then((r) => r.json())) as {
-        schemas?: { namespace: string; values?: Record<string, unknown> }[];
-      };
-      const stored = (res.schemas ?? []).find((s) => s.namespace === "selfHeal")?.values ?? {};
+      const [selfHeal, agentRuns] = await Promise.all([readConfigNamespace("selfHeal"), readConfigNamespace("agentRuns")]);
+      const stored = selfHeal.values;
       setValues((prev) => {
         const next = { ...prev };
         for (const key of Object.keys(DEFAULTS) as (keyof Values)[]) {
@@ -180,13 +185,13 @@ export function SelfImprovementTab() {
         }
         return next;
       });
-      const storedPlatform = (res.schemas ?? []).find((s) => s.namespace === "agentRuns")?.values ?? {};
-      const transcripts = storedPlatform["transcriptions.enabled"];
+      const transcripts = agentRuns.values["transcriptions.enabled"];
       if (typeof transcripts === "boolean") setPlatform({ "transcriptions.enabled": transcripts });
-    } catch {
-      /* keep defaults — a config read failure must not blank the form */
-    } finally {
       setLoaded(true);
+    } catch (err) {
+      // Not the defaults: drawn as the user's settings, the next change would
+      // write them over the real ones.
+      setLoadError((err as Error).message);
     }
   }, []);
 
@@ -195,15 +200,9 @@ export function SelfImprovementTab() {
     return () => clearTimeout(id);
   }, [load]);
 
-  const save = useCallback((patch: Record<string, unknown>) => {
-    void fetch("/api/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ namespace: "selfHeal", values: patch }),
-    }).catch(() => {
-      /* silently keep local state; the next load reconciles */
-    });
-  }, []);
+  const selfHealSave = useAutoSave<Record<string, unknown>>((patch) => writeConfigNamespace("selfHeal", patch));
+  const platformSave = useAutoSave<Record<string, unknown>>((patch) => writeConfigNamespace("agentRuns", patch));
+  const save = selfHealSave.save;
 
   const set = useCallback(
     <K extends keyof Values>(key: K, value: Values[K]) => {
@@ -214,18 +213,18 @@ export function SelfImprovementTab() {
   );
 
   /** The transcription switch saves to its own namespace, not `selfHeal`. */
-  const setPlatformValue = useCallback((value: boolean) => {
-    setPlatform({ "transcriptions.enabled": value });
-    void fetch("/api/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ namespace: "agentRuns", values: { "transcriptions.enabled": value } }),
-    }).catch(() => {
-      /* same as above: keep local state, the next load reconciles */
-    });
-  }, []);
+  const savePlatform = platformSave.save;
+  const setPlatformValue = useCallback(
+    (value: boolean) => {
+      setPlatform({ "transcriptions.enabled": value });
+      savePlatform({ "transcriptions.enabled": value });
+    },
+    [savePlatform],
+  );
 
-  if (!loaded) return <p className="text-xs text-white/40">Loading…</p>;
+  if (!loaded) {
+    return loadError ? <SettingsLoadFailure title="Self Improvement" error={loadError} /> : <p className="text-xs text-white/40">Loading…</p>;
+  }
 
   const off = !values.enabled;
   const int = (min: number, max: number) => (n: number) => Math.min(max, Math.max(min, Math.round(n)));
@@ -233,6 +232,10 @@ export function SelfImprovementTab() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1 md:flex-row" data-testid="self-improvement-tab">
       <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className="flex justify-end gap-3">
+          <AutoSaveStatus status={selfHealSave.status} error={selfHealSave.error} />
+          <AutoSaveStatus status={platformSave.status} error={platformSave.error} />
+        </div>
         <div className={CARD}>
           <div className={CARD_TITLE}>Global</div>
           <Toggle
@@ -277,10 +280,18 @@ export function SelfImprovementTab() {
           <Toggle
             testId="self-heal-trigger-workflow-timeout"
             label="Workflow timeout"
-            help="A workflow run or long operation exceeds its configured timeout. Needs the Workflows service to report timeouts; inert until it does."
+            help="A workflow run or long operation exceeds its configured timeout, as reported by the Workflows service."
             checked={values["triggers.workflowTimeout"]}
             disabled={off}
             onChange={(v) => set("triggers.workflowTimeout", v)}
+          />
+          <Toggle
+            testId="self-heal-trigger-workflow-loop-limit"
+            label="Workflow loop limit"
+            help="A workflow run failed because a step reached its maximum number of runs — a loop that never converged. The run's log is the evidence."
+            checked={values["triggers.workflowLoopLimit"]}
+            disabled={off}
+            onChange={(v) => set("triggers.workflowLoopLimit", v)}
           />
           <Toggle
             testId="self-heal-trigger-log-events"

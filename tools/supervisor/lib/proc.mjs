@@ -2,7 +2,7 @@ import http from "node:http";
 import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { BASE_PORT, POOL_SIZE, HEALTH_TIMEOUT_MS, CANONICAL_DATA, PUBLIC_PORT, SPECS_ROOT } from "./config.mjs";
+import { BASE_PORT, POOL_SIZE, HEALTH_TIMEOUT_MS, CANONICAL_DATA, PUBLIC_PORT, SPECS_ROOT, BEHIND_BASTION } from "./config.mjs";
 import { state, previews, baseSupervision } from "./state.mjs";
 import { log, slog } from "./log.mjs";
 
@@ -110,8 +110,16 @@ export function wireExitHandler(v) {
   });
 }
 
+/** Where a Supervisor-owned Next server listens. Behind the Bastion: loopback
+ *  only, so the container's public port — and its front door
+ *  (front-door.mjs) — is the one way in; Next's default is every interface.
+ *  The Supervisor always reaches its servers on 127.0.0.1. */
+export function listenArgs(port) {
+  return ["-p", String(port), ...(BEHIND_BASTION ? ["-H", "127.0.0.1"] : [])];
+}
+
 export function startProc(v) {
-  v.proc = spawn("npx", ["next", "start", "-p", String(v.port)], {
+  v.proc = spawn("npx", ["next", "start", ...listenArgs(v.port)], {
     cwd: v.worktree,
     // BOS_CANONICAL_DATA lets a version persist cross-version state (e.g.
     // chat conversation metadata) to canonical data even when it runs on a
@@ -132,7 +140,7 @@ export function startProc(v) {
       BOS_SUPERVISOR_URL: `http://127.0.0.1:${PUBLIC_PORT}`,
       BOS_SPECS_ROOT: v.role === "preview" ? path.join(v.worktree, "specs") : SPECS_ROOT,
       ...(v.role === "preview" ? { BOS_SPECS_SEED: "0" } : {}),
-      // A service entrypoint lives under dataDir()/user-apps/items/<id>/services/,
+      // A service entrypoint lives under dataDir()/user-marketplaces/<m>/items/<id>/services/,
       // not this checkout (v.worktree) — so a bare import like require("ws")
       // only resolves by directory-walk accident when dataDir() happens to be
       // nested under the checkout (true for base, false for every preview,

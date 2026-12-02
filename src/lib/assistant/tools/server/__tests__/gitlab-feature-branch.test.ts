@@ -51,7 +51,9 @@ const PROJECT = "integrations";
  *  pollute), so the store under test is exactly the one laid out here. */
 // Deliberately NOT named `use…`: it mutates `process.env`, and a `use`-prefixed
 // function is read by the React Compiler lint as a hook, where that is an error.
-function specStoreSandbox(label: string): { cleanup: () => void } {
+// `cleanup` returns useTestDataDir's removal, which is ASYNC: dropping it left
+// every sandbox behind for the run's teardown check to find.
+function specStoreSandbox(label: string): { cleanup: () => Promise<void> } {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- a test fixture, not a hook
   const { cleanup } = useTestDataDir(label);
   const previousSeed = process.env.BOS_SPECS_SEED;
@@ -60,7 +62,7 @@ function specStoreSandbox(label: string): { cleanup: () => void } {
     cleanup: () => {
       if (previousSeed === undefined) delete process.env.BOS_SPECS_SEED;
       else process.env.BOS_SPECS_SEED = previousSeed;
-      cleanup();
+      return cleanup();
     },
   };
 }
@@ -128,7 +130,20 @@ async function startFeature(
 ): Promise<{ ok: true; value: Record<string, string> } | { ok: false; error: string }> {
   const { gitlabFeatureBranchTools } = await import("../gitlab-feature-branch");
   const tool = gitlabFeatureBranchTools().gitlab_start_feature;
-  const out = await tool.execute!(args, ctx);
+  // 071: the tool cuts its branch through startFeatureBranch, like the chat
+  // card — which, with no Supervisor, checks the branch out in THIS checkout.
+  // An unreachable Supervisor for the call makes cutting it the Supervisor's
+  // job (refused, by design), so a test never switches the repository it runs
+  // in. Only for the call: the file_writes around it run standalone.
+  const previousSupervisor = process.env.BOS_SUPERVISOR_URL;
+  process.env.BOS_SUPERVISOR_URL = "http://127.0.0.1:65535";
+  let out: Awaited<ReturnType<NonNullable<typeof tool.execute>>>;
+  try {
+    out = await tool.execute!(args, ctx);
+  } finally {
+    if (previousSupervisor === undefined) delete process.env.BOS_SUPERVISOR_URL;
+    else process.env.BOS_SUPERVISOR_URL = previousSupervisor;
+  }
   const text = typeof out === "string" ? out : out.text;
   if (text.startsWith("Error: ")) return { ok: false, error: text };
   return { ok: true, value: JSON.parse(text) as Record<string, string> };
@@ -189,7 +204,7 @@ test.describe("gitlab_start_feature", () => {
       expect(await boundBranch(conversationId)).toBe("bos/003-log-viewer-filter");
     } finally {
       vfs.unregisterMount("/Specs/user-specs");
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -204,7 +219,7 @@ test.describe("gitlab_start_feature", () => {
       expect(res.ok).toBe(true);
       if (res.ok) expect(res.value.branch).toBe("bos/001-first-feature");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -262,7 +277,7 @@ test.describe("gitlab_start_feature", () => {
       ).toBe(false);
     } finally {
       vfs.unregisterMount("/Specs/user-specs");
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -301,7 +316,7 @@ test.describe("gitlab_start_feature", () => {
 
       expect(await boundBranch(conversationId)).toBe("bos/002-log-viewer-filter");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -329,7 +344,7 @@ test.describe("gitlab_start_feature", () => {
       expect(second.ok).toBe(true);
       if (second.ok) expect(second.value.branch).toBe("bos/003-beta");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -348,7 +363,7 @@ test.describe("gitlab_start_feature", () => {
       expect(res.ok).toBe(true);
       if (res.ok) expect(res.value.branch).toBe("bos/003-gamma");
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -380,7 +395,7 @@ test.describe("gitlab_start_feature", () => {
       // The whole point of refusing: no ref, no number, nothing to clean up.
       expect(await boundBranch(conversationId)).toBeUndefined();
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -396,7 +411,7 @@ test.describe("gitlab_start_feature", () => {
       if (!res.ok) expect(res.error).toContain("no-such-project");
       expect(await boundBranch(conversationId)).toBeUndefined();
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 
@@ -410,7 +425,7 @@ test.describe("gitlab_start_feature", () => {
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.error).toMatch(/conversation/i);
     } finally {
-      cleanup();
+      await cleanup();
     }
   });
 });

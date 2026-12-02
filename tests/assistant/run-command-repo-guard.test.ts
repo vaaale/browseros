@@ -30,7 +30,7 @@ import { test, expect } from "@playwright/test";
 import { runCommandTools } from "../../src/lib/assistant/tools/server/run-command";
 import { newlyDirtyPaths, repoDirtiedWarning } from "../../src/lib/system/repo-dirt";
 import { watchedTrees } from "../../src/lib/system/watched-trees";
-import { join } from "path";
+import { buildUserMarketplaces } from "../fixtures/user-marketplaces.mjs";
 import { useTestDataDir } from "../services/_test-env";
 import { ensureStores } from "../../src/lib/specs/seed";
 
@@ -101,12 +101,17 @@ test("the trees it watches include the ones a promote merges into", async () => 
   const { dir, cleanup } = useTestDataDir("run-command-watched-trees");
   try {
     await ensureStores();
+    const { alex, team, broken, notARepo } = buildUserMarketplaces(dir);
     const roots = (await watchedTrees()).map((t) => t.root);
-    expect(roots, "data/user-apps is where an INSTALLED item is edited").toContain(join(dir, "user-apps"));
+    // 071: every one of the user's marketplaces — where an INSTALLED item is
+    // edited — including one with no items yet (nothing reaches it through an
+    // item store).
+    expect(roots, "each of the user's marketplaces").toEqual(expect.arrayContaining([alex, team, broken]));
+    expect(roots, "a folder that is not a repository has nothing to merge").not.toContain(notARepo);
     expect(roots.some((r) => r.includes("user-specs")), "and every writable spec store").toBe(true);
     expect(roots, "BOS's own checkout, as before").toContain(process.cwd());
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 

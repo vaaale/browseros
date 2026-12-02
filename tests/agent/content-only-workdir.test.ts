@@ -23,7 +23,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { join, resolve, relative, isAbsolute, sep } from "path";
 import { useTestDataDir } from "../services/_test-env";
-import { contentOnlyWorkDir } from "../../src/lib/agent/subagents/claude-runner";
+import { contentOnlyWorkDir } from "../../src/lib/agent/subagents/content-workspace";
 
 /** Is `child` inside `parent`? String prefixes lie about `/app` vs `/appdata`,
  *  and a plain `startsWith("..")` lies about a directory literally NAMED
@@ -33,7 +33,7 @@ function isInside(parent: string, child: string): boolean {
   return !!rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-test("a contentOnly run works in its own directory, not the source checkout", () => {
+test("a contentOnly run works in its own directory, not the source checkout", async () => {
   const { dir, cleanup } = useTestDataDir("content-only-workdir");
   try {
     const work = contentOnlyWorkDir("claude-developer-1789595115310");
@@ -46,11 +46,11 @@ test("a contentOnly run works in its own directory, not the source checkout", ()
     writeFileSync(join(work, "mockup-dashboard.png"), "x");
     expect(existsSync(join(process.cwd(), "mockup-dashboard.png")), "and NOT in the repo root").toBe(false);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
-test("two runs never share a directory, and a run id cannot escape it", () => {
+test("two runs never share a directory, and a run id cannot escape it", async () => {
   const { dir, cleanup } = useTestDataDir("content-only-workdir");
   try {
     expect(contentOnlyWorkDir("run-a")).not.toBe(contentOnlyWorkDir("run-b"));
@@ -59,7 +59,7 @@ test("two runs never share a directory, and a run id cannot escape it", () => {
     const nasty = contentOnlyWorkDir("../../../etc/passwd");
     expect(isInside(join(dir, "harness", "content"), nasty), `escaped: ${nasty}`).toBe(true);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -74,8 +74,11 @@ test("whatever lands in that directory cannot make the repository dirty", () => 
     try {
       execFileSync("git", ["check-ignore", "-q", p]);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      // `check-ignore` exits 1 for "not ignored" — the answer. Anything else is
+      // git failing, which must fail the test rather than read as "not ignored".
+      if ((err as { status?: number }).status === 1) return false;
+      throw err;
     }
   };
   expect(ignored("data/harness/content/some-run/mockup-dashboard.png"), "data/ must stay git-ignored").toBe(true);

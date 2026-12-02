@@ -7,11 +7,11 @@ import { slog } from "./log.mjs";
 // POST a JSON body to the Next.js server on BASE_PORT and parse the JSON
 // response. Same-host, same-trust-domain call (see /api/gitfs/reconcile's
 // own comment) — no auth, matching how /api/health is already probed.
-function postJson(path, body) {
+export function postJson(path, body, signal) {
   return new Promise((resolve, reject) => {
     const data = Buffer.from(JSON.stringify(body));
     const req = http.request(
-      { hostname: "127.0.0.1", port: BASE_PORT, path, method: "POST", headers: { "Content-Type": "application/json", "Content-Length": data.length } },
+      { hostname: "127.0.0.1", port: BASE_PORT, path, method: "POST", signal, headers: { "Content-Type": "application/json", "Content-Length": data.length } },
       (res) => {
         let raw = "";
         res.on("data", (c) => { raw += c; });
@@ -27,9 +27,9 @@ function postJson(path, body) {
   });
 }
 
-function getJson(path) {
+export function getJson(path, signal) {
   return new Promise((resolve, reject) => {
-    const req = http.get({ hostname: "127.0.0.1", port: BASE_PORT, path }, (res) => {
+    const req = http.get({ hostname: "127.0.0.1", port: BASE_PORT, path, signal }, (res) => {
       let raw = "";
       res.on("data", (c) => { raw += c; });
       res.on("end", () => {

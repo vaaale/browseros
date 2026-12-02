@@ -1,3 +1,4 @@
+import { parseJsonOrUndefined } from "@/lib/safe-parse";
 // Encodes a delegated sub-agent's events into the delegation tool result so the
 // chat can render them nested under the delegation card. Marker-based so the
 // human-readable summary (which the LLM reads) comes first.
@@ -36,16 +37,25 @@ export function encodeNested(payload: NestedPayload): string {
   return NESTED_MARKER + JSON.stringify(payload);
 }
 
+/** What a MODEL reads of a tool result: everything before the nested payload —
+ *  for a delegation, its "[agent · local] N step(s)" header and report. The
+ *  payload is display data (the chat's child cards) and carries every nested
+ *  tool output verbatim: one review on bos-bosin was 2,040,021 characters
+ *  around a ~15,000-character report, and sent to the parent's model it
+ *  overflowed the context, so compaction blanked the report it had just
+ *  returned (2026-11-26). Every reader that hands a transcript to a model goes
+ *  through this; the stored message keeps the payload for the cards. */
+export function withoutNested(value: string): string {
+  const i = value.indexOf(NESTED_MARKER);
+  return i === -1 ? value : value.slice(0, i);
+}
+
 export function parseNested(value: string): NestedPayload | null {
   if (typeof value !== "string") return null;
   const i = value.indexOf(NESTED_MARKER);
   if (i === -1) return null;
-  try {
-    const p = JSON.parse(value.slice(i + NESTED_MARKER.length)) as NestedPayload;
-    return Array.isArray(p.events) ? p : null;
-  } catch {
-    return null;
-  }
+  const p = parseJsonOrUndefined(value.slice(i + NESTED_MARKER.length)) as NestedPayload | undefined;
+  return p && Array.isArray(p.events) ? p : null;
 }
 
 // The LIVE in-flight projection of a delegation's nested work, streamed through

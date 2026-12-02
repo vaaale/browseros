@@ -1,11 +1,23 @@
 import "server-only";
-import { promises as fs } from "node:fs";
 import path from "node:path";
+import { acquireLockAt, readLockAt, releaseLock, type LockHandle } from "@/lib/locks/file-lock";
 import { gitLogger } from "./logging";
 
 // GitLock — serialises ALL git operations per-repo. Different repos can run in
-// parallel; operations on the SAME repo are queued. The lock is backed by both
-// an in-memory map and a `.git-lock` file in each repo's working directory.
+// parallel; operations on the SAME repo are queued.
+//
+// TWO LAYERS, because there are two questions:
+//   - within this process, the in-memory queue below, which is cheap and
+//     orders callers without touching the disk;
+//   - across processes, THE cross-process lock (`src/lib/locks/file-lock.ts`).
+//
+// The second layer used to be a `.git-lock` file written with a plain
+// `fs.writeFile` after consulting only the in-memory map (063 §2.3). It never
+// excluded anyone: two processes each saw nothing in their own map, both
+// proceeded, and the second simply overwrote the first's record. The spec
+// stores under BOS_SPECS_ROOT are shared, and auto-push, reconcile and
+// remote-sync all take this lock on them from whichever process is running, so
+// base and a preview could both be mid-fetch on one repo.
 //
 // Deadlock prevention: if two operations on different repos both need a shared
 // resource (e.g. bare cache), callers should acquire locks in alphabetical order
@@ -14,59 +26,74 @@ import { gitLogger } from "./logging";
 
 export type ReleaseFn = () => Promise<void>;
 
+/** A repo whose cross-process lock could not be taken in time, and who has it. */
+export class RepoBusyError extends Error {
+  constructor(
+    readonly repoPath: string,
+    readonly holder: { pid: number; host: string; heldForMs: number } | null,
+  ) {
+    super(
+      holder
+        ? `git operations on ${repoPath} are held by pid ${holder.pid} on ${holder.host}, for ${Math.round(holder.heldForMs / 1000)}s`
+        : `git operations on ${repoPath} are held by another process`,
+    );
+    this.name = "RepoBusyError";
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Take the repo's cross-process lock, retrying until LOCK_TIMEOUT_MS.
+ *
+ *  Waiting, not failing fast: a git fetch legitimately takes seconds, and the
+ *  caller's alternative to waiting is a failed sync. The bound is the same
+ *  timeout the in-process auto-release uses, so the two cannot disagree about
+ *  how long an operation is allowed to be. */
+async function acquireWithWait(file: string, operation: string, repoPath: string): Promise<LockHandle> {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    const handle = await acquireLockAt(file, `git:${repoPath}`, { maxAgeMs: LOCK_TIMEOUT_MS, label: operation });
+    if (handle) return handle;
+    if (Date.now() >= deadline) {
+      const rec = await readLockAt(file);
+      throw new RepoBusyError(repoPath, rec ? { pid: rec.pid, host: rec.host, heldForMs: Date.now() - rec.acquiredAt } : null);
+    }
+    await sleep(25);
+  }
+}
+
 interface LockRecord {
   holder: string;
   acquiredAt: number;
   timeout: NodeJS.Timeout | null;
-}
-
-interface LockFileContent {
-  holder: string;
-  acquiredAt: number;
-  timeout: number;
+  /** Proof of the cross-process half, released with the in-process half. */
+  handle: LockHandle;
 }
 
 const LOCK_TIMEOUT_MS = 30_000;
-const LOCK_FILE = ".git-lock";
 
 function normaliseRepo(repoPath: string): string {
   return path.resolve(repoPath);
 }
 
+export const LOCK_FILE = ".git-lock";
+
+/** Where a repo's lock lives: IN THE REPO.
+ *
+ *  Unchanged from before 063 — the location was always right, and only the
+ *  acquire was broken. Two processes working on the same repo path share this
+ *  file; two on different worktrees do not, which is exactly the scope a git
+ *  lock wants. Rooting it in canonical data instead would tie a repo's lock to
+ *  an env var that has nothing to do with the repo. */
 function lockFilePath(repoPath: string): string {
   return path.join(normaliseRepo(repoPath), LOCK_FILE);
 }
 
-async function readLockFile(filePath: string): Promise<LockFileContent | null> {
-  try {
-    const raw = await fs.readFile(filePath, "utf8");
-    return JSON.parse(raw) as LockFileContent;
-  } catch {
-    return null;
-  }
-}
 
-async function writeLockFile(filePath: string, record: LockFileContent): Promise<void> {
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(record), "utf8");
-}
 
-async function removeLockFile(filePath: string): Promise<void> {
-  try {
-    await fs.rm(filePath, { force: true });
-  } catch (err) {
-    // Self-healing (the next acquire() treats a lingering lock file as stale
-    // once LOCK_TIMEOUT_MS passes), so this doesn't need to throw — but it
-    // must be visible, since a persistently-failing removal here is a real
-    // signal something's wrong with the repo's filesystem permissions.
-    gitLogger().warn({ op: "git-lock.remove-failed", repoPath: path.dirname(filePath), error: { code: "LOCK_FILE_REMOVE_FAILED", message: (err as Error).message } });
-  }
-}
 
-function isStale(record: LockFileContent): boolean {
-  return Date.now() - record.acquiredAt > LOCK_TIMEOUT_MS;
-}
+
+
 
 export class GitLock {
   /** In-memory queue per repo. Each queue entry holds a deferred resolve. */
@@ -81,26 +108,9 @@ export class GitLock {
    */
   async acquire(repoPath: string, operation: string): Promise<ReleaseFn> {
     const key = normaliseRepo(repoPath);
-    const lockFile = lockFilePath(repoPath);
 
-    // Check for stale file-based lock.
-    const fileLock = await readLockFile(lockFile);
-    if (fileLock && isStale(fileLock)) {
-      gitLogger().warn({
-        op: "git-lock.stale",
-        repoPath,
-        durationMs: Date.now() - fileLock.acquiredAt,
-      });
-      await removeLockFile(lockFile);
-      // Also clear any in-memory hold for this repo.
-      const existing = this.held.get(key);
-      if (existing) {
-        if (existing.timeout) clearTimeout(existing.timeout);
-        this.held.delete(key);
-      }
-    }
-
-    // If someone else holds the lock, wait.
+    // LAYER 1 — this process. Cheap, and it means the process contends for the
+    // cross-process lock once rather than once per waiting caller.
     const current = this.held.get(key);
     if (current) {
       await new Promise<void>((resolve) => {
@@ -110,13 +120,10 @@ export class GitLock {
       });
     }
 
-    // Write file-based lock.
-    const lockRecord: LockFileContent = {
-      holder: operation,
-      acquiredAt: Date.now(),
-      timeout: LOCK_TIMEOUT_MS,
-    };
-    await writeLockFile(lockFile, lockRecord);
+    // LAYER 2 — every other process. Granted only by link(2), which fails
+    // EEXIST atomically; staleness is the lock's own heartbeat rule, so a
+    // crashed holder is reclaimed rather than wedging the repo (063 FR-005).
+    const handle = await acquireWithWait(lockFilePath(repoPath), operation, repoPath);
 
     // Set up auto-release timeout.
     const timeout = setTimeout(() => {
@@ -125,12 +132,16 @@ export class GitLock {
         repoPath,
         durationMs: LOCK_TIMEOUT_MS,
       });
-      this.forceRelease(key, repoPath).catch(() => {});
+      // Bound, and reported with its cause: an auto-release that failed
+      // silently would leave the repo locked with nothing to say so.
+      this.forceRelease(key, repoPath).catch((err: Error) => {
+        gitLogger().warn({ op: "git-lock.force-release-failed", repoPath, error: { code: "LOCK_FORCE_RELEASE_FAILED", message: err.message } });
+      });
     }, LOCK_TIMEOUT_MS);
     // Don't keep the process alive for lock timeouts.
     timeout.unref();
 
-    this.held.set(key, { holder: operation, acquiredAt: Date.now(), timeout });
+    this.held.set(key, { holder: operation, acquiredAt: Date.now(), timeout, handle });
 
     gitLogger().debug({ op: "git-lock.acquire", repoPath, remote: operation });
 
@@ -148,7 +159,7 @@ export class GitLock {
     if (record?.timeout) clearTimeout(record.timeout);
     this.held.delete(key);
 
-    await removeLockFile(lockFilePath(repoPath));
+    if (record) await releaseLock(record.handle);
 
     gitLogger().debug({ op: "git-lock.release", repoPath });
 

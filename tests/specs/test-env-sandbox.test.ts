@@ -22,12 +22,12 @@ import { specsRoot } from "../../src/os/specs-dir";
 
 /** Stand in for the Supervisor's environment: BOS_SPECS_ROOT pointing at a
  *  "live" store root that no test may ever touch. */
-function withAmbientSpecsRoot(body: (live: string) => void): void {
+async function withAmbientSpecsRoot(body: (live: string) => Promise<void>): Promise<void> {
   const live = mkdtempSync(join(tmpdir(), "live-specs-"));
   const previous = process.env.BOS_SPECS_ROOT;
   process.env.BOS_SPECS_ROOT = live;
   try {
-    body(live);
+    await body(live);
   } finally {
     if (previous === undefined) delete process.env.BOS_SPECS_ROOT;
     else process.env.BOS_SPECS_ROOT = previous;
@@ -35,8 +35,8 @@ function withAmbientSpecsRoot(body: (live: string) => void): void {
   }
 }
 
-test("useTestDataDir sandboxes the spec-store root even when the ambient env points elsewhere", () => {
-  withAmbientSpecsRoot((live) => {
+test("useTestDataDir sandboxes the spec-store root even when the ambient env points elsewhere", async () => {
+  await withAmbientSpecsRoot(async (live) => {
     expect(specsRoot()).toBe(live); // the hostile precondition really is in effect
 
     const { dir, cleanup } = useTestDataDir("specs-root-sandbox");
@@ -48,7 +48,7 @@ test("useTestDataDir sandboxes the spec-store root even when the ambient env poi
       expect(specsRoot().startsWith(dir)).toBe(true);
       expect(specsRoot()).not.toBe(live);
     } finally {
-      cleanup();
+      await cleanup();
     }
 
     // Restored, not clobbered: a suite running inside a real BOS process must
@@ -57,13 +57,13 @@ test("useTestDataDir sandboxes the spec-store root even when the ambient env poi
   });
 });
 
-test("useTestDataDir restores an ABSENT BOS_SPECS_ROOT rather than leaving its own value behind", () => {
+test("useTestDataDir restores an ABSENT BOS_SPECS_ROOT rather than leaving its own value behind", async () => {
   const previous = process.env.BOS_SPECS_ROOT;
   delete process.env.BOS_SPECS_ROOT;
   try {
     const { cleanup } = useTestDataDir("specs-root-unset");
     expect(process.env.BOS_SPECS_ROOT).toBeTruthy();
-    cleanup();
+    await cleanup();
     // A leftover value would silently redirect every later test in this worker
     // at a directory that has just been deleted.
     expect(process.env.BOS_SPECS_ROOT).toBeUndefined();
@@ -78,6 +78,47 @@ test("cleanup removes the sandboxed store root from disk", async () => {
   const { ensureStores } = await import("../../src/lib/specs/seed");
   await ensureStores();
   expect(existsSync(join(dir, "specs", "user-specs", "spec-store.json"))).toBe(true);
-  cleanup();
+  await cleanup();
   expect(existsSync(dir)).toBe(false);
+});
+
+// A record the logger is writing when its test cleans up (found by 057 row 15,
+// once the file sink stopped swallowing its write failures: seven ENOENTs per
+// full run). The logger flushes on a timer, so cleanup's rmSync raced a write
+// already going into the directory. Cleanup now restores the variables at once
+// and removes the directory only after the logger has settled — a flush waits
+// for the write in flight.
+test("cleanup removes the directory only after the logger's write in flight has settled", async () => {
+  const { dir, cleanup } = useTestDataDir("specs-root-log-race");
+  const { logger } = await import("../../src/lib/logging/server-logger");
+  logger().info("test-env", "logged just before cleanup");
+  let settled = false;
+  void logger()
+    .flush()
+    .then(() => (settled = true));
+  await cleanup();
+  expect(settled).toBe(true);
+  expect(existsSync(dir)).toBe(false);
+});
+
+// A plugin started against one test's data dir counted as started in the next
+// test's (found by 057 T041, once a Settings load starts the built-in defaults
+// it switches on). The registry keeps "started" per process, keyed by plugin
+// id: right in production, where the data dir never changes, and wrong across
+// a cleanup — the next test's switch-on skipped initialize(), so memory's jobs
+// were never seeded in its data dir, and a test of a failing start saw a 200.
+test("a plugin started in one test's data dir is started afresh in the next's", async () => {
+  const { GET } = await import("../../src/app/api/plugins/route");
+  const first = useTestDataDir("specs-root-plugin-start-1");
+  await GET();
+  expect(existsSync(join(first.dir, "vfs", "Documents", "System", "scheduler-jobs.json"))).toBe(true);
+  await first.cleanup();
+
+  const second = useTestDataDir("specs-root-plugin-start-2");
+  try {
+    await GET();
+    expect(existsSync(join(second.dir, "vfs", "Documents", "System", "scheduler-jobs.json"))).toBe(true);
+  } finally {
+    await second.cleanup();
+  }
 });

@@ -8,7 +8,7 @@
 //      into data/skills/ with no data/system/<id> link, while uninstall-item
 //      required the link. Two sources of truth for "installed".
 //   2. Uninstalling BMAD removed its item link and left all 30 skill COPIES
-//      orphaned in data/skills/ — uninstallMarketplaceItem had no bundled-asset
+//      orphaned in data/skills/ — uninstallItem had no bundled-asset
 //      step at all.
 //
 // The fix is a design change, not a patch: a bundled skill of an installed item
@@ -30,7 +30,6 @@ import path from "path";
 // dataDir() is read per call, so importing early is safe.
 import {
   seedItemBundledAssets,
-  seedPackBundledSkills,
   listPendingBundledAssetConflicts,
   resolvePendingBundledAssetConflict,
 } from "../../src/system/marketplace/install/bundledAssets";
@@ -48,7 +47,9 @@ import {
   readSkillFile,
 } from "../../src/lib/agent/skills/store";
 import { PROVENANCE_FILE } from "../../src/os/asset-bookkeeping";
-import { installSkill, uninstallMarketplaceItem } from "../../src/lib/marketplace/client";
+import { installSkill } from "../../src/lib/marketplace/client";
+import { registerClone } from "../fixtures/registered-marketplace";
+import { uninstallItem } from "../../src/system/items/uninstall";
 import { getInstalledItem } from "../../src/system/items/installed";
 
 const ITEM_ID = "test-symlink-item";
@@ -77,8 +78,9 @@ const lstatType = async (p: string): Promise<"symlink" | "dir" | "file" | "absen
   try {
     const st = await fs.lstat(p);
     return st.isSymbolicLink() ? "symlink" : st.isDirectory() ? "dir" : "file";
-  } catch {
-    return "absent";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw err;
   }
 };
 
@@ -120,7 +122,7 @@ test.describe("skills of an installed item are symlinked and read-only", () => {
       expect(again.installed).toEqual([]);
       expect(await lstatType(linkPath)).toBe("symlink");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -151,7 +153,7 @@ test.describe("skills of an installed item are symlinked and read-only", () => {
       expect(await fs.readFile(sourceFile, "utf8")).toBe(before);
       expect(await lstatType(path.join(env.dir, "skills", "proc"))).toBe("symlink");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -178,7 +180,7 @@ test.describe("skills of an installed item are symlinked and read-only", () => {
       // clone or the user's repo).
       expect(await lstatType(path.join(itemPath, "skills", "proc", "SKILL.md"))).toBe("file");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -214,31 +216,28 @@ test.describe("skills of an installed item are symlinked and read-only", () => {
       expect(await lstatType(path.join(env.dir, "skills", "edited"))).toBe("symlink");
       expect((await getSkill("edited"))?.content).toContain("v1");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
-  test("a pack root that is NOT an installed item still copies (built-in spec-kit)", async () => {
-    const env = useTestDataDir("skill-symlink-pack-copy");
+  test("refreshing an installed item removes its retired skill's link, without replacing unrelated skills", async () => {
+    const env = useTestDataDir("skill-symlink-retired");
     try {
-      // A pack root outside data/system — like seed/method-packs/spec-kit,
-      // which lives in the SOURCE TREE. A symlink from data/ into a worktree
-      // would dangle after the next promote; the copy contract stays.
-      const packPath = path.join(env.dir, "not-an-item", "spec-kit");
-      const skillFile = path.join(packPath, "skills", "driver", "SKILL.md");
-      await fs.mkdir(path.dirname(skillFile), { recursive: true });
-      await fs.writeFile(skillFile, SKILL_MD("Driver", "drive the pipeline"), "utf8");
-
-      await seedPackBundledSkills(packPath, "spec-kit-test");
-
-      expect(await lstatType(path.join(env.dir, "skills", "driver"))).toBe("dir");
-      const skill = await getSkill("driver");
-      expect(skill?.readOnly).toBeFalsy();
-      // Still mutable — the reflective optimizer may rewrite a copied skill.
-      const saved = await saveSkill({ name: "Driver", description: "d", content: "improved" });
-      expect(saved.id).toBe("driver");
+      const itemPath = await makeItemDir(env.dir, [
+        { id: "retired", files: { "SKILL.md": SKILL_MD("Retired", "old") } },
+        { id: "kept", files: { "SKILL.md": SKILL_MD("Kept", "keep") } },
+      ]);
+      await installItemLink(itemPath, ITEM_ID);
+      const skills = path.join(env.dir, "skills");
+      await fs.mkdir(path.join(skills, "local"));
+      await fs.rm(path.join(itemPath, "skills", "retired"), { recursive: true });
+      const refreshed = await seedItemBundledAssets(itemPath, ITEM_ID);
+      expect(refreshed.removed).toEqual([{ kind: "skill", id: "retired" }]);
+      expect(await lstatType(path.join(skills, "retired"))).toBe("absent");
+      expect(await lstatType(path.join(skills, "kept"))).toBe("symlink");
+      expect(await lstatType(path.join(skills, "local"))).toBe("dir");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 
@@ -257,7 +256,7 @@ test.describe("skills of an installed item are symlinked and read-only", () => {
       expect(await lstatType(path.join(dest, "SKILL.md"))).toBe("file");
       expect(await fs.readFile(path.join(dest, "scripts", "run.py"), "utf8")).toBe("print('hi')");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 });
@@ -288,6 +287,7 @@ test.describe("skill-facet items install and uninstall through the ONE item mech
       }),
       "utf8",
     );
+    registerClone(dataDirPath, mktId);
     return mktId;
   }
 
@@ -310,14 +310,14 @@ test.describe("skill-facet items install and uninstall through the ONE item mech
       expect((await getSkill("neat-skill"))?.readOnly).toBe(true);
 
       // This exact call threw `"neat-skill" is not installed.` on the prod box.
-      await uninstallMarketplaceItem("neat-skill");
+      await uninstallItem("neat-skill");
 
       expect(await lstatType(path.join(env.dir, "system", "neat-skill"))).toBe("absent");
       expect(await lstatType(skillLink)).toBe("absent");
       // The clone is the marketplace's, not ours to empty.
       expect(await lstatType(path.join(env.dir, "marketplace", mktId, "skills", "neat-skill", "SKILL.md"))).toBe("file");
     } finally {
-      env.cleanup();
+      await env.cleanup();
     }
   });
 });

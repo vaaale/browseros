@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { useTestDataDir } from "../services/_test-env";
+import { createSubAgent, setAgentCapabilities } from "../../src/lib/agent/subagents/store";
 import { callServerTool } from "../../src/lib/mcp/gateway";
 
 // An MCP tool that returns an IMAGE must reach the model as an image, not as
@@ -35,9 +36,10 @@ import { callServerTool } from "../../src/lib/mcp/gateway";
 //
 //     npm run test:unit -- tests/mcp/mcp-image-results.test.ts
 
-// Not a seeded agent, so the gateway's allowlist is open ("unset/empty
-// allowlist = all"). Naming a seeded agent would silently test the allowlist.
-const AGENT = "mcp-image-test";
+// The caller: an agent this test creates, with no MCP list — BOS's own
+// reading of which is "every server". It used to be an id NO agent had, which
+// the gateway also let reach every server (062 A-2); that is refused now.
+const WHO = { agentId: "", caller: "test" };
 
 // A 1x1 PNG. Distinctive enough that asserting its absence from the model-facing
 // text is meaningful.
@@ -95,6 +97,9 @@ test.describe("an MCP image result becomes an attachment, not base64 text", () =
   test.beforeEach(async () => {
     server = await startMcpServer();
     env = useTestDataDir("mcp-image-results");
+    WHO.agentId = (await createSubAgent({ name: `mcp-image-results caller ${process.pid}`, description: "fixture", systemPrompt: "fixture", tools: [] })).id;
+    // 072: an agent reaches only the MCP servers its list names.
+    await setAgentCapabilities(WHO.agentId, { mcp: ["imagery"] });
     writeFileSync(
       join(env.dir, "mcp-servers.json"),
       JSON.stringify([{ name: "imagery", transport: "http", endpoint: server.endpoint }]),
@@ -102,12 +107,12 @@ test.describe("an MCP image result becomes an attachment, not base64 text", () =
   });
 
   test.afterEach(async () => {
-    env.cleanup();
+    await env.cleanup();
     await server.close();
   });
 
   test("an image-only result yields an image attachment", async () => {
-    const res = await callServerTool("imagery", "render", {}, AGENT);
+    const res = await callServerTool("imagery", "render", {}, WHO);
     expect(res.error).toBeUndefined();
     expect(res.attachments, "the image must survive as an attachment").toHaveLength(1);
     expect(res.attachments![0]).toMatchObject({
@@ -120,19 +125,19 @@ test.describe("an MCP image result becomes an attachment, not base64 text", () =
   test("the base64 never lands in the model-facing text", async () => {
     // This is the regression that costs 15-25k tokens per image and shows the
     // model a wall of characters it cannot decode.
-    const res = await callServerTool("imagery", "render", {}, AGENT);
+    const res = await callServerTool("imagery", "render", {}, WHO);
     expect(res.result ?? "").not.toContain(PNG_B64);
   });
 
   test("an image-only result still describes itself to the model", async () => {
     // The model has to know a tool call succeeded and produced something, even
     // though the bytes travel out-of-band. An empty string reads as a no-op.
-    const res = await callServerTool("imagery", "render", {}, AGENT);
+    const res = await callServerTool("imagery", "render", {}, WHO);
     expect((res.result ?? "").trim().length, "the model needs a textual result").toBeGreaterThan(0);
   });
 
   test("text alongside an image is preserved, and the image is not dropped", async () => {
-    const res = await callServerTool("imagery", "render-with-caption", {}, AGENT);
+    const res = await callServerTool("imagery", "render-with-caption", {}, WHO);
     expect(res.error).toBeUndefined();
     expect(res.result).toContain(CAPTION);
     expect(res.result ?? "").not.toContain(PNG_B64);

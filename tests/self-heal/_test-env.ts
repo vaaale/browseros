@@ -23,6 +23,8 @@ import { mkdirSync, rmSync, writeFileSync } from "fs";
 // singleton state a test file's own relative import mutated. Every file in
 // tests/self-heal/ must import src/ modules RELATIVELY.
 import { _drainStoreForTests, _resetStoreForTests } from "../../src/lib/self-heal/store";
+import { pinDataDir } from "../_pin-data-dir";
+import { releaseDataDir, removeAfterLogs } from "../services/_test-env";
 
 const TMP_ROOT = join(__dirname, ".tmp");
 let counter = 0;
@@ -53,19 +55,17 @@ export interface SelfHealTestRoot {
  * name so a test can ask for them without tearing its root down.
  */
 export async function settleSelfHeal(): Promise<void> {
-  await _drainStoreForTests().catch(() => undefined);
+  await _drainStoreForTests();
   await new Promise((resolve) => setImmediate(resolve));
-  await _drainStoreForTests().catch(() => undefined);
+  await _drainStoreForTests();
 }
 
 export function useSelfHealTestRoot(label: string): SelfHealTestRoot {
   const dir = join(TMP_ROOT, `${label}-${process.pid}-${++counter}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, "config"), { recursive: true });
-  const previousDataDir = process.env.BOS_DATA_DIR;
-  const previousCanonical = process.env.BOS_CANONICAL_DATA;
-  process.env.BOS_DATA_DIR = dir;
-  process.env.BOS_CANONICAL_DATA = dir;
+  // The one pin (tests/_pin-data-dir.ts): BOS_SPECS_ROOT with the other two.
+  const unpin = pinDataDir(dir);
   _resetStoreForTests();
 
   const writeConfig = (values: Record<string, unknown>) => {
@@ -85,11 +85,9 @@ export function useSelfHealTestRoot(label: string): SelfHealTestRoot {
       // the ENOENT surfaces against whichever test runs next.
       await settleSelfHeal();
       _resetStoreForTests();
-      if (previousDataDir === undefined) delete process.env.BOS_DATA_DIR;
-      else process.env.BOS_DATA_DIR = previousDataDir;
-      if (previousCanonical === undefined) delete process.env.BOS_CANONICAL_DATA;
-      else process.env.BOS_CANONICAL_DATA = previousCanonical;
-      rmSync(dir, { recursive: true, force: true });
+      releaseDataDir();
+      unpin();
+      await removeAfterLogs([dir]);
     },
   };
 }

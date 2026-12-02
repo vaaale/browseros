@@ -11,8 +11,8 @@
 // — not a re-statement of the rule — so the two cannot drift.
 //
 // It also pins design risk 1: the revealed set is derived by `deriveRevealedIds`
-// from `@/lib/assistant/messages` (client-safe, `ChatMessage[]`-shaped), NOT the
-// server-only same-named function in src/lib/agent/tool-gate.ts.
+// from `@/lib/assistant/messages` (client-safe, `ChatMessage[]`-shaped) — the
+// same function the agent loop uses.
 
 import { classifyToolState, DISCOVERY_TOOL_IDS, type ToolState } from "../tool-state";
 import { visibleTools, type AssistantTool, type ToolGateConfig } from "@/lib/assistant/tools";

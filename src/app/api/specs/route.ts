@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import * as specfs from "@/lib/dev/spec-fs";
 import { listSpecifications, getSpecification, specTree, parseTasks, activeMethodSummary } from "@/lib/specs/pipeline";
+import { requestBranch } from "@/lib/specs/request-branch";
 
 export const dynamic = "force-dynamic";
+
 
 /** One refusal shape for every verb on this route.
  *
@@ -20,58 +22,57 @@ function refuse(err: unknown) {
 }
 
 // Paths are STORE-PREFIXED (`<storeId>/<rel>`), 018-external-spec-store.
-// GET /api/specs                              -> { tree, specs, method }  (groups per store, incl. draft-branch nodes;
+//
+// THE BRANCH. Every live read and every write runs on the active feature branch
+// of the conversation named by `conversationId` — resolved on the server
+// (`requestBranch`, lib/specs/request-branch.ts). A request cannot name the branch it writes on.
+//
+// GET /api/specs[?conversationId=]            -> { tree, specs, method }  (groups per store, incl. draft-branch nodes;
 //                                                `method` is the active descriptor summary — 045 FR-014, so the
 //                                                client renders phases it did not compute and holds no phase vocabulary)
 // GET /api/specs?id=<store/feature>           -> { spec }
-// GET /api/specs?path=<store/rel>[&branch=]   -> { path, content, tasks?, branch? }
-//                                                `branch` reads a bos/* draft branch (read-only, no checkout; 020)
-// GET /api/specs?path=<store/rel>&liveBranch= -> { path, content }  reads through the SAME branch's
-//                                                live, writable worktree (mounted via the Supervisor) —
-//                                                what Build Studio's editor uses while a real feature
-//                                                branch is selected for a directory-scanned store
-// PUT /api/specs { path, content, branch? }   -> { path }         (write; `branch` targets that
-//                                                live worktree; refused for read-only stores or with
-//                                                no branch, per store — see dev/spec-fs.ts prepareWrite)
-// DELETE /api/specs?path=<store/rel>[&branch=]-> { ok }           (delete; same gating as a write)
-// PATCH /api/specs { path, to, branch? }      -> { path }         (rename/move; same gating as a write)
+// GET /api/specs?path=<store/rel>&branch=     -> { path, content, tasks?, branch }
+//                                                reads a DRAFT branch (read-only `git show`, no checkout; 020) —
+//                                                the tree's `<path>@<branch>` rows. Validated as a draft branch.
+// GET /api/specs?path=<store/rel>[&conversationId=]
+//                                             -> { path, content, tasks? }  reads through the conversation's
+//                                                branch — its live, writable copy — the same place its writes go
+// PUT /api/specs { path, content, conversationId } -> { path }    (write; refused for read-only stores, or with
+//                                                no branch — see lib/specs/branch-route.ts prepareStoreWrite)
+// DELETE /api/specs?path=<store/rel>&conversationId= -> { ok }    (delete; same gating as a write)
+// PATCH /api/specs { path, to, conversationId } -> { path }       (rename/move; same gating as a write)
 // Spec promotion is branch-coupled to the code promote (020) — no POST actions.
 export async function GET(req: NextRequest) {
   const url = new URL(req.url);
   const path = url.searchParams.get("path");
   const id = url.searchParams.get("id");
   const branch = url.searchParams.get("branch");
-  const liveBranch = url.searchParams.get("liveBranch");
   try {
+    const live = await requestBranch(url.searchParams.get("conversationId"));
     if (path) {
-      // `liveBranch` reads through the branch's real, writable worktree
-      // (Build Studio editing on a real feature branch) — distinct from the
-      // read-only `branch` param below, which reads a `bos/*` draft branch
-      // via `git show` with no checkout (020) and must never be confused
-      // with a live, editable mount.
-      const content = liveBranch
-        ? await specfs.readFile(path, { branch: liveBranch })
-        : branch
-          ? await specfs.readFileAt(path, branch)
-          : await specfs.readFile(path);
+      // `branch` reads a DRAFT branch via `git show` with no checkout (020) —
+      // read-only, and never to be confused with the conversation's live,
+      // editable copy, which is what a read without it resolves.
+      const content = branch
+        ? await specfs.readFileAt(path, branch)
+        : await specfs.readFile(path, live ? { branch: live } : undefined);
       const tasks = path.endsWith("tasks.md") ? parseTasks(content) : undefined;
       return NextResponse.json({ path, content, tasks, ...(branch ? { branch } : {}) });
     }
     if (id) {
       return NextResponse.json({ spec: await getSpecification(id) });
     }
-    // `branch` makes the ITEM-store part of the tree read from that branch's
-    // coupled user-apps worktree — the same place its writes go. Without it the
-    // sidebar showed base's stale copy of every item artifact.
-    const treeBranch = url.searchParams.get("branch") || undefined;
-    const [tree, specs, method] = await Promise.all([specTree(treeBranch), listSpecifications(treeBranch), activeMethodSummary()]);
+    // The conversation's branch makes the ITEM-store part of the tree read from
+    // that branch's coupled marketplace worktree — the same place its writes go.
+    // Without it the sidebar showed base's stale copy of every item artifact.
+    const [tree, specs, method] = await Promise.all([specTree(live), listSpecifications(live), activeMethodSummary()]);
     return NextResponse.json({ tree, specs, method });
   } catch (err) {
     return refuse(err);
   }
 }
 
-// POST /api/specs { op: "preflight-method" | "set-method", store, method, project?, branch? }
+// POST /api/specs { op: "preflight-method" | "set-method", store, method, project?, conversationId? }
 //   045 FR-009/FR-010. GET alone is not enough — assigning a method WRITES
 //   spec-store.json (or, with `project`, that Project's project.json), on the
 //   active bos/* branch, riding the normal promote. FR-008's chain is
@@ -81,7 +82,8 @@ export async function GET(req: NextRequest) {
 //   "preflight-method" is the dry run the confirm step shows; "set-method"
 //   re-runs the SAME check before writing, so a stale preview cannot be
 //   confirmed into an orphaning change.
-// POST /api/specs { op: "describe-dir-deletion" | "delete-dir", path, confirm?, branch? }
+// POST /api/specs { op: "describe-dir-deletion" | "delete-dir", path, confirm?, conversationId? }
+//   Every op takes the branch from `conversationId`, like every other verb here.
 //   052 — folder deletion for the tree's `dir`/`feature` rows. Addressed by
 //   store-prefixed PATH (ADR-3); `delete-dir` is refused with 409 + the count
 //   unless `confirm: true`, at any count including zero (ADR-5).
@@ -105,12 +107,12 @@ export async function POST(req: NextRequest) {
 
     // The SAME resolution the lifecycle ops use, marketplace included. This was
     // its own `listStores()` lookup, which never yields the synthesised
-    // marketplace store — so "New app" on the User Apps heading was refused here
-    // with `Unknown spec store "user-apps"` before ever reaching the code that
+    // marketplace store — so "New app" on a marketplace heading was refused here
+    // with `Unknown spec store` for the marketplace before ever reaching the code that
     // synthesises it.
     // Read here, not only inside the project-op block below: the branch is what
     // makes an app created ON it resolvable at all.
-    const opBranch = typeof body.branch === "string" && body.branch ? body.branch : undefined;
+    const opBranch = await requestBranch(body.conversationId);
     const { resolveOpStore } = await import("@/lib/specs/lifecycle");
     const store = await resolveOpStore(storeId, opBranch);
     if (!store) return NextResponse.json({ error: `Unknown spec store "${storeId}".` }, { status: 400 });
@@ -140,7 +142,7 @@ export async function POST(req: NextRequest) {
           { status: 409 },
         );
       }
-      // The frozen-section gate (assertEditablePath) is deleteDirIn's own, not
+      // The frozen-section gate (assertEditablePath) is spec-fs's own (081 D2), not
       // re-applied here: a guard a second caller can forget is not a guard.
       await lc.deleteDirIn(dirPath, { branch: opBranch });
       return NextResponse.json({ ok: true });
@@ -163,13 +165,13 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ project: await lc.renameProjectIn(storeId, projectId, name, { branch }) });
       }
       if (op === "describe-project-deletion") {
-        return NextResponse.json({ deletion: await lc.describeProjectDeletion(storeId, projectId) });
+        return NextResponse.json({ deletion: await lc.describeProjectDeletion(storeId, projectId, { branch }) });
       }
       // FR-006: the confirmation is the CALLER's, but the server still refuses
       // an unconfirmed delete — a destructive op reachable by one unguarded
       // POST is not protected by a dialog that lives somewhere else.
       if (body.confirm !== true) {
-        const d = await lc.describeProjectDeletion(storeId, projectId);
+        const d = await lc.describeProjectDeletion(storeId, projectId, { branch });
         return NextResponse.json(
           { error: `Deleting "${d.label}" removes ${d.units} unit(s). Re-send with confirm: true.`, deletion: d },
           { status: 409 },
@@ -177,6 +179,27 @@ export async function POST(req: NextRequest) {
       }
       await lc.deleteProjectIn(storeId, projectId, { branch });
       return NextResponse.json({ ok: true });
+    }
+
+    if (op === "set-method") {
+      // THE binding writer (079): manifest, constitution, and the runtime
+      // install on bind — one place, behind the store's gate.
+      const { setMethodBinding, BindingRefused } = await import("@/lib/specs/method/binding");
+      const branch = opBranch;
+      try {
+        const out = await setMethodBinding({ storeId, ...(projectId ? { projectId } : {}), methodId, branch, force: body.force === true });
+        return NextResponse.json({
+          store: storeId,
+          ...(projectId ? { project: projectId } : {}),
+          method: methodId,
+          ...(out.constitution ? { constitution: out.constitution } : {}),
+          installed: out.installed.map((r) => ({ store: r.store, project: r.project, target: r.target })),
+          skipped: out.skipped,
+        });
+      } catch (err) {
+        if (err instanceof BindingRefused) return NextResponse.json({ error: err.message, report: err.report }, { status: 409 });
+        throw err;
+      }
     }
 
     const { getMethod } = await import("@/lib/specs/method/registry");
@@ -187,7 +210,7 @@ export async function POST(req: NextRequest) {
     // otherwise write a project.json into a directory that is not a Project,
     // which nothing reads and nothing reports.
     const { getProject } = await import("@/lib/specs/projects");
-    const project = projectId ? await getProject(storeId, projectId) : undefined;
+    const project = projectId ? await getProject(storeId, projectId, { branch: opBranch }) : undefined;
     if (projectId && !project) {
       return NextResponse.json({ error: `Store "${storeId}" has no Project "${projectId}".` }, { status: 400 });
     }
@@ -223,35 +246,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ report, summary: describePreflight(report), constitution });
     }
 
-    if (op === "set-method") {
-      // Preflight is the GATE, not a label beside an already-enabled button.
-      if (report.wouldOrphan && body.force !== true) {
-        return NextResponse.json({ error: describePreflight(report), report }, { status: 409 });
-      }
-      const branch = typeof body.branch === "string" && body.branch ? body.branch : undefined;
-      // Project scope writes the Project's own manifest; store scope writes the
-      // store's. Item stores have no manifest on disk at all — writing one here
-      // is what CREATES it, which is why item-stores.ts reads the file rather
-      // than requiring it.
-      const manifestPath = projectId ? `${storeId}/${projectId}/project.json` : `${storeId}/spec-store.json`;
-      const raw = await specfs.readFile(manifestPath).catch(() => "{}");
-      // MERGE. Rewriting the manifest from known fields would drop whatever a
-      // store legitimately carries that this route does not model.
-      const manifest = { ...(JSON.parse(raw) as Record<string, unknown>), method: methodId };
-      await specfs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", branch ? { branch } : undefined);
-
-      if (projectId) {
-        return NextResponse.json({ store: storeId, project: projectId, method: methodId });
-      }
-      const { reconcileConstitution, describeConstitutionOutcome } = await import("@/lib/specs/method/constitution");
-      const outcome = await reconcileConstitution(storeId, from, to, {
-        isSystemStore: store.owner === "system",
-        branch,
-        apply: true,
-      });
-      return NextResponse.json({ store: storeId, method: methodId, constitution: describeConstitutionOutcome(outcome, to) });
-    }
-
     return NextResponse.json({ error: `Unknown op "${op}".` }, { status: 400 });
   } catch (err) {
     return refuse(err);
@@ -263,12 +257,10 @@ export async function PUT(req: NextRequest) {
     const body = await req.json();
     const path = String(body.path ?? "");
     if (!path) return NextResponse.json({ error: "path is required" }, { status: 400 });
-    // When the caller has an active feature branch, the write targets that branch's
-    // worktree spec store (020) so it lands on the same branch as the code.
-    const branch = typeof body.branch === "string" && body.branch ? body.branch : undefined;
-    // 047 FR-009: frozen sections are read-only to a user edit.
-    const { assertEditablePath } = await import("@/lib/specs/pipeline");
-    await assertEditablePath(path);
+    // The conversation's branch, so the write lands on the same branch as the
+    // code (020) — never one the body names.
+    const branch = await requestBranch(body.conversationId);
+    // 047 FR-009's frozen sections are refused by spec-fs itself (081 D2).
     const written = await specfs.writeFile(path, String(body.content ?? ""), branch ? { branch } : undefined);
     return NextResponse.json({ path: written });
   } catch (err) {
@@ -281,9 +273,7 @@ export async function DELETE(req: NextRequest) {
   const path = url.searchParams.get("path");
   if (!path) return NextResponse.json({ error: "path is required" }, { status: 400 });
   try {
-    const branch = url.searchParams.get("branch") || undefined;
-    const { assertEditablePath } = await import("@/lib/specs/pipeline");
-    await assertEditablePath(path);
+    const branch = await requestBranch(url.searchParams.get("conversationId"));
     await specfs.remove(path, branch ? { branch } : undefined);
     return NextResponse.json({ ok: true });
   } catch (err) {
@@ -297,13 +287,10 @@ export async function PATCH(req: NextRequest) {
     const path = String(body.path ?? "");
     const to = String(body.to ?? "");
     if (!path || !to) return NextResponse.json({ error: "path and to are required" }, { status: 400 });
-    const branch = typeof body.branch === "string" && body.branch ? body.branch : undefined;
-    // BOTH ends: renaming INTO an archive is un-reviewed archiving, and renaming
-    // OUT of one is un-archiving. Each is a semantic operation this feature
-    // defers, not a file move.
-    const { assertEditablePath } = await import("@/lib/specs/pipeline");
-    await assertEditablePath(path);
-    await assertEditablePath(to);
+    const branch = await requestBranch(body.conversationId);
+    // spec-fs refuses BOTH ends of a rename that touches a frozen section
+    // (081 D2): into an archive is un-reviewed archiving, out of one is
+    // un-archiving.
     const renamed = await specfs.rename(path, to, branch ? { branch } : undefined);
     return NextResponse.json({ path: renamed });
   } catch (err) {
